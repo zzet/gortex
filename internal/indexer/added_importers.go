@@ -377,6 +377,8 @@ func externalSpecifier(target string) string {
 // targets, so ExternalImportTargets and pythonImports do not see them.
 func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
 	type externExpect struct {
+		file       string
+		tail       string // empty for exact (import-root) readings; non-empty for shorter-tail guesses
 		wantAttr   string
 		importOnly bool
 	}
@@ -390,6 +392,8 @@ func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
 		expect[target] = append(expect[target], ex)
 	}
 	prefix := idx.prefixPath("")
+	srcIsPackage := idx.graph.GetNode(idx.prefixPath("src/__init__.py")) != nil ||
+		idx.graph.GetNode(idx.prefixPath("src/__init__.pyi")) != nil
 	for file := range names.files {
 		rel, own := strings.CutPrefix(file, prefix)
 		if !own || !pythonSourcePath(rel) {
@@ -405,6 +409,7 @@ func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
 			continue
 		}
 		symSet := map[string]struct{}{}
+		filePrefix := file + "::"
 		for _, n := range idx.graph.GetFileNodes(file) {
 			if n == nil {
 				continue
@@ -419,25 +424,50 @@ func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
 				}
 				continue
 			}
-			if n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				symSet[n.Name] = struct{}{}
+			switch n.Kind {
+			case graph.KindFunction, graph.KindType, graph.KindVariable, graph.KindConstant:
+				// Only module-level symbols (no enclosing class) can follow `mod.`.
+				if n.Name != "" && !strings.Contains(strings.TrimPrefix(n.ID, filePrefix), ".") {
+					symSet[n.Name] = struct{}{}
+				}
 			}
+		}
+		exactStart := 0
+		if len(parts) > 1 && parts[0] == "src" && !srcIsPackage {
+			exactStart = 1
 		}
 		last := parts[len(parts)-1]
 		for i := range parts {
 			mod := strings.Join(parts[i:], ".")
-			addExpect("unresolved::extern::"+mod+"::"+last, externExpect{importOnly: true})
+			tail := ""
+			if i > exactStart {
+				if resolver.IsStdlibImport(file, parts[i]) {
+					continue
+				}
+				tail = mod
+			}
+			addExpect("unresolved::extern::"+mod+"::"+last, externExpect{file: file, tail: tail, importOnly: true})
 			for sym := range symSet {
-				addExpect("unresolved::extern::"+mod+"::"+sym, externExpect{})
-				addExpect("unresolved::extern::"+mod+"."+sym+"::"+sym, externExpect{})
+				addExpect("unresolved::extern::"+mod+"::"+sym, externExpect{file: file, tail: tail})
+				addExpect("unresolved::extern::"+mod+"."+sym+"::"+sym, externExpect{file: file, tail: tail})
 			}
 			for j := i + 1; j < len(parts); j++ {
 				parentMod := strings.Join(parts[i:j], ".")
 				attrPath := strings.Join(parts[j:], ".")
-				addExpect("external-call::dep::"+parentMod, externExpect{wantAttr: attrPath})
+				singleSegment := j == i+1
+				addExpect("external-call::dep::"+parentMod, externExpect{file: file, tail: tail, wantAttr: attrPath})
+				if singleSegment {
+					addExpect("external-call::stdlib::"+parentMod, externExpect{file: file, tail: tail, wantAttr: attrPath})
+				}
 				for sym := range symSet {
-					addExpect("unresolved::extern::"+parentMod+"::"+sym, externExpect{wantAttr: attrPath})
-					addExpect("dep::"+parentMod+"::"+sym, externExpect{wantAttr: attrPath})
+					addExpect("unresolved::extern::"+parentMod+"::"+sym, externExpect{file: file, tail: tail, wantAttr: attrPath})
+					addExpect("dep::"+parentMod+"::"+sym, externExpect{file: file, tail: tail, wantAttr: attrPath})
+					if singleSegment {
+						addExpect(graph.StubID(idx.repoPrefix, graph.StubKindStdlib, parentMod, sym), externExpect{file: file, tail: tail, wantAttr: attrPath})
+						if idx.repoPrefix != "" {
+							addExpect("stdlib::"+parentMod+"::"+sym, externExpect{file: file, tail: tail, wantAttr: attrPath})
+						}
+					}
 				}
 			}
 		}
@@ -445,8 +475,12 @@ func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
 	if len(expect) == 0 {
 		return nil
 	}
-	seen := map[string]struct{}{}
-	var out []string
+	type guessKey struct {
+		file string
+		tail string
+	}
+	exactCallers := map[string]struct{}{}
+	guessedFound := map[guessKey]map[string]struct{}{}
 	for target, edges := range idx.graph.GetInEdgesByNodeIDs(slices.Collect(maps.Keys(expect))) {
 		allowed := expect[target]
 		for _, e := range edges {
@@ -457,35 +491,55 @@ func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
 			if !own {
 				continue
 			}
-			matched := false
+			abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(relCaller)))
 			for _, ex := range allowed {
 				if ex.importOnly {
-					if e.Kind == graph.EdgeImports {
-						matched = true
-						break
+					if e.Kind != graph.EdgeImports {
+						continue
 					}
+				} else {
+					switch e.Kind {
+					case graph.EdgeCalls, graph.EdgeImports, graph.EdgeInstantiates, graph.EdgeReferences, graph.EdgeExtends:
+					default:
+						continue
+					}
+					if stringMeta(e.Meta, "py_attr_path") != ex.wantAttr {
+						continue
+					}
+				}
+				if ex.tail == "" {
+					exactCallers[abs] = struct{}{}
 					continue
 				}
-				switch e.Kind {
-				case graph.EdgeCalls, graph.EdgeImports, graph.EdgeInstantiates, graph.EdgeReferences, graph.EdgeExtends:
-				default:
-					continue
+				k := guessKey{file: ex.file, tail: ex.tail}
+				if guessedFound[k] == nil {
+					guessedFound[k] = map[string]struct{}{}
 				}
-				if stringMeta(e.Meta, "py_attr_path") == ex.wantAttr {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-			abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(relCaller)))
-			if _, dup := seen[abs]; !dup {
-				seen[abs] = struct{}{}
-				out = append(out, abs)
+				guessedFound[k][abs] = struct{}{}
 			}
 		}
 	}
-	slices.Sort(out)
-	return out
+	selected := maps.Clone(exactCallers)
+	guessedCount := map[string]int{}
+	for _, k := range slices.SortedFunc(maps.Keys(guessedFound), func(a, b guessKey) int {
+		return cmp.Or(len(guessedFound[a])-len(guessedFound[b]), strings.Compare(a.file, b.file), strings.Compare(a.tail, b.tail))
+	}) {
+		var fresh []string
+		for abs := range guessedFound[k] {
+			if _, ok := selected[abs]; !ok {
+				fresh = append(fresh, abs)
+			}
+		}
+		if len(fresh) == 0 {
+			continue
+		}
+		if guessedCount[k.file]+len(fresh) > maxGuessedImporters {
+			continue
+		}
+		guessedCount[k.file] += len(fresh)
+		for _, abs := range fresh {
+			selected[abs] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(selected))
 }

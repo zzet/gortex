@@ -432,7 +432,8 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 		if err != nil {
 			return false
 		}
-		if file, _ := r.resolvePythonDottedImport(subMod, callerRepo); file != "" {
+		file, firstParty := r.resolvePythonDottedImport(subMod, callerRepo)
+		if file != "" {
 			if match := matchPythonModuleNode(candidates, func(fp string) bool {
 				return fp == file
 			}, callerRepo); match != nil {
@@ -453,16 +454,18 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 		if isPythonStdlibTop(top) {
 			return false
 		}
-		if match := matchPythonModuleNode(candidates, func(fp string) bool {
-			return pythonModuleFileMatches(fp, subMod)
-		}, callerRepo); match != nil {
-			r.bindPythonModuleExtern(e, match, callerRepo, stats)
-			return true
-		}
-		if inits := r.pythonPackageInits(subMod, callerRepo); len(inits) > 0 {
-			if match := r.pythonReexportedNode(e, inits, symbol, callerRepo); match != nil {
+		if !firstParty {
+			if match := matchPythonModuleNode(candidates, func(fp string) bool {
+				return pythonModuleFileMatches(fp, subMod)
+			}, callerRepo); match != nil {
 				r.bindPythonModuleExtern(e, match, callerRepo, stats)
 				return true
+			}
+			if inits := r.pythonPackageInits(subMod, callerRepo); len(inits) > 0 {
+				if match := r.pythonReexportedNode(e, inits, symbol, callerRepo); match != nil {
+					r.bindPythonModuleExtern(e, match, callerRepo, stats)
+					return true
+				}
 			}
 		}
 		if match := r.matchPythonNestedClass(candidates, importPath, attrPath, callerRepo); match != nil {

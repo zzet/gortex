@@ -818,3 +818,72 @@ func TestEdgeShapeSeparatesPythonAttrPath(t *testing.T) {
 	assert.NotEqual(t, sJSON, sOther)
 	assert.NotEqual(t, sBare, sOther)
 }
+
+func TestResolvePythonFirstPartySkipsSuffixFallback(t *testing.T) {
+	// When the top-level package lives under an import root (`django/` at repo
+	// root) and its submodule `checks.py` is absent, a suffix match under
+	// `build/lib/` must not be bound, while nested classes in an existing module
+	// still resolve.
+	buildCopy := &graph.Node{
+		ID: "repo/build/lib/django/contrib/admin/checks.py::check_dependencies", Kind: graph.KindFunction,
+		Name: "check_dependencies", FilePath: "repo/build/lib/django/contrib/admin/checks.py", RepoPrefix: "repo",
+	}
+	e := &graph.Edge{
+		From: "repo/tests/test_admin.py::test_it", To: "unresolved::extern::django.contrib.admin::check_dependencies",
+		Kind: graph.EdgeCalls, FilePath: "repo/tests/test_admin.py", Line: 5,
+		Meta: map[string]any{"py_import_path": "django.contrib.admin", "py_attr_path": "checks"},
+	}
+	r := seedPythonExternGraphWithFiles(t, "repo/tests/test_admin.py", "repo",
+		[]string{
+			"repo/django/__init__.py",
+			"repo/django/contrib/__init__.py",
+			"repo/django/contrib/admin/__init__.py",
+			"repo/build/lib/django/contrib/admin/checks.py",
+		},
+		[]*graph.Node{buildCopy}, e)
+
+	stats := resolvePyExtern(r, e)
+	assert.Equal(t, "unresolved::extern::django.contrib.admin::check_dependencies", e.To)
+	assert.Equal(t, 1, stats.Unresolved)
+}
+
+func TestImportedDirForSpecPython(t *testing.T) {
+	t.Run("unique lib/ match returns dir and memoizes", func(t *testing.T) {
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{
+				"repo/lib/sqlalchemy/__init__.py",
+				"repo/lib/sqlalchemy/testing/__init__.py",
+				"repo/lib/sqlalchemy/testing/util.py",
+			}, nil)
+		assert.Equal(t, "repo/lib/sqlalchemy/testing", r.importedDirForSpec("repo/test/test_suite.py", "sqlalchemy.testing.util"))
+		v, ok := r.pythonImportedDirMemo.Load("repo\x00sqlalchemy.testing.util")
+		require.True(t, ok)
+		assert.Equal(t, "repo/lib/sqlalchemy/testing", v)
+
+		// Third-party miss also memoizes empty result.
+		assert.Equal(t, "", r.importedDirForSpec("repo/test/test_suite.py", "thirdparty.missing.mod"))
+		v, ok = r.pythonImportedDirMemo.Load("repo\x00thirdparty.missing.mod")
+		require.True(t, ok)
+		assert.Equal(t, "", v)
+	})
+
+	t.Run("multiple suffix copies return empty instead of picking first", func(t *testing.T) {
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{
+				"repo/lib/pkg/sub.py",
+				"repo/tests/fixtures/pkg/sub.py",
+			}, nil)
+		assert.Equal(t, "", r.importedDirForSpec("repo/test/test_suite.py", "pkg.sub"))
+	})
+
+	t.Run("firstParty package misses do not fall back to build copy", func(t *testing.T) {
+		r := seedPythonExternGraphWithFiles(t, "repo/tests/test_admin.py", "repo",
+			[]string{
+				"repo/django/__init__.py",
+				"repo/django/contrib/__init__.py",
+				"repo/django/contrib/admin/__init__.py",
+				"repo/build/lib/django/contrib/admin/checks.py",
+			}, nil)
+		assert.Equal(t, "", r.importedDirForSpec("repo/tests/test_admin.py", "django.contrib.admin.checks"))
+	})
+}

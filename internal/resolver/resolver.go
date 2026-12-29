@@ -412,13 +412,14 @@ type Resolver struct {
 	// guard checks one batch of calls.
 	cppIncludeMemo map[string]cppIncludeSet
 	cppFileMemo    map[string]bool
-	// pythonInitMemo and pythonDottedMemo memoize Python package __init__ and
-	// dotted-module lookups; both are replaced whenever dirIndex is built,
-	// grown or cleared.
-	pythonInitMemo       *sync.Map
-	pythonDottedMemo     *sync.Map
-	neluaByBase          map[string][]graph.FileNodeIdentity
-	buildPendingDirIndex func()
+	// pythonInitMemo, pythonDottedMemo, and pythonImportedDirMemo memoize
+	// Python package __init__, dotted-module, and imported-directory lookups;
+	// all three are replaced whenever dirIndex is built, grown or cleared.
+	pythonInitMemo        *sync.Map
+	pythonDottedMemo      *sync.Map
+	pythonImportedDirMemo *sync.Map
+	neluaByBase           map[string][]graph.FileNodeIdentity
+	buildPendingDirIndex  func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
 	// batch and the serial refinement tail (guard, attribution, dispatch
@@ -3509,6 +3510,7 @@ func (r *Resolver) buildDirIndexes() {
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.pythonInitMemo = &sync.Map{}
 	r.pythonDottedMemo = &sync.Map{}
+	r.pythonImportedDirMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
 		r.indexNeluaModule(file)
@@ -3532,6 +3534,7 @@ func (r *Resolver) clearDirIndexes() {
 	r.lastDirIndex = nil
 	r.pythonInitMemo = nil
 	r.pythonDottedMemo = nil
+	r.pythonImportedDirMemo = nil
 	r.neluaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
@@ -8658,39 +8661,67 @@ func (r *Resolver) noteImportTargetReindexes(batch []graph.UnresolvedEdgeTargetR
 func (r *Resolver) importedDirForSpec(callerFile, spec string) string {
 	if isPythonSourcePath(callerFile) && strings.Contains(spec, ".") && isDottedPythonModule(spec) {
 		callerRepo := ""
-		if n := r.graph.GetNode(callerFile); n != nil {
+		if n := r.cachedGetNode(callerFile); n != nil {
 			callerRepo = n.RepoPrefix
 		}
-		if file, _ := r.resolvePythonDottedImport(spec, callerRepo); file != "" {
-			return filePathDir(file)
-		}
-		top, _, _ := strings.Cut(spec, ".")
-		if isPythonStdlibTop(top) {
-			return ""
-		}
-		stem := strings.ReplaceAll(spec, ".", "/")
-		keys := []string{lastPathComponent(stem)}
-		if dir := filePathDir(stem); dir != "" && dir != "." && dir != "/" {
-			if parent := lastPathComponent(dir); parent != "" && parent != keys[0] {
-				keys = append(keys, parent)
+		memo := r.pythonImportedDirMemo
+		memoKey := callerRepo + "\x00" + spec
+		if memo != nil {
+			if v, ok := memo.Load(memoKey); ok {
+				return v.(string)
 			}
 		}
-		for _, key := range keys {
-			if key == "" {
-				continue
-			}
-			for _, files := range [][]graph.FileNodeIdentity{r.dirIndex[key], r.lastDirIndex[key]} {
-				for _, f := range files {
-					if callerRepo != "" && f.RepoPrefix != callerRepo {
+		dir := ""
+		if file, firstParty := r.resolvePythonDottedImport(spec, callerRepo); file != "" {
+			dir = filePathDir(file)
+		} else if !firstParty {
+			top, _, _ := strings.Cut(spec, ".")
+			if !isPythonStdlibTop(top) {
+				stem := strings.ReplaceAll(spec, ".", "/")
+				keys := []string{lastPathComponent(stem)}
+				if stemDir := filePathDir(stem); stemDir != "" && stemDir != "." && stemDir != "/" {
+					if parent := lastPathComponent(stemDir); parent != "" && parent != keys[0] {
+						keys = append(keys, parent)
+					}
+				}
+				matchedFile := ""
+				ambiguous := false
+				for _, key := range keys {
+					if key == "" {
 						continue
 					}
-					if pythonModuleFileMatches(f.FilePath, spec) {
-						return filePathDir(f.FilePath)
+					for _, files := range [][]graph.FileNodeIdentity{r.dirIndex[key], r.lastDirIndex[key]} {
+						for _, f := range files {
+							if callerRepo != "" && f.RepoPrefix != callerRepo {
+								continue
+							}
+							if !pythonModuleFileMatches(f.FilePath, spec) {
+								continue
+							}
+							if matchedFile == "" {
+								matchedFile = f.FilePath
+							} else if matchedFile != f.FilePath {
+								ambiguous = true
+								break
+							}
+						}
+						if ambiguous {
+							break
+						}
 					}
+					if ambiguous {
+						break
+					}
+				}
+				if !ambiguous && matchedFile != "" {
+					dir = filePathDir(matchedFile)
 				}
 			}
 		}
-		return ""
+		if memo != nil {
+			memo.Store(memoKey, dir)
+		}
+		return dir
 	}
 	bare := isJSTSBareSpecifier(callerFile, spec)
 	if bare && declaresExternalNpmDep(r.npmDep, callerFile, spec) {

@@ -5,8 +5,8 @@ package indexer
 import (
 	"fmt"
 	"os"
-	"sort"
 	"path/filepath"
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -410,6 +410,10 @@ func TestPythonSubmoduleBelowLibFolder(t *testing.T) {
 			"def test_calls():\n" +
 			"    testing.util.resolve_lambda(None)\n" +
 			"    testing.config.skip_test('skip')\n",
+		"test/test_top_import.py": "" +
+			"import sqlalchemy\n\n\n" +
+			"def test_top_calls():\n" +
+			"    sqlalchemy.testing.util.resolve_lambda(None)\n",
 	}
 	for _, storeKind := range []string{"memory", "sqlite"} {
 		t.Run(storeKind, func(t *testing.T) {
@@ -418,22 +422,28 @@ func TestPythonSubmoduleBelowLibFolder(t *testing.T) {
 				writeFileMk(t, filepath.Join(dir, rel), body)
 			}
 			store, idx := indexPythonRepo(t, storeKind, dir)
-			want := []string{
+			wantSuite := []string{
 				"repo/lib/sqlalchemy/testing/config.py::skip_test",
 				"repo/lib/sqlalchemy/testing/util.py::resolve_lambda",
 			}
-			assert.ElementsMatch(t, want, pythonCallTargets(store, "repo/test/test_suite.py::test_calls"), "fresh index")
+			wantTop := []string{
+				"repo/lib/sqlalchemy/testing/util.py::resolve_lambda",
+			}
+			assert.ElementsMatch(t, wantSuite, pythonCallTargets(store, "repo/test/test_suite.py::test_calls"), "fresh index (from import)")
+			assert.ElementsMatch(t, wantTop, pythonCallTargets(store, "repo/test/test_top_import.py::test_top_calls"), "fresh index (single-segment import)")
 
 			utilPath := filepath.Join(dir, "lib/sqlalchemy/testing/util.py")
 			require.NoError(t, os.Remove(utilPath))
 			_, err := idx.IncrementalReindexPaths(dir, []string{"lib/sqlalchemy/testing/util.py"})
 			require.NoError(t, err)
 			assert.NotContains(t, pythonCallTargets(store, "repo/test/test_suite.py::test_calls"), "repo/lib/sqlalchemy/testing/util.py::resolve_lambda")
+			assert.Equal(t, []string{"external-call::stdlib::sqlalchemy"}, pythonCallTargets(store, "repo/test/test_top_import.py::test_top_calls"), "single-segment import falls to stdlib stub on delete")
 
 			writeFileMk(t, utilPath, files["lib/sqlalchemy/testing/util.py"])
 			_, err = idx.IncrementalReindexPaths(dir, []string{"lib/sqlalchemy/testing/util.py"})
 			require.NoError(t, err)
-			assert.ElementsMatch(t, want, pythonCallTargets(store, "repo/test/test_suite.py::test_calls"), "after delete and restore")
+			assert.ElementsMatch(t, wantSuite, pythonCallTargets(store, "repo/test/test_suite.py::test_calls"), "after delete and restore (from import)")
+			assert.ElementsMatch(t, wantTop, pythonCallTargets(store, "repo/test/test_top_import.py::test_top_calls"), "after delete and restore (single-segment import)")
 		})
 	}
 }
@@ -536,4 +546,89 @@ func TestPythonAttrPathOpenCallDoesNotSkipSiblingOnSave(t *testing.T) {
 			}, pythonCallTargets(store, "flask/tests/test_shape.py::use"))
 		})
 	}
+}
+
+func TestPythonExternCallersOfAddedModuleLevelAndGuessCap(t *testing.T) {
+	t.Run("keeps only module-level symbols and re-exports", func(t *testing.T) {
+		dir := t.TempDir()
+		g := graph.New()
+		idx := &Indexer{graph: g, rootPath: dir, repoPrefix: "repo"}
+		addedFile := "repo/pkg/mod.py"
+		g.AddNode(&graph.Node{
+			ID: addedFile, Kind: graph.KindFile, Name: addedFile, FilePath: addedFile, RepoPrefix: "repo",
+			Meta: map[string]any{graph.PyReexportsMeta: map[string]any{"reexp": "pkg.other#reexp"}},
+		})
+		g.AddNode(&graph.Node{ID: addedFile + "::top_fn", Kind: graph.KindFunction, Name: "top_fn", FilePath: addedFile, RepoPrefix: "repo"})
+		g.AddNode(&graph.Node{ID: addedFile + "::Widget", Kind: graph.KindType, Name: "Widget", FilePath: addedFile, RepoPrefix: "repo"})
+		g.AddNode(&graph.Node{ID: addedFile + "::FLAG", Kind: graph.KindVariable, Name: "FLAG", FilePath: addedFile, RepoPrefix: "repo"})
+		g.AddNode(&graph.Node{ID: addedFile + "::Widget.meth", Kind: graph.KindMethod, Name: "meth", FilePath: addedFile, RepoPrefix: "repo"})
+		g.AddNode(&graph.Node{ID: addedFile + "::Widget.field", Kind: graph.KindField, Name: "field", FilePath: addedFile, RepoPrefix: "repo"})
+
+		g.AddEdge(&graph.Edge{From: "repo/c_fn.py::f", To: "unresolved::extern::pkg.mod::top_fn", Kind: graph.EdgeCalls, FilePath: "repo/c_fn.py"})
+		g.AddEdge(&graph.Edge{From: "repo/c_reexp.py::f", To: "unresolved::extern::pkg.mod::reexp", Kind: graph.EdgeCalls, FilePath: "repo/c_reexp.py"})
+		g.AddEdge(&graph.Edge{From: "repo/c_meth.py::f", To: "unresolved::extern::pkg.mod::meth", Kind: graph.EdgeCalls, FilePath: "repo/c_meth.py"})
+		g.AddEdge(&graph.Edge{From: "repo/c_field.py::f", To: "unresolved::extern::pkg.mod::field", Kind: graph.EdgeReferences, FilePath: "repo/c_field.py"})
+
+		names := addedFileNames{files: map[string]struct{}{addedFile: {}}, names: map[string]string{}}
+		got := idx.pythonExternCallersOfAdded(names)
+		assert.Equal(t, []string{
+			filepath.Clean(filepath.Join(dir, "c_fn.py")),
+			filepath.Clean(filepath.Join(dir, "c_reexp.py")),
+		}, got)
+	})
+
+	t.Run("bounds shorter-tail guesses by maxGuessedImporters while keeping exact callers", func(t *testing.T) {
+		dir := t.TempDir()
+		g := graph.New()
+		idx := &Indexer{graph: g, rootPath: dir, repoPrefix: "repo"}
+		addedFile := "repo/pkg/sub/utils.py"
+		g.AddNode(&graph.Node{ID: addedFile, Kind: graph.KindFile, Name: addedFile, FilePath: addedFile, RepoPrefix: "repo"})
+		g.AddNode(&graph.Node{ID: addedFile + "::helper", Kind: graph.KindFunction, Name: "helper", FilePath: addedFile, RepoPrefix: "repo"})
+
+		// Exact reading (i == 0): always kept, even beyond maxGuessedImporters.
+		for i := 0; i < maxGuessedImporters+2; i++ {
+			fp := fmt.Sprintf("repo/exact_%d.py", i)
+			g.AddEdge(&graph.Edge{From: fp + "::f", To: "unresolved::extern::pkg.sub.utils::helper", Kind: graph.EdgeCalls, FilePath: fp})
+		}
+		// Shorter tail `utils` (i > 0) with more callers than maxGuessedImporters: capped/skipped.
+		for i := 0; i < maxGuessedImporters+2; i++ {
+			fp := fmt.Sprintf("repo/guess_many_%d.py", i)
+			g.AddEdge(&graph.Edge{From: fp + "::f", To: "unresolved::extern::utils::helper", Kind: graph.EdgeCalls, FilePath: fp})
+		}
+		// Shorter tail `sub.utils` (i > 0) within maxGuessedImporters: kept.
+		g.AddEdge(&graph.Edge{From: "repo/guess_small.py::f", To: "unresolved::extern::sub.utils::helper", Kind: graph.EdgeCalls, FilePath: "repo/guess_small.py"})
+
+		names := addedFileNames{files: map[string]struct{}{addedFile: {}}, names: map[string]string{}}
+		got := idx.pythonExternCallersOfAdded(names)
+
+		var want []string
+		for i := 0; i < maxGuessedImporters+2; i++ {
+			want = append(want, filepath.Clean(filepath.Join(dir, fmt.Sprintf("exact_%d.py", i))))
+		}
+		want = append(want, filepath.Clean(filepath.Join(dir, "guess_small.py")))
+		sort.Strings(want)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("matches single-segment stdlib and external-call stdlib stubs with py_attr_path", func(t *testing.T) {
+		dir := t.TempDir()
+		g := graph.New()
+		idx := &Indexer{graph: g, rootPath: dir, repoPrefix: "repo"}
+		addedFile := "repo/lib/sqlalchemy/testing/util.py"
+		g.AddNode(&graph.Node{ID: addedFile, Kind: graph.KindFile, Name: addedFile, FilePath: addedFile, RepoPrefix: "repo"})
+		g.AddNode(&graph.Node{ID: addedFile + "::resolve_lambda", Kind: graph.KindFunction, Name: "resolve_lambda", FilePath: addedFile, RepoPrefix: "repo"})
+
+		meta := map[string]any{"py_import_path": "sqlalchemy", "py_attr_path": "testing.util"}
+		g.AddEdge(&graph.Edge{From: "repo/c_prefixed.py::f", To: "repo::stdlib::sqlalchemy::resolve_lambda", Kind: graph.EdgeCalls, FilePath: "repo/c_prefixed.py", Meta: meta})
+		g.AddEdge(&graph.Edge{From: "repo/c_plain.py::f", To: "stdlib::sqlalchemy::resolve_lambda", Kind: graph.EdgeCalls, FilePath: "repo/c_plain.py", Meta: meta})
+		g.AddEdge(&graph.Edge{From: "repo/c_ext.py::f", To: "external-call::stdlib::sqlalchemy", Kind: graph.EdgeCalls, FilePath: "repo/c_ext.py", Meta: meta})
+
+		names := addedFileNames{files: map[string]struct{}{addedFile: {}}, names: map[string]string{}}
+		got := idx.pythonExternCallersOfAdded(names)
+		assert.Equal(t, []string{
+			filepath.Clean(filepath.Join(dir, "c_ext.py")),
+			filepath.Clean(filepath.Join(dir, "c_plain.py")),
+			filepath.Clean(filepath.Join(dir, "c_prefixed.py")),
+		}, got)
+	})
 }
