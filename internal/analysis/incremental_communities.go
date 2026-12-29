@@ -53,6 +53,8 @@ type leidenPartition struct {
 	// neighbors is the weighted undirected adjacency the partition
 	// was computed on (symbol nodes only, edgeWeight-weighted).
 	neighbors map[string]map[string]float64
+	// nbrOrder lists each node's neighbours in sorted-id order.
+	nbrOrder map[string][]string
 	// degree is the weighted degree per symbol node.
 	degree map[string]float64
 	// totalWeight is the sum of edge weights (each undirected edge
@@ -70,6 +72,10 @@ type leidenPartition struct {
 type leidenGraph struct {
 	symbolNodes map[string]bool
 	neighbors   map[string]map[string]float64
+	// nbrOrder lists each node's neighbours in sorted-id order. It is
+	// built once, because the move loop is the hot part and Go map
+	// order would otherwise change the partition between runs (#3564).
+	nbrOrder    map[string][]string
 	degree      map[string]float64
 	totalWeight float64
 }
@@ -141,17 +147,30 @@ func buildLeidenGraph(g graph.Store, pace *Pace) *leidenGraph {
 		return nil
 	}
 
+	// Sort each neighbour list once. Degree sums, move gains and queue
+	// wakeups then walk a fixed order, so fractional weights and ties
+	// resolve the same way on every run (#3564).
+	nbrOrder := make(map[string][]string, len(neighbors))
 	degree := make(map[string]float64)
 	for id := range symbolNodes {
 		pace.Tick()
-		for _, w := range neighbors[id] {
+		nbrs := neighbors[id]
+		if len(nbrs) == 0 {
+			continue
+		}
+		order := make([]string, 0, len(nbrs))
+		for nbr, w := range nbrs {
+			order = append(order, nbr)
 			degree[id] += w
 		}
+		sort.Strings(order)
+		nbrOrder[id] = order
 	}
 
 	return &leidenGraph{
 		symbolNodes: symbolNodes,
 		neighbors:   neighbors,
+		nbrOrder:    nbrOrder,
 		degree:      degree,
 		totalWeight: totalWeight,
 	}
@@ -509,7 +528,7 @@ func incrementalLeiden(
 		finalComm[id] = c
 	}
 	leidenRestrictedLocalMoves(
-		movableIDs, movable, lg.neighbors, lg.degree, lg.totalWeight, finalComm, pace,
+		movableIDs, movable, lg.neighbors, lg.nbrOrder, lg.degree, lg.totalWeight, finalComm, pace,
 	)
 
 	// Everything else (unchanged, non-boundary) already carries its
@@ -519,6 +538,7 @@ func incrementalLeiden(
 		partition: &leidenPartition{
 			comm:        finalComm,
 			neighbors:   lg.neighbors,
+			nbrOrder:    lg.nbrOrder,
 			degree:      lg.degree,
 			totalWeight: lg.totalWeight,
 			symbolNodes: lg.symbolNodes,
@@ -549,6 +569,7 @@ func leidenRestrictedLocalMoves(
 	movableIDs []string,
 	movable map[string]bool,
 	neighbors map[string]map[string]float64,
+	nbrOrder map[string][]string,
 	degree map[string]float64,
 	totalWeight float64,
 	comm map[string]string,
@@ -580,8 +601,8 @@ func leidenRestrictedLocalMoves(
 
 		currentComm := comm[id]
 		commWeights := make(map[string]float64)
-		for nbr, w := range neighbors[id] {
-			commWeights[comm[nbr]] += w
+		for _, nbr := range nbrOrder[id] {
+			commWeights[comm[nbr]] += neighbors[id][nbr]
 		}
 		ki := degree[id]
 		kiIn := commWeights[currentComm]
@@ -620,17 +641,13 @@ func leidenRestrictedLocalMoves(
 		sigmaTot[bestComm] += ki
 
 		// Wake only movable neighbours — anchors never move, so
-		// re-examining them is wasted work. Sorted order keeps the
-		// queue evolution deterministic.
-		woken := make([]string, 0, len(neighbors[id]))
-		for nbr := range neighbors[id] {
+		// re-examining them is wasted work. The order was fixed when
+		// the graph was built, so the queue evolves the same way
+		// every run (#3564).
+		for _, nbr := range nbrOrder[id] {
 			if nbr == id || !movable[nbr] || inQueue[nbr] {
 				continue
 			}
-			woken = append(woken, nbr)
-		}
-		sort.Strings(woken)
-		for _, nbr := range woken {
 			queue = append(queue, nbr)
 			inQueue[nbr] = true
 		}
