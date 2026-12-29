@@ -11,8 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/require"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 // Freeze the scheduler clock as well as the filesystem timestamp. A native

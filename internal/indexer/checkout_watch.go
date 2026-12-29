@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/excludes"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 // The file watcher of one automatic checkout.
@@ -62,7 +62,7 @@ type checkoutWatch struct {
 // repository's ignore rules) and the guarded editor's own atomic temp files.
 type checkoutWatchFilter struct {
 	excludes *excludes.Matcher
-	roots    []string
+	root     watchRoot
 }
 
 func (f *checkoutWatchFilter) ShouldInclude(path string) bool {
@@ -72,17 +72,8 @@ func (f *checkoutWatchFilter) ShouldInclude(path string) bool {
 	if f == nil || f.excludes == nil {
 		return true
 	}
-	for _, root := range f.roots {
-		rel, ok := checkoutRelPath(root, path)
-		if !ok {
-			continue
-		}
-		if rel == "." {
-			return true
-		}
-		return !f.excludes.MatchRelEither(rel)
-	}
-	return true
+	rel, ok := checkoutRelPath(f.root.registered, f.root.registeredPath(path))
+	return !ok || rel == "." || !f.excludes.MatchRelEither(rel)
 }
 
 // checkoutRelPath returns path relative to root, slash-separated, and whether
@@ -99,7 +90,7 @@ func checkoutRelPath(root, path string) (string, bool) {
 }
 
 // startCheckoutWatchContext watches root recursively and calls onChange with the
-// changed paths (absolute, as the backend reports them) of each batch of
+// changed paths (absolute, below root as it is spelled here) of each batch of
 // events. A nil slice means changes were lost (a queue overflow or a dropped
 // event) and the paths are unknown. matcher carries the repository's exclude
 // and include rules; nil takes the built-in list.
@@ -123,16 +114,11 @@ func startCheckoutWatchContext(parent context.Context, root string, matcher *exc
 	if matcher == nil {
 		matcher = excludes.New(excludes.Builtin)
 	}
-	registered := backendWatchPath(abs)
-	roots := []string{registered}
-	if registered != abs {
-		roots = append(roots, abs)
-	}
-	filter := &checkoutWatchFilter{excludes: matcher, roots: roots}
+	filter := &checkoutWatchFilter{excludes: matcher, root: newWatchRoot(abs, "")}
 
 	ready := make(chan struct{})
-	// Our own channels, for the reason Watcher.Start owns its: the library
-	// never closes them on teardown, so a late flush cannot panic.
+	// Our own channels: the library never closes them, and the loop ends on
+	// its own signals.
 	droppedSize := max(fswatcher.DefaultBufferSize/fswatcher.MaxDroppedBufferRatio, fswatcher.MinDroppedBuffer)
 	events := make(chan fswatcher.WatchEvent, fswatcher.DefaultBufferSize)
 	dropped := make(chan fswatcher.WatchEvent, droppedSize)
@@ -141,7 +127,9 @@ func startCheckoutWatchContext(parent context.Context, root string, matcher *exc
 		fswatcher.WithSeverity(fswatcher.SeverityError),
 		fswatcher.WithReadyChannel(ready),
 		fswatcher.WithCustomChannels(events, dropped),
-		fswatcher.WithPath(registered, fswatcher.WithPathFilter(filter)),
+		// Hidden paths count unless the filter excludes them.
+		fswatcher.WithHidden(),
+		fswatcher.WithPath(filter.root.reported, fswatcher.WithPathFilter(filter)),
 	)
 	if err != nil {
 		return nil, err
@@ -174,7 +162,7 @@ func startCheckoutWatchContext(parent context.Context, root string, matcher *exc
 		return nil, errors.New("indexer: checkout watch did not become ready")
 	}
 	w := &checkoutWatch{fsw: fsw, cancel: cancel, done: make(chan struct{}), backendDone: backendDone}
-	go w.loop(ctx, events, dropped, watchErr, logger, onChange)
+	go w.loop(ctx, events, dropped, watchErr, filter, logger, onChange)
 	return w, nil
 }
 
@@ -185,6 +173,7 @@ func (w *checkoutWatch) loop(
 	events <-chan fswatcher.WatchEvent,
 	dropped <-chan fswatcher.WatchEvent,
 	watchErr <-chan error,
+	filter *checkoutWatchFilter,
 	logger *zap.Logger,
 	onChange func([]string),
 ) {
@@ -193,17 +182,17 @@ func (w *checkoutWatch) loop(
 		var batch []string
 		lost := false
 		add := func(event fswatcher.WatchEvent) {
-			for _, t := range event.Types {
-				if t == fswatcher.EventOverflow {
-					lost = true
-					return
-				}
+			// FSEvents names the folder in which it lost changes. Nothing
+			// is lost if the folder is excluded.
+			if hasEventType(event.Types, fswatcher.EventOverflow) {
+				lost = lost || event.Path == "" || filter.ShouldInclude(event.Path)
+				return
 			}
 			if event.Path == "" {
 				lost = true
 				return
 			}
-			batch = append(batch, event.Path)
+			batch = append(batch, filter.root.registeredPath(event.Path))
 		}
 		select {
 		case <-ctx.Done():
