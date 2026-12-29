@@ -24,12 +24,17 @@ import (
 
 const cargoLockTestRegistry = "registry+https://github.com/rust-lang/crates.io-index"
 
-// BenchmarkCargoLockRefresh200Members exercises one end-to-end
-// lock-only refresh over a virtual workspace with 200 members, all
-// depending on the sole locked serde version. Setup (tree, store,
-// cold index) is outside the timer; each iteration bumps the locked
-// serde version lock-only and verifies the binding moved.
+// Measure just the incremental save. File creation, the initial index
+// and validation of every changed binding stay outside the timer.
 func BenchmarkCargoLockRefresh200Members(b *testing.B) {
+	for _, deps := range []int{1, 20} {
+		b.Run(fmt.Sprintf("deps=%d", deps), func(b *testing.B) {
+			benchmarkCargoLockRefresh(b, deps)
+		})
+	}
+}
+
+func benchmarkCargoLockRefresh(b *testing.B, deps int) {
 	const members = 200
 	root := b.TempDir()
 	write := func(rel, content string) {
@@ -38,22 +43,36 @@ func BenchmarkCargoLockRefresh200Members(b *testing.B) {
 		require.NoError(b, os.MkdirAll(filepath.Dir(abs), 0o755))
 		require.NoError(b, os.WriteFile(abs, []byte(content), 0o644))
 	}
-	lockFor := func(serdeVersion string) string {
-		var sb strings.Builder
+	var decls strings.Builder
+	var names []string
+	for i := range deps {
+		name := fmt.Sprintf("dep%02d", i)
+		names = append(names, name)
+		fmt.Fprintf(&decls, "%s = '1'\n", name)
+	}
+	lockFor := func(version string) string {
+		var sb, dependencies strings.Builder
+		for _, name := range names {
+			fmt.Fprintf(&dependencies, " '%s %s (%s)',\n", name, version, cargoLockTestRegistry)
+		}
 		sb.WriteString("version = 4\n")
 		for i := range members {
-			fmt.Fprintf(&sb, "\n[[package]]\nname = \"member-%03d\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde %s (%s)\",\n]\n", i, serdeVersion, cargoLockTestRegistry)
+			fmt.Fprintf(&sb, "\n[[package]]\nname = 'member-%03d'\nversion = '0.1.0'\ndependencies = [\n%s]\n", i, dependencies.String())
 		}
-		fmt.Fprintf(&sb, "\n[[package]]\nname = \"serde\"\nversion = \"%s\"\nsource = \"%s\"\nchecksum = \"sha256:x\"\n", serdeVersion, cargoLockTestRegistry)
+		for _, name := range names {
+			fmt.Fprintf(&sb, "\n[[package]]\nname = '%s'\nversion = '%s'\nsource = '%s'\n", name, version, cargoLockTestRegistry)
+		}
 		return sb.String()
 	}
-	write("ws/Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n")
+	write("ws/Cargo.toml", "[workspace]\nmembers = ['crates/*']\n")
 	for i := range members {
 		write(fmt.Sprintf("ws/crates/member-%03d/Cargo.toml", i),
-			fmt.Sprintf("[package]\nname = \"member-%03d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n", i))
+			fmt.Sprintf("[package]\nname = 'member-%03d'\nversion = '0.1.0'\nedition = '2021'\n\n[dependencies]\n%s", i, decls.String()))
 		write(fmt.Sprintf("ws/crates/member-%03d/src/lib.rs", i), "pub fn f() {}\n")
 	}
-	write("ws/Cargo.lock", lockFor("1.0.200"))
+	versions := []string{"1.0.200", "1.0.201"}
+	locks := []string{lockFor(versions[0]), lockFor(versions[1])}
+	write("ws/Cargo.lock", locks[0])
 
 	cm, err := config.NewConfigManager(filepath.Join(b.TempDir(), "config.yaml"))
 	require.NoError(b, err)
@@ -69,27 +88,31 @@ func BenchmarkCargoLockRefresh200Members(b *testing.B) {
 	require.NoError(b, err)
 	mi.ResetBatch()
 
-	checkBinding := func(serdeVersion string) {
+	checkBinding := func(version string) {
 		b.Helper()
-		pair := mi.graph.GetNode("repo/ws/crates/member-042/Cargo.toml::serde")
-		require.NotNil(b, pair)
-		found := false
-		for _, e := range mi.graph.GetOutEdges(pair.ID) {
-			if e != nil && e.Kind == graph.EdgeReferences && strings.Contains(e.To, "::package:serde@"+serdeVersion) {
-				found = true
+		for _, name := range names {
+			id := "repo/ws/Cargo.lock::package:" + name + "@" + version
+			files := make(map[string]bool, members)
+			for _, e := range mi.graph.GetInEdges(id) {
+				if e.Kind == graph.EdgeReferences && strings.HasSuffix(e.From, "/Cargo.toml::"+name) {
+					files[e.FilePath] = true
+				}
 			}
+			require.Len(b, files, members, id)
 		}
-		require.True(b, found, "member-042 must bind serde@%s", serdeVersion)
 	}
-	checkBinding("1.0.200")
-
+	checkBinding(versions[0])
+	changed := []string{filepath.Join(root, "ws", "Cargo.lock")}
+	b.StopTimer()
 	b.ResetTimer()
 	for i := range b.N {
-		version := fmt.Sprintf("1.0.%d", 201+i)
-		write("ws/Cargo.lock", lockFor(version))
-		_, err := mi.IncrementalReindexRepo("repo", []string{filepath.Join(root, "ws", "Cargo.lock")})
+		next := (i + 1) % 2
+		write("ws/Cargo.lock", locks[next])
+		b.StartTimer()
+		_, err := mi.IncrementalReindexRepo("repo", changed)
+		b.StopTimer()
 		require.NoError(b, err)
-		checkBinding(version)
+		checkBinding(versions[next])
 	}
 }
 
@@ -230,6 +253,22 @@ serde = "1.0"
 `,
 		"feat/Cargo.lock": cargoLockTestLock("feat", "0.1.0", " \"serde 1.0.219 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.219"}),
 		"feat/src/lib.rs": "pub fn feat() {}\n",
+		// Same key in [dependencies] and [build-dependencies]: the
+		// file-wide pair belongs to the first block, so the build
+		// declaration must anchor on its own block's table node.
+		"kindws/Cargo.toml": `[package]
+name = "kindws"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = "1.0"
+
+[build-dependencies]
+serde = "1.0"
+`,
+		"kindws/Cargo.lock": cargoLockTestLock("kindws", "0.1.0", " \"serde 1.0.219 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.219"}),
+		"kindws/src/lib.rs": "pub fn kindws() {}\n",
 	}
 
 	// LockEntryEdges are the manifest dependency-node -> lock-entry
@@ -309,6 +348,8 @@ serde = "1.0"
 			assert.Contains(t, joined, "b/Cargo.toml::serde -> b/Cargo.lock::package:serde@1.0.200")
 			assert.Contains(t, joined, "feat/Cargo.toml::[dependencies] -> feat/Cargo.lock::package:serde@1.0.219", "anchor is the dependency table, not the earlier [features] pair")
 			assert.NotContains(t, joined, "feat/Cargo.toml::serde -> feat/Cargo.lock::package:")
+			assert.Contains(t, joined, "kindws/Cargo.toml::serde -> kindws/Cargo.lock::package:serde@1.0.219", "normal declaration anchors on its pair")
+			assert.Contains(t, joined, "kindws/Cargo.toml::[build-dependencies] -> kindws/Cargo.lock::package:serde@1.0.219", "build declaration anchors on the build table, not the normal pair")
 			checkParity()
 
 			// Lockfile-only save: manifests unchanged, serde bumps
@@ -385,6 +426,21 @@ serde = "1.0"
 			joined = strings.Join(collect(mi.graph), "\n")
 			assert.Contains(t, joined, "a/app/Cargo.toml::serde -> a/Cargo.lock::package:serde@1.0.219")
 			assert.Contains(t, joined, "b/Cargo.toml::serde -> b/Cargo.lock::package:serde@1.0.200", "b must never be treated as under a's * glob")
+			checkParity()
+
+			// A glob member can have no previous links at all. A lock-only change
+			// must discover it, and notify readers of the unchanged manifest.
+			save("a/Cargo.lock", cargoLockTestLock("app2", "0.1.0", ` "serde"`, map[string]string{"serde": "2.0.0"}))
+			assert.NotContains(t, strings.Join(collect(mi.graph), "\n"), "a/app/Cargo.toml::serde -> a/Cargo.lock::package:")
+			idx := mi.GetIndexer("repo")
+			const memberGraphPath = "repo/a/app/Cargo.toml"
+			before := idx.FileReplaceEpoch(memberGraphPath)
+			save("a/Cargo.lock", files["a/Cargo.lock"])
+			joined = strings.Join(collect(mi.graph), "\n")
+			require.Contains(t, joined, "a/app/Cargo.toml::serde -> a/Cargo.lock::package:serde@1.0.219")
+			after := idx.FileReplaceEpoch(memberGraphPath)
+			require.Greater(t, after.Seq, before.Seq)
+			require.False(t, after.InFlight)
 			checkParity()
 
 			// Membership removal (root manifest only): crates/app

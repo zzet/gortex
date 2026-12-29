@@ -747,6 +747,9 @@ type Indexer struct {
 	// already re-derived inside its commit window, so the batch-end
 	// fallback does not repeat the work (cargo_lock_links.go).
 	cargoLinksRefreshed bool
+	// Previous members of a touched workspace, retained until the batch
+	// finishes so a replacement lock or a membership edit cannot hide them.
+	cargoPreviousLinks map[string][]string
 	// addedImporters are the unchanged files (absolute, cleaned) that the batch
 	// reads again because they import an added file, and addedNodes are the nodes
 	// of those added files by graph path (added_importers.go).

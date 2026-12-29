@@ -184,7 +184,8 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	idx.cargoLinksRefreshed = false
 	if cargoFileTouched(staleFiles) || cargoFileTouched(deletedFiles) {
 		touched := append(slices.Clone(staleFiles), deletedFiles...)
-		deletedCargo := make([]string, 0)
+		defer idx.beginCargoLinkRefresh(touched)()
+		var deletedCargo []string
 		for _, f := range deletedFiles {
 			if cargoFileTouched([]string{f}) {
 				deletedCargo = append(deletedCargo, f)
@@ -197,12 +198,10 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 			// The in-window refresh covers committed stages only;
 			// deletions never reach it. Refresh deletions always,
 			// and everything only when no commit refreshed.
-			switch {
-			case idx.cargoLinksRefreshed && len(deletedCargo) == 0:
-			case idx.cargoLinksRefreshed:
-				idx.refreshCargoLinksForTouched(deletedCargo)
-			default:
+			if !idx.cargoLinksRefreshed {
 				idx.refreshCargoLinksForTouched(touched)
+			} else if len(deletedCargo) > 0 {
+				idx.refreshCargoLinksForTouched(deletedCargo)
 			}
 		}()
 	}
