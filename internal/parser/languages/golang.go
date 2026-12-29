@@ -1371,7 +1371,9 @@ func dedupeGoFieldEdges(result *parser.ExtractionResult) {
 	var idx map[key]int // created on the first unresolved::*. edge
 	out := result.Edges[:0]
 	for _, ed := range result.Edges {
-		if !strings.HasPrefix(ed.To, "unresolved::*.") {
+		// Member calls pass through: a save gives each its own earlier link
+		// back before the indexer merges what is still open (#3018).
+		if !strings.HasPrefix(ed.To, "unresolved::*.") || ed.Kind == graph.EdgeCalls {
 			out = append(out, ed)
 			continue
 		}

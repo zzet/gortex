@@ -523,6 +523,9 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 		if resolvedViaLSP {
 			if !graph.IsUnresolvedTarget(clone.To) && clone.Meta != nil {
 				delete(clone.Meta, "guard_reverted")
+				// The helper answers for the line, not a receiver, so a
+				// merged call is not split here (co_receivers.go).
+				delete(clone.Meta, graph.CoReceiversMeta)
 			}
 			result.resolved++
 			clones = append(clones, clone)

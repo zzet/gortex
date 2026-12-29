@@ -1054,7 +1054,9 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 		return nil, false
 	}
 	pruneJSReuseForStage(graphPath, reuse, priorNodes, freshNodes, freshEdges, hasNuxtBinding)
-	applyResolvedOutEdges(g, freshEdges, reuse, newIDs)
+	freshEdges, _ = reuseThenMergeOpenMemberCalls(freshEdges, func(edges []*graph.Edge) int {
+		return applyResolvedOutEdges(g, edges, reuse, newIDs)
+	})
 
 	for _, edge := range freshEdges {
 		if edge != nil && priorByID[edge.From] == nil {

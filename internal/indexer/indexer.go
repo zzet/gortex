@@ -4725,6 +4725,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 								continue
 							}
 							idx.applyRepoPrefix(result.Nodes, result.Edges)
+							result.Edges = mergeOpenMemberCalls(result.Edges)
 							contentHandled := false
 							if contentBatch != nil {
 								durablePath, durableMtime := path, wf.mtimeNano
@@ -4868,6 +4869,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					}
 
 					idx.applyRepoPrefix(result.Nodes, result.Edges)
+					result.Edges = mergeOpenMemberCalls(result.Edges)
 					if journal := idx.contractCoreInputs; journal != nil {
 						inputErr := journal.prepare(ctx, idx, idx.prefixPath(relPath), lang, src, result, false)
 						if inputErr == nil {
@@ -6417,7 +6419,11 @@ func (idx *Indexer) indexFile(
 		lineReuse = idx.deletionImporterLines[filepath.Clean(absPath)]
 		added.dropLineReuse(lineReuse)
 	}
-	if reused := applyResolvedOutEdgesRestoring(idx.graph, result.Edges, reuseIdx, newNodeIDs, lineReuse); reused > 0 {
+	var reused int
+	result.Edges, reused = reuseThenMergeOpenMemberCalls(result.Edges, func(edges []*graph.Edge) int {
+		return applyResolvedOutEdgesRestoring(idx.graph, edges, reuseIdx, newNodeIDs, lineReuse)
+	})
+	if reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
@@ -7241,6 +7247,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		}
 	}
 	markerBatch.recordMethodOwners(batch)
+	mergeRestubbedMemberCalls(batch)
 	markerBatch.recordDropped(idx.applyParkingReindexes(batch))
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {

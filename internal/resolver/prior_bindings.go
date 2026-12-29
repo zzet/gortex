@@ -124,6 +124,11 @@ func (r *Resolver) priorBindingFor(edge *graph.Edge) (PriorBinding, bool) {
 	if edge == nil || !graph.IsUnresolvedTarget(edge.To) || jsCallHasScopeEvidence(edge) || r.incrementalSkipped(edge) {
 		return PriorBinding{}, false
 	}
+	// A merged call (co_receivers.go) stands for several receivers, and a
+	// binding by position is one of them: the resolver binds and splits it.
+	if graph.CoReceivers(edge) != nil {
+		return PriorBinding{}, false
+	}
 	binding, ok := r.priorBindings[PriorBindingKey(edge.From, edge.Kind, edge.Line, edge.To)]
 	if !ok || binding.To == "" {
 		return PriorBinding{}, false

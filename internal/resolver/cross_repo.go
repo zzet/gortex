@@ -2092,6 +2092,12 @@ func (u crossRepoEdgeUndo) restore() {
 
 func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, batch *[]graph.EdgeReindex) (demotedGoFile string) {
 	oldTo := e.To
+	if graph.CoReceivers(e) != nil {
+		// This pass binds a merged call for one receiver and does not split
+		// it (co_receivers.go): the bound row drops the others, as on a line
+		// with one call.
+		defer dropCoReceiversOnceBound(e)
+	}
 	if target, byName := graph.ReplacedTarget(e); target != "" {
 		// Read past the page's cache, and before the record below: a target
 		// missing because its replacement runs then always finds the record.
