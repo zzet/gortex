@@ -124,6 +124,7 @@ type encodedSuper struct {
 	SuperName string         `json:"super_name"`
 	Kind      graph.EdgeKind `json:"kind,omitempty"`
 	Line      int            `json:"line,omitempty"`
+	Module    string         `json:"module,omitempty"`
 }
 
 type encodedMeta struct {
@@ -204,7 +205,7 @@ func marshalClassPayloads(facts *fileFacts) (map[factClass][]byte, error) {
 	}
 	wireSupers := make([]encodedSuper, 0, len(facts.supers))
 	for _, fact := range facts.supers {
-		wireSupers = append(wireSupers, encodedSuper{fact.typeName, fact.superName, fact.kind, fact.line})
+		wireSupers = append(wireSupers, encodedSuper{fact.typeName, fact.superName, fact.kind, fact.line, fact.module})
 	}
 	if err := put(classSupers, wireSupers, len(wireSupers)); err != nil {
 		return nil, err
@@ -244,7 +245,7 @@ func unmarshalClassPayload(facts *fileFacts, class factClass, payload []byte) er
 			return err
 		}
 		for _, fact := range wire {
-			facts.supers = append(facts.supers, superFact{fact.TypeName, fact.SuperName, fact.Kind, fact.Line})
+			facts.supers = append(facts.supers, superFact{fact.TypeName, fact.SuperName, fact.Kind, fact.Line, fact.Module})
 		}
 	case classMetas:
 		var wire []encodedMeta
