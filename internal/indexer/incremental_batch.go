@@ -1834,6 +1834,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			changedDeltas = append(changedDeltas, delta)
 		}
 		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
+		bindingCallers = append(bindingCallers, idx.parkRustMountCallLinks(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
 		bindingCallers = append(bindingCallers, idx.filesOverridingAdded(stage.graphPath, stage.priorNodes, stage.result.Nodes)...)
 	}
 	// A forwarding module reparsed in this mutation has lost its bound

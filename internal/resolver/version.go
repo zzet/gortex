@@ -184,7 +184,9 @@ import (
 // A call on a value whose type declares the method more than once binds to that type, not
 // to a class near the caller.
 // A Rust method overrides a trait method only where an impl block of that trait declares it.
-const ResolutionSemanticsVersion = 48
+// Rust module paths retain agreeing declarations, leave competing mounts
+// open, and rebind affected callers when a mount changes.
+const ResolutionSemanticsVersion = 49
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
