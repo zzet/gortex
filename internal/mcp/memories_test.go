@@ -23,7 +23,7 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestMemoryManager_SaveQueryDelete(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 
 	id1, err := mm.Save(persistence.MemoryEntry{
 		Title:     "Bar invariant",
@@ -76,7 +76,7 @@ func TestMemoryManager_SaveQueryDelete(t *testing.T) {
 }
 
 func TestMemoryManager_Update(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	id, err := mm.Save(persistence.MemoryEntry{
 		Body: "draft body",
 		Tags: []string{"draft"},
@@ -107,14 +107,14 @@ func TestMemoryManager_Update(t *testing.T) {
 }
 
 func TestMemoryManager_UpdateMissingID(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	_, err := mm.Update("nope", MemoryPatch{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
 }
 
 func TestMemoryManager_SortPinnedThenImportance(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	// importance=2, not pinned, newest
 	_, _ = mm.Save(persistence.MemoryEntry{Body: "low-imp newest", Importance: 2})
 	// importance=5, pinned, oldest
@@ -130,7 +130,7 @@ func TestMemoryManager_SortPinnedThenImportance(t *testing.T) {
 }
 
 func TestMemoryManager_HidesSuperseded(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	oldID, _ := mm.Save(persistence.MemoryEntry{Body: "old"})
 	newID, _ := mm.Save(persistence.MemoryEntry{Body: "new"})
 
@@ -147,7 +147,7 @@ func TestMemoryManager_HidesSuperseded(t *testing.T) {
 }
 
 func TestMemoryManager_MarkAccessed(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	id, _ := mm.Save(persistence.MemoryEntry{Body: "x"})
 	mm.MarkAccessed([]string{id})
 	got, _ := mm.Get(id)
@@ -156,7 +156,7 @@ func TestMemoryManager_MarkAccessed(t *testing.T) {
 }
 
 func TestMemoryManager_DefaultsApplied(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	id, _ := mm.Save(persistence.MemoryEntry{Body: "minimal"})
 	got, _ := mm.Get(id)
 	assert.Equal(t, float32(1.0), got.Confidence)
@@ -172,7 +172,7 @@ func TestMemoryManager_PersistenceRoundTrip(t *testing.T) {
 	cacheDir := filepath.Join(tmp, "cache")
 	closeSidecarOnCleanup(t, cacheDir)
 
-	mm := newMemoryManager(cacheDir, repoPath)
+	mm := newMemoryManager(cacheDir, repoPath, nil)
 	_, err := mm.Save(persistence.MemoryEntry{
 		Body:      "remember this",
 		SymbolIDs: []string{"pkg/x.go::Foo"},
@@ -181,7 +181,7 @@ func TestMemoryManager_PersistenceRoundTrip(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	mm2 := newMemoryManager(cacheDir, repoPath)
+	mm2 := newMemoryManager(cacheDir, repoPath, nil)
 	out := mm2.Query(MemoryQueryFilter{})
 	require.Len(t, out, 1)
 	assert.Equal(t, "remember this", out[0].Body)
@@ -193,7 +193,7 @@ func TestMemoryManager_PersistenceRoundTrip(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSurface_RanksSymbolAnchorAbovePinned(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	// Pinned but no anchor match.
 	_, _ = mm.Save(persistence.MemoryEntry{
 		Body: "pinned unrelated", Pinned: true, Importance: 3,
@@ -215,7 +215,7 @@ func TestSurface_RanksSymbolAnchorAbovePinned(t *testing.T) {
 }
 
 func TestSurface_KeywordHits(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	id, _ := mm.Save(persistence.MemoryEntry{Body: "the JWT validator rejects expired tokens"})
 	_, _ = mm.Save(persistence.MemoryEntry{Body: "unrelated note about caching"})
 
@@ -229,7 +229,7 @@ func TestSurface_KeywordHits(t *testing.T) {
 }
 
 func TestSurface_IgnoresSupersededByDefault(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	oldID, _ := mm.Save(persistence.MemoryEntry{
 		Body: "old", SymbolIDs: []string{"pkg/x.go::Y"},
 	})
@@ -256,7 +256,7 @@ func TestSurface_FilePromotionFromSymbol(t *testing.T) {
 	g := graph.New()
 	g.AddNode(&graph.Node{ID: "pkg/foo.go::Bar", Name: "Bar", FilePath: "pkg/foo.go", Kind: graph.KindFunction})
 
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	id, _ := mm.Save(persistence.MemoryEntry{
 		Body:      "file-anchored memory",
 		FilePaths: []string{"pkg/foo.go"},
@@ -271,7 +271,7 @@ func TestSurface_FilePromotionFromSymbol(t *testing.T) {
 }
 
 func TestSurface_RequiresAnchorMatchWhenAnchorsProvided(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	// Not pinned, no anchor match.
 	_, _ = mm.Save(persistence.MemoryEntry{Body: "unrelated"})
 
@@ -282,7 +282,7 @@ func TestSurface_RequiresAnchorMatchWhenAnchorsProvided(t *testing.T) {
 }
 
 func TestSurface_NoAnchorsReturnsEverything(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	_, _ = mm.Save(persistence.MemoryEntry{Body: "a"})
 	_, _ = mm.Save(persistence.MemoryEntry{Body: "b"})
 
@@ -291,7 +291,7 @@ func TestSurface_NoAnchorsReturnsEverything(t *testing.T) {
 }
 
 func TestSurface_ExcerptCap(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	body := strings.Repeat("A", 1000)
 	_, _ = mm.Save(persistence.MemoryEntry{Body: body})
 
@@ -302,7 +302,7 @@ func TestSurface_ExcerptCap(t *testing.T) {
 }
 
 func TestSurface_MarkAccessedIncrements(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	id, _ := mm.Save(persistence.MemoryEntry{Body: "x"})
 
 	_ = mm.Surface(SurfaceOptions{Limit: 10, MarkAccessed: true}, nil)
@@ -371,6 +371,75 @@ func TestHandleStoreMemory_Update(t *testing.T) {
 	assert.Equal(t, id, out2["id"])
 	assert.Equal(t, "final body referring to Bar", out2["body"])
 	assert.Equal(t, true, out2["pinned"])
+}
+
+func TestHandleStoreMemory_UpdateConfidenceZero(t *testing.T) {
+	s := newMemoryTestServer(t)
+	res := callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"body":       "draft",
+		"symbol_ids": "pkg/foo.go::Bar",
+		"confidence": 0.75,
+	})
+	id := unmarshalMemResult(t, res)["id"].(string)
+
+	callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"id":         id,
+		"confidence": 0.0,
+	})
+	stored, ok := s.memories.Get(id)
+	require.True(t, ok)
+	assert.Equal(t, float32(0), stored.Confidence, "explicit confidence:0 must replace the old value")
+
+	createdZeroRes := callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"body":       "created zero",
+		"symbol_ids": "pkg/foo.go::Bar",
+		"confidence": 0.0,
+	})
+	createdZeroWire := unmarshalMemResult(t, createdZeroRes)
+	assert.Equal(t, float64(0), createdZeroWire["confidence"], "a stored 0 must appear in the output")
+	createdZeroID := createdZeroWire["id"].(string)
+	createdZero, ok := s.memories.Get(createdZeroID)
+	require.True(t, ok)
+	assert.Equal(t, float32(0), createdZero.Confidence, "explicit confidence:0 on create must be preserved")
+
+	trustedRes := callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"body":       "trusted",
+		"symbol_ids": "pkg/foo.go::Bar",
+		"confidence": 1.0,
+	})
+	trustedID := unmarshalMemResult(t, trustedRes)["id"].(string)
+
+	surfRes := callMemHandler(t, s.handleSurfaceMemories, map[string]any{
+		"symbol_ids":    "pkg/foo.go::Bar",
+		"mark_accessed": false,
+	})
+	mems := unmarshalMemResult(t, surfRes)["memories"].([]any)
+	scores := map[string]float64{}
+	for _, m := range mems {
+		row := m.(map[string]any)
+		scores[row["id"].(string)] = row["score"].(float64)
+		assert.Contains(t, row, "confidence", "surfaced rows must always carry confidence")
+	}
+	require.Contains(t, scores, id)
+	require.Contains(t, scores, createdZeroID)
+	require.Contains(t, scores, trustedID)
+	assert.Equal(t, float64(0), scores[id], "confidence:0 after update must score 0 when surfaced")
+	assert.Equal(t, float64(0), scores[createdZeroID], "confidence:0 on create must score 0 when surfaced")
+	assert.Greater(t, scores[trustedID], scores[id], "trusted memory must outrank confidence:0 memory")
+
+	for _, bad := range []any{-0.1, 1.5, nil, "high"} {
+		req := mcp.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"body": "bad", "confidence": bad}
+		errRes, err := s.handleStoreMemory(context.Background(), req)
+		require.NoError(t, err)
+		assert.True(t, errRes.IsError, "create should reject confidence %v", bad)
+
+		reqUp := mcp.CallToolRequest{}
+		reqUp.Params.Arguments = map[string]any{"id": id, "confidence": bad}
+		errRes, err = s.handleStoreMemory(context.Background(), reqUp)
+		require.NoError(t, err)
+		assert.True(t, errRes.IsError, "update should reject confidence %v", bad)
+	}
 }
 
 func TestHandleStoreMemory_SupersedesOlder(t *testing.T) {

@@ -9,59 +9,27 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-const unresolvedEdgePredicate = `is_unresolved = 1
-  AND NOT (to_id >= 'unresolved::fnvalue::' AND to_id < 'unresolved::fnvalue:;')
-  AND to_id NOT LIKE '%::unresolved::fnvalue::%'`
-
-// The unresolved frontier lives in one table for every payload generation, and
-// nothing the base corpus's own indexes key on distinguishes them: a scan that
-// filters `view_gen = ?` after the fact still fetches and discards every
-// unresolved row the corpus holds. That is the whole cost of a sparse
-// generation's resolve pass — its payload is one change's closure, and it
-// reached those few rows through the workspace's entire backlog.
+// unresolvedEdgeSource walks the handle's unresolved edges in row id order, each
+// with its target's text. edges_by_unresolved (view_gen) holds those rows and no
+// others, so a sparse generation never reads through another one's backlog.
 //
-// edges_by_generation is keyed (view_gen, id) over exactly the derived rows, so
-// a pinned handle seeks straight into its own range. The base corpus is not in
-// that partial index and keeps the source it was tuned for, which is what
-// leaves generation 0's scope exactly as wide as it has always been.
+// Placeholders of the fn-value gate are left out: the master resolver can never
+// bind them (EdgesWithUnresolvedTarget).
 const (
-	// unresolvedHighWaterBaseSource is the base corpus's frontier walk: the
-	// partial is_unresolved index, which for generation 0 is the whole
-	// frontier and nothing else.
-	unresolvedHighWaterBaseSource = `edges INDEXED BY edges_by_unresolved`
-	// unresolvedPageBaseSource leaves the base corpus's page statement on the
-	// planner's own choice, which is the rowid range it already used.
-	unresolvedPageBaseSource = `edges`
-	// unresolvedIdentityBaseSource keeps the attribution pass's base scan on
-	// the raw rowid order: it walks the corpus end to end, and an index would
-	// only add a hop per row.
-	unresolvedIdentityBaseSource = `edges NOT INDEXED`
-	// unresolvedFrontierBaseSource matches unresolvedHighWaterBaseSource; the
-	// census aggregates the same frontier.
-	unresolvedFrontierBaseSource = unresolvedHighWaterBaseSource
+	unresolvedEdgeSource = `edges INDEXED BY edges_by_unresolved
+CROSS JOIN symbol_ids AS target ON target.key = to_key
+WHERE is_unresolved = 1 AND view_gen = ?`
+	notFnValuePlaceholder = ` AND NOT (target.text >= 'unresolved::fnvalue::' AND target.text < 'unresolved::fnvalue:;')
+  AND target.text NOT LIKE '%::unresolved::fnvalue::%'`
 )
 
-// unresolvedScanSource returns the FROM clause and the leading generation
-// predicate one enumeration must use on this handle, given the source the base
-// corpus's own scan is tuned for.
-//
-// The redundant-looking `view_gen > 0` is load-bearing: SQLite uses a partial
-// index only when the query's WHERE clause implies the index's, and a bound
-// parameter proves nothing at planning time.
-func (s *Store) unresolvedScanSource(baseSource string) (source, generation string) {
-	if s.viewGen > baseViewGeneration {
-		return `edges INDEXED BY ` + edgesByGenerationIndexName, `view_gen > 0 AND view_gen = ?`
-	}
-	return baseSource, `view_gen = ?`
-}
+// edgeSourceRepoSQL is the repository of an edge's source.
+const edgeSourceRepoSQL = `(SELECT repo FROM symbol_ids WHERE key = from_key)`
 
 // unresolvedWaterMarkSQL walks the handle's own frontier to one end. direction
 // is `DESC` for the high-water mark and `ASC` for the low.
-func unresolvedWaterMarkSQL(source, generation, direction string) string {
-	return `SELECT id
-FROM ` + source + `
-WHERE ` + generation + `
-  AND ` + unresolvedEdgePredicate + `
+func unresolvedWaterMarkSQL(direction string) string {
+	return `SELECT id FROM ` + unresolvedEdgeSource + notFnValuePlaceholder + `
 ORDER BY id ` + direction + `
 LIMIT 1`
 }
@@ -69,10 +37,9 @@ LIMIT 1`
 // unresolvedEdgePageSQL is one bounded keyset page. extra carries the optional
 // terminal-skip and scope predicates, each already prefixed with ` AND `; its
 // parameters bind after the rowid bounds and before the row limit.
-func unresolvedEdgePageSQL(source, generation, extra string) string {
-	return `SELECT id, ` + lookupEdgeCols + `
-FROM ` + source + `
-WHERE ` + generation + ` AND id > ? AND id <= ? AND ` + unresolvedEdgePredicate + extra + `
+func unresolvedEdgePageSQL(extra string) string {
+	return `SELECT id, ` + lookupEdgeCols + ` FROM ` + unresolvedEdgeSource + `
+  AND id > ? AND id <= ?` + notFnValuePlaceholder + extra + `
 ORDER BY id
 LIMIT ?`
 }
@@ -94,9 +61,7 @@ var _ graph.UnresolvedEdgePager = (*Store)(nil)
 // diagnostic count while consuming pages.
 func (s *Store) BeginUnresolvedEdgeScan(ctx context.Context) (graph.UnresolvedEdgeScan, error) {
 	scan := graph.UnresolvedEdgeScan{PendingBefore: -1}
-	source, generation := s.unresolvedScanSource(unresolvedHighWaterBaseSource)
-	err := s.db.QueryRowContext(ctx,
-		unresolvedWaterMarkSQL(source, generation, `DESC`), s.viewGen).Scan(&scan.HighWaterID)
+	err := s.db.QueryRowContext(ctx, unresolvedWaterMarkSQL(`DESC`), s.viewGen).Scan(&scan.HighWaterID)
 	if errors.Is(err, sql.ErrNoRows) {
 		scan.PendingBefore = 0
 		return scan, nil
@@ -104,8 +69,7 @@ func (s *Store) BeginUnresolvedEdgeScan(ctx context.Context) (graph.UnresolvedEd
 	if err != nil || s.viewGen == baseViewGeneration {
 		return scan, err
 	}
-	err = s.db.QueryRowContext(ctx,
-		unresolvedWaterMarkSQL(source, generation, `ASC`), s.viewGen).Scan(&scan.LowWaterID)
+	err = s.db.QueryRowContext(ctx, unresolvedWaterMarkSQL(`ASC`), s.viewGen).Scan(&scan.LowWaterID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return scan, nil
 	}
@@ -136,11 +100,6 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		lowerBound = floor
 	}
 
-	baseSource := unresolvedPageBaseSource
-	if s.viewGen == baseViewGeneration && (scan.MetaContains != "" || len(scan.Kinds) > 0 || scan.SourceOnly) {
-		baseSource = unresolvedHighWaterBaseSource
-	}
-	source, generation := s.unresolvedScanSource(baseSource)
 	extra := ""
 	args := []any{s.viewGen, lowerBound, scan.HighWaterID}
 	anchorIn := func(column string) (string, []any) {
@@ -163,16 +122,16 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		// so a scoped pass's terminal skip runs at the store instead of
 		// loading + decoding the row first. NULL (never-stamped /
 		// pre-promotion) always passes. A stamped row anchored to a scope
-		// repo in either endpoint stays included, tested on the generated
-		// from_repo / to_repo_unresolved columns (SQL mirrors of the Go
+		// repo in either endpoint stays included, tested on the repo and
+		// unresolved_repo columns of symbol_ids (SQL mirrors of the Go
 		// prefix helpers, parity-asserted); stub-qualified targets read as
 		// NULL there and fail open to the exact in-memory rule.
-		cond := `(resolve_terminal IS NOT 1 OR to_repo_unresolved IS NULL`
-		if fromIn, fromArgs := anchorIn(`from_repo`); fromIn != "" {
+		cond := `(resolve_terminal IS NOT 1 OR target.unresolved_repo IS NULL`
+		if fromIn, fromArgs := anchorIn(edgeSourceRepoSQL); fromIn != "" {
 			cond += ` OR ` + fromIn
 			args = append(args, fromArgs...)
 		}
-		if toIn, toArgs := anchorIn(`to_repo_unresolved`); toIn != "" {
+		if toIn, toArgs := anchorIn(`target.unresolved_repo`); toIn != "" {
 			cond += ` OR ` + toIn
 			args = append(args, toArgs...)
 		}
@@ -186,12 +145,12 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		// (NULL — fail open). Rows dropped here are exactly the rows the
 		// consumer's filterPendingByScope would drop; the in-memory filter
 		// still runs and remains the authority.
-		cond := `(to_repo_unresolved IS NULL OR to_repo_unresolved = ''`
-		if fromIn, fromArgs := anchorIn(`from_repo`); fromIn != "" {
+		cond := `(target.unresolved_repo IS NULL OR target.unresolved_repo = ''`
+		if fromIn, fromArgs := anchorIn(edgeSourceRepoSQL); fromIn != "" {
 			cond += ` OR ` + fromIn
 			args = append(args, fromArgs...)
 		}
-		if toIn, toArgs := anchorIn(`to_repo_unresolved`); toIn != "" {
+		if toIn, toArgs := anchorIn(`target.unresolved_repo`); toIn != "" {
 			cond += ` OR ` + toIn
 			args = append(args, toArgs...)
 		}
@@ -199,8 +158,8 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		extra += ` AND ` + cond
 	}
 	if scan.SourceOnly {
-		if fromIn, fromArgs := anchorIn(`from_repo`); fromIn != "" {
-			extra += ` AND (from_repo IS NULL OR ` + fromIn + `)`
+		if fromIn, fromArgs := anchorIn(edgeSourceRepoSQL); fromIn != "" {
+			extra += ` AND ` + fromIn
 			args = append(args, fromArgs...)
 		}
 	}
@@ -215,63 +174,68 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		args = append(args, []byte(scan.MetaContains))
 	}
 	args = append(args, maxRows)
-	rows, err := s.db.QueryContext(ctx, unresolvedEdgePageSQL(source, generation, extra), args...)
-	if err != nil {
-		return page, err
-	}
-	defer rows.Close()
-
-	bytesUsed := 0
-	rowsRead := 0
+	query := unresolvedEdgePageSQL(extra)
+	indexed := s.edgeGenerationIndexPresent()
+	rowsRead, bytesUsed := 0, 0
 	byteStopped := false
-	for rows.Next() {
-		id, edge, encodedBytes, scanErr := scanUnresolvedEdge(rows)
-		if scanErr != nil {
-			return page, scanErr
+	// The scope and terminal filters can drop almost every row, so the row limit
+	// does not bound what one statement reads. Each statement stops at the
+	// row-id window, which ends its read snapshot, and the page continues.
+	for lowerBound < scan.HighWaterID && rowsRead < maxRows && !byteStopped {
+		end := min(scan.HighWaterID, lowerBound+edgeRowIDScanWindow)
+		args[1], args[2], args[len(args)-1] = lowerBound, end, maxRows-rowsRead
+		var err error
+		if byteStopped, err = s.readUnresolvedEdgeWindow(ctx, query, args, &page, &rowsRead, &bytesUsed, maxBytes); err != nil {
+			return page, err
 		}
-		rowsRead++
-		page.NextID = id
-		page.Edges = append(page.Edges, edge)
-		bytesUsed += encodedBytes
-		if bytesUsed >= maxBytes {
-			byteStopped = true
-			break
+		if lowerBound, err = s.edgesLightGapEnd(ctx, s.db, indexed, end, scan.HighWaterID); err != nil {
+			return page, err
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return page, err
 	}
 	page.Exhausted = page.NextID >= scan.HighWaterID || (!byteStopped && rowsRead < maxRows)
 	return page, nil
 }
 
-func scanUnresolvedEdge(scanner interface{ Scan(...any) error }) (int64, *graph.Edge, int, error) {
-	var (
-		id        int64
-		edge      graph.Edge
-		metaBlob  sql.RawBytes
-		crossRepo int64
-		promoted  promotedEdgeMeta
-	)
-	if err := scanner.Scan(
-		&id, &edge.From, &edge.To, &edge.Kind, &edge.FilePath, &edge.Line,
-		&edge.Confidence, &edge.ConfidenceLabel, &edge.Origin, &edge.Tier,
-		&crossRepo, &metaBlob, &promoted.resolveTerminal,
-		&promoted.resolveTerminalReason, &promoted.semanticSource,
-	); err != nil {
-		return 0, nil, 0, err
+// readUnresolvedEdgeWindow appends the rows of one statement to page. It
+// reports whether the page reached its byte bound. A row that names a lost text
+// counts, and gives no edge.
+func (s *Store) readUnresolvedEdgeWindow(ctx context.Context, query string, args []any, page *graph.UnresolvedEdgePage, rowsRead, bytesUsed *int, maxBytes int) (bool, error) {
+	read := s.newEdgeReader()
+	rows, err := s.db.QueryContext(ctx, read.sql(query), args...)
+	if err != nil {
+		return false, err
 	}
-	edge.CrossRepo = crossRepo != 0
-	if len(metaBlob) > 0 {
-		meta, err := decodeMeta(metaBlob)
-		if err != nil {
-			return 0, nil, 0, fmt.Errorf("decode unresolved edge %d meta: %w", id, err)
+	defer rows.Close()
+	for rows.Next() {
+		id, edge, encodedBytes, scanErr := read.scanUnresolved(rows)
+		if scanErr != nil {
+			return false, scanErr
 		}
-		edge.Meta = meta
+		page.NextID = id
+		*rowsRead++
+		if edge != nil {
+			page.Edges = append(page.Edges, edge)
+		}
+		*bytesUsed += encodedBytes
+		if *bytesUsed >= maxBytes {
+			return true, nil
+		}
 	}
-	restorePromotedEdgeMeta(&edge, promoted)
-	encodedBytes := 192 + len(edge.From) + len(edge.To) + len(edge.Kind) +
+	return false, rows.Err()
+}
+
+// scanUnresolved reads a row of an id and lookupEdgeCols, and measures it. The edge
+// is nil when a text it names is lost.
+func (r *edgeReader) scanUnresolved(rows rowScanner) (id int64, edge *graph.Edge, encodedBytes int, err error) {
+	row := analysisEdgePageScanner{rows: rows}
+	if edge, err = r.scanAny(&row); err != nil {
+		return 0, nil, 0, fmt.Errorf("scan unresolved edge %d: %w", row.id, err)
+	}
+	if edge == nil {
+		return row.id, nil, 0, nil
+	}
+	encodedBytes = 192 + len(edge.From) + len(edge.To) + len(edge.Kind) +
 		len(edge.FilePath) + len(edge.ConfidenceLabel) + len(edge.Origin) +
-		len(edge.Tier) + len(metaBlob)
-	return id, &edge, encodedBytes, nil
+		len(edge.Tier) + len(r.meta)
+	return row.id, edge, encodedBytes, nil
 }

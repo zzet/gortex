@@ -16,7 +16,7 @@ import (
 // ServerSpec describes one LSP server's invocation, the languages it
 // covers, and the file extensions that route requests to it. Specs are
 // the source of truth for both default-config registration (used by
-// `gortex daemon` / `gortex mcp` / `gortex server`) and the runtime
+// `gortex daemon` / `gortex mcp`) and the runtime
 // router (which dials a per-extension provider on first touch).
 type ServerSpec struct {
 	// Name is the unique identifier used in config (e.g. "tsserver",

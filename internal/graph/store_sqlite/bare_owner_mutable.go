@@ -17,8 +17,8 @@ func (s *Store) EvictBareOwnerMutableWithRestubs(ctx context.Context, expected B
 
 func clearBareOwnerMutableRows(ctx context.Context, tx *sql.Tx, expected BareOwnerTransition) error {
 	prefix := expected.Graph.RepoPrefix
-	for _, column := range []string{"from_id", "to_id"} {
-		if _, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE view_gen=0 AND `+column+` IN (SELECT id FROM nodes WHERE repo_prefix=? AND view_gen=0)`, prefix)); err != nil {
+	for _, column := range []string{"from_key", "to_key"} {
+		if _, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE view_gen=0 AND `+column+` IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM nodes WHERE repo_prefix=? AND view_gen=0))`, prefix)); err != nil {
 			return err
 		}
 	}
@@ -37,7 +37,7 @@ func clearBareOwnerMutableRows(ctx context.Context, tx *sql.Tx, expected BareOwn
 		}
 	}
 	// These mutable contract inputs and receipts live alongside immutable generation masks.
-	for _, table := range []string{"generation_contract_work", "generation_contract_input_state", "generation_contract_boundary_receipt", "generation_contract_boundary_keys", "generation_contract_boundary_baseline"} {
+	for _, table := range contractGenerationTables {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE repo_prefix=? AND view_gen=0`, prefix); err != nil {
 			return err
 		}

@@ -337,3 +337,135 @@ func TestAnalyzeImpact_FunctionKeepsFirstEdgeAcrossTargets(t *testing.T) {
 		})
 	}
 }
+
+// everyImpactReader returns the three ways to read one graph: the published
+// reach records, the live walk, and the records of a SQLite store.
+func everyImpactReader(t *testing.T, build func() ([]*graph.Node, []*graph.Edge)) map[string]graph.Reader {
+	t.Helper()
+	mem, live := graph.New(), graph.New()
+	s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "impact.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	for _, g := range []interface {
+		AddBatch([]*graph.Node, []*graph.Edge)
+	}{mem, live, s} {
+		g.AddBatch(build())
+	}
+	return map[string]graph.Reader{"reach": mem, "live": liveImpactReader{live}, "sqlite": s}
+}
+
+// A source can reach a level through several edges. One that was only matched by
+// name must not hide a better one, whichever is read first: at depth 2 and 3 a
+// row that stands on a name match is dropped.
+func TestAnalyzeImpact_NameMatchGivesWayToBetterEdge(t *testing.T) {
+	build := func() ([]*graph.Node, []*graph.Edge) {
+		nodes := []*graph.Node{
+			{ID: "lib.py::leaf", Kind: graph.KindFunction, Name: "leaf", FilePath: "lib.py"},
+			{ID: "lib.py::mid_a", Kind: graph.KindFunction, Name: "mid_a", FilePath: "lib.py"},
+			{ID: "lib.py::mid_b", Kind: graph.KindFunction, Name: "mid_b", FilePath: "lib.py"},
+			{ID: "call_first.py", Kind: graph.KindFile, FilePath: "call_first.py"},
+			{ID: "name_first.py", Kind: graph.KindFile, FilePath: "name_first.py"},
+		}
+		for _, name := range []string{"call_first", "name_first", "names_only", "own_label", "same_target"} {
+			nodes = append(nodes, &graph.Node{ID: "app.py::" + name, Kind: graph.KindFunction, Name: name, FilePath: "app.py"})
+		}
+		return nodes, []*graph.Edge{
+			{From: "lib.py::mid_a", To: "lib.py::leaf", Kind: graph.EdgeCalls, Confidence: 0.9},
+			{From: "lib.py::mid_b", To: "lib.py::leaf", Kind: graph.EdgeCalls, Confidence: 0.9},
+			// The walk reads mid_a before mid_b.
+			{From: "app.py::name_first", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 2},
+			{From: "app.py::name_first", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
+			{From: "app.py::call_first", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 5},
+			{From: "app.py::call_first", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Line: 6},
+			{From: "app.py::same_target", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 8},
+			{From: "app.py::same_target", To: "lib.py::mid_a", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 9},
+			// A type edge without a confidence is no name match if its own label says so.
+			{From: "app.py::own_label", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 11},
+			{From: "app.py::own_label", To: "lib.py::mid_b", Kind: graph.EdgeTypedAs, ConfidenceLabel: "EXTRACTED", Line: 12},
+			{From: "app.py::names_only", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 14},
+			{From: "app.py::names_only", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Line: 15},
+			{From: "name_first.py", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 1},
+			{From: "name_first.py", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 2},
+			{From: "call_first.py", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 1},
+			{From: "call_first.py", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Line: 2},
+		}
+	}
+	for name, r := range everyImpactReader(t, build) {
+		t.Run(name, func(t *testing.T) {
+			got := AnalyzeImpact(r, []string{"lib.py::leaf"}, nil, nil)
+			if ids, want := sortedIDs(got.ByDepth[1]), []string{"lib.py::mid_a", "lib.py::mid_b"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 1 = %v, want %v", ids, want)
+			}
+			want := []string{
+				"app.py::call_first", "app.py::name_first", "app.py::own_label", "app.py::same_target",
+				"call_first.py", "name_first.py",
+			}
+			if ids := sortedIDs(got.ByDepth[2]); !slices.Equal(ids, want) {
+				t.Fatalf("depth 2 = %v, want %v", ids, want)
+			}
+			for _, e := range got.ByDepth[2] {
+				if e.ConfidenceLabel != "EXTRACTED" {
+					t.Errorf("%s stands on an edge labelled %q, want EXTRACTED", e.ID, e.ConfidenceLabel)
+				}
+			}
+		})
+	}
+}
+
+// Asked about several symbols, the published records are merged symbol by
+// symbol, while the live walk starts at all of them. Both have to list the same
+// users, whatever the order of the symbols.
+func TestAnalyzeImpact_NameMatchGivesWayAcrossSymbols(t *testing.T) {
+	build := func() ([]*graph.Node, []*graph.Edge) {
+		var nodes []*graph.Node
+		for _, id := range [][2]string{
+			{"lib.py", "left"}, {"lib.py", "right"}, {"lib.py", "mid_left"}, {"lib.py", "mid_right"},
+			{"app.py", "name_left"}, {"app.py", "name_right"}, {"app.py", "names_only"}, {"app.py", "nearer"}, {"app.py", "farther"}, {"app.py", "between"},
+		} {
+			nodes = append(nodes, &graph.Node{ID: id[0] + "::" + id[1], Kind: graph.KindFunction, Name: id[1], FilePath: id[0]})
+		}
+		return nodes, []*graph.Edge{
+			{From: "lib.py::mid_left", To: "lib.py::left", Kind: graph.EdgeCalls, Confidence: 0.9},
+			{From: "lib.py::mid_right", To: "lib.py::right", Kind: graph.EdgeCalls, Confidence: 0.9},
+			{From: "app.py::name_left", To: "lib.py::mid_left", Kind: graph.EdgeCalls, Line: 2},
+			{From: "app.py::name_left", To: "lib.py::mid_right", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
+			{From: "app.py::name_right", To: "lib.py::mid_left", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 5},
+			{From: "app.py::name_right", To: "lib.py::mid_right", Kind: graph.EdgeCalls, Line: 6},
+			{From: "app.py::names_only", To: "lib.py::mid_left", Kind: graph.EdgeCalls, Line: 8},
+			{From: "app.py::names_only", To: "lib.py::mid_right", Kind: graph.EdgeCalls, Line: 9},
+			// Depth 1 of right and depth 2 of left: the nearest depth counts.
+			{From: "app.py::nearer", To: "lib.py::mid_left", Kind: graph.EdgeCalls, Line: 11},
+			{From: "app.py::nearer", To: "lib.py::right", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 12},
+			// A name match at depth 2 of left is not replaced by a call at depth 3 of right.
+			{From: "app.py::farther", To: "lib.py::mid_left", Kind: graph.EdgeCalls, Line: 14},
+			{From: "app.py::farther", To: "app.py::between", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 15},
+			{From: "app.py::between", To: "lib.py::mid_right", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 17},
+		}
+	}
+	want := map[int][]string{
+		1: {"app.py::nearer", "lib.py::mid_left", "lib.py::mid_right"},
+		2: {"app.py::between", "app.py::name_left", "app.py::name_right"},
+	}
+	for name, r := range everyImpactReader(t, build) {
+		for order, symbols := range map[string][]string{
+			"left first":  {"lib.py::left", "lib.py::right"},
+			"right first": {"lib.py::right", "lib.py::left"},
+		} {
+			t.Run(name+", "+order, func(t *testing.T) {
+				got := AnalyzeImpact(r, symbols, nil, nil)
+				for depth := 1; depth <= 3; depth++ {
+					if ids := sortedIDs(got.ByDepth[depth]); !slices.Equal(ids, want[depth]) {
+						t.Errorf("depth %d = %v, want %v", depth, ids, want[depth])
+					}
+					for _, e := range got.ByDepth[depth] {
+						if e.ConfidenceLabel != "EXTRACTED" {
+							t.Errorf("%s stands on an edge labelled %q, want EXTRACTED", e.ID, e.ConfidenceLabel)
+						}
+					}
+				}
+			})
+		}
+	}
+}

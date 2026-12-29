@@ -330,7 +330,7 @@ func TestPerformanceDaemonShadowBudgetColdMultiRepoRSS(t *testing.T) {
 				require.NoError(t, batchErr)
 				require.NoError(t, mi.RunPreEnrichResolve(ctx, nil, nil))
 				_ = mi.RunDeferredPassesAllResult(ctx)
-				mi.EndBatchContext(ctx)
+				require.NoError(t, mi.EndBatchContext(ctx))
 
 				elapsed := time.Since(start)
 				peaks := stopSampler()

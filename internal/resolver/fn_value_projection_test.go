@@ -62,7 +62,7 @@ func BenchmarkFnValueSameFileTargetLookupSQLite(b *testing.B) {
 				matched := 0
 				for _, edge := range candidates {
 					name, _ := edge.Meta[metaFnValueName].(string)
-					if lookup(edge.FilePath, name) != "" {
+					if lookup(edge.FilePath, name, false) != "" {
 						matched++
 					}
 				}

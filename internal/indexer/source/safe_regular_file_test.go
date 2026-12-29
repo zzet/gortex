@@ -16,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // Embedded unsafe methods panic if the helper attempts a generic fallback.
@@ -276,10 +279,11 @@ func TestReadRegularFileGitMissingBlobHasUnknownSize(t *testing.T) {
 	}
 	src := regularGitTree(t, root, tree)
 	data, meta, err := ReadRegularFile(t.Context(), src, "go.mod", 64)
-	if data != nil || meta.Size >= 0 || !errors.Is(err, ErrRegularFileSizeUnknown) || errors.Is(err, fs.ErrNotExist) {
+	if data != nil || meta.Size >= 0 || !errors.Is(err, ErrRegularFileSizeUnknown) || !errors.Is(err, ErrObjectMissing) || errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("unknown size = %q, %+v, %v", data, meta, err)
 	}
-	if src.spawnCount() != 0 {
+	// The one child is the existence probe; the batch reader that serves blobs never starts.
+	if src.spawnCount() != 1 || src.batch != nil {
 		t.Fatal("unknown size materialized a blob")
 	}
 }
@@ -341,6 +345,66 @@ func TestReadRegularFileGitRetiresOversizedBatchAndRecreates(t *testing.T) {
 		t.Fatalf("legacy recovery=%q", content)
 	}
 }
+func TestReadRegularFileGitWalkSkipsLinkWithoutOpeningBlob(t *testing.T) {
+	root := regularGitRepo(t)
+	oid := regularGit(t, root, "target", "hash-object", "-w", "--stdin")
+	src := regularGitTree(t, root, regularGit(t, root, fmt.Sprintf("120000 blob %s\tlink.go\n", oid), "mktree"))
+	err := src.WalkRegularFiles(t.Context(), func(meta FileMeta) error {
+		return fmt.Errorf("unexpected file %s", meta.Path)
+	})
+	if err != nil || src.spawnCount() != 0 {
+		t.Fatalf("link-only walk: err=%v, spawns=%d", err, src.spawnCount())
+	}
+}
+
+func TestReadRegularFileGitPrefixRejectionRetiresStream(t *testing.T) {
+	root := regularGitRepo(t)
+	body := strings.Repeat("x", 256<<10)
+	oid := regularGit(t, root, body, "hash-object", "-w", "--stdin")
+	tree := regularGit(t, root, fmt.Sprintf("100644 blob %s\tdata\n", oid), "mktree")
+	src := regularGitTree(t, root, tree)
+	for _, accept := range []bool{false, true} {
+		probed := false
+		data, _, err := src.ReadRegularFileWithProbe(t.Context(), "data", int64(len(body)), 512, func(prefix []byte) bool {
+			probed = true
+			if string(prefix) != body[:512] {
+				t.Fatalf("unexpected probe of %d bytes", len(prefix))
+			}
+			return accept
+		})
+		if !probed {
+			t.Fatal("prefix check skipped")
+		}
+		if !accept {
+			if data != nil || !errors.Is(err, ErrPrefixRejected) || src.batch != nil {
+				t.Fatalf("rejected prefix: bytes=%d, err=%v, batch=%p", len(data), err, src.batch)
+			}
+		} else if err != nil || string(data) != body || src.spawnCount() != 2 {
+			t.Fatalf("accepted prefix: bytes=%d, err=%v, spawns=%d", len(data), err, src.spawnCount())
+		}
+	}
+}
+
+func TestReadRegularFileGitKeepsTheTreePriority(t *testing.T) {
+	root := regularGitRepo(t)
+	oid := regularGit(t, root, "module small\n", "hash-object", "-w", "--stdin")
+	tree := regularGit(t, root, fmt.Sprintf("100644 blob %s\tgo.mod\n", oid), "mktree")
+	src, err := NewGitTreeSource(gitcmd.WithClass(t.Context(), gitcmd.Interactive), root, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	const interactive, background = "gitcmd_spawn_total{class=interactive}", "gitcmd_spawn_total{class=background}"
+	before := viewmetrics.Read()
+	if _, _, err := src.ReadRegularFile(t.Context(), "go.mod", 100); err != nil {
+		t.Fatal(err)
+	}
+	after := viewmetrics.Read()
+	if fg, bg := after.Counters[interactive]-before.Counters[interactive], after.Counters[background]-before.Counters[background]; fg == 0 || bg != 0 {
+		t.Fatalf("spawns: interactive=%d background=%d, want only interactive", fg, bg)
+	}
+}
+
 func TestReadRegularFileGitCanceledBeforeReadDoesNotSpawn(t *testing.T) {
 	root := regularGitRepo(t)
 	oid := regularGit(t, root, "module small\n", "hash-object", "-w", "--stdin")

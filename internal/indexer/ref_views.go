@@ -90,6 +90,10 @@ const (
 	// last_progress and nothing else, and a real build over a large tree
 	// outlasts the window comfortably. Well under the window, so a stamp
 	// delayed behind the store's writer still lands inside it.
+	//
+	// A build that waits for the lane writes no stamps. The copy of a committed
+	// base gives way to every queued write, so they would keep interrupting the
+	// copy that the build waits for. abandonedBefore keeps its claim instead.
 	refViewBuildHeartbeat = 30 * time.Second
 
 	// refViewBuildGrace is how long a selection that claimed a build waits for
@@ -128,6 +132,10 @@ var ErrRefViewStoreBusy = errors.New("indexer: the store is busy building")
 type RefViewRequest struct {
 	// GraphID is the dedicated graph whose corpus the view composes over.
 	GraphID string
+
+	// FamilyID is the repository family of that graph. A build of a family that
+	// is ready need not wait for the end of warmup (laneFamily). Empty waits.
+	FamilyID string
 
 	// SelectorKind and SelectorValue are the committed state the view pins.
 	// Only the two resolvable kinds are accepted here: a worktree or base
@@ -172,6 +180,10 @@ type RefViewResult struct {
 	// on. It is empty when the build that was in flight has just been
 	// superseded and the retry will claim a new one.
 	BuildToken string
+
+	// Progress says what the build behind BuildToken waits for or since when it
+	// runs. nil when there is no token or nothing is known about it.
+	Progress *RefViewBuildProgress
 
 	// Built reports that a build pass finished inside this call. It is the
 	// difference between "the view was already current" and "the view was made
@@ -286,6 +298,10 @@ type RefViewManager struct {
 	extractors      string
 	resolverVersion string
 	builderPolicy   string
+
+	// runs are the builds of this manager that have not ended, by build token.
+	runsMu sync.Mutex
+	runs   map[string]refViewRun
 
 	// identityMu guards the per-target identity keys below.
 	//
@@ -681,12 +697,18 @@ func (m *RefViewManager) coalesced(
 	if view.DesiredTree != resolved.TreeOID || view.DesiredBuildFingerprint != fingerprint {
 		return store_sqlite.RefViewBuild{}, false, nil
 	}
-	return m.catalog.InFlightRefViewBuild(ctx, store_sqlite.RefViewBuildKey{
+	key := store_sqlite.RefViewBuildKey{
 		RefViewID:        view.RefViewID,
 		DesiredTree:      resolved.TreeOID,
 		BaseGenerationID: base.generationID,
 		BuildFingerprint: fingerprint,
-	}, time.Now().Unix()-int64(m.buildLiveness/time.Second))
+	}
+	build, inFlight, err := m.catalog.InFlightRefViewBuild(ctx, key, m.abandonedBefore(key))
+	if inFlight {
+		m.logger.Debug("ref view manager: selection coalesced onto a running build off the read pool",
+			zap.String("ref_view", view.RefViewID), zap.String("build_token", build.BuildToken))
+	}
+	return build, inFlight, err
 }
 
 // desire records what this selection resolved to and re-reads the row.
@@ -803,8 +825,7 @@ func (m *RefViewManager) startBuild(
 	var claimed store_sqlite.RefViewBuild
 	err := m.withWriter(ctx, func(writeCtx context.Context) error {
 		var claimErr error
-		claimed, claimErr = m.catalog.ClaimRefViewBuild(
-			writeCtx, attempt, now-int64(m.buildLiveness/time.Second))
+		claimed, claimErr = m.catalog.ClaimRefViewBuild(writeCtx, attempt, m.abandonedBefore(buildKey(attempt)))
 		return claimErr
 	})
 	if err != nil || claimed.State == store_sqlite.ViewGenerationReady {
@@ -815,6 +836,8 @@ func (m *RefViewManager) startBuild(
 		if !errors.Is(err, store_sqlite.ErrRefViewBuildInFlight) {
 			return RefViewResult{}, err
 		}
+		m.logger.Debug("ref view manager: selection coalesced onto a running build",
+			zap.String("ref_view", view.RefViewID), zap.String("build_token", claimed.BuildToken))
 		return m.followBuild(ctx, req, view, claimed, base, resolved, identity)
 	}
 	return m.runDetached(ctx, req, view, claimed, base, resolved, identity, flight)
@@ -843,9 +866,9 @@ func (m *RefViewManager) followBuild(
 // What the request keeps is the wait: past the grace it answers with the token
 // and the build publishes for whoever selects next.
 //
-// A build the warmup gate is holding is that same shape with the wait removed.
+// A build that warmup is holding is that same shape with the wait removed.
 // The pass parks before it starts, so it looks to everything else exactly like
-// a slow one: the claim is held and heartbeaten, later selections coalesce
+// a slow one: the claim is held without writes, later selections coalesce
 // onto its token, and the publish happens when builds are admitted. What the
 // selection does not do is sit out a grace no build can finish inside.
 func (m *RefViewManager) runDetached(
@@ -871,12 +894,32 @@ func (m *RefViewManager) runDetached(
 		closingCtx, cancel := context.WithTimeout(context.Background(), m.writerBudget)
 		defer cancel()
 		if owner {
-			m.completeBuild(closingCtx, build, store_sqlite.ViewGenerationFailed, 0, admissionErr.Error())
+			m.endFailed(closingCtx, build, view, admissionErr)
+		} else {
+			m.recordFailure(closingCtx, view, admissionErr)
 		}
 		if id := flight.Leave(view, false, nil); id > 0 {
-			m.supersede(closingCtx, build, id)
+			m.finishUnadopted(closingCtx, build, id, admissionErr)
 		}
 		return RefViewResult{}, admissionErr
+	}
+	// A follower owns only its selection. Registering another run for this
+	// token would overwrite the queued owner's progress and liveness guard.
+	var run refViewRun
+	var forget func()
+	if owner {
+		family := m.laneFamily(buildCtx, req.FamilyID, base)
+		buildCtx = m.gate.withAttempt(buildCtx, "ref_view", view.RefViewID, nil)
+		run = refViewRun{
+			key: buildKey(build), attempt: attemptFrom(buildCtx), family: family, claimed: time.Now(),
+		}
+		forget = m.noteRun(build.BuildToken, run)
+		if flight != nil {
+			flight.SetProgress(func() (string, int, time.Time) {
+				p := m.gate.progressOf(run)
+				return p.Phase, p.Place, p.Since
+			})
+		}
 	}
 	go func() {
 		defer releaseBuild()
@@ -887,7 +930,7 @@ func (m *RefViewManager) runDetached(
 				physicalErr = finished.err
 			}
 			if id := flight.Leave(view, finished.result.State == store_sqlite.RefViewReady, physicalErr); id > 0 {
-				m.supersede(buildCtx, build, id)
+				m.finishUnadopted(buildCtx, build, id, finished.err)
 			}
 			done <- finished
 		}()
@@ -895,7 +938,7 @@ func (m *RefViewManager) runDetached(
 			id, err := flight.Wait(buildCtx)
 			switch {
 			case buildCtx.Err() != nil:
-				finished.err = buildCtx.Err()
+				finished.result, finished.err = m.failed(buildCtx, view, buildCtx.Err())
 			case err != nil:
 				finished.result, finished.err = m.failed(buildCtx, view, err)
 			case id == 0: // deferral or cancelled owner, not a failed build
@@ -905,13 +948,12 @@ func (m *RefViewManager) runDetached(
 			}
 			return
 		}
-		stop := m.heartbeat(buildCtx, build)
-		defer stop()
-		buildCtx := m.gate.withAttempt(buildCtx, "ref_view", view.RefViewID, nil)
-		release, err := m.gate.Acquire(buildCtx, ViewBuildInteractive)
+		defer forget()
+		release, err := m.gate.AcquireForFamily(buildCtx, ViewBuildInteractive, run.family)
 		if err != nil {
 			waitErr := fmt.Errorf("indexer: wait for ref-view build admission: %w", err)
-			m.completeBuild(buildCtx, build, store_sqlite.ViewGenerationFailed, 0, waitErr.Error())
+			m.endFailed(buildCtx, build, view, waitErr)
+			m.logBuildEnded(build, run.claimed, RefViewResult{}, waitErr)
 			if errors.Is(err, ErrViewBuildQueueFull) {
 				viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewDeferred)
 				m.logger.Debug("ref view manager: build deferred by admission capacity",
@@ -929,14 +971,21 @@ func (m *RefViewManager) runDetached(
 			Kind: "ref_view", Root: req.RepoDir, Reason: view.RefViewID,
 			Priority: viewBuildPriorityLabel(ViewBuildInteractive),
 		})()
+		defer m.heartbeat(buildCtx, build)()
+		m.logBuildStarted(build, run.claimed)
+		started := time.Now()
 		finished.result, finished.err = m.runBuild(buildCtx, req, view, build, base, resolved, identity, flight)
+		m.logBuildEnded(build, started, finished.result, finished.err)
 		attemptFrom(buildCtx).finishRef(finished.result, finished.err)
 	}()
 
-	if !m.gate.Admitted() {
+	if !owner {
+		if result := m.building(view, build, resolved); result.Progress != nil && result.Progress.Phase == RefViewBuildWarmup {
+			return result, nil
+		}
+	} else if !m.gate.AdmittedForFamily(run.family) {
 		viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewDeferred)
-		m.logger.Debug("ref view manager: build deferred until the daemon has warmed up",
-			zap.String("ref_view", view.RefViewID), zap.String("build_token", build.BuildToken))
+		m.logger.Info("ref view manager: build waits for the daemon to warm up", buildFields(build)...)
 		return m.building(view, build, resolved), nil
 	}
 	grace := time.NewTimer(m.buildGrace)
@@ -953,8 +1002,33 @@ func (m *RefViewManager) runDetached(
 	return m.building(view, build, resolved), nil
 }
 
-// building is the answer a selection gives when the pass it claimed is still
-// running: the token to poll, and the state the selector resolved to.
+// laneFamily is the family a build asks for the lane with. Empty means that it
+// waits for the end of warmup.
+//
+// Only a build over a published base may go earlier. A ready family says that its
+// primary graph has one; this view may be of another graph of the family, and
+// without a published base it would read the corpus that warmup still writes.
+//
+// A base published before this process started sent no adoption event, so
+// readiness is read from the catalog here, as a checkout's loop does it
+// (admissionWait). A repository without worktrees has no such loop.
+func (m *RefViewManager) laneFamily(ctx context.Context, familyID string, base primaryBase) string {
+	if familyID == "" || base.generationID <= 0 {
+		return ""
+	}
+	if !m.gate.AdmittedForFamily(familyID) {
+		// The epoch comes before the catalog read: a primary that is replaced
+		// in between refuses the mark.
+		epoch := m.gate.FamilyReadinessEpoch(familyID)
+		if familyBasePublished(ctx, m.catalog, familyID) {
+			m.gate.MarkFamilyReady(familyID, epoch)
+		}
+	}
+	return familyID
+}
+
+// building is the answer a selection gives while a pass is still to finish: the
+// token to poll, how far that build is, and the state the selector resolved to.
 func (m *RefViewManager) building(
 	view store_sqlite.RefView,
 	build store_sqlite.RefViewBuild,
@@ -965,6 +1039,7 @@ func (m *RefViewManager) building(
 		Resolved:   resolved,
 		State:      store_sqlite.RefViewBuilding,
 		BuildToken: build.BuildToken,
+		Progress:   m.progress(build.BuildToken),
 	}
 }
 
@@ -972,9 +1047,8 @@ func (m *RefViewManager) building(
 // called. The stop waits for the stamping to have finished, so no stamp
 // outlives the completion that closes the attempt.
 //
-// The liveness cutoff reads last_progress and nothing else, so a claim stamped
-// only when it was made is indistinguishable from one whose worker died the
-// moment it made it. Without this, any build slower than the window — a large
+// Outside this process a claim stamped only at creation looks like one whose
+// worker died immediately. Without stamps, a build slower than the window — a large
 // tree, a cold object store, a long wait behind the store's writer — is
 // reclaimed while it is still running, and the duplicate races the original
 // for the publish.
@@ -989,15 +1063,16 @@ func (m *RefViewManager) heartbeat(ctx context.Context, build store_sqlite.RefVi
 		ticker := time.NewTicker(m.buildHeartbeat)
 		defer ticker.Stop()
 		for {
+			// The first stamp comes at once: the claim may be as old as the wait.
+			err := m.catalog.TouchRefViewBuild(ctx, build.BuildID, build.BuildToken, time.Now().Unix())
+			if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+				m.logger.Debug("ref view manager: could not stamp a build's progress",
+					zap.String("build", build.BuildID), zap.Error(err))
+			}
 			select {
 			case <-done:
 				return
 			case <-ticker.C:
-				err := m.catalog.TouchRefViewBuild(ctx, build.BuildID, build.BuildToken, time.Now().Unix())
-				if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
-					m.logger.Debug("ref view manager: could not stamp a build's progress",
-						zap.String("build", build.BuildID), zap.Error(err))
-				}
 			}
 		}
 	}()
@@ -1085,10 +1160,9 @@ func (m *RefViewManager) runBuild(
 	}
 	if buildErr != nil {
 		failure := classifyRefViewBuildError(buildErr)
-		m.completeBuild(ctx, build, store_sqlite.ViewGenerationFailed, 0, failure.Error())
-		result, err := m.failed(ctx, view, failure)
-		result.Built = true
-		return result, err
+		m.endFailed(ctx, build, view, failure)
+		viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewFailed)
+		return RefViewResult{RefViewID: view.RefViewID, State: store_sqlite.RefViewFailed, Built: true}, failure
 	}
 	if report.ClosureTruncated {
 		fields := append([]zap.Field{
@@ -1103,7 +1177,7 @@ func (m *RefViewManager) runBuild(
 	}
 	result, err := m.adoptPayload(ctx, req, view, build, base, generationID, true)
 	if flight == nil && result.State != store_sqlite.RefViewReady {
-		m.supersede(ctx, build, generationID)
+		m.finishUnadopted(ctx, build, generationID, err)
 	}
 	return result, err
 }
@@ -1174,7 +1248,16 @@ func (m *RefViewManager) adoptPayload(
 		if errors.Is(err, store_sqlite.ErrCatalogStaleGuard) || errors.Is(err, store_sqlite.ErrCatalogNotFound) {
 			return m.superseded(view, published, built), nil
 		}
-		return RefViewResult{}, err
+		if build.BuildID == "" {
+			// A synchronous cache hit owns no claim or generation. In particular,
+			// don't spend a second writer budget after a timed-out adoption.
+			return RefViewResult{}, err
+		}
+		// This selector failed, not necessarily the claim: another selector
+		// may still adopt it. The epoch guard also protects a late commit.
+		result, failure := m.failed(ctx, view, fmt.Errorf("indexer: adopt the built ref view: %w", err))
+		result.Built = built
+		return result, failure
 	}
 	if outcome.DisplacedGenerationID > 0 && outcome.DisplacedDisposition == store_sqlite.RefViewGenerationDispositionSuperseded {
 		m.enqueueRetirement(outcome.DisplacedGenerationID)
@@ -1200,14 +1283,16 @@ func (m *RefViewManager) superseded(view store_sqlite.RefView, published gitstat
 	}
 }
 
-// supersede retires a generation nothing will adopt and closes its build.
-// Both writes are best effort: the caller's answer is "retry" either way, and
-// failing the selection because the bookkeeping failed would turn a retryable
-// answer into an error. Both are detached from the request for the reason
-// completeBuild gives — a cancellation is exactly when they matter most.
-func (m *RefViewManager) supersede(ctx context.Context, build store_sqlite.RefViewBuild, generationID int64) {
+// finishUnadopted runs only after the last participant has left. An adoption
+// can have committed despite returning an error, or a release may have been
+// deferred by the flight. Recheck all durable references under the writer.
+func (m *RefViewManager) finishUnadopted(ctx context.Context, build store_sqlite.RefViewBuild, generationID int64, cause error) {
 	ctx = closingContext(ctx)
-	m.completeBuild(ctx, build, store_sqlite.ViewGenerationSuperseded, generationID, "")
+	if cause != nil {
+		m.completeBuild(ctx, build, store_sqlite.ViewGenerationFailed, 0, cause.Error())
+	} else {
+		m.completeBuild(ctx, build, store_sqlite.ViewGenerationSuperseded, generationID, "")
+	}
 	var activeSince int64
 	if strings.HasPrefix(build.BuildFingerprint, store_sqlite.RefPayloadPrefix) {
 		activeSince = time.Now().Add(-m.buildLiveness).Unix()
@@ -1242,14 +1327,14 @@ func (m *RefViewManager) enqueueRetirement(generationID int64) {
 // The write itself is still best effort. A lost guard means the attempt is no
 // longer this worker's to close — the row went with its ref view, or the claim
 // was reclaimed — and either way the answer this selection gives is already
-// decided by the time it runs.
+// decided by the time it runs. The return value says whether this call closed it.
 func (m *RefViewManager) completeBuild(
 	ctx context.Context,
 	build store_sqlite.RefViewBuild,
 	state store_sqlite.ViewGenerationState,
 	generationID int64,
 	buildError string,
-) {
+) bool {
 	err := m.catalog.CompleteRefViewBuild(closingContext(ctx), store_sqlite.CompleteRefViewBuildRequest{
 		BuildID:      build.BuildID,
 		BuildToken:   build.BuildToken,
@@ -1261,6 +1346,22 @@ func (m *RefViewManager) completeBuild(
 	if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
 		m.logger.Warn("ref view manager: could not close a build attempt",
 			zap.String("build", build.BuildID), zap.Error(err))
+	}
+	return err == nil
+}
+
+// endFailed closes an attempt that ended without a generation to serve, and
+// records the cause on its view: no build stands behind the view any more, so it
+// must not go on saying that it is being built. An attempt that this worker no
+// longer holds says nothing about the view.
+func (m *RefViewManager) endFailed(
+	ctx context.Context,
+	build store_sqlite.RefViewBuild,
+	view store_sqlite.RefView,
+	cause error,
+) {
+	if m.completeBuild(ctx, build, store_sqlite.ViewGenerationFailed, 0, cause.Error()) {
+		m.recordFailure(ctx, view, cause)
 	}
 }
 
@@ -1278,6 +1379,16 @@ func (m *RefViewManager) failed(
 	view store_sqlite.RefView,
 	cause error,
 ) (RefViewResult, error) {
+	m.recordFailure(ctx, view, cause)
+	viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewFailed)
+	return RefViewResult{
+		RefViewID: view.RefViewID,
+		State:     store_sqlite.RefViewFailed,
+	}, cause
+}
+
+// recordFailure is the write failed describes.
+func (m *RefViewManager) recordFailure(ctx context.Context, view store_sqlite.RefView, cause error) {
 	recordCtx, cancel := context.WithTimeout(closingContext(ctx), m.writerBudget)
 	defer cancel()
 	err := m.catalog.FailRefView(recordCtx, store_sqlite.FailRefViewRequest{
@@ -1290,11 +1401,6 @@ func (m *RefViewManager) failed(
 		m.logger.Warn("ref view manager: could not record a failed selection",
 			zap.String("ref_view", view.RefViewID), zap.Error(err))
 	}
-	viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewFailed)
-	return RefViewResult{
-		RefViewID: view.RefViewID,
-		State:     store_sqlite.RefViewFailed,
-	}, cause
 }
 
 // closingContext is what a selection's closing writes run under: the request's

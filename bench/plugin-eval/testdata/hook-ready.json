@@ -1,0 +1,1 @@
+{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"## Gortex Session Orientation\n\n✓ Gortex daemon ready (v0.64.14, uptime 6s). 1 tracked repo(s), 34 nodes, 58 edges across 1 workspace(s).\n\n**cwd `/tmp/run/home/cwd` is tracked** as repo `orders` (workspace: `orders`, 34 nodes). Enforcement is active.\n\n**Rule:** (cut)\n"}}

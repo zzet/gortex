@@ -79,15 +79,18 @@ func (s *Store) walkEdgeRowIDWindows(highWater int64, page func(after, end int64
 	}
 }
 
+const edgeRowIDGapSQL = `SELECT MIN(id) FROM edges INDEXED BY ` + edgesByGenerationIndexName +
+	` WHERE view_gen = ? AND id > ? AND id <= ?`
+
 // edgeRowIDGapEnd returns the id just below the generation's first edge after
-// after, or highWater when it has none. edges_by_generation (view_gen, id)
-// answers with one seek; without it the walk keeps its plain windows.
+// after, or highWater when it has none. edges_by_generation answers with one
+// seek, as its entries end with the id; without it the walk keeps its plain
+// windows.
 func (s *Store) edgeRowIDGapEnd(indexed bool, after, highWater int64) int64 {
 	if !indexed || after >= highWater {
 		return after
 	}
-	rows, release, err := s.queryReadOrActiveBulk(context.Background(), `SELECT MIN(id) FROM edges INDEXED BY `+
-		edgesByGenerationIndexName+` WHERE view_gen = ? AND id > ? AND id <= ?`, s.viewGen, after, highWater)
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), edgeRowIDGapSQL, s.viewGen, after, highWater)
 	if err != nil {
 		if !isNoSuchIndexErr(err) {
 			panicOnFatal(err)
@@ -143,7 +146,7 @@ func (s *Store) edgeKindPage(
 	after, highWater int64,
 	limit int,
 ) ([]*graph.Edge, int64, bool) {
-	query := `SELECT id, from_id, to_id, kind, file_path, line,
+	query := `SELECT id, ` + edgeIdentityTexts + `,
 	       confidence, confidence_label, origin, tier, cross_repo,
 	       meta, resolve_terminal, resolve_terminal_reason, semantic_source
 	FROM edges NOT INDEXED
@@ -233,7 +236,7 @@ var _ graph.EdgesByKindsBatchScanner = (*Store)(nil)
 // callee batch. It avoids both per-callee incoming queries and decoding an
 // unrelated edge Meta blob.
 func (s *Store) GetDataflowParamEdgesByOwnerIDs(ownerIDs []string) map[string][]*graph.Edge {
-	return s.dataflowLightEdgesByNodeIDs(ownerIDs, "to_id", graph.EdgeParamOf, func(edge *graph.Edge) string {
+	return s.dataflowLightEdgesByNodeIDs(ownerIDs, "to_key", graph.EdgeParamOf, func(edge *graph.Edge) string {
 		return edge.To
 	})
 }
@@ -241,7 +244,7 @@ func (s *Store) GetDataflowParamEdgesByOwnerIDs(ownerIDs []string) map[string][]
 // GetDataflowCallEdgesByCallerIDs is the caller-side twin used to join
 // returns_to edges against resolved calls in one indexed query per SQL chunk.
 func (s *Store) GetDataflowCallEdgesByCallerIDs(callerIDs []string) map[string][]*graph.Edge {
-	return s.dataflowLightEdgesByNodeIDs(callerIDs, "from_id", graph.EdgeCalls, func(edge *graph.Edge) string {
+	return s.dataflowLightEdgesByNodeIDs(callerIDs, "from_key", graph.EdgeCalls, func(edge *graph.Edge) string {
 		return edge.From
 	})
 }
@@ -264,23 +267,23 @@ func (s *Store) dataflowLightEdgesByNodeIDs(
 		// the chunk. Left to the planner, a store whose statistics are stale
 		// or missing drives from edges_by_generation on view_gen alone — every
 		// edge of the generation, once per chunk.
-		index := "edges_by_from"
-		if column == "to_id" {
-			index = "edges_by_to"
+		index := edgesOfSourceByKind
+		if column == "to_key" {
+			index = edgesOfTarget
 		}
-		query := `SELECT ` + edgeColsLight + ` FROM edges INDEXED BY ` + index + ` WHERE ` + column + ` IN (` +
-			inPlaceholders(len(chunk)) + `) AND kind = ? AND view_gen = ? ORDER BY id`
+		query := edgesOfSQL(edgeColsLight, index, len(chunk)) + ` AND kind = ? ORDER BY id`
 		args := toAnyArgs(chunk)
-		args = append(args, string(kind), s.viewGen)
-		for _, edge := range s.queryDataflowLightActive(query, args...) {
+		args = append(args, s.viewGen, string(kind))
+		for _, edge := range s.queryDataflowLightActive(query, column, args...) {
 			out[key(edge)] = append(out[key(edge)], edge)
 		}
 	}
 	return out
 }
 
-func (s *Store) queryDataflowLightActive(query string, args ...any) []*graph.Edge {
-	rows, release, err := s.queryReadOrActiveBulk(context.Background(), query, args...)
+func (s *Store) queryDataflowLightActive(query, column string, args ...any) []*graph.Edge {
+	read := s.newEdgeReader()
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), read.sql(query, column, "wanted.text"), args...)
 	if err != nil {
 		panicOnFatal(err)
 		return nil
@@ -289,7 +292,7 @@ func (s *Store) queryDataflowLightActive(query string, args ...any) []*graph.Edg
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
-		edge, err := s.scanEdgeLight(rows)
+		edge, err := read.scanLight(rows)
 		if err != nil {
 			panicOnFatal(err)
 			return out

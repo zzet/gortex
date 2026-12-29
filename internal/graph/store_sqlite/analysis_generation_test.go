@@ -583,6 +583,7 @@ func TestAnalysisGenerationV4MigrationPreservesGraphAndDropsProvisionalCache(t *
 	if _, err := store.writerDB.Exec(drop); err != nil {
 		t.Fatal(err)
 	}
+	useTextEdges(t, store.writerDB)
 	if _, err := store.writerDB.Exec(`PRAGMA user_version = 3`); err != nil {
 		t.Fatal(err)
 	}

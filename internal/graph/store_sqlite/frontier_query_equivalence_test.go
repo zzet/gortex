@@ -14,7 +14,7 @@ import (
 // The queries below are the previous forms of two frontier reads whose plans
 // are now pinned. They return the same rows; only the access path differs.
 
-const legacyContractFileEvictionClosureSQL = `SELECT DISTINCT to_id FROM edges
+const legacyContractFileEvictionClosureSQL = `SELECT DISTINCT to_id FROM edges_text
 WHERE from_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
   AND view_gen = ? AND kind IN (?, ?, ?)`
 
@@ -24,20 +24,20 @@ func legacyCrossRepoRepoQuery(viewGen int64, baseKinds []graph.EdgeKind, repos [
 	q := `WITH candidate_edges(id) AS (
   SELECT e.id
   FROM nodes n
-  JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
+  JOIN edges_text e ON e.from_id = n.id AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
     AND e.kind IN (` + inPlaceholders(len(kinds)) + `)
   UNION
   SELECT e.id
   FROM nodes n
-  JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
+  JOIN edges_text e ON e.to_id = n.id AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
     AND e.kind IN (` + inPlaceholders(len(kinds)) + `)
 )
 SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
        e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo,
        nf.repo_prefix, nt.repo_prefix
-FROM candidate_edges ce JOIN edges e ON e.id = ce.id
+FROM candidate_edges ce JOIN edges_text e ON e.id = ce.id
 JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
 JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 	WHERE nf.repo_prefix <> '' AND nt.repo_prefix <> ''
@@ -214,7 +214,7 @@ func TestContractFileEvictionClosureMatchesLegacyQuery(t *testing.T) {
 // the edge ids its arms produce, before the projection filters them.
 func candidateArmIDs(t *testing.T, db *sql.DB, query string, args []any) []int64 {
 	t.Helper()
-	cut := strings.Index(query, "\nSELECT e.from_id")
+	cut := strings.Index(query, "\nSELECT "+qualifiedFromText)
 	if cut < 0 || !strings.HasPrefix(query, "WITH ") {
 		t.Fatalf("unexpected candidate query shape:\n%s", query)
 	}
@@ -260,7 +260,7 @@ func TestCrossRepoRestArmsReturnOnlyCrossRepoEdges(t *testing.T) {
 				for _, id := range ids {
 					var gen int64
 					var from, to string
-					if err := s.db.QueryRow(`SELECT e.view_gen, nf.repo_prefix, nt.repo_prefix FROM edges e
+					if err := s.db.QueryRow(`SELECT e.view_gen, nf.repo_prefix, nt.repo_prefix FROM edges_text e
 JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
 JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 WHERE e.id = ?`, id).Scan(&gen, &from, &to); err != nil {

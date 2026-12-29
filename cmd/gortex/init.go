@@ -451,13 +451,14 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 	return nil
 }
 
-// countConfigured reports how many Apply results came from an adapter
-// that actually ran. An undetected adapter still returns a Result
-// (Detected: false, nothing written) — it must not count as configured.
+// countConfigured reports how many Apply results actually configured an
+// adapter. An undetected adapter still returns a Result (Detected: false,
+// nothing written), and a failed one has Configured false — neither must
+// count as configured.
 func countConfigured(results []*agents.Result) int {
 	n := 0
 	for _, r := range results {
-		if r != nil && r.Detected {
+		if r != nil && r.Configured {
 			n++
 		}
 	}
@@ -707,6 +708,8 @@ func indexRepoForInit(ctx context.Context, root string, logger *zap.Logger) (gra
 	// Make a long resolve visible: pass start, periodic progress, tail
 	// phases, completion. A Nop logger (live progress surface) stays silent.
 	idx.SetResolverLogger(initResolverLogger(logger))
+	// An interrupt must not sit out one of the store's own index builds.
+	defer context.AfterFunc(ctx, st.BeginClose)()
 	if _, ierr := idx.IndexCtx(ctx, root); ierr != nil {
 		cleanup()
 		return nil, nil, ierr

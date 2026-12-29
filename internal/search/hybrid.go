@@ -10,7 +10,7 @@ import (
 )
 
 // HybridBackend combines text search (the store-native FTS adapter)
-// with vector search (HNSW) using query-adaptive, α-weighted
+// with vector search (cosine similarity) using query-adaptive, α-weighted
 // Reciprocal Rank Fusion (RRF). Identifier-shaped queries lean toward the
 // text channel, where exact-token matches are most reliable; natural-language
 // queries give semantic similarity more weight so synonymous wording can surface.
@@ -40,8 +40,8 @@ func (h *HybridBackend) Add(id string, fields ...string) {
 // Remove removes a symbol from the text backend.
 func (h *HybridBackend) Remove(id string) {
 	h.text.Remove(id)
-	// Note: coder/hnsw doesn't support removal. The vector index
-	// is rebuilt on full re-index. Stale vectors are harmless —
+	// Note: the vector backend has no removal. It is rebuilt on full
+	// re-index. Stale vectors are harmless —
 	// they won't match graph nodes and will be filtered out.
 }
 

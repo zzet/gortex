@@ -216,8 +216,7 @@ func TestRelationFreshnessCLIRestart(t *testing.T) {
 		if err == nil {
 			mi.RunDeferredPassesAllResult(t.Context())
 			mi.ReconcileContractEdges()
-			mi.EndBatchContext(t.Context())
-			if err = t.Context().Err(); err == nil {
+			if err = mi.EndBatchContext(t.Context()); err == nil {
 				mi.CompleteStartupRelations()
 			}
 		}

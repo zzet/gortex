@@ -106,9 +106,9 @@ type PlannerStatsFreshness struct {
 // stopped, and the next boundary finishes the job. The SQLite backend honours
 // all three by try-locking once per index, analyzing one index per hold under
 // a per-index timeout, stopping at the first busy gate or spent budget, and
-// resuming from a cursor at the next call. Its gate-holding cost per boundary
-// is therefore its pass budget + one index's ANALYZE + one bounded
-// sqlite_schema reload.
+// resuming from a cursor at the next call. Its gate-holding cost per call is
+// therefore its pass budget + one index's ANALYZE + one bounded sqlite_schema
+// reload.
 //
 // Reads OUTSIDE that bound are permitted and unavoidable, and a caller sizing
 // its own gate hold should count them separately: they take none of the
@@ -150,12 +150,22 @@ func PlannerStatsLoadBoundary(ctx context.Context) bool {
 // The result is discarded on purpose: the implementation logs its own line
 // when it refreshes, and no call site has a decision to make on the outcome —
 // a store that could not refresh its statistics still answers every query.
+//
+// One refresh covers one family of indexes, the nodes before the edges, so a
+// completed one is followed by another look, and what a call costs is bounded
+// for each family. A large project that follows a small one outgrows both, and
+// left to the next boundary, every save until the next commit would plan by the
+// edge statistics of the small one.
 func MaybeEnsurePlannerStatsFresh(ctx context.Context, target any) {
 	f, ok := target.(PlannerStatsFreshener)
 	if !ok {
 		return
 	}
-	_, _ = f.EnsurePlannerStatsFresh(ctx)
+	for range 3 { // nodes, edges, receivers
+		if health, err := f.EnsurePlannerStatsFresh(ctx); err != nil || !health.Refreshed {
+			return
+		}
+	}
 }
 
 // MaybePlannerStatsHealth reads a backend's planner-statistics verdict without

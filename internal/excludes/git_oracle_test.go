@@ -46,6 +46,7 @@ func TestGitIgnoreOracle(t *testing.T) {
 		{name: "nested_override", root: "*.log\n", nested: map[string]string{"sub/.gitignore": "!keep.log\ndir/*\n!dir/keep/\n"}, paths: []string{"drop.log", "sub/keep.log", "sub/drop.log", "sub/dir/", "sub/dir/keep/a.go", "sub/dir/drop/a.go"}},
 		{name: "escaped_bang", root: "\\!literal/\n!*.proto\n", paths: []string{"!literal/", "!literal/a.proto", "literal/a.proto"}},
 		{name: "spaces", root: "dir/   \n!dir/keep.go   \nspace\\ \n", paths: []string{"dir/", "dir/keep.go", "space ", "space", "open/a.go"}},
+		{name: "space_before_slash", root: "x /\nfo\n!x /y\n", paths: []string{"x/", "x/foo/", "x/a.go", "fo/", "fo/a.go"}},
 		{name: "case", root: "Dir/\n!dir/keep.go\n", paths: []string{"Dir/keep.go", "dir/keep.go", "other/Dir/a.go"}},
 		{name: "source_precedence", root: "keep.go\n", excludes: []string{"!keep.go"}, paths: []string{"keep.go", "other.go"}},
 		{name: "negated_bracket", root: "[!_]*.go\n[!a-]x\nfoo[!x]bar\n", paths: []string{"a.go", "pkg/a.go", "pkg/_a.go", "bx", "sub/bx", "ax", "-x", "fooabar", "foo/", "foo/bar"}},

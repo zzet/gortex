@@ -42,22 +42,21 @@ func findUsagesSubGraph(t *testing.T, srv *Server) query.SubGraph {
 	return resp
 }
 
-// TestFindUsages_SuppressionCaveat is the F2.2 regression: the diagnosable
-// rider fires only when text_matched edges were suppressed AND the target's
-// file is in the re-parsed-but-not-re-enriched window (the file node carries
-// graph.MetaReparsePendingEnrichment). On a converged graph the suppressed
-// count is still reported but no rider is attached.
+// TestFindUsages_SuppressionCaveat: an answer that hides text_matched edges
+// says how to get them. It is a warning only when the target's file is in the
+// re-parsed-but-not-re-enriched window (the file node carries
+// graph.MetaReparsePendingEnrichment).
 func TestFindUsages_SuppressionCaveat(t *testing.T) {
 	g := buildSuppressionGraph()
 
-	// Converged file (no pending-enrichment marker): suppression happens but
-	// the rider must stay absent so it can't cry wolf on a fresh graph.
+	// Converged file (no pending-enrichment marker): the way to the hidden
+	// rows, but no warning, so it can't cry wolf on a fresh graph.
 	fresh := findUsagesSubGraph(t, serverForGraph(t, g))
 	assert.Equal(t, 2, fresh.TextMatchedSuppressed, "two text_matched usages must be suppressed")
-	assert.Empty(t, fresh.SuppressionCaveat, "no rider on a converged (non-stale) file")
+	assert.Equal(t, `2 weaker matches left out; min_tier:"text_matched" shows them`, fresh.SuppressionCaveat)
 
-	// Mark a.go re-parsed without re-enrichment, then re-query: the rider must
-	// appear and name the hidden count.
+	// Mark a.go re-parsed without re-enrichment, then re-query: the warning
+	// must appear and name the hidden count.
 	fn := g.GetNode("a.go")
 	if fn.Meta == nil {
 		fn.Meta = map[string]any{}
@@ -67,7 +66,7 @@ func TestFindUsages_SuppressionCaveat(t *testing.T) {
 
 	stale := findUsagesSubGraph(t, serverForGraph(t, g))
 	assert.Equal(t, 2, stale.TextMatchedSuppressed, "suppressed count unchanged by the marker")
-	require.NotEmpty(t, stale.SuppressionCaveat, "rider must fire on a re-parsed-not-re-enriched file")
+	require.Contains(t, stale.SuppressionCaveat, "pending re-verification", "warning must fire on a re-parsed-not-re-enriched file")
 	assert.Contains(t, stale.SuppressionCaveat, "2 candidate")
 	assert.Contains(t, stale.SuppressionCaveat, "min_tier")
 }

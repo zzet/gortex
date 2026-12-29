@@ -455,6 +455,11 @@ func annotateRecords(ctx context.Context, inv *FamilyInventory, commonDir string
 				r.AdminName = fromIndex
 			}
 		}
+		if r.AdminName == MainAdminName {
+			// The name is reserved: an entry of that name must not take the
+			// place of the main checkout.
+			r.AdminName = ""
+		}
 	}
 }
 

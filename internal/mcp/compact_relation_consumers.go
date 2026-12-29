@@ -24,6 +24,24 @@ func compactConsumerPendingFiles(b *strings.Builder, label relationFreshness) {
 func compactVerifyConsumer(result *analysis.VerifyResult, label relationFreshness) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "verify_v1\t%t\t%d\t%d\t%d\t%d\n", result.Clean, result.CheckedCallers, result.CheckedImpls, len(result.Violations), len(result.Errors))
+	if result.CallersLowerBound {
+		b.WriteString("callers_lower_bound\ttrue\n")
+	}
+	// Item lines appear for every multi-change batch, and for a single
+	// proposed or unchecked item, so its evidence is never lost. A single
+	// indexed change keeps the established output byte-for-byte.
+	showItems := len(result.Items) > 1
+	for _, item := range result.Items {
+		if item.Evidence != "" || item.Status == analysis.VerifyStatusUnverified || item.Status == analysis.VerifyStatusNotFound {
+			showItems = true
+			break
+		}
+	}
+	if showItems {
+		for _, item := range result.Items {
+			fmt.Fprintf(&b, "item\t%d\t%q\t%q\t%d\t%d\t%d\t%d\t%q\n", item.Index, item.Status, item.SymbolID, item.CheckedCallers, item.CheckedImpls, item.Violations, len(item.Errors), item.Evidence)
+		}
+	}
 	for _, row := range result.Violations {
 		fmt.Fprintf(&b, "violation\t%q\t%q\t%q\t%q\t%d\t%q\n", row.Kind, row.SymbolID, row.Name, row.FilePath, row.Line, row.Description)
 	}
@@ -78,6 +96,9 @@ func compactRenameConsumer(payload map[string]any, edits []renameEdit, label rel
 		fmt.Fprintf(&b, "edit\t%q\t%d\t%q\t%q\t%q\t%q\n", row.File, row.Line, row.OldText, row.NewText, row.Confidence, row.Reason)
 	}
 	fmt.Fprintf(&b, "rename_status\t%q\t%t\n", payload["status"], payload["written"])
+	if note, ok := payload["reference_count_note"].(string); ok {
+		fmt.Fprintf(&b, "reference_count_note\t%q\n", note)
+	}
 	compactConsumerPendingFiles(&b, label)
 	return b.String()
 }
@@ -85,11 +106,18 @@ func compactRenameConsumer(payload map[string]any, edits []renameEdit, label rel
 func compactDetectConsumer(payload map[string]any, files []string, symbols []analysis.ChangedSymbol, label relationFreshness) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "detect_v1\t%q\t%d\t%d\n", payload["scope"], len(files), len(symbols))
+	if status, ok := payload["publication_status"].(string); ok {
+		fmt.Fprintf(&b, "publication\t%q\t%d\n", status, payload["publication_wait_ms"])
+	}
 	for _, file := range files {
 		fmt.Fprintf(&b, "changed_file\t%q\n", file)
 	}
 	for _, row := range symbols {
 		fmt.Fprintf(&b, "changed_symbol\t%q\t%q\t%q\t%q\t%d\n", row.Kind, row.ID, row.Name, row.FilePath, row.Line)
+	}
+	seedIDs, _ := payload["impact_seed_ids"].([]string)
+	for _, id := range seedIDs {
+		fmt.Fprintf(&b, "impact_seed_id\t%q\n", id)
 	}
 	// Checkout-unavailable answers have no relation label. Preserve that
 	// explicit incompleteness instead of treating their empty symbol set as fresh.

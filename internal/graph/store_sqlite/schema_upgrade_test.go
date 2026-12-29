@@ -71,10 +71,10 @@ func TestOpenUpgradesPreDataClassStore(t *testing.T) {
 		require.Equal(t, 1, v, "the simulated old store must sit at the v1 baseline")
 	})
 
-	// 3. Reopen under the historical v2 plan. ensureNodeColumns must re-add the
-	//    column before prepare() references it, so open succeeds without a wipe.
-	//    Shipped v3 deliberately rebuilds every older topology cache.
-	s2, err := openWith(path, 2, schemaMigrations[:1], false)
+	// 3. Reopen under a plan of one step that changes nothing. ensureNodeColumns must
+	//    re-add the column before prepare() references it, so open succeeds without a
+	//    wipe. Shipped v3 deliberately rebuilds every older topology cache.
+	s2, err := openWith(path, 2, []schemaMigration{{version: 2, name: "nothing", inPlace: func(*sql.Tx) error { return nil }}}, false)
 	require.NoError(t, err, "Open must upgrade a pre-data_class store in place, not fail on the missing column")
 	t.Cleanup(func() { _ = s2.Close() })
 

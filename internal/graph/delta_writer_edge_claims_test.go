@@ -2,6 +2,7 @@ package graph
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -216,6 +217,20 @@ func TestDeltaWriterEdgeClaimThatChangesPublishesTheWholeSource(t *testing.T) {
 	}
 }
 
+// TestDeltaWriterLeavesTheGitHistoryBelow: a save does not state the co_change
+// link another file has to the saved one again. The layer below goes on serving
+// it, and the other file's rows are not published for it.
+func TestDeltaWriterLeavesTheGitHistoryBelow(t *testing.T) {
+	f := newEdgeClaimFixture()
+	f.edges = append(f.edges, &Edge{From: "u1.go", To: "cfg.go", Kind: EdgeCoChange, FilePath: "u1.go"})
+	dw := NewDeltaWriter(f.store(), nil)
+	dw.EvictFiles([]string{"cfg.go"})
+	dw.AddBatch(cloneDeltaNodes(f.cfgNodes), append(cloneDeltaEdges(f.cfgEdges), cloneDeltaEdges(f.incoming)...))
+	if payload := dw.Payload(map[string]struct{}{"cfg.go": {}}); len(payload.EdgeSources) != 0 {
+		t.Fatalf("a save published the edges of %v for their git history", payload.EdgeSources)
+	}
+}
+
 // TestDeltaWriterEdgeClaimThenWholeClaimKeepsTheAnswer: a write that needs an
 // edge-claimed source's whole set claims it whole, and the rows under its edge
 // claims (the removed and the re-stated) keep their answer.
@@ -250,6 +265,41 @@ func TestDeltaWriterEdgeClaimThenWholeClaimKeepsTheAnswer(t *testing.T) {
 	dw.AddBatch([]*Node{cloneDeltaNode(f.cfgNodes[1])}, nil)
 	ref.AddBatch([]*Node{cloneDeltaNode(f.cfgNodes[1])}, nil)
 	requireSameEdges(t, "after the target returns without its callers", dw, ref, ids)
+}
+
+// A user's file records a row out of a function it calls. The row's target is
+// unresolved, and a save of the function's file evicts and re-states it. That
+// is a new reference of the user's file only when the row changed.
+func TestDeltaWriterReceiptLeavesOutRestatedRowsOfOtherFiles(t *testing.T) {
+	f := newEdgeClaimFixture()
+	row := &Edge{From: "cfg.go::Load", To: "unresolved::*.Rate", Kind: EdgeReturnsTo, FilePath: "u1.go", Line: 3, Origin: OriginASTInferred}
+	f.edges = append(f.edges, row)
+	for _, tc := range []struct {
+		name   string
+		change func(*Edge)
+		files  []string
+	}{
+		{"unchanged", func(*Edge) {}, []string{"cfg.go"}},
+		{"another target", func(e *Edge) { e.To = "unresolved::*.Ratio" }, []string{"cfg.go", "u1.go"}},
+		{"another origin", func(e *Edge) { e.Origin = OriginTextMatched }, []string{"cfg.go", "u1.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dw := NewDeltaWriter(f.store(), nil)
+			restated := cloneDeltaEdge(row)
+			tc.change(restated)
+			token := dw.BeginMutationReceipt()
+			dw.EvictFiles([]string{"cfg.go"})
+			dw.AddBatch(cloneDeltaNodes(f.cfgNodes), append(cloneDeltaEdges(f.cfgEdges), restated))
+			receipt := dw.EndMutationReceipt(token)
+			if !receipt.Complete || !slices.Equal(receipt.ResolutionFiles(), tc.files) {
+				t.Fatalf("complete = %t (%s), resolution files %v; want %v",
+					receipt.Complete, receipt.IncompleteReason, receipt.ResolutionFiles(), tc.files)
+			}
+			if got := edgeSetRender(dw.GetOutEdges(row.From)); !strings.Contains(got, deltaEdgeRender(restated)) {
+				t.Fatalf("the view does not serve the row as stated:\n%s", got)
+			}
+		})
+	}
 }
 
 // namesProjectingStore is a bottom store with a name-only read, counting it.

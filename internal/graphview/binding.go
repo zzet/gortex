@@ -13,6 +13,16 @@ import (
 // the other repositories' families. A lexical match keeps CheckoutForPath's
 // precedence: only a complete lexical miss may resolve canonical aliases.
 func RegisteredCheckoutForPath(ctx context.Context, catalog *store_sqlite.Catalog, path string) (store_sqlite.Checkout, bool, error) {
+	if best, found, err := LexicalCheckoutForPath(ctx, catalog, path); err != nil || found {
+		return best, found, err
+	}
+	return AliasedCheckoutForPath(ctx, catalog, path)
+}
+
+// LexicalCheckoutForPath is the first half of RegisteredCheckoutForPath: two
+// indexed seeks on the path's own spelling, with no family listing and no
+// filesystem access.
+func LexicalCheckoutForPath(ctx context.Context, catalog *store_sqlite.Catalog, path string) (store_sqlite.Checkout, bool, error) {
 	if catalog == nil || path == "" {
 		return store_sqlite.Checkout{}, false, nil
 	}
@@ -39,13 +49,19 @@ func RegisteredCheckoutForPath(ctx context.Context, catalog *store_sqlite.Catalo
 		return store_sqlite.Checkout{}, false, WrapViewError(CodeCheckoutInaccessible,
 			"read registered checkout roots", err)
 	}
-	if best, found := checkoutForPathSpelling(candidates, cleaned, false); found {
-		return best, true, nil
+	best, found := checkoutForPathSpelling(candidates, cleaned, false)
+	return best, found, nil
+}
+
+// AliasedCheckoutForPath is the second half of RegisteredCheckoutForPath, for a
+// path LexicalCheckoutForPath missed. A legacy root may itself be a symlink
+// spelling. Resolving only the requested path would miss that root, or
+// incorrectly prefer a canonical outer checkout over a deeper aliased one, so
+// this lists every family's checkouts and compares canonical spellings.
+func AliasedCheckoutForPath(ctx context.Context, catalog *store_sqlite.Catalog, path string) (store_sqlite.Checkout, bool, error) {
+	if catalog == nil || path == "" {
+		return store_sqlite.Checkout{}, false, nil
 	}
-	// A legacy root may itself be a symlink spelling. Resolving only the
-	// requested path would miss that root, or incorrectly prefer a canonical
-	// outer checkout over a deeper aliased one. Preserve the alias-aware
-	// catalog discovery only for a complete indexed lexical miss.
 	families, err := catalog.ListRepositoryFamilies(ctx)
 	if err != nil {
 		return store_sqlite.Checkout{}, false, err

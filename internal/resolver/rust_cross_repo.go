@@ -72,6 +72,19 @@ func (names rustLibraryNames) lookup(getNode func(string) *graph.Node, to graph.
 	return name, lib
 }
 
+// member is lookup for a crate that can be a member of a workspace: the node of its
+// manifest has the name under another key.
+func (names rustLibraryNames) member(getNode func(string) *graph.Node, n *graph.Node) string {
+	name, lib := names.lookup(getNode, graph.NodePlacement{RepoPrefix: n.RepoPrefix, FilePath: n.FilePath})
+	if name == "" && lib.root != "" {
+		if manifest := getNode(path.Join(lib.root, "Cargo.toml")); manifest != nil && manifest.RepoPrefix == lib.repo {
+			name, _ = manifest.Meta["cargo_member_library"].(string)
+			names[lib] = name
+		}
+	}
+	return name
+}
+
 func (file *rustCallImports) addUse(e *graph.Edge) {
 	raw, _ := e.Meta["rust_source_use_path"].(string)
 	if raw == "" {
@@ -92,6 +105,13 @@ func (file *rustCallImports) addUse(e *graph.Edge) {
 // and retry by basename, even if only one repository defines that name.
 func (file *rustCallImports) target(e *graph.Edge, name string) (rustLibrary, string) {
 	p, _ := e.Meta["rust_path"].(string)
+	if method, selector := strings.CutPrefix(name, "*."); selector {
+		owner, _ := e.Meta["receiver_type"].(string)
+		if owner == "" || e.Meta["rust_recv"] != nil || e.Meta["rust_recv_expr"] != nil {
+			return rustLibrary{}, ""
+		}
+		p = owner + "::" + method
+	}
 	if p == "" {
 		if strings.Contains(name, "::") { // local callable placeholder
 			return rustLibrary{}, ""
@@ -152,7 +172,7 @@ func (cr *CrossRepoResolver) rustCrossRepoCall(e *graph.Edge, name string) *grap
 		owner := nodeReceiverType(n)
 		switch n.Kind {
 		case graph.KindFunction:
-			if owner != "" || n.Meta["rust_root_function"] != true {
+			if strings.HasPrefix(name, "*.") || owner != "" || n.Meta["rust_root_function"] != true {
 				continue
 			}
 		case graph.KindMethod:

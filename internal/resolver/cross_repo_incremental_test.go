@@ -170,17 +170,37 @@ func TestCrossRepoMutationFrontiersCarriesIncomingRefusal(t *testing.T) {
 	if fields["dropped"] != int64(fanIn) {
 		t.Fatalf("logged dropped = %v, want %d", fields["dropped"], fanIn)
 	}
+}
 
-	// The unchanged public entrypoint reaches the same fact-and-log path; only
-	// the fact's return value is dropped there.
-	logs, observed = observedResolverLogger()
-	cr = NewCrossRepo(g)
-	cr.SetLogger(logs)
-	if got := cr.ResolveMutationFrontiers([]string{changed}, []string{changed}, []string{changed}); got == nil {
-		t.Fatal("legacy entrypoint returned no stats")
-	}
-	if n := observed.FilterMessage("resolver: incoming stub admission refused").Len(); n != 1 {
-		t.Fatalf("legacy entrypoint logged %d refusals, want 1", n)
+// The entry points without a bound attempt every parked reference, page by page.
+func TestCrossRepoMutationFrontiersPageRefusedIncoming(t *testing.T) {
+	for _, extra := range []int{0, 1} { // the last admission that fits, and the first that does not
+		g, changed := incomingFanOutGraph(t, graph.MaxIncomingSourceCandidateRows+extra)
+		calls := g.GetInEdges(graph.UnresolvedMarker + "Close")
+		for _, node := range g.AllNodes() {
+			node.RepoPrefix = "callers"
+		}
+		for _, node := range g.GetFileNodes(changed) {
+			node.RepoPrefix = "target"
+		}
+		logs, observed := observedResolverLogger()
+		cr := NewCrossRepo(g)
+		cr.SetLogger(logs)
+		stats := cr.ResolveMutationFrontiers([]string{changed}, []string{changed}, []string{changed})
+		for _, call := range calls {
+			if call.To != changed+"::Close" {
+				t.Fatalf("over the ceiling by %d: a caller stayed at %s", extra, call.To)
+			}
+		}
+		if stats.CrossRepoEdges < len(calls) || stats.WriteRefused {
+			t.Fatalf("over the ceiling by %d: stats = %+v, want %d cross-repo bindings", extra, stats, len(calls))
+		}
+		if n := observed.FilterMessage("resolver: incoming stub admission refused").Len(); n != 0 {
+			t.Fatalf("logged %d refusals", n)
+		}
+		if n := observed.FilterMessage("resolver: incoming references resolved in pages").Len(); n != extra {
+			t.Fatalf("over the ceiling by %d: %d paged legs", extra, n)
+		}
 	}
 }
 

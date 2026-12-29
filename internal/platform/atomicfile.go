@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -73,6 +74,39 @@ func ReplaceFile(oldpath, newpath string) error {
 
 func replaceFileWith(op func() error, newpath string, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
 	return mutateFileWith("rename", newpath, nil, op, classify, budget, delay, maxDelay)
+}
+
+// WriteFileAtomic writes data to a temporary file in the directory of path,
+// syncs it and moves it over path with ReplaceFile, so that path holds either
+// its old content or all of data. The file gets the permissions perm, whatever
+// it had before. The directory must exist.
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			// Windows cannot remove an open file, so close first.
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+
+	// Set the permissions before the data is written, in case it is private.
+	if err = tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if _, err = tmp.Write(data); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return ReplaceFile(tmp.Name(), path)
 }
 
 // RemoveFile deletes path, absorbing transient Windows sharing refusals caused

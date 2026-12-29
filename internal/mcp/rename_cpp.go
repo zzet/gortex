@@ -116,6 +116,16 @@ func (s *Server) planCppMethodRename(ctx context.Context, eng *query.Engine, nod
 	return plan, ""
 }
 
+func (s *Server) cppMethodsNamed(ctx context.Context, name string) []*graph.Node {
+	var out []*graph.Node
+	for _, n := range s.readerFor(ctx).FindNodesByName(name) {
+		if isCppMethodNode(n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // cppSubclass returns one class the graph shows deriving from owner, or nil.
 // A base clause is an extends edge once a language server has run, and a
 // references edge on the class head line from the parser alone.

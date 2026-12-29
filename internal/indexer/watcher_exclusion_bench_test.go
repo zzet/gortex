@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -60,6 +61,56 @@ func BenchmarkWatcherExclusion(b *testing.B) {
 						}
 					})
 				})
+			}
+		})
+	}
+}
+
+// BenchmarkWatcherManagedExclusion measures the backend filter as the daemon
+// runs it: the policy comes from a ConfigManager, whose ignore files are on
+// disk.
+func BenchmarkWatcherManagedExclusion(b *testing.B) {
+	root := b.TempDir()
+	writeWatcherExclusionFixture(b, root)
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*.log\n/dist/\n.env\n!.env.example\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	cm, err := config.NewConfigManager(filepath.Join(b.TempDir(), "config.yaml"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	cm.LoadWorkspaceConfig("app", root)
+	w, err := NewWatcher(&Indexer{rootPath: root}, config.WatchConfig{}, zap.NewNop())
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Stop before the fixture is deleted: the scheduled policy check would
+	// see its ignore file vanish and reconcile.
+	w.degradedNoFsnotify = true
+	b.Cleanup(func() {
+		if err := w.Stop(); err != nil {
+			b.Error(err)
+		}
+	})
+	w.currentExcludePatterns = func() []string { return cm.EffectiveExclude("app") }
+	w.currentIncludePatterns = func() []string { return cm.EffectiveInclude("app") }
+	w.excludePolicyPatterns = cm.EffectiveExclude("app")
+	w.excludePolicyMatcher = excludes.New(w.excludePolicyPatterns)
+	filter := &watcherExcludeFilter{w: w}
+	for _, tc := range []struct{ name, rel string }{
+		{"admitted_file", "src/main.go"},
+		{"ignored_tree", "node_modules/pkg/index.js"},
+		{"deep_ignored_tree", "node_modules/pkg/a/b/c/d/e/f/index.js"},
+		{"git_object", ".git/objects/ab/cdef0123456789"},
+	} {
+		path := filepath.Join(root, tc.rel)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				watcherExclusionResult = filter.ShouldInclude(path)
 			}
 		})
 	}

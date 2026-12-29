@@ -80,28 +80,27 @@ type ipynbCell struct {
 // array form by default but legacy notebooks use the string form.
 type stringOrList string
 
+// UnmarshalJSON reads any shape other than a string or a list of strings as
+// an empty source rather than an error: an error aborts json.Unmarshal of the
+// whole notebook, and every other cell would be lost with the malformed one.
 func (s *stringOrList) UnmarshalJSON(b []byte) error {
-	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
-		*s = ""
+	*s = ""
+	if len(b) == 0 {
 		return nil
 	}
 	switch b[0] {
 	case '"':
 		var x string
-		if err := json.Unmarshal(b, &x); err != nil {
-			return err
+		if json.Unmarshal(b, &x) == nil {
+			*s = stringOrList(x)
 		}
-		*s = stringOrList(x)
-		return nil
 	case '[':
 		var list []string
-		if err := json.Unmarshal(b, &list); err != nil {
-			return err
+		if json.Unmarshal(b, &list) == nil {
+			*s = stringOrList(strings.Join(list, ""))
 		}
-		*s = stringOrList(strings.Join(list, ""))
-		return nil
 	}
-	return fmt.Errorf("ipynb cell source: unexpected JSON shape: %s", string(b))
+	return nil
 }
 
 // Extract dispatches on the extension. Free-standing `.ipynb` →

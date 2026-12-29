@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // Bounded WAL reclaim.
@@ -330,7 +332,8 @@ type WALReclaimStats struct {
 	CycleCeilingRuns int64
 	CeilingBytes     int64
 	// LeaseOverrides counts reclaim attempts run inside a generation bulk
-	// window because the WAL was over its ceiling.
+	// window because the WAL was over its ceiling, or over the threshold with
+	// a caller refused on its size.
 	LeaseOverrides int64
 	// RetirementWaits counts retirement chunks that waited for the reclaim
 	// with the WAL over its ceiling; RetirementWaitTimeouts the waits that
@@ -466,7 +469,7 @@ type walReclaimResult struct {
 	// Compile-tagged closed-gate fault only, never a bulk/hard-cap exception.
 	closedGateSeed bool
 	// Only shrink slices/journal-limit restoration may pass a build lane whose
-	// producer is currently blocked in AwaitWarmupWAL. Rechecked at admission.
+	// producer cannot go on without them (walShrinkOwed). Rechecked at admission.
 	warmupShrink                               bool
 	deferredEditBurst, deferredInteractiveRead bool
 	attempt                                    *backgroundCheckpointAttempt // bounded cause witness, never a global registry
@@ -518,6 +521,10 @@ type walReclaimResult struct {
 	// one did.
 	blocker    activeReader
 	hasBlocker bool
+	// refusedBy names a reader for the deferral line (nameRefusingReader).
+	// Unlike blocker it decides nothing: a blocker also releases the writers
+	// parked on the background bound.
+	refusedBy refusingReader
 	// openGateReport describes the open-gate stage's give-up, "" when it
 	// reset or did not run.
 	openGateReport string
@@ -535,10 +542,11 @@ type walReclaimResult struct {
 	progressed bool
 	// The attempt's stamp (reclaimWALOnce): wall start and length, the
 	// process CPU consumed meanwhile (all goroutines: an upper bound for the
-	// attempt), and whether an edit cycle held the build lane at its start and
-	// at its end.
+	// attempt; processCPUKnown when both samples succeeded), and whether an
+	// edit cycle held the build lane at its start and at its end.
 	started                time.Time
 	elapsed, processCPU    time.Duration
+	processCPUKnown        bool
 	laneAtStart, laneAtEnd bool
 	// began: the attempt got past the refusals and ran at least its first
 	// backfill, so it may have spent real time even when it ends skipped.
@@ -587,14 +595,46 @@ func (r *walReclaimResult) lastResortPromotionMark(cfg walReclaimConfig) int64 {
 	return walReclaimLastResortBytes(cfg)
 }
 
+// refusingReader is the oldest read that was open when the attempt gave up with
+// reason. It is the likely cause of the refusal, not a proven one.
+type refusingReader struct {
+	activeReader
+	reason string
+}
+
+// nameRefusingReader names the reader behind the refusal res.reason holds now.
+// A stage that refuses for another reason later leaves it unlogged.
+func (r *walReclaimResult) nameRefusingReader(reader activeReader, found bool) {
+	if found {
+		r.refusedBy = refusingReader{activeReader: reader, reason: r.reason}
+	}
+}
+
+// nameOldestReader is nameRefusingReader for a stage without a reader cohort
+// of its own.
+func (s *Store) nameOldestReader(res *walReclaimResult) {
+	res.nameRefusingReader(s.readGate.oldestOlderThan(math.MaxUint64, time.Now()))
+}
+
+// readerSuffix renders the reader behind the logged refusal, "" when there is
+// none.
+func (r walReclaimResult) readerSuffix() string {
+	if r.refusedBy.reason == "" || r.refusedBy.reason != r.reason {
+		return ""
+	}
+	return r.refusedBy.logSuffix()
+}
+
 // stampSuffix renders the attempt's stamp for the log line.
 func (r walReclaimResult) stampSuffix() string {
 	if r.started.IsZero() {
 		return ""
 	}
-	s := fmt.Sprintf(" started=%s elapsed=%s process_cpu=%s lane_busy_start=%t lane_busy_end=%t",
-		r.started.UTC().Format("15:04:05.000"), r.elapsed.Round(time.Millisecond), r.processCPU.Round(time.Millisecond),
-		r.laneAtStart, r.laneAtEnd)
+	s := fmt.Sprintf(" started=%s elapsed=%s", r.started.UTC().Format("15:04:05.000"), r.elapsed.Round(time.Millisecond))
+	if r.processCPUKnown {
+		s += fmt.Sprintf(" process_cpu=%s", r.processCPU.Round(time.Millisecond))
+	}
+	s += fmt.Sprintf(" lane_busy_start=%t lane_busy_end=%t", r.laneAtStart, r.laneAtEnd)
 	if r.framesKnown {
 		s += fmt.Sprintf(" wal_frames=%d backfilled_before=%d backfilled_after=%d backfill_attempted_after=%d",
 			r.framesBefore.MxFrame, r.framesBefore.NBackfill, r.framesAfter.NBackfill, r.framesAfter.NBackfillAttempted)
@@ -621,13 +661,15 @@ func (r walReclaimResult) stampSuffix() string {
 // Reader pauses are bounded by cfg.drainDeadline + cfg.truncateBudget.
 func (s *Store) reclaimWALOnce(cfg walReclaimConfig, ckptDB *sql.DB, walPath string) walReclaimResult {
 	before, beforeOK := readWALIndexSnapshot(s.dbPath)
-	started, cpu0, laneAtStart := time.Now(), storeProcessCPUTime(), s.buildLaneBusy()
+	started, cpu0, laneAtStart := time.Now(), platform.MarkProcessCPU(), s.buildLaneBusy()
 	res := s.reclaimWALAttempt(cfg, ckptDB, walPath)
 	if res.pressure && res.outcome == walReclaimReset {
 		s.walCopy.pressureResets.Add(1)
 	}
 	res.started, res.laneAtStart = started, laneAtStart
-	res.elapsed, res.processCPU, res.laneAtEnd = time.Since(started), storeProcessCPUTime()-cpu0, s.buildLaneBusy()
+	res.elapsed = time.Since(started)
+	res.processCPU, res.processCPUKnown = platform.MarkProcessCPU().Since(cpu0)
+	res.laneAtEnd = s.buildLaneBusy()
 	if after, ok := readWALIndexSnapshot(s.dbPath); ok && beforeOK {
 		res.progressed = after.NBackfill > before.NBackfill || after.MxFrame < before.MxFrame
 		res.framesBefore, res.framesAfter, res.framesKnown = before, after, true
@@ -748,7 +790,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	if errors.Is(berr, errWALCheckpointInFlight) {
 		return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_in_flight"}
 	}
-	leaseOverride := false
+	leaseOverride, pressureOnly := false, false
 	if errors.Is(berr, errWALCheckpointDeferredBulk) && servingProducer {
 		// Let reclaim serve a producer paused at the gate or between chunks
 		// without waiting for the ceiling. This grants access to the pinned
@@ -767,14 +809,24 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		// ceiling one attempt runs anyway — bounded by the writer-hold cap,
 		// its writer step taking the write gate between the window's own
 		// transactions — at most once per walReclaimLeaseOverrideSpacing.
-		size := s.walReclaimPolicyBytes(walPath)
-		if cfg.ceilingBytes <= 0 || size < cfg.ceilingBytes || !s.leaseOverrideDue(time.Now()) {
+		//
+		// Below the ceiling only a caller refused on the log's size gets one:
+		// a checkout build needs the log under the reclaim threshold and the
+		// file under half the ceiling, so between those marks and the ceiling
+		// it would be refused until the window closed.
+		now, size := time.Now(), s.walReclaimPolicyBytes(walPath)
+		overCeiling := size >= cfg.ceilingBytes
+		requested := pressure && s.walReclaimRequested(now, size, cfg)
+		if cfg.ceilingBytes <= 0 || (!overCeiling && !requested) || !s.leaseOverrideDue(now) {
 			return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_lease"}
 		}
 		// In an idle gap, retain the cancellable bulk completion policy. If
 		// the lane is already busy, an over-ceiling log needs both permissions:
-		// access to the pinned connection and the short pressure reset.
-		pressure = pressure && s.buildLaneBusy()
+		// access to the pinned connection and the short pressure reset. Below
+		// the ceiling the pressure reset is all a request may use, in an idle
+		// lane too (pressureOnly below): the window is still writing.
+		pressure = pressure && (!overCeiling || s.buildLaneBusy())
+		pressureOnly = !overCeiling
 		leasePolicy := checkpointOverridesLease
 		if hardCap || pressure {
 			leasePolicy = checkpointOverridesLeaseAndCycle
@@ -789,7 +841,11 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		}
 		leaseOverride = true
 		s.walReclaim.cycle.leaseOverrides.Add(1)
-		log.Printf("store_sqlite: wal reclaim running inside a bulk window reason=wal_ceiling wal_bytes=%d ceiling=%d", size, cfg.ceilingBytes)
+		reason := "wal_ceiling"
+		if !overCeiling {
+			reason = "reclaim_request"
+		}
+		log.Printf("store_sqlite: wal reclaim running inside a bulk window reason=%s wal_bytes=%d ceiling=%d", reason, size, cfg.ceilingBytes)
 	} else if berr != nil {
 		return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_lease"}
 	}
@@ -812,8 +868,8 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			if res.hardCap || (res.lastResort && res.brakedEdits && (s.buildLaneBusy() || s.editIntentActive())) {
 				s.walReclaim.cycle.lastHardCap.Store(at)
 			}
-			if res.leaseOverride && !s.earlyPressureYield(&res) {
-				s.walReclaim.cycle.lastLeaseOverride.Store(at)
+			if res.leaseOverride {
+				s.spendLeaseOverride(&res, at)
 			}
 		}
 	}()
@@ -1060,7 +1116,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		res.hardCap = true
 		attempt.copy.pausable.Store(false)
 		s.noteWALHardCapRun(size, lastResortMark)
-	} else if laneBusy || (pressure && !leaseOverride && !res.lastResort && s.writeDemandCause() != nil) {
+	} else if laneBusy || (pressure && !res.lastResort && (pressureOnly || s.writeDemandCause() != nil)) {
 		// Announcements that overlapped past editIntentStandDownMax no longer
 		// count as a busy lane, yet the in-lane reset below still refuses them.
 		// A short pressure reset during spacing is not an admitted last
@@ -1148,17 +1204,26 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	return res
 }
 
-// An edit that cuts the short pressure reset off before it spends even the
-// copy half of its writer credit should not cost the next gap. A busy lane
-// alone is not a preemption: require actual writer demand or an interactive
-// read, and count time across all holds, not time waiting for the writer.
-func (s *Store) earlyPressureYield(r *walReclaimResult) bool {
-	if !r.pressure || r.burstException() || r.outcome == walReclaimReset ||
-		r.adaptiveUsed || r.pauseClosed || r.writerSpent >= s.walPressureHold()/2 {
-		return false
+// spendLeaseOverride starts the spacing of bulk lease overrides at the writer
+// admission at, unless the attempt was a cheap refusal. Cheap refusals share
+// one short hold (walPressureHold) of writer time, summed over attempts: every
+// refused checkout build wakes the loop past its backoff, so attempts can
+// follow each other at once, and a bound per attempt would not limit them.
+func (s *Store) spendLeaseOverride(r *walReclaimResult, at int64) {
+	spent := &s.walReclaim.cycle.leaseOverrideSpent
+	if s.cheapPressureRefusal(r) && spent.Add(int64(r.writerSpent)) < int64(s.walPressureHold()) {
+		return
 	}
-	cause := walReclaimInterruption(r.attempt.reclaimInterruption.Load())
-	return r.deferredInteractiveRead || cause == walReclaimWriterParked || cause == walReclaimWriteIntent
+	spent.Store(0)
+	s.walReclaim.cycle.lastLeaseOverride.Store(at)
+}
+
+// A pressure attempt none of whose holds spent even the copy half of its
+// writer credit should not cost the next gap by itself: a writer queued, an
+// interactive read arrived, or a commit left more to copy than a short hold may.
+func (s *Store) cheapPressureRefusal(r *walReclaimResult) bool {
+	return r.pressure && !r.burstException() && r.outcome != walReclaimReset &&
+		!r.adaptiveUsed && !r.pauseClosed && r.writerHold < s.walPressureHold()/2
 }
 
 func (s *Store) clearLastResortDeferralsBelow(size, mark int64) {
@@ -1431,6 +1496,7 @@ func (s *Store) reclaimWALWithOpenReadGate(yctx, operationCtx context.Context, c
 	defer func() {
 		if canDrain {
 			res.blocker, res.hasBlocker = gate.oldestOlderThan(epoch, time.Now())
+			res.nameRefusingReader(res.blocker, res.hasBlocker)
 		}
 	}()
 	const holdCapReason = "writer_hold_cap older_readers_in_flight"
@@ -1551,6 +1617,7 @@ func (s *Store) reclaimWALLastResortAfterReaderDrain(ctx context.Context, cfg wa
 			return yieldErr
 		}
 		res.reason = fmt.Sprintf("last_resort_reader_drain readers=%d error=%v", inFlight, err)
+		res.nameRefusingReader(res.blocker, res.hasBlocker)
 		if errors.Is(err, errReadGateBusy) {
 			return fmt.Errorf("%w: %w", ErrMaintenanceBusy, err)
 		}
@@ -2128,7 +2195,7 @@ func logWALReclaimOutcome(res walReclaimResult, next time.Duration, skips *walRe
 			log.Printf("store_sqlite: wal reclaim open_gate gave up %s writer_hold=%s", res.openGateReport, res.writerHold.Round(time.Millisecond))
 		}
 		log.Printf("store_sqlite: wal reclaim %s reason=%q wal_bytes=%d reader_pause=%s writer_hold=%s progressed=%t next_attempt_in=%s%s",
-			res.outcome, res.reason, res.bytesBefore, res.pause, res.writerHold.Round(time.Millisecond), res.progressed, next, res.convergenceSuffix()+res.stampSuffix())
+			res.outcome, res.reason, res.bytesBefore, res.pause, res.writerHold.Round(time.Millisecond), res.progressed, next, res.convergenceSuffix()+res.stampSuffix()+res.readerSuffix())
 	case walReclaimSkipped:
 		if res.began {
 			// It ran and was stopped (an edit cycle took the lane, a writer
@@ -2221,6 +2288,7 @@ func (s *Store) reclaimWALInLaneOpenGate(ctx context.Context, cfg walReclaimConf
 		}
 		if !time.Now().Before(deadline) {
 			res.reason = fmt.Sprintf("older_readers_in_flight rounds=%d writer_holds=%d", round, res.writerHolds)
+			s.nameOldestReader(res)
 			return fmt.Errorf("%w: %s", errWALReclaimReadersInFlight, res.reason)
 		}
 		// A yielding hold may have declined on a newly busy lane before the
@@ -2240,6 +2308,7 @@ func (s *Store) reclaimWALInLaneOpenGate(ctx context.Context, cfg walReclaimConf
 			if werr != nil {
 				res.blocker, res.hasBlocker = s.readGate.oldestOlderThan(epoch, time.Now())
 				res.reason = fmt.Sprintf("older_readers_in_flight older_readers=%d rounds=%d writer_holds=%d", older, round, res.writerHolds)
+				res.nameRefusingReader(res.blocker, res.hasBlocker)
 				return fmt.Errorf("%w: %s", errWALReclaimReadersInFlight, res.reason)
 			}
 			continue
@@ -2268,6 +2337,7 @@ func (s *Store) reclaimWALInLaneOpenGate(ctx context.Context, cfg walReclaimConf
 			res.blocker, res.hasBlocker = s.readGate.oldestOlderThan(epoch, time.Now())
 			res.reason = fmt.Sprintf("older_readers_in_flight older_readers=%d rounds=%d writer_holds=%d backfilled=%d/%d",
 				older, round, res.writerHolds, result.CheckpointedFrames, result.WALFrames)
+			res.nameRefusingReader(res.blocker, res.hasBlocker)
 			return fmt.Errorf("%w: %s", errWALReclaimReadersInFlight, res.reason)
 		}
 	}

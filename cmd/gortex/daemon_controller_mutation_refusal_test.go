@@ -135,6 +135,18 @@ func TestFileCoverageObservedStaleRefusalAndSuccessfulAdmission(t *testing.T) {
 	require.True(t, coverage.Covered)
 	require.Equal(t, "read_only", coverage.MutationState)
 	require.NotEmpty(t, coverage.MutationReason)
+	// The same answer while the checkout's view is still being built.
+	building, err := c.fileCoverageWithProbe(ctx, daemon.FileCoverageParams{Path: filepath.Join(worktree, "edit.go")},
+		func(context.Context, string) probeView {
+			return probeView{
+				answer:  fallbackProbeView(daemon.ProbeViewUnrouted, binding.CheckoutID, binding.RepoPrefix, daemon.FallbackViewBuilding),
+				root:    binding.RootPath,
+				release: noopRelease,
+			}
+		})
+	require.NoError(t, err)
+	require.False(t, building.Covered)
+	require.Equal(t, "read_only", building.MutationState)
 	primaryCoverage, err := c.FileCoverage(ctx, daemon.FileCoverageParams{Path: filepath.Join(primary, "edit.go")})
 	require.NoError(t, err)
 	require.NotEqual(t, "read_only", primaryCoverage.MutationState)

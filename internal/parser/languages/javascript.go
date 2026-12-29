@@ -29,10 +29,13 @@ const qJSAll = `
   (lexical_declaration
     (variable_declarator
       name: (identifier) @arrow.name
-      value: (arrow_function))) @arrow.def
+      value: (arrow_function) @arrow.body) @arrow.binding) @arrow.def
 
   (class_declaration
     name: (identifier) @class.name) @class.def
+
+  (class
+    name: (identifier) @classexpr.name) @classexpr.def
 
   (pair
     key: (property_identifier) @objfn.name
@@ -171,37 +174,53 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// post-pass can disambiguate generic pub/sub method names (emit / on
 	// / send) and infer the broker transport.
 	var importPaths []string
-	// namedImports maps local named-import bindings to their module path
+	// namedImports maps local named-import bindings to their module and export
 	// so bare static receivers (`Buffer.from`) can carry import evidence.
-	namedImports := map[string]string{}
+	namedImports := map[string]jsNamedImport{}
 	// seenIDs: per-file node-ID collision set so two declarations sharing a
 	// base ID (a redefined function, a class method redeclared) both survive
 	// as distinct nodes instead of one overwriting the other.
 	seenIDs := map[string]bool{}
+	reservedIDs := jsReservedIDs(root, filePath, src)
+	var classExprs []*parser.CapturedNode
+	var classMembers []parser.QueryResult
+	var classIDs map[uint32]string
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
 
 		case m.Captures["func.def"] != nil:
-			e.emitFunction(m, filePath, fileID, src, result, seenIDs)
+			e.emitFunction(m, filePath, fileID, src, result, seenIDs, reservedIDs)
 
 		case m.Captures["fnexpr.def"] != nil:
-			e.emitFunctionExpression(m, filePath, fileID, src, result, seenIDs)
+			e.emitFunctionExpression(m, filePath, fileID, src, result, seenIDs, reservedIDs)
 
 		case m.Captures["arrow.def"] != nil:
-			e.emitArrow(m, filePath, fileID, src, result, arrowNames, seenIDs)
+			e.emitArrow(m, filePath, fileID, src, result, arrowNames, seenIDs, reservedIDs)
 
 		case m.Captures["class.def"] != nil:
-			e.emitClass(m, filePath, fileID, src, result)
+			name := m.Captures["class.name"].Text
+			e.emitClass(name, filePath+"::"+name, m.Captures["class.def"], filePath, fileID, src, result)
+
+		case m.Captures["classexpr.def"] != nil:
+			classExprs = append(classExprs, retainMatch(m).Captures["classexpr.def"])
 
 		case m.Captures["objfn.def"] != nil:
 			registerObjMember(e.emitObjectArrowField(m, filePath, fileID, src, result))
 
 		case m.Captures["method.def"] != nil:
-			registerObjMember(e.emitMethod(m, filePath, fileID, src, result, seenIDs))
+			if inJSClassExpression(m.Captures["method.def"].Node) {
+				classMembers = append(classMembers, retainMatch(m))
+				break
+			}
+			registerObjMember(e.emitMethod(m, filePath, fileID, src, result, classIDs, seenIDs))
 
 		case m.Captures["classarrow.def"] != nil:
-			e.emitClassArrowField(m, filePath, fileID, src, result)
+			if inJSClassExpression(m.Captures["classarrow.def"].Node) {
+				classMembers = append(classMembers, retainMatch(m))
+				break
+			}
+			e.emitClassArrowField(m, filePath, fileID, src, result, classIDs)
 
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, src, result)
@@ -277,6 +296,32 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			})
 		}
 	})
+
+	var varNames []string
+	if len(classExprs) > 0 {
+		for _, v := range vars {
+			if jsIsTopLevelDeclaration(v.defNode) {
+				varNames = append(varNames, v.name)
+			}
+		}
+	}
+	classExprNames := nameClassExpressions(filePath, src, classExprs, result.Nodes, varNames)
+	classIDs = classExprNames.ids
+	for _, def := range classExprs {
+		name := def.Node.ChildByFieldName("name").Content(src)
+		id := classIDs[def.Node.StartByte()]
+		if classExprNames.bound[name] != nil && id == filePath+"::"+name {
+			arrowNames[name] = true
+		}
+		e.emitClass(name, id, def, filePath, fileID, src, result)
+	}
+	for _, m := range classMembers {
+		if m.Captures["method.def"] != nil {
+			e.emitMethod(m, filePath, fileID, src, result, classIDs, seenIDs)
+		} else {
+			e.emitClassArrowField(m, filePath, fileID, src, result, classIDs)
+		}
+	}
 
 	// Module-level variable emission — skip names already emitted as
 	// arrow functions (const-arrow-vs-var dedupe).
@@ -518,13 +563,33 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	captureExpressInlineHandlers(result, root, filePath, src)
 	captureReactContextRefs(result, root, filePath, src)
 	captureVueSFCImportRefs(result, root, filePath, fileID, src)
+	stampJSParentImports(result.Edges, namedImports)
 	return result, nil
+}
+
+// Imports can follow the class in the source. Wait until both the bindings
+// and the heritage edges have been collected before pairing them up.
+func stampJSParentImports(edges []*graph.Edge, namedImports map[string]jsNamedImport) {
+	if len(namedImports) == 0 {
+		return
+	}
+	for _, edge := range edges {
+		if edge.Meta == nil || (edge.Kind != graph.EdgeExtends && edge.Kind != graph.EdgeImplements) {
+			continue
+		}
+		// A binding for Base says nothing about ns.Base or a different
+		// export imported as Base. Keep normal ranking for those cases.
+		name := graph.UnresolvedName(edge.To)
+		if binding, ok := namedImports[name]; ok && binding.original == name && edge.Meta["base_path"] == nil {
+			edge.Meta[graph.ParentImportMeta] = binding.path
+		}
+	}
 }
 
 // --- Per-match emit helpers -----------------------------------------
 
-func (e *JavaScriptExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
-	e.emitNamedFunction(m.Captures["func.name"], m.Captures["func.def"], filePath, fileID, src, result, seenIDs)
+func (e *JavaScriptExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs, reservedIDs map[string]bool) {
+	e.emitNamedFunction(m.Captures["func.name"], m.Captures["func.def"], filePath, fileID, src, result, seenIDs, reservedIDs)
 }
 
 // emitFunctionExpression emits a *named* function expression — the
@@ -534,23 +599,23 @@ func (e *JavaScriptExtractor) emitFunction(m parser.QueryResult, filePath, fileI
 // named expression the same name/parameters/body shape as a
 // declaration, so it emits through the same path. Anonymous function
 // expressions carry no name field and never match the query pattern.
-func (e *JavaScriptExtractor) emitFunctionExpression(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
-	e.emitNamedFunction(m.Captures["fnexpr.name"], m.Captures["fnexpr.def"], filePath, fileID, src, result, seenIDs)
+func (e *JavaScriptExtractor) emitFunctionExpression(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs, reservedIDs map[string]bool) {
+	e.emitNamedFunction(m.Captures["fnexpr.name"], m.Captures["fnexpr.def"], filePath, fileID, src, result, seenIDs, reservedIDs)
 }
 
-func (e *JavaScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNode, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
+func (e *JavaScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNode, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs, reservedIDs map[string]bool) {
 	if nameCap == nil || def == nil {
 		return
 	}
 	name := nameCap.Text
-	id, ok := disambiguateID(seenIDs, filePath+"::"+name, def.StartLine+1)
+	id, ok := jsFunctionID(seenIDs, reservedIDs, filePath+"::"+name, name, def, src)
 	if !ok {
 		return
 	}
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("function %s()", name)},
+		Language: "javascript", Meta: headerMeta("javascript", jsFunctionHeader(def.Node, src), def.Node, src),
 	}
 	result.Nodes = append(result.Nodes, node)
 	result.Edges = append(result.Edges, &graph.Edge{
@@ -563,18 +628,21 @@ func (e *JavaScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNod
 	}
 }
 
-func (e *JavaScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, arrowNames map[string]bool, seenIDs map[string]bool) {
+func (e *JavaScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, arrowNames map[string]bool, seenIDs, reservedIDs map[string]bool) {
 	name := m.Captures["arrow.name"].Text
 	def := m.Captures["arrow.def"]
-	arrowNames[name] = true
-	id, ok := disambiguateID(seenIDs, filePath+"::"+name, def.StartLine+1)
+	if jsIsTopLevelDeclaration(def.Node) {
+		arrowNames[name] = true
+	}
+	id, ok := jsFunctionID(seenIDs, reservedIDs, filePath+"::"+name, name, def, src)
 	if !ok {
 		return
 	}
+	arrowBody := m.Captures["arrow.body"].Node
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("const %s = () =>", name)},
+		Language: "javascript", Meta: headerMeta("javascript", jsArrowBindingHeader(def.Node, m.Captures["arrow.binding"].Node, arrowBody, src), arrowBody, src),
 	}
 	result.Nodes = append(result.Nodes, node)
 	result.Edges = append(result.Edges, &graph.Edge{
@@ -616,19 +684,21 @@ func jsArrowFunctionFromDef(def *sitter.Node) *sitter.Node {
 	return nil
 }
 
-func (e *JavaScriptExtractor) emitClass(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
-	name := m.Captures["class.name"].Text
-	def := m.Captures["class.def"]
-	id := filePath + "::" + name
+func (e *JavaScriptExtractor) emitClass(name, id string, def *parser.CapturedNode, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
 	meta := map[string]any{"type_flavor": "class"}
 	// Class component: a React-family base (Component / PureComponent) or
 	// a Web-Components base (HTMLElement / LitElement) makes this a
 	// component — heritage is the signal, so no JSX walk is needed.
-	if ext := jsxClassExtendsName(def.Node, src); ext != "" {
+	base := jsxClassExtendsPath(def.Node, src)
+	if ext := lastDottedSegment(base); ext != "" {
+		evidence := map[string]any{"ref_context": graph.RefContextInherit}
+		if ext != base {
+			evidence["base_path"] = base
+		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: id, To: "unresolved::" + ext, Kind: graph.EdgeExtends,
 			FilePath: filePath, Line: def.StartLine + 1, Origin: graph.OriginASTResolved,
-			Meta: map[string]any{"ref_context": graph.RefContextInherit},
+			Meta: evidence,
 		})
 		if ui, ck := classHeritageComponentUI(ext, def.Node, src); ui != "" {
 			meta["ui_component"] = ui
@@ -656,9 +726,9 @@ func (e *JavaScriptExtractor) emitClass(m parser.QueryResult, filePath, fileID s
 // The returned (owner, member, id) triple is non-empty only for an
 // object-literal shorthand and lets Extract register the member so a
 // later `owner.method()` call resolves to it directly.
-func (e *JavaScriptExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) (owner, member, id string) {
+func (e *JavaScriptExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, classIDs map[uint32]string, seenIDs map[string]bool) (owner, member, id string) {
 	def := m.Captures["method.def"]
-	classNode := findEnclosingJSContainer(def.Node, "class_declaration")
+	classNode := findEnclosingJSClass(def.Node)
 	if classNode == nil {
 		return e.emitObjectLiteralMethod(m, filePath, fileID, src, result)
 	}
@@ -668,15 +738,15 @@ func (e *JavaScriptExtractor) emitMethod(m parser.QueryResult, filePath, fileID 
 	}
 	className := nameNode.Content(src)
 	name := m.Captures["method.name"].Text
-	classID := filePath + "::" + className
-	methodID, methodOK := disambiguateID(seenIDs, filePath+"::"+className+"."+name, def.StartLine+1)
+	classID := jsClassID(classNode, className, filePath, classIDs)
+	methodID, methodOK := disambiguateID(seenIDs, classID+"."+name, def.StartLine+1)
 	if !methodOK {
 		return "", "", ""
 	}
 	node := &graph.Node{
 		ID: methodID, Kind: graph.KindMethod, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript",
+		Language: "javascript", Meta: headerMeta("javascript", jsFunctionHeader(def.Node, src), def.Node, src),
 	}
 	if body := tsFunctionBody(def.Node); body != nil {
 		StampFunctionMetrics(node, body, "javascript")
@@ -691,9 +761,9 @@ func (e *JavaScriptExtractor) emitMethod(m parser.QueryResult, filePath, fileID 
 // emitClassArrowField emits an arrow-valued class field — `handleClick = () =>
 // {…}` — as a callable method of its class, so it appears in the call graph
 // like a regular method rather than vanishing as a plain field.
-func (e *JavaScriptExtractor) emitClassArrowField(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
+func (e *JavaScriptExtractor) emitClassArrowField(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, classIDs map[uint32]string) {
 	def := m.Captures["classarrow.def"]
-	classNode := findEnclosingJSContainer(def.Node, "class_declaration")
+	classNode := findEnclosingJSClass(def.Node)
 	if classNode == nil {
 		return
 	}
@@ -703,14 +773,15 @@ func (e *JavaScriptExtractor) emitClassArrowField(m parser.QueryResult, filePath
 	}
 	className := nameNode.Content(src)
 	name := m.Captures["classarrow.name"].Text
-	classID := filePath + "::" + className
-	methodID := filePath + "::" + className + "." + name
+	classID := jsClassID(classNode, className, filePath, classIDs)
+	methodID := classID + "." + name
 	node := &graph.Node{
 		ID: methodID, Kind: graph.KindMethod, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
 		Language: "javascript",
 	}
 	if arrow := def.Node.ChildByFieldName("value"); arrow != nil {
+		node.Meta = headerMeta("javascript", declHeader(def.Node, arrow, src)+" "+jsArrowHeader(arrow, src), arrow, src)
 		if body := tsFunctionBody(arrow); body != nil {
 			StampFunctionMetrics(node, body, "javascript")
 		}
@@ -759,7 +830,7 @@ func (e *JavaScriptExtractor) emitObjectLiteralMethod(m parser.QueryResult, file
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("%s()", name)},
+		Language: "javascript", Meta: headerMeta("javascript", jsObjectMethodHeader(def.Node, m.Captures["method.name"].Node, name, src), def.Node, src),
 	}
 	if storeFactory != "" {
 		node.Meta["store_factory"] = storeFactory
@@ -806,10 +877,11 @@ func (e *JavaScriptExtractor) emitObjectArrowField(m parser.QueryResult, filePat
 		name = owner + "." + member
 	}
 	id = fmt.Sprintf("%s::%s@%d", filePath, name, def.StartLine+1)
+	value := def.Node.ChildByFieldName("value")
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("%s: () =>", name)},
+		Language: "javascript", Meta: headerMeta("javascript", name+": "+jsArrowHeader(value, src), value, src),
 	}
 	if storeFactory != "" {
 		node.Meta["store_factory"] = storeFactory
@@ -905,16 +977,26 @@ func (e *JavaScriptExtractor) emitRequire(m parser.QueryResult, filePath, fileID
 
 // --- Helpers --------------------------------------------------------
 
-// findEnclosingJSContainer walks the parent chain of n looking for the
-// nearest ancestor whose Type() matches t. Returns nil if none.
-func findEnclosingJSContainer(n *sitter.Node, t string) *sitter.Node {
+// findEnclosingJSClass walks the parent chain of n looking for the
+// nearest class that owns it. Returns nil if none.
+func findEnclosingJSClass(n *sitter.Node) *sitter.Node {
 	if n == nil {
 		return nil
 	}
 	for p := n.Parent(); p != nil; p = p.Parent() {
-		if p.Type() == t {
+		switch p.Type() {
+		case "class_declaration":
 			return p
+		case "class":
+			if jsOwnsMember(p, n) {
+				return p
+			}
 		}
 	}
 	return nil
+}
+
+func inJSClassExpression(member *sitter.Node) bool {
+	class := findEnclosingJSClass(member)
+	return class != nil && class.Type() == "class"
 }

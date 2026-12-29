@@ -2,6 +2,7 @@ package languages
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -77,6 +78,7 @@ type kotlinDeferredCall struct {
 	receiver string
 	line     int
 	isMember bool
+	callNode *sitter.Node // call_expression node, for looking up the receiver in its scopes
 }
 
 // kotlinDeferredProperty buffers a property_declaration for the
@@ -139,6 +141,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	var calls []kotlinDeferredCall
 	var props []kotlinDeferredProperty
 	var typeUses []kotlinTypeUse
+	imports := map[string][]string{} // the paths that each imported name stands for
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
@@ -190,6 +193,9 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, result)
+			if name, path := kotlinImportedName(m.Captures["import.def"].Node, src); name != "" && !slices.Contains(imports[name], path) {
+				imports[name] = append(imports[name], path)
+			}
 
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
@@ -198,13 +204,15 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				receiver: m.Captures["callm.receiver"].Text,
 				line:     expr.StartLine + 1,
 				isMember: true,
+				callNode: expr.Node,
 			})
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
 			calls = append(calls, kotlinDeferredCall{
-				name: m.Captures["call.name"].Text,
-				line: expr.StartLine + 1,
+				name:     m.Captures["call.name"].Text,
+				line:     expr.StartLine + 1,
+				callNode: expr.Node,
 			})
 		}
 	})
@@ -292,6 +300,8 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// Lambda-parameter scopes: receivers that name a lambda param are
 	// locally bound and must not pick up an outer receiver_type.
 	lambdaScopes := collectKotlinLambdaScopes(root, src)
+	callScopes := collectKotlinCallScopes(root, src)
+	funcOwners := kotlinFuncOwners(result)
 
 	// Resolve calls against funcRanges + tenv.
 	funcRanges := buildFuncRanges(result)
@@ -328,15 +338,47 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			From: callerID, To: "unresolved::*." + c.name,
 			Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 		}
+		scope, at := callScopes[c.callNode.Id()], c.callNode.StartByte()
 		if c.isMember && !kotlinReceiverIsLambdaParam(lambdaScopes, c.receiver, c.line) {
+			env := tenv
+			head := kotlinReceiverHead(c.receiver)
+			// `x().go()` calls a function x, whatever variables are in scope.
+			if !baseIsCall(c.receiver, head) {
+				if v, ok := scope.lookup(head, at); ok && !v.inEnv {
+					env = typeEnv{head: v.typ}
+				}
+			}
 			switch {
-			case tenv[c.receiver] != "":
-				edge.Meta = map[string]any{"receiver_type": tenv[c.receiver]}
+			case env[c.receiver] != "":
+				edge.Meta = map[string]any{"receiver_type": env[c.receiver]}
 			case typeNames[c.receiver]:
 				// Static dispatch: `Foo.create()` / `Foo.Factory.thing()`.
 				edge.Meta = map[string]any{"receiver_type": c.receiver}
 			case strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "("):
-				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
+				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, env, result))
+			case isKotlinTypeName(c.receiver) && !strings.Contains(c.receiver, "["):
+				edge.Meta = map[string]any{"receiver_name": c.receiver}
+			}
+		} else if !c.isMember {
+			if recv := scope.implicitReceiver(c.name, at, funcOwners); recv != "" {
+				edge.Meta = map[string]any{"receiver_type": recv}
+			}
+			// A function of the file or a variable can hide the import.
+			_, declared := funcOwners[c.name]
+			_, variable := scope.lookup(c.name, at)
+			if paths := imports[c.name]; len(paths) > 0 && !declared && !variable {
+				if len(paths) == 1 {
+					edge.To = "unresolved::*." + paths[0][strings.LastIndexByte(paths[0], '.')+1:]
+				}
+				if edge.Meta == nil {
+					edge.Meta = map[string]any{}
+				}
+				// Several paths, one per line, leave the call open: only the
+				// arguments would tell which of them it means.
+				edge.Meta["kotlin_import"] = strings.Join(paths, "\n")
+				if scope != nil && scope.inLambda {
+					edge.Meta["kotlin_lambda"] = true
+				}
 			}
 		}
 		result.Edges = append(result.Edges, edge)
@@ -360,7 +402,16 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		return findEnclosingFunc(funcRanges, line)
 	}, filePath, "kotlin", result)
 
-	stampScopePkg(result, kotlinPackageName(root, src))
+	pkg := kotlinPackageName(root, src)
+	stampScopePkg(result, pkg)
+	for _, n := range result.Nodes {
+		if n.Kind == graph.KindFunction && pkg != "" && n.Meta["local"] == nil {
+			if n.Meta == nil {
+				n.Meta = map[string]any{}
+			}
+			n.Meta["scope_pkg"] = pkg
+		}
+	}
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
 	return result, nil
@@ -698,6 +749,7 @@ func (e *KotlinExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		// name, as a fallback after a real member lookup misses.
 		if ownerKind == "extension" {
 			meta["extension_receiver"] = owner
+			kotlinStampLocal(meta, def.Node)
 		}
 		// Companion-object members dispatch on the TYPE (`Foo.create()`),
 		// so the method is attributed to the enclosing class and flagged
@@ -784,6 +836,7 @@ func (e *KotlinExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	seen[id] = true
 	meta := map[string]any{"visibility": visibility}
 	kotlinStampModMeta(meta, isAsync, kmpRole)
+	kotlinStampLocal(meta, def.Node)
 	if doc != "" {
 		meta["doc"] = doc
 	}
@@ -801,6 +854,14 @@ func (e *KotlinExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	emitKotlinFunctionShape(id, def.Node, src, filePath, startLine1, result)
 	if body := kotlinFunctionBody(def.Node); body != nil {
 		emitKotlinAsyncSpawns(id, body, src, filePath, result)
+	}
+}
+
+// kotlinStampLocal marks a function that is declared inside another declaration,
+// such as a function body or an object expression, so that no import can name it.
+func kotlinStampLocal(meta map[string]any, def *sitter.Node) {
+	if parent := def.Parent(); parent != nil && parent.Type() != "source_file" && parent.Type() != "ERROR" {
+		meta["local"] = true
 	}
 }
 
@@ -965,12 +1026,7 @@ func kotlinStampModMeta(meta map[string]any, isAsync bool, kmpRole string) {
 // function (`fun Foo.bar()` -> "Foo"), or "" when fn is not an extension.
 // The receiver is the `receiver_type` child that precedes the function name
 // in the function_declaration; a plain `fun free()` has no such child and is
-// not an extension. The bare type name is the last `type_identifier` under
-// the (possibly nullable) `user_type`, which drops a nullable marker
-// (`Foo?` -> "Foo"), generic arguments (`List<T>` -> "List", whose `T` hangs
-// off a nested type_arguments node, not a direct child), and a package
-// qualifier (`com.x.Foo` -> "Foo", whose earlier segments are the leading
-// type_identifier children).
+// not an extension.
 func kotlinExtensionReceiver(fn *sitter.Node, src []byte) string {
 	if fn == nil || fn.Type() != "function_declaration" {
 		return ""
@@ -979,22 +1035,32 @@ func kotlinExtensionReceiver(fn *sitter.Node, src []byte) string {
 	if rt == nil {
 		return ""
 	}
-	ut := firstChildOfType(rt, "user_type")
+	_, name := kotlinBareTypeName(rt, src)
+	return name
+}
+
+// kotlinBareTypeName returns the bare name of the type decl holds: the last
+// `type_identifier` under the (possibly nullable) `user_type`, which drops a
+// nullable marker (`Foo?` -> "Foo"), generic arguments (`List<T>` -> "List",
+// whose `T` hangs off a nested type_arguments node, not a direct child), and a
+// package qualifier (`com.x.Foo` -> "Foo", whose earlier segments are the
+// leading type_identifier children). outer is the segment before name.
+func kotlinBareTypeName(decl *sitter.Node, src []byte) (outer, name string) {
+	ut := firstChildOfType(decl, "user_type")
 	if ut == nil {
-		if nt := firstChildOfType(rt, "nullable_type"); nt != nil {
+		if nt := firstChildOfType(decl, "nullable_type"); nt != nil {
 			ut = firstChildOfType(nt, "user_type")
 		}
 	}
 	if ut == nil {
-		return ""
+		return "", ""
 	}
-	name := ""
-	for i, _nc := 0, int(ut.ChildCount()); i < _nc; i++ {
-		if c := ut.Child(i); c != nil && c.Type() == "type_identifier" {
-			name = c.Content(src)
+	for c := range ut.NamedChildren() {
+		if c.Type() == "type_identifier" {
+			outer, name = name, strings.TrimSpace(c.Content(src))
 		}
 	}
-	return strings.TrimSpace(name)
+	return outer, name
 }
 
 func (e *KotlinExtractor) emitImport(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult) {
@@ -1004,6 +1070,22 @@ func (e *KotlinExtractor) emitImport(m parser.QueryResult, filePath, fileID stri
 		From: fileID, To: "unresolved::import::" + importPath,
 		Kind: graph.EdgeImports, FilePath: filePath, Line: path.StartLine + 1,
 	})
+}
+
+// kotlinImportedName returns the name that an import puts in scope, which is its
+// alias if it has one, and the full path it stands for. Both are "" for a star
+// import.
+func kotlinImportedName(header *sitter.Node, src []byte) (name, path string) {
+	id := firstChildOfType(header, "identifier")
+	if id == nil || firstChildOfType(header, "wildcard_import") != nil {
+		return "", ""
+	}
+	path = id.Content(src)
+	name = path[strings.LastIndexByte(path, '.')+1:]
+	if alias := firstChildOfType(header, "import_alias"); alias != nil {
+		name = kotlinTypeIdentifierChild(alias, src)
+	}
+	return name, path
 }
 
 // --- Helpers --------------------------------------------------------
@@ -1238,19 +1320,21 @@ func collectKotlinLambdaScopes(root *sitter.Node, src []byte) []kotlinLambdaScop
 	return scopes
 }
 
+// kotlinReceiverHead returns the first dotted segment of a receiver
+// expression, without call arguments.
+func kotlinReceiverHead(receiver string) string {
+	if idx := strings.IndexAny(receiver, ".("); idx >= 0 {
+		receiver = receiver[:idx]
+	}
+	return strings.TrimSpace(receiver)
+}
+
 // kotlinReceiverIsLambdaParam reports whether the head identifier of a
 // receiver expression names a lambda parameter that is in scope at the
 // call's line. The head is the first dotted segment, so both `it` and
 // `item` (in `item.x`) are caught.
 func kotlinReceiverIsLambdaParam(scopes []kotlinLambdaScope, receiver string, line int) bool {
-	head := receiver
-	if idx := strings.IndexByte(head, '.'); idx >= 0 {
-		head = head[:idx]
-	}
-	if idx := strings.IndexByte(head, '('); idx >= 0 {
-		head = head[:idx]
-	}
-	head = strings.TrimSpace(head)
+	head := kotlinReceiverHead(receiver)
 	if head == "" {
 		return false
 	}
@@ -1266,8 +1350,12 @@ func kotlinReceiverIsLambdaParam(scopes []kotlinLambdaScope, receiver string, li
 }
 
 // normalizeKotlinTypeName strips generics and nullable markers from a Kotlin type name.
+// A function type names no declaration, so it normalizes to "".
 func normalizeKotlinTypeName(t string) string {
 	t = strings.TrimSpace(t)
+	if isKotlinFunctionType(t) {
+		return ""
+	}
 	// Remove nullable suffix.
 	t = strings.TrimSuffix(t, "?")
 	// Remove generics.
@@ -1284,6 +1372,27 @@ func normalizeKotlinTypeName(t string) string {
 		return ""
 	}
 	return t
+}
+
+// isKotlinFunctionType reports whether t is a function type: `(Int) -> Unit`,
+// `Builder.() -> Unit`, `((Int) -> Unit)?`. An arrow inside type arguments
+// (`Map<String, () -> Unit>`) belongs to the argument, not to t.
+func isKotlinFunctionType(t string) bool {
+	depth := 0
+	for i := 0; i < len(t); i++ {
+		switch {
+		case strings.HasPrefix(t[i:], "->"):
+			if depth == 0 {
+				return true
+			}
+			i++ // the arrow's `>` closes no type arguments
+		case t[i] == '<':
+			depth++
+		case t[i] == '>':
+			depth--
+		}
+	}
+	return false
 }
 
 // extractKotlinReturnType walks a function_declaration node to find the return type annotation.

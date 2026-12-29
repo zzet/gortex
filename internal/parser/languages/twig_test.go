@@ -65,3 +65,49 @@ func TestTwigExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestTwigExtractor_WhitespaceControlTags(t *testing.T) {
+	src := []byte(`{%- extends "layout.html.twig" -%}
+{%~ include "header.html.twig" ~%}
+{%- import "forms.html.twig" as forms -%}
+
+{%- block content -%}
+  <p>Hi</p>
+{%- endblock -%}
+
+{%~ macro input(name) ~%}
+  <input name="{{ name }}" />
+{%~ endmacro ~%}
+
+{%- set block_name = "x" -%}
+<p>{{- block("content") -}}</p>
+`)
+	res, err := NewTwigExtractor().Extract("page.twig", src)
+	require.NoError(t, err)
+
+	defs := map[string]*graph.Node{}
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindFunction {
+			defs[n.Name] = n
+		}
+	}
+	require.Len(t, defs, 2, "a set tag and a block() call are not definitions")
+	require.Contains(t, defs, "content")
+	assert.Equal(t, 5, defs["content"].StartLine)
+	assert.Equal(t, 7, defs["content"].EndLine)
+	require.Contains(t, defs, "input")
+	assert.Equal(t, 9, defs["input"].StartLine)
+	assert.Equal(t, 11, defs["input"].EndLine)
+
+	imports := map[string]bool{}
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeImports {
+			imports[ed.To] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{
+		"unresolved::import::layout.html.twig": true,
+		"unresolved::import::header.html.twig": true,
+		"unresolved::import::forms.html.twig":  true,
+	}, imports)
+}

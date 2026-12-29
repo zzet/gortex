@@ -52,6 +52,8 @@ var metaKeysRestatedOutsideTheFingerprint = map[string]string{
 	"is_test_file": "test pass (test_edges.go)",
 	"test_role":    "test pass (test_edges.go)",
 	"test_runner":  "test pass (test_edges.go)",
+	// Follows from the target the parser wrote, which the fingerprint digests.
+	"recorded_on_object": "indexer (applyRepoPrefix: edges parsed as *.name)",
 	// Synthesized edges: the resolver's synthesizers.
 	"provenance":     "resolver synthesizers (value-ref, framework)",
 	"synthesized_by": "resolver synthesizers (value-ref, framework)",

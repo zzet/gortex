@@ -120,7 +120,7 @@ func TestVisitNodesByNamesInRepoContextKeepsSeekPlans(t *testing.T) {
 		state.apply(t, s)
 		for _, plan := range []string{planOf(t, s, repoNamesSeekSQL, `["Match",""]`, s.viewGen, "repo"), planOf(t, s, repoExactRawNameSeekSQL, "bad\xff", s.viewGen, "repo")} {
 			t.Logf("%s: %s", state.name, plan)
-			require.Contains(t, plan, "nodes_by_name (name=? AND view_gen=?)")
+			require.Contains(t, plan, "nodes_by_name (view_gen=? AND name=?)")
 			require.NotContains(t, plan, "SCAN nodes")
 			require.NotContains(t, strings.ToUpper(plan), "TEMP B-TREE")
 		}

@@ -125,6 +125,10 @@ type payloadSweepPass struct {
 	rows    int64
 	chunks  int64
 	state   *payloadSweepState
+	// retired is set when the quantum transaction removed the catalog row too.
+	retired *retiredCatalogRow
+	// companionRows is the part of rows that companions of the generation held.
+	companionRows int64
 }
 
 // begin opens a pass. The clock is read once here so that every later

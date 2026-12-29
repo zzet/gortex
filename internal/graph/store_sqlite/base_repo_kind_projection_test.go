@@ -22,22 +22,11 @@ func TestBaseRepoKindProjectionPlansKeepPositiveGenerationQueries(t *testing.T) 
 				{resolverScopedProjectionPageQuery("id, file_path, repo_prefix, workspace_id", true), []any{"repo", graph.KindFile, "a", "z", generation, 256}},
 			}
 			for _, q := range queries {
-				actual := resolverScopedProjectionQueryForGeneration(q.query, generation, graph.KindFile)
-				if generation != 0 && actual != q.query {
-					t.Fatalf("positive generation query changed: %s", actual)
-				}
 				if generation == 0 {
-					plan := scopedProjectionPlan(t, store, actual, q.args...)
+					plan := scopedProjectionPlan(t, store, q.query, q.args...)
 					if !strings.Contains(plan, "nodes_by_repo_kind") || strings.Contains(plan, "TEMP B-TREE") {
 						t.Fatalf("base query does not seek the repository/kind: %s", plan)
 					}
-				}
-			}
-			// Common symbol kinds keep their original generation-selective SQL,
-			// including base0, rather than inheriting the sparse-kind optimization.
-			for _, query := range []string{resolverScopedProjectionHighWaterQuery, resolverScopedProjectionPageQuery("id, name", false), resolverScopedProjectionPageQuery("id, name", true)} {
-				if got := resolverScopedProjectionQueryForGeneration(query, generation, graph.KindFunction); got != query {
-					t.Fatalf("function projection SQL changed: %s", got)
 				}
 			}
 			functionQuery, _, _ := scopedNodeProjectionQuery([]string{"repo"}, nil, string(graph.KindFunction), lookupNodeCols, generation)

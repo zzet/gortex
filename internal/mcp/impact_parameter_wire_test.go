@@ -328,6 +328,7 @@ func TestAnalyzeImpactUnverifiedParameterRanking(t *testing.T) {
 	require.NotContains(t, target.Header.Meta, "lower_bound")
 	require.Equal(t, "false", target.Header.Meta["truncated"])
 	require.Equal(t, "false", target.Rows[0]["reach_lower_bound"])
+	require.Equal(t, "false", target.Rows[0]["reach_direct_only"])
 	require.Equal(t, "INFERRED", target.Rows[1]["confidence_label"])
 	require.Equal(t, "true", target.Rows[1]["inferred_parameter_type"])
 	toon := call("toon", false)
@@ -340,19 +341,14 @@ func TestAnalyzeImpactUnverifiedParameterRanking(t *testing.T) {
 	require.Contains(t, compact, "inferred_count=1")
 	require.Contains(t, compact, "INFERRED")
 
-	// Fixed-ID ranking must not start a walk on a miss. A hit can expose
-	// the separate inference without changing the scored reach.
+	// Fixed-ID ranking must not start a walk, so it knows nothing about the
+	// signature.
 	args := map[string]any{"ids": parameterImpactType, "kinds": "all", "refresh_cochange": false}
-	cold := callAnalyzeImpact(t, srv, args)["symbols"].([]any)[0].(map[string]any)
-	require.NotContains(t, cold, "inferred_count")
-	require.NotContains(t, cold, "unverified_parameter_type")
-	reach.BuildIndex(g)
-	fixed := callAnalyzeImpact(t, srv, args)
-	row := fixed["symbols"].([]any)[0].(map[string]any)
-	require.Equal(t, true, row["unverified_parameter_type"])
-	require.EqualValues(t, 1, row["inferred_count"])
+	row := callAnalyzeImpact(t, srv, args)["symbols"].([]any)[0].(map[string]any)
+	require.NotContains(t, row, "inferred_count")
+	require.NotContains(t, row, "unverified_parameter_type")
 	require.NotContains(t, row, "reach_lower_bound")
+	require.Equal(t, true, row["reach_direct_only"])
 	require.EqualValues(t, 0, row["reach_count"])
-	require.Equal(t, cold["score"], row["score"])
 	require.Equal(t, "LOW", row["risk"])
 }

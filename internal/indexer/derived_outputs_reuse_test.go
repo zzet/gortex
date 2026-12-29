@@ -350,6 +350,7 @@ func contextWithdrawalFallbackProducesTheSameGeneration(
 	if heldReport.ReplaceMasks != withdrawnReport.ReplaceMasks ||
 		heldReport.DeleteMasks != withdrawnReport.DeleteMasks ||
 		heldReport.NodeTombstones != withdrawnReport.NodeTombstones ||
+		heldReport.NodeIdentityClaims != withdrawnReport.NodeIdentityClaims ||
 		heldReport.EdgeSourceMarkers != withdrawnReport.EdgeSourceMarkers {
 		t.Errorf("claims differ: held %+v, withdrawn %+v", heldReport, withdrawnReport)
 	}
@@ -551,8 +552,8 @@ func TestDerivedOutputsSurviveTheInMemoryContextMode(t *testing.T) {
 			pathless++
 		}
 	}
-	if pathless > 0 && report.NodeTombstones == 0 {
-		t.Errorf("the generation carries %d pathless identities and tombstoned none", pathless)
+	if pathless > 0 && report.NodeTombstones+report.NodeIdentityClaims == 0 {
+		t.Errorf("the generation carries %d pathless identities and claimed none", pathless)
 	}
 
 	// (8) symbol FTS: the change set's identities are indexed, and no
@@ -818,10 +819,10 @@ func TestBuiltinSentinelsKeepTheirBoundaryIdentityInTheInMemoryMode(t *testing.T
 	if sentinels == 0 {
 		t.Fatal("the fixture materialised no builtin sentinel — it pins nothing")
 	}
-	if report.NodeTombstones < sentinels {
-		t.Errorf("the generation carries %d builtin sentinels and tombstoned %d; "+
+	if report.NodeIdentityClaims < sentinels {
+		t.Errorf("the generation carries %d builtin sentinels and claimed %d; "+
 			"an identity in no file needs an identity-level claim",
-			sentinels, report.NodeTombstones)
+			sentinels, report.NodeIdentityClaims)
 	}
 }
 

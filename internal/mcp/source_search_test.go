@@ -144,7 +144,9 @@ func TestSourceSearchPendingScopePrecedesLimit(t *testing.T) {
 	require.Contains(t, viewResultText(t, res), "needle current addition")
 	require.NotContains(t, viewResultText(t, res), "needle outside")
 	rider := resultFreshness(t, res)
-	require.Equal(t, true, rider["fresh"])
+	require.Equal(t, false, rider["complete"])
+	require.Equal(t, false, rider["fresh"])
+	require.Equal(t, "graph_pending", rider["fresh_reason"])
 	require.Equal(t, "text", rider["freshness_scope"])
 	require.Equal(t, "pending", rider["graph_freshness"])
 }

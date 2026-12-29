@@ -22,6 +22,7 @@ func seedIndexMigrationAnalysis(t *testing.T, version int) (string, graph.Analys
 	require.True(t, found)
 	require.NoError(t, s.Close())
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`DROP INDEX nodes_deadcode_eligible_workspace`)
 		require.NoError(t, err)
 		if version < 41 {

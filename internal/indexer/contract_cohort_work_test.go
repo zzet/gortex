@@ -121,7 +121,7 @@ func TestContractCohortWorkSurvivesPrioritySubsetRecaptureAndNextEdit(t *testing
 	require.True(t, found)
 	folded, _, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{OwnerKind: before.OwnerKind, GraphID: before.GraphID, LayerID: before.LayerID, CheckoutID: before.CheckoutID, GenerationKind: before.GenerationKind, BaseGenerationID: 0, LowerViewFingerprint: before.LowerViewFingerprint, TreeOID: before.TreeOID, ProvenanceCommitOID: before.ProvenanceCommitOID, ConfigHash: before.ConfigHash, ExtractorVersions: before.ExtractorVersions, ResolverVersion: before.ResolverVersion, DependencyRevision: before.DependencyRevision, CreatedAt: time.Now().UnixNano()})
 	require.NoError(t, err)
-	_, err = f.store.FlattenGenerationChain(ctx, []int64{w.commit}, folded)
+	_, err = f.store.FlattenGenerationChain(ctx, []int64{w.commit}, folded, nil)
 	require.NoError(t, err)
 	require.NoError(t, f.store.PublishPayloadGeneration(ctx, folded, time.Now().Unix()))
 	w.publishCleanDirty(t, folded)

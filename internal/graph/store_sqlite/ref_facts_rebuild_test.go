@@ -131,7 +131,7 @@ func TestRefFactRebuildPlanUsesOwnershipAndAdjacencyIndexes(t *testing.T) {
 	query := `EXPLAIN QUERY PLAN ` + refFactInsertPrefix + `    FROM json_each(?) AS requested
     JOIN nodes AS n
       ON n.repo_prefix = ? AND n.file_path = CAST(requested.value AS TEXT)
-    JOIN edges AS e INDEXED BY edges_by_from ON e.from_id = n.id AND e.view_gen = n.view_gen` + refFactInsertSuffix
+    JOIN edges AS e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen` + refFactInsertSuffix
 	rows, err := store.db.Query(query, `["repoA/a.go"]`, "repoA", store.viewGen, store.viewGen)
 	require.NoError(t, err)
 	defer rows.Close()
@@ -152,10 +152,11 @@ func TestBackfillEdgeSemanticSourcesPagesAndIsIdempotent(t *testing.T) {
 	store := openRefFactRebuildStore(t)
 	meta, err := encodeMeta(map[string]any{"semantic_source": "go-types", "keep": "value"})
 	require.NoError(t, err)
+	writeTextEdges(t, store.writerDB)
 	tx, err := store.writerDB.Begin()
 	require.NoError(t, err)
 	for i := 0; i < edgeSemanticSourceMigrationPageRows+5; i++ {
-		_, err := tx.Exec(`INSERT INTO edges
+		_, err := tx.Exec(`INSERT INTO edges_text
 (from_id, to_id, kind, file_path, line, confidence, meta, semantic_source)
 VALUES (?, ?, 'calls', 'f.go', ?, 1, ?, NULL)`, fmt.Sprintf("from-%d", i), fmt.Sprintf("to-%d", i), i, meta)
 		require.NoError(t, err)
@@ -193,6 +194,7 @@ func TestV4SemanticSourceMigrationRollsBackAndResumes(t *testing.T) {
 	valid, err := encodeMeta(map[string]any{"semantic_source": "go-types"})
 	require.NoError(t, err)
 	malformed := append([]byte{metaFlatMagic0, metaFlatVersion, 1, byte(len(edgeSemanticSourceMetaMarker))}, edgeSemanticSourceMetaMarker...)
+	useTextEdges(t, store.writerDB)
 	_, err = store.writerDB.Exec(`INSERT INTO edges (from_id, to_id, kind, file_path, line, meta, semantic_source)
 VALUES ('valid-from', 'valid-to', 'calls', 'f.go', 1, ?, NULL),
        ('bad-from', 'bad-to', 'calls', 'f.go', 2, ?, NULL)`, valid, malformed)

@@ -667,7 +667,8 @@ func (s *Server) handleAnalyzeRefFacts(ctx context.Context, req mcp.CallToolRequ
 				From: e.From, To: e.To, Kind: string(e.Kind), RefName: refName,
 				Origin: origin, Tier: graph.ResolvedBy(origin), File: n.FilePath,
 			})
-			if len(facts) >= limit {
+			if len(facts) > limit {
+				facts = facts[:limit]
 				truncated = true
 				break
 			}
@@ -1792,7 +1793,7 @@ func levelMatches(want, candidate string) bool {
 	case "debug", "trace":
 		return strings.Contains(candidate, "debug") || strings.Contains(candidate, "trace")
 	case "error":
-		return strings.Contains(candidate, "error") || strings.Contains(candidate, "err")
+		return strings.Contains(candidate, "error") || candidate == "err" || strings.HasSuffix(candidate, ".err")
 	case "fatal":
 		return strings.Contains(candidate, "fatal") || strings.Contains(candidate, "panic")
 	}

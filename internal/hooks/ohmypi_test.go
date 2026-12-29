@@ -125,6 +125,33 @@ func TestNormalizeOMPEvent(t *testing.T) {
 	}
 }
 
+func TestOhMyPiSessionOrientation(t *testing.T) {
+	prev := ActiveAgent()
+	t.Cleanup(func() { SetAgent(prev) })
+	SetAgent("omp")
+	withDaemonReachable(t, true)
+	withFakeStatus(t, func() (*daemon.StatusResponse, error) {
+		return &daemon.StatusResponse{Ready: true}, nil
+	})
+
+	for _, event := range []string{"session_start", "before_compact"} {
+		got := handleOhMyPi(mustJSON(t, BridgeEvent{Event: event}), 0, ModeDeny).Orientation
+		for _, want := range []string{
+			"mcp-gortex <command> --help",
+			`mcp-gortex explore -j '{"operation":"task","task":"..."}'`,
+			`await gortex.explore({operation:"task",task:"..."})`, "help://eval/gortex",
+			`"new_user_task":true`, `operation:"localize"`, `"options":{"continue_task":true}`,
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: missing %q in orientation: %s", event, want, got)
+			}
+		}
+		if strings.Contains(got, "mcp__gortex_") || strings.Contains(got, "Do not call host Read, Grep, Glob, or Bash") {
+			t.Errorf("%s: orientation conflicts with the OMP command interface: %s", event, got)
+		}
+	}
+}
+
 func TestOhMyPiIndexedReadAdvisesWithoutClaimingABlock(t *testing.T) {
 	withDaemonReachable(t, true)
 	stubFileIndexScope(t, indexedStatus(14))
@@ -155,6 +182,9 @@ func TestOhMyPiIndexedReadAdvisesWithoutClaimingABlock(t *testing.T) {
 }
 
 func TestOhMyPiConsultUnlockSearch(t *testing.T) {
+	prev := ActiveAgent()
+	t.Cleanup(func() { SetAgent(prev) })
+	SetAgent(AgentOhMyPi)
 	withSessionDir(t)
 	withDaemonReachable(t, true)
 	stubTrackedRepos(t, trackedFixtureRoot)
@@ -168,7 +198,7 @@ func TestOhMyPiConsultUnlockSearch(t *testing.T) {
 	}
 
 	grep := map[string]any{"pattern": "Parse"}
-	if got := call(ModeConsultUnlock, "grep", grep); !got.Block || !strings.Contains(got.Reason, "consult-unlock") {
+	if got := call(ModeConsultUnlock, "grep", grep); !got.Block || !strings.Contains(got.Reason, "consult-unlock") || strings.Contains(got.Reason, "mcp__gortex_") {
 		t.Fatalf("tracked Grep before consultation: %+v", got)
 	}
 	call(ModeConsultUnlock, "mcp__gortex_explore", map[string]any{"operation": "task", "task": "Find Parse"})

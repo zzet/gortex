@@ -10,17 +10,35 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
-func TestGoPackageOwnershipImporterReplacementAndParentWorkspaceAreUnknown(t *testing.T) {
+func TestGoPackageOwnershipFollowsReplacementsAndWorkspace(t *testing.T) {
+	const (
+		unknown   = resolver.GoPackageOwnershipUnknown
+		exact     = resolver.GoPackageOwnershipExact
+		different = resolver.GoPackageOwnershipDifferent
+		workspace = "go 1.23\nuse (\n ./app\n ./lib\n)\n"
+	)
 	for _, tc := range []struct {
 		name, importerExtra, candidateExtra, workspace string
-		want                                           resolver.GoPackageOwnershipResult
+		// The verdict on lib/pkg for an import of example.test/imported/pkg and
+		// of example.test/local/pkg, the path lib's own go.mod gives it.
+		imported, canonical resolver.GoPackageOwnershipResult
 	}{
-		{"ordinary_nested_modules", "", "", "", resolver.GoPackageOwnershipDifferent},
-		{"importer_local_replace", "replace example.test/imported => ../lib\n", "", "", resolver.GoPackageOwnershipUnknown},
-		{"candidate_replace", "", "replace example.test/dep => ../other\n", "", resolver.GoPackageOwnershipUnknown},
-		{"parent_workspace_replace", "", "", "go 1.23\nuse (\n ./app\n ./lib\n)\nreplace example.test/imported => ./lib\n", resolver.GoPackageOwnershipUnknown},
-		{"parent_workspace_without_replace", "", "", "go 1.23\nuse (\n ./app\n ./lib\n)\n", resolver.GoPackageOwnershipUnknown},
-		{"invalid_parent_workspace", "", "", "invalid workspace authority\n", resolver.GoPackageOwnershipUnknown},
+		{"ordinary_nested_modules", "", "", "", different, exact},
+		{"importer_local_replace", "replace example.test/imported => ../lib\n", "", "", exact, exact},
+		{"importer_replace_by_another_module", "replace example.test/local => example.test/fork v1.0.0\n", "", "", different, different},
+		{"importer_replace_outside_repository", "replace example.test/local => ../../lib\n", "", "", different, different},
+		{"importer_replace_by_a_version", "replace example.test/local => example.test/local v1.2.0\n", "", "", different, exact},
+		{"importer_absolute_replace", "replace example.test/local => /srv/lib\n", "", "", different, exact},
+		{"longer_module_path_wins_over_replace", "replace example.test => example.test/fork v1.0.0\n", "", "", different, exact},
+		{"candidate_replace", "", "replace example.test/dep => ../other\n", "", different, exact},
+		{"parent_workspace_replace", "", "", workspace + "replace example.test/imported => ./lib\n", exact, exact},
+		{"parent_workspace_without_replace", "", "", workspace, different, exact},
+		{"workspace_module_replace", "", "replace example.test/imported => ../lib\n", workspace, exact, exact},
+		{"workspace_module_is_never_replaced", "replace example.test/local => example.test/fork v1.0.0\n", "", workspace, different, exact},
+		{"workspace_of_other_modules", "", "", "go 1.23\nuse ./lib\nreplace example.test/imported => ./lib\n", different, exact},
+		{"workspace_with_a_module_outside_repository", "", "", "go 1.23\nuse (\n ./app\n ../outside\n)\n", different, exact},
+		{"workspace_with_a_missing_module", "", "", "go 1.23\nuse (\n ./app\n ./missing\n)\n", unknown, unknown},
+		{"invalid_parent_workspace", "", "", "invalid workspace authority\n", unknown, unknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builderIsolateGit(t)
@@ -63,18 +81,12 @@ func TestGoPackageOwnershipImporterReplacementAndParentWorkspaceAreUnknown(t *te
 				ImportPath: "example.test/imported/pkg", ImporterRepoPrefix: builderRepoPrefix, ImporterFilePath: nodes[0].FilePath,
 				CandidateRepoPrefix: builderRepoPrefix, CandidateID: nodes[1].ID, CandidateFilePath: nodes[1].FilePath,
 			}
-			if got := lookup(query); got != tc.want {
-				t.Fatalf("importer/workspace authority=%v want=%v", got, tc.want)
+			if got := lookup(query); got != tc.imported {
+				t.Fatalf("imported path under authority=%v want=%v", got, tc.imported)
 			}
-			// Unknown authority must stay Unknown even for the canonical local
-			// spelling; it is not an exact-match claim disguised as a fallback.
 			query.ImportPath = "example.test/local/pkg"
-			want := tc.want
-			if want == resolver.GoPackageOwnershipDifferent {
-				want = resolver.GoPackageOwnershipExact
-			}
-			if got := lookup(query); got != want {
-				t.Fatalf("canonical spelling under authority=%v want=%v", got, want)
+			if got := lookup(query); got != tc.canonical {
+				t.Fatalf("canonical spelling under authority=%v want=%v", got, tc.canonical)
 			}
 		})
 	}

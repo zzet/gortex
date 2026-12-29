@@ -2,7 +2,9 @@ package tstypes
 
 import (
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -892,7 +894,7 @@ func (a *applier) buildIndex(facts *fileFacts) *fileIndex {
 		idx.superTypes = make(map[string]*graph.Node)
 	}
 	for _, imp := range facts.imports {
-		if imp.Local != "" {
+		if imp.Local != "" && imp.Path != "" {
 			idx.imports[imp.Local] = imp.Path
 		}
 	}
@@ -1055,6 +1057,36 @@ func (a *applier) resolveTypeNode(idx *fileIndex, name string) *graph.Node {
 // needs it (Ruby modules).
 func (a *applier) resolveSuperNode(idx *fileIndex, name string) *graph.Node {
 	return a.resolveNodeOfKinds(idx, name, idx.superTypes, a.supertypeKinds())
+}
+
+// resolveSuper finds the type a supertype relation names. Behind an imported
+// module the name doesn't mean a type of the file itself:
+// `class Model(models.Model)`.
+func (a *applier) resolveSuper(idx *fileIndex, sf superFact) *graph.Node {
+	if sf.module == "" || idx.superTypes[sf.superName] == nil {
+		return a.resolveSuperNode(idx, sf.superName)
+	}
+	var found *graph.Node
+	for _, c := range a.typeCandidates(idx, sf.superName, a.supertypeKinds()) {
+		if c.FilePath == idx.facts.file || !moduleHolds(sf.module, c, idx.facts.file) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = c
+	}
+	return found
+}
+
+// moduleHolds reports whether the module is the file of the type or a package
+// around it: a package hands on what its files declare.
+func moduleHolds(module string, declared *graph.Node, importer string) bool {
+	file := strings.TrimSuffix(declared.FilePath, filepath.Ext(declared.FilePath)) + "/"
+	if strings.HasPrefix(module, ".") {
+		return strings.HasPrefix(file, path.Join(path.Dir(importer), module)+"/")
+	}
+	return strings.Contains("/"+file, "/"+module+"/")
 }
 
 func (a *applier) resolveNodeOfKinds(idx *fileIndex, name string, sameFile map[string]*graph.Node, kinds map[graph.NodeKind]bool) *graph.Node {
@@ -1343,7 +1375,9 @@ func edgeKindIn(k graph.EdgeKind, kinds []graph.EdgeKind) bool {
 // consulted as a LAST RESORT — an in-repo symbol always wins. The bool
 // reports whether the type came from the seed (a heuristic, graded at the
 // inferred confidence band) rather than a grounded in-repo return type.
-func (a *applier) callableReturnType(idx *fileIndex, callee string) (string, bool) {
+// The in-repo callable whose declared result answered is recorded in
+// through (see graph.MetaReceiverResults), allocated on first record.
+func (a *applier) callableReturnType(idx *fileIndex, callee string, through *map[string]any) (string, bool) {
 	var match *graph.Node
 	for _, n := range idx.funcs {
 		if n.Name == callee {
@@ -1376,6 +1410,10 @@ func (a *applier) callableReturnType(idx *fileIndex, callee string) (string, boo
 			return "", false
 		}
 		rt, _ := match.Meta["return_type"].(string)
+		if *through == nil {
+			*through = make(map[string]any, 1)
+		}
+		(*through)[match.ID] = rt
 		return a.spec.normalize(rt), false
 	}
 	// No in-repo function carries this name: fall back to the curated
@@ -1430,7 +1468,10 @@ func authoredOwner(owners []*graph.Node, author string) *graph.Node {
 // --- Call application -------------------------------------------------
 
 func (a *applier) applyCall(idx *fileIndex, cf callFact, res *semantic.EnrichResult) {
-	typeNode, inferred := a.callReceiverType(idx, &cf)
+	// through stays nil unless a callable is recorded: it escapes into
+	// e.Meta, and most calls record nothing.
+	var through map[string]any
+	typeNode, inferred := a.callReceiverType(idx, &cf, &through)
 	if typeNode == nil {
 		return
 	}
@@ -1523,24 +1564,26 @@ func (a *applier) applyCall(idx *fileIndex, cf callFact, res *semantic.EnrichRes
 		// the calling method its own genuine target. Claim the extracted
 		// stub in place; minting a fresh self-edge stays forbidden, which
 		// is what this guard has always been for.
-		a.upgradeExistingCall(caller, target, cf, res, strategy, confidence)
+		a.upgradeExistingCall(caller, target, cf, through, res, strategy, confidence)
 		return
 	}
-	a.upgradeOrCreateCall(caller, target, cf, idx.facts.file, res, strategy, confidence)
+	a.upgradeOrCreateCall(caller, target, cf, through, idx.facts.file, res, strategy, confidence)
 }
 
 // callReceiverType resolves a call's receiver to a graph type node. The
 // bool reports whether the type was derived by inference — a chained
 // return-type rewrite — rather than a direct binding; an inferred
-// receiver lands its call edge at the graded confidence band.
-func (a *applier) callReceiverType(idx *fileIndex, cf *callFact) (*graph.Node, bool) {
+// receiver lands its call edge at the graded confidence band. Every
+// in-repo callable whose declared result the type went through is
+// recorded in *through, with the return type it declared.
+func (a *applier) callReceiverType(idx *fileIndex, cf *callFact, through *map[string]any) (*graph.Node, bool) {
 	if cf.recvChain != nil {
-		return a.chainReturnType(idx, cf.recvChain), true
+		return a.chainReturnType(idx, cf.recvChain, through), true
 	}
 	recvType := cf.recvType
 	inferred := cf.inferred
 	if recvType == "" && cf.recvPendingCallee != "" {
-		rt, seeded := a.callableReturnType(idx, cf.recvPendingCallee)
+		rt, seeded := a.callableReturnType(idx, cf.recvPendingCallee, through)
 		recvType = rt
 		// A seed-derived receiver type is a heuristic, not a grounded
 		// return type — grade any call through it at the inferred band.
@@ -1567,7 +1610,7 @@ func (a *applier) callReceiverType(idx *fileIndex, cf *callFact) (*graph.Node, b
 // self / trait return rewrite so a trait method returning the trait type,
 // called on a using class, types as that class. Returns nil when any link
 // fails to ground — a missing edge beats a wrong one.
-func (a *applier) chainReturnType(idx *fileIndex, inner *callFact) *graph.Node {
+func (a *applier) chainReturnType(idx *fileIndex, inner *callFact, through *map[string]any) *graph.Node {
 	// Stdlib element access on a typed collection builder:
 	// `mutableListOf<Foo>().first()` types to Foo. Consulted before the
 	// real-member path so the captured element type is preferred over the
@@ -1575,7 +1618,7 @@ func (a *applier) chainReturnType(idx *fileIndex, inner *callFact) *graph.Node {
 	if elem := a.stdlibElementType(idx, inner); elem != nil {
 		return elem
 	}
-	recv, _ := a.callReceiverType(idx, inner)
+	recv, _ := a.callReceiverType(idx, inner, through)
 	if recv == nil {
 		return nil
 	}
@@ -1596,6 +1639,10 @@ func (a *applier) chainReturnType(idx *fileIndex, inner *callFact) *graph.Node {
 		}
 		return nil
 	}
+	if *through == nil {
+		*through = make(map[string]any, 1)
+	}
+	(*through)[m.ID] = methodReturnTypeName(m)
 	return a.effectiveReturnType(idx, m, recv)
 }
 
@@ -1788,12 +1835,14 @@ func (a *applier) buildExtensionIndex() {
 // confirm the edge when it already points at the target, claim a
 // weaker-tier or still-unresolved edge at the same line, otherwise add
 // a fresh edge. Edges that already carry compiler/AST-grade provenance
-// pointing elsewhere are never overridden.
-func (a *applier) upgradeOrCreateCall(caller, target *graph.Node, cf callFact, file string, res *semantic.EnrichResult, strategy resolutionStrategy, confidence float64) {
-	if a.upgradeExistingCall(caller, target, cf, res, strategy, confidence) {
+// pointing elsewhere are never overridden. through is what the receiver
+// was typed through (callReceiverType); it is stamped on the edge that
+// records the resolution.
+func (a *applier) upgradeOrCreateCall(caller, target *graph.Node, cf callFact, through map[string]any, file string, res *semantic.EnrichResult, strategy resolutionStrategy, confidence float64) {
+	if a.upgradeExistingCall(caller, target, cf, through, res, strategy, confidence) {
 		return
 	}
-	a.addASTEdge(caller.ID, target.ID, graph.EdgeCalls, file, cf.line, strategy, confidence)
+	a.addASTEdgeThrough(caller.ID, target.ID, graph.EdgeCalls, file, cf.line, strategy, confidence, through)
 	res.EdgesAdded++
 }
 
@@ -1802,15 +1851,18 @@ func (a *applier) upgradeOrCreateCall(caller, target *graph.Node, cf callFact, f
 // no edge matched and the caller may mint a fresh one. Split out so the
 // self-target path (a SELF-typed receiver field, where target == caller)
 // can claim the extracted stub without ever being allowed to create.
-func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, res *semantic.EnrichResult, strategy resolutionStrategy, confidence float64) bool {
+func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, through map[string]any, res *semantic.EnrichResult, strategy resolutionStrategy, confidence float64) bool {
 	outs := a.outCalls(caller.ID)
 	for _, e := range outs {
 		// A target match at another line is a different call site: it
 		// must neither receive this fact's provenance nor prevent this
 		// site's stub from being claimed (or a fresh edge being added).
 		if e.Kind == graph.EdgeCalls && e.To == target.ID && e.Line == cf.line {
+			stamped := stampReceiverResults(e, through)
 			if a.confirmCall(e, strategy, confidence) {
 				res.EdgesConfirmed++
+			} else if stamped {
+				a.persistEdgeRow(e)
 			}
 			return true
 		}
@@ -1831,11 +1883,31 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, r
 		oldTo := e.To
 		e.To = target.ID
 		a.reindexEdge(e, oldTo)
-		a.confirmCall(e, strategy, confidence)
+		stamped := stampReceiverResults(e, through)
+		if !a.confirmCall(e, strategy, confidence) && stamped {
+			a.persistEdgeRow(e)
+		}
 		res.EdgesConfirmed++
 		return true
 	}
 	return false
+}
+
+// stampReceiverResults records on a call edge the callables whose declared
+// result typed its receiver (graph.MetaReceiverResults) and reports whether
+// the edge changed. A receiver typed without one leaves the edge alone.
+func stampReceiverResults(e *graph.Edge, through map[string]any) bool {
+	if len(through) == 0 {
+		return false
+	}
+	if e.Meta == nil {
+		e.Meta = make(map[string]any)
+	}
+	if reflect.DeepEqual(e.Meta[graph.MetaReceiverResults], through) {
+		return false
+	}
+	e.Meta[graph.MetaReceiverResults] = through
+	return true
 }
 
 // confirmCall lands the provenance of a resolved call edge at the band
@@ -1922,7 +1994,7 @@ func (a *applier) applySuper(idx *fileIndex, sf superFact, res *semantic.EnrichR
 	if !ok {
 		return
 	}
-	superNode := a.resolveSuperNode(idx, sf.superName)
+	superNode := a.resolveSuper(idx, sf)
 	if superNode == nil || superNode.ID == typeNode.ID {
 		return
 	}
@@ -2113,6 +2185,12 @@ func (a *applier) persistEdgeRow(e *graph.Edge) {
 // same (from,to,kind): on contention the stronger edge is returned
 // untouched.
 func (a *applier) addASTEdge(from, to string, kind graph.EdgeKind, file string, line int, strategy resolutionStrategy, confidence float64) *graph.Edge {
+	return a.addASTEdgeThrough(from, to, kind, file, line, strategy, confidence, nil)
+}
+
+// addASTEdgeThrough is addASTEdge for a resolved call: the minted edge
+// carries what its receiver was typed through (stampReceiverResults).
+func (a *applier) addASTEdgeThrough(from, to string, kind graph.EdgeKind, file string, line int, strategy resolutionStrategy, confidence float64, through map[string]any) *graph.Edge {
 	if strategy != strategyDirect {
 		if existing := a.strongerEdge(from, to, kind, confidence); existing != nil {
 			return existing
@@ -2134,6 +2212,7 @@ func (a *applier) addASTEdge(from, to string, kind graph.EdgeKind, file string, 
 	if strategy != strategyDirect {
 		e.Meta["resolution_strategy"] = string(strategy)
 	}
+	stampReceiverResults(e, through)
 	splitCall := a.splitCalls && kind == graph.EdgeCalls
 	if splitCall && a.outLoaded[from] && !a.callsLoaded[from] {
 		// Snapshot before the add, as the legacy preload's list was.
@@ -2187,9 +2266,13 @@ func (a *applier) strongerEdge(from, to string, kind graph.EdgeKind, confidence 
 // claimable reports whether the engine may rewire this edge's target:
 // still-unresolved / external stub targets always are; resolved
 // targets only when their effective provenance ranks below AST-grade
-// (a name-locality guess this engine's type evidence outranks).
+// (a name-locality guess this engine's type evidence outranks), or when
+// the resolver knew the receiver's type but not which overload it is.
 func (a *applier) claimable(e *graph.Edge) bool {
 	if isStubTarget(e.To) {
+		return true
+	}
+	if e.Meta["resolution"] == graph.ResolutionFirstOverload && e.Meta["semantic_source"] == nil {
 		return true
 	}
 	// A member-call bind that never got an Origin stamp came from the

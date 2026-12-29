@@ -19,6 +19,7 @@ type fakeLaunchd struct {
 	refuseLoads int
 	slowBootout int // bootouts that leave the service loaded
 	unreadable  int // queries that get no answer
+	answers     int // when set, queries after this many get no answer
 	calls       []string
 	pauses      int
 }
@@ -55,6 +56,11 @@ func (f *fakeLaunchd) probe(servicePath string) (string, int, error) {
 	if f.unreadable > 0 {
 		f.unreadable--
 		return "", 1, nil
+	}
+	if f.answers > 0 {
+		if f.answers--; f.answers == 0 {
+			f.unreadable = 1000
+		}
 	}
 	program, ok := f.loaded[servicePath]
 	if !ok {

@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"maps"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -58,16 +59,17 @@ func argOfIntoSurvivingOwner(frontier restubFrontier, param *graph.Node, edge *g
 	if _, survives := frontier.survivingIDs[ownerID]; !survives {
 		return nil
 	}
-	if _, ok := argPositionFromMeta(edge.Meta); !ok {
+	positions := graph.ArgPositions(edge)
+	if len(positions) == 0 {
 		return nil
 	}
 	moved := *edge
 	moved.To = ownerID
-	if edge.Meta != nil {
-		moved.Meta = make(map[string]any, len(edge.Meta))
-		for k, v := range edge.Meta {
-			moved.Meta[k] = v
-		}
+	moved.Meta = maps.Clone(edge.Meta)
+	if len(positions) > 1 {
+		// The links to the other parameters go back to the same edge, which
+		// stands for all of them.
+		moved.Meta[graph.MetaArgPosition] = positions[0]
 	}
 	return &moved
 }
@@ -77,8 +79,9 @@ func argOfIntoSurvivingOwner(frontier restubFrontier, param *graph.Node, edge *g
 // argument in a file the save does not re-parse. Such an edge is re-stated for
 // its source, which says nothing about its target. A target that comes back is
 // kept, a parameter only at the same position. An argument into any other
-// parameter goes back to the owner, as in argOfIntoSurvivingOwner. Any other
-// edge is dropped, since its target is gone.
+// parameter goes back to the owner, as in argOfIntoSurvivingOwner, and a value
+// assigned to a definition that is gone to its name. Any other edge is dropped,
+// since its target is gone.
 func dataflowOffLostTargets(carried []*graph.Edge, stages []*incrementalBatchStage, frontiers []restubFrontier, evicted map[string]struct{}) []*graph.Edge {
 	type declared struct {
 		stage int
@@ -117,9 +120,22 @@ func dataflowOffLostTargets(carried []*graph.Edge, stages []*incrementalBatchSta
 			kept = append(kept, edge)
 		} else if moved := argOfIntoSurvivingOwner(frontier, target.node, edge); moved != nil {
 			kept = append(kept, moved)
+		} else if edge.Kind == graph.EdgeValueFlow {
+			kept = append(kept, valueFlowToName(edge, target.node))
 		}
 	}
 	return kept
+}
+
+// valueFlowToName returns a copy of edge that ends at the name of target, a
+// definition that is gone, in the form a parse of the assignment gives it.
+func valueFlowToName(edge *graph.Edge, target *graph.Node) *graph.Edge {
+	parked := *edge
+	parked.To = graph.UnresolvedMarker + target.Name
+	if target.Kind == graph.KindField || target.Kind == graph.KindMethod {
+		parked.To = graph.UnresolvedMarker + "*." + target.Name
+	}
+	return &parked
 }
 
 // unchangedLocalArgumentReplay uses the fresh extraction of a re-derived Go
@@ -168,14 +184,14 @@ func (r *unchangedLocalArgumentReplay) bind(stage *incrementalBatchStage, param 
 			if edge == nil || edge.Kind != graph.EdgeArgOf || edge.FilePath != stage.graphPath {
 				continue
 			}
-			if pos, ok := argPositionFromMeta(edge.Meta); ok {
+			for _, pos := range graph.ArgPositions(edge) {
 				r.raw[localArgumentSite{edge.From, edge.To, edge.Line, pos}] = edge
 			}
 		}
 	}
 	owner, _, _ := strings.Cut(param.ID, "#param:")
 	name := r.local[owner]
-	position, ok := argPositionFromMeta(prior.Meta)
+	position, ok := intFromMeta(prior.Meta, graph.MetaArgPosition)
 	if name == "" || !ok {
 		return nil
 	}

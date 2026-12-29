@@ -77,8 +77,7 @@ func (d MCPServerDispatcher) Dispatch(ctx context.Context, frame []byte) ([]byte
 
 // Config bundles every wire-up knob the transport accepts. Every
 // field except Dispatcher and Store has a sane zero-value default; in
-// the simplest case the standalone `gortex server` invocation passes
-// only those two and a logger.
+// the simplest case a caller passes only those two and a logger.
 type Config struct {
 	// Dispatcher executes a JSON-RPC frame and returns the reply.
 	// Required.

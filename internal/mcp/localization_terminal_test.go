@@ -1373,6 +1373,38 @@ func TestHandleFacadeReadFileRunsDuringAnotherLocalize(t *testing.T) {
 	}
 }
 
+// While one agent's localize holds the session reservation, another agent's
+// text search reaches the handler and leaves the reservation untouched.
+func TestHandleFacadeSearchTextRunsDuringAnotherLocalize(t *testing.T) {
+	registry := newFacadeRegistry()
+	calls := 0
+	registry.capture(mcpgo.NewTool("search_text", mcpgo.WithString("query")), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		calls++
+		return mcpgo.NewToolResultText("matches: 1"), nil
+	})
+	server := &Server{facades: registry, localization: newLocalizationTerminalState(), sessions: newSessionMap()}
+	ctx := WithSessionID(context.Background(), "shared-session-subagents")
+	terminal := server.localizationFor(ctx)
+	token, refused := terminal.beginLocalize("find the storage loader", true)
+	if token == 0 || refused != nil {
+		t.Fatalf("reservation = (%d, %#v)", token, refused)
+	}
+
+	req := mcpgo.CallToolRequest{}
+	req.Params.Name = "search"
+	req.Params.Arguments = map[string]any{"operation": "text", "query": "needle"}
+	result, err := server.handleFacade(ctx, "search", req)
+	if err != nil || result == nil || result.IsError || calls != 1 {
+		t.Fatalf("search.text during localize: calls=%d err=%v result=%s", calls, err, toolResultText(result))
+	}
+	terminal.mu.Lock()
+	held := terminal.reservation != nil && terminal.reservation.token == token
+	terminal.mu.Unlock()
+	if !held {
+		t.Fatal("a concurrent text search disturbed the localize reservation")
+	}
+}
+
 func TestConcurrentFirstReadKeepsReadingAfterTheOtherLocalizeFinishes(t *testing.T) {
 	registry := newFacadeRegistry()
 	calls := 0

@@ -147,3 +147,93 @@ func TestPerSaveDeletionReDerivesTheImportersLikeAWholeIndex(t *testing.T) {
 		t.Errorf("per-save deletion differs from the whole index: %s", row)
 	}
 }
+
+// A file the update rewrites keeps its stored rows when its content proves
+// inert, while the deletion has already dropped its links to the deleted
+// file's nodes. Such a file has to be derived again like the other importers.
+func TestPerSaveDeletionReDerivesRewrittenImportersLikeAWholeIndex(t *testing.T) {
+	moved := func() map[string]string {
+		tree := contractTree()
+		tree["p/moved.go"] = tree["p/p.go"]
+		delete(tree, "p/p.go")
+		return tree
+	}
+	cases := []struct {
+		name    string
+		tree    map[string]string
+		paths   []string
+		deleted bool
+	}{
+		{
+			name:  "moved file, importers rewritten with the same content",
+			tree:  moved(),
+			paths: []string{"p/p.go", "p/moved.go", "q/q.go"},
+		},
+		{
+			name: "deleted file, importers rewritten with the same content",
+			tree: func() map[string]string {
+				tree := contractTree()
+				delete(tree, "p/p.go")
+				return tree
+			}(),
+			paths:   []string{"p/p.go", "q/q.go"},
+			deleted: true,
+		},
+		{
+			name: "moved file, importer changed in a comment only",
+			tree: func() map[string]string {
+				tree := moved()
+				tree["q/q.go"] = strings.Replace(
+					tree["q/q.go"], "func Use", "// who calls Take\nfunc Use", 1,
+				)
+				return tree
+			}(),
+			paths: []string{"p/p.go", "p/moved.go", "q/q.go"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := contractRepo(t)
+			builderWriteTree(t, repo, tc.tree)
+			primary := primaryPerSaveOf(t, repo, tc.paths, config.Default().Index)
+			clean := builderOpenStore(t, "clean")
+			builderIndex(t, clean, repo)
+
+			if tc.deleted {
+				for _, id := range []string{
+					"dep::" + contractModule + "/p::Take",
+					"module::go:" + contractModule + "/p",
+				} {
+					want := clean.GetNode(id)
+					if want == nil {
+						t.Fatalf("fixture: the whole index has no %s", id)
+					}
+					if got := primary.GetNode(id); got == nil || builderRenderNode(got) != builderRenderNode(want) {
+						t.Errorf("per-save deletion: %s = %v, want %s", id, got, builderRenderNode(want))
+					}
+				}
+			} else {
+				take := clean.GetNode(builderRepoPrefix + "/p/moved.go::Take")
+				if take == nil {
+					t.Fatalf("fixture: the whole index has no Take node in p/moved.go")
+				}
+				linked := false
+				for _, e := range clean.GetInEdges(take.ID) {
+					if e.Kind == graph.EdgeCalls && strings.Contains(e.From, "/q/q.go::Use") {
+						linked = true
+					}
+				}
+				if !linked {
+					t.Fatalf("fixture: the whole index has no call edge from q.Use to Take in p/moved.go")
+				}
+			}
+			rec := replayCompare(primary, clean, 20)
+			for _, row := range rec.Sample {
+				if strings.Contains(row, "Kind:value_flow") {
+					continue
+				}
+				t.Errorf("per-save update differs from the whole index: %s", row)
+			}
+		})
+	}
+}

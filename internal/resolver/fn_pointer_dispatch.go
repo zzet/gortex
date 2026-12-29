@@ -100,9 +100,8 @@ func resolveFnPointerDispatch(g graph.Store, cands *frameworkPassCandidates) int
 	if len(regReindex) > 0 {
 		g.ReindexEdges(regReindex)
 	}
-	if len(slotFns) == 0 {
-		return 0
-	}
+	// No registrations is not a reason to stop: the dispatch loop also takes
+	// back a site that name matching bound to a function called like the field.
 
 	// Field←field propagation, run to the fixpoint: a productive pass adds at
 	// least one function to a slot and none is removed, so the loop ends, and

@@ -5,6 +5,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -25,12 +26,12 @@ import (
 // require_exact was refused on every guarded tool (closed schema +
 // wrapToolArgGuard), which made the already-shipped knob unusable.
 //
-// The knobs are accepted on every tool and declared in no tool's schema: three
+// The knobs are accepted on every tool and declared in no tools/list schema:
 // more properties on every registered tool would grow every tools/list, and
 // the compact / agent / localization surfaces are byte budgeted. The guard
-// admits them from one allowlist (requestFreshnessArgKeys) and the contract is
-// stated in the shipped instructions. These tests pin both halves and the
-// wait's behaviour.
+// admits them from one allowlist (requestFreshnessArgKeys), capability schemas
+// publish them on demand, and the contract is stated in the shipped
+// instructions. These tests pin both halves and the wait's behaviour.
 
 // ----------------------------------------------------------- acceptance ---
 
@@ -84,18 +85,19 @@ func TestGuardedToolsAcceptTheFreshnessKnobsWithoutDeclaringThem(t *testing.T) {
 	require.Greater(t, guarded, 50, "the guarded population must be what this test covered")
 }
 
-// Nothing publishes the knobs into a schema, so the shipped views guide is the
-// discovery path a client actually has. It has to name all three, say where
-// they go, and state the limitation the rider reports — an instruction surface
-// that over-promises is how a caller ends up trusting a stale committed base.
+// The views guide must describe where controls go, how to discover selector
+// constraints and which operations cannot promise working-copy freshness.
 func TestViewsGuideStatesTheRequestLevelFreshnessContract(t *testing.T) {
 	for _, required := range []string{
 		requireExactArgName,
 		requireFreshArgName,
 		waitDeadlineArgName,
-		"request-level arguments",             // where they are sent
-		"published in no tool's input schema", // why tools/list does not show them
-		freshReasonCommittedBaseAdvance,       // the limitation the rider reports
+		"request-level arguments",  // where they are sent
+		"`options` or `arguments`", // the facade envelopes that carry them
+		"tools/list",               // why the compact surface does not show them
+		`detail:"full_schema"`,
+		`session(operation:"change")`,
+		freshReasonCommittedBaseAdvance, // the limitation the rider reports
 		freshReasonDeadlineExceeded,
 		freshReasonInterrupted,
 		freshReasonCoordinatorUnavailable,
@@ -113,20 +115,16 @@ func TestViewsGuideStatesTheRequestLevelFreshnessContract(t *testing.T) {
 		// what the coordinator did. A caller cannot check that itself — it
 		// sees one rider — so the condition has to be written down.
 		"the same checkout, served exactly, at the same route epoch",
-		// require_exact + require_fresh refuses on EVERY unfresh outcome, not
-		// only on an expired deadline. A caller that reads require_exact as
-		// "never hand me something I did not ask for" must find that written
-		// down, because the alternative reading — a stale route with
-		// fresh:false and no refusal — is the one that silently loses data.
-		"every " + "`fresh:false`" + " outcome refuses",
+		// require_exact + require_fresh refuses on every failure to reach a
+		// fresh route, not only on an expired deadline. An answer that turns
+		// out incomplete after the read is served, marked as such. A caller
+		// must find both written down, so that it checks the rider.
+		"pre-read route-wait failures refuse instead",
+		"comes back as a served answer with `complete:false` and `fresh:false`",
 	} {
 		require.Contains(t, guideViews, required,
-			"the views guide is the only place these knobs are documented, and it omits %q", required)
+			"the views guide omits %q", required)
 	}
-	// The guide must not claim a declaration that does not exist: the whole
-	// point of the allowlist is that the schemas stay as they were.
-	require.NotContains(t, guideViews, "declare them in their input schema",
-		"the guide claims a schema declaration no tool carries")
 }
 
 // knobValue is a well-formed value for one request-level knob.
@@ -1145,6 +1143,49 @@ func TestDedicatedCWDExactnessOnlyRequiresFreshnessWhenRequested(t *testing.T) {
 		}
 		require.Empty(t, waiter.observed(), "a dedicated base cannot admit a working-copy refresh")
 	}
+}
+
+// The refusal of require_exact with require_fresh must send the caller to the
+// combination that waits for its edits. Dropping require_fresh instead answers
+// at once from a graph that may not hold them yet.
+func TestExactFreshRefusalNamesTheControlThatKeepsTheWait(t *testing.T) {
+	stack := newViewStack(t)
+	stack.srv.multiIndexer.CompleteStartupRelations() // the fixture ends its batch as an unfinished startup
+	edited := filepath.Join(stack.repoRoot, "edit.go")
+	pending := indexer.MutationTierState{Generation: 1, AckAt: time.Now(), FileGraphAt: time.Now()}
+	watcher := &watchedTierFixture{paths: map[string]indexer.MutationTierState{edited: pending}}
+	stack.srv.SetWatcher(watcher)
+	call := func(args map[string]any) (*mcplib.CallToolResult, graph.Reader) {
+		t.Helper()
+		args["id"] = "repo/edit.go::Old"
+		var served graph.Reader
+		res, err := stack.callWithView(t, stack.repoRoot, "get_callers", args, captureReader(stack.srv, &served))
+		require.NoError(t, err)
+		return res, served
+	}
+
+	res, served := call(freshArgs(map[string]any{requireExactArgName: true}, time.Minute))
+	assertToolError(t, res, graphview.CodeCapabilityUnavailable)
+	require.Nil(t, served)
+	text := viewResultText(t, res)
+	require.Contains(t, text, "remove require_exact and keep require_fresh and wait_deadline")
+	require.Contains(t, text, "For a ref or commit view, or to read the indexed graph as it is, remove require_fresh")
+
+	// Following the first advice waits for the edit...
+	res, served = call(freshArgs(nil, 60*time.Millisecond))
+	require.True(t, res.IsError, "the pending edit was not waited for: %s", viewResultText(t, res))
+	require.Contains(t, viewResultText(t, res), "edit.go")
+	require.Nil(t, served)
+
+	// ...and answers once its relations are published.
+	pending.RelationsAt = time.Now()
+	watcher.mu.Lock()
+	watcher.paths[edited] = pending
+	watcher.mu.Unlock()
+	res, served = call(freshArgs(nil, 10*time.Second))
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.NotNil(t, served)
+	require.NotEqual(t, freshReasonCommittedBaseAdvance, resultFreshness(t, res)["fresh_reason"], viewResultText(t, res))
 }
 
 func TestDedicatedReadFacadeSeparatesSourceAndGraphFreshness(t *testing.T) {

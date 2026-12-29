@@ -31,6 +31,7 @@ import (
 	"github.com/zzet/gortex/internal/fixtures"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/intern"
 	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/licenses"
@@ -71,6 +72,7 @@ type IndexResult struct {
 	// capabilityPrior is the capability state this incremental pass read
 	// before evicting its files; only this pass's own derived catch-up uses it.
 	capabilityPrior *capabilityPrior
+	leftUnread      bool
 	derivedWAL      *derivedPatchWAL
 	// A point attempt's catch-up state (catchup_carry.go): parked for a later
 	// hold, body overtaken by a queued newer edit before its version check,
@@ -437,6 +439,10 @@ type Indexer struct {
 	// a caller restub or a deleted file's eviction. Like a refused contract
 	// restatement it stops the batch; batchRefusal reads both.
 	bindingWriteErr error
+	passStopped     func() bool
+	passUnread      []string
+	passMustRead    map[string]struct{}
+	unreadAfterStop atomic.Bool
 	// contractRegistrySeed defers immutable-stack hydration until an edit
 	// actually needs the complete repository registry.
 	contractRegistrySeed           func()
@@ -509,7 +515,9 @@ type Indexer struct {
 	// handle is disqualified, because nothing would then bound what the drain
 	// writes.
 	passCorpusFilter func(*graph.Graph) error
-	passCloneFilter  *declaredCloneFilter
+	// offLane is set while a sparse build runs its pass outside the build lane.
+	offLane         *offLanePass
+	passCloneFilter *declaredCloneFilter
 
 	// The mutation lane owns retry state. Both local and master resolvers can
 	// read the immutable snapshot without looking it up again by checkout root.
@@ -597,6 +605,7 @@ type Indexer struct {
 	fileMtimePersistenceDirty atomic.Bool
 	lastIndexTime             time.Time
 	totalDetected             int
+	walkedGoModules           atomic.Pointer[goNestedModules] // of the last full walk
 	mtimeMu                   sync.RWMutex
 
 	// contractCache memoizes the contract-extractor output per file.
@@ -700,11 +709,45 @@ type Indexer struct {
 	// two claims distinct. A fresh Indexer per daemon run starts it false.
 	reparsedThisRun atomic.Bool
 
-	// forcedReparse names the files (absolute, cleaned) a per-save batch must
-	// re-derive from source even when their bytes are unchanged: the
-	// surviving importers of a deleted file (deletion_importers.go). Set and
-	// cleared by reindexIncrementalFilesBatched, under the repository lane.
+	// forcedReparse names the files (absolute, cleaned) a batch must re-derive
+	// from source while dropping their prior resolution snapshot (extractor
+	// restatements and per-file delta dependents).
 	forcedReparse map[string]struct{}
+	// deletionImporterKeys maps the surviving importers (absolute, cleaned) of a
+	// batch's deleted files to the reuse keys claimed by their prior edges into
+	// those deleted files (deletion_importers.go). Set and cleared by
+	// reindexIncrementalFilesBatched, under the repository lane.
+	deletionImporterKeys map[string]map[reuseKey]struct{}
+	// deletionImporterLines holds, for an unchanged deletion importer, the
+	// surviving call binds keyed by line and receiver evidence. A poisoned
+	// plain key can still restore the call that stayed on its line.
+	deletionImporterLines map[string]map[lineReuseKey]*reuseVal
+	// deletionBatchGraphPaths names the graph files this deletion batch
+	// rewrites or removes. A self-field call skips line reuse when the file
+	// that declares its struct is in this set, so the Rust scope pass can
+	// follow a field type that changed in the same batch.
+	deletionBatchGraphPaths map[string]struct{}
+	// phpDeletionDispatchOnce holds PHP override dispatch until the deletion
+	// batch has reparsed every importer. A chunk, and the single-file
+	// fallback, would otherwise rebuild the type hierarchy again.
+	phpDeletionDispatchOnce         bool
+	phpDeletionDispatchFiles        []string
+	phpDeletionDispatchWriteRefused bool
+	// deletionImporters are those of them that the batch reads for no other reason,
+	// by graph path.
+	deletionImporters map[string]struct{}
+	// savedImporters are the importers (absolute, cleaned) that the batch reads
+	// anyway. They are read even when their bytes are unchanged, and keep their
+	// links and their open references like any other saved file.
+	savedImporters map[string]struct{}
+	// addedFiles are the graph paths that a batch has read and that had no rows
+	// before, until importersOfAddedFiles takes them (added_importers.go).
+	addedFiles []string
+	// addedImporters are the unchanged files (absolute, cleaned) that the batch
+	// reads again because they import an added file, and addedNodes are the nodes
+	// of those added files by graph path (added_importers.go).
+	addedImporters map[string]struct{}
+	addedNodes     map[string][]*graph.Node
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -817,7 +860,7 @@ type Indexer struct {
 
 	// The edit-delta timer and watcher tests wrap the scoped resolver here.
 	// The wrapper returns its dropped caller files to the mutation's fence.
-	incrementalResolveFilesHook func([]string) []string
+	incrementalResolveFilesHook func([]string) *resolver.ResolveStats
 	// incrementalCatchupHook observes resolution-dependent incremental tails.
 	// It is nil in production and lets focused tests prove a watcher storm runs
 	// each tail once after the bounded mutation batch, never once per chunk.
@@ -1440,7 +1483,10 @@ func (idx *Indexer) RunDeferredPasses(ctx context.Context) {
 	if !idx.skipResolveInDeferred {
 		reporter.Report("resolving references", 0, 0)
 		idx.populateCppIncludeDirs(false)
-		idx.resolver.ResolveAll()
+		stats := idx.resolver.ResolveAll()
+		if stats != nil && stats.AttributionSkipped {
+			_ = idx.resolver.MergeCSharpPartialTypes()
+		}
 		idx.materializeDataflowParams()
 	}
 	dResolve = time.Since(tphase)
@@ -1920,12 +1966,14 @@ func (idx *Indexer) finishContractCoreCensus() bool {
 	if reg == nil || !idx.usesContractCore() {
 		return false
 	}
+	// Module graph artifacts and source-version receipts are core work, even
+	// when the contract attachment is built asynchronously. Every root manifest
+	// has module links, package.json and pyproject.toml included; only a go.mod
+	// or a go.work is captured with a receipt to finish.
+	idx.extractExternalModulesForCensus(reg)
 	if b := idx.coldManifestsForRegistry(reg); b != nil {
-		// Module graph artifacts and source-version receipts are core work,
-		// even when the contract attachment is built asynchronously. The
-		// dependency seed already ran before resolve; no legacy contract
+		// The dependency seed already ran before resolve; no legacy contract
 		// commit is needed to finish this captured manifest's census.
-		idx.extractExternalModulesForCensus(reg)
 		b.contractsReady = true
 		idx.finishColdManifests(b)
 	}
@@ -2973,6 +3021,7 @@ func isFunctionShapeEdge(kind graph.EdgeKind) bool {
 }
 
 func (idx *Indexer) applyRepoPrefix(nodes []*graph.Node, edges []*graph.Edge) {
+	graph.RecordObjectCallForm(edges)
 	// Stamp WorkspaceID / ProjectID on every node emitted by this
 	// indexer regardless of mode — single-repo and multi-repo both
 	// need the boundary slugs for query scoping and contract
@@ -2994,6 +3043,7 @@ func (idx *Indexer) applyRepoPrefix(nodes []*graph.Node, edges []*graph.Edge) {
 	}
 	prefix := idx.repoPrefix + "/"
 	const unresolvedMarker = "unresolved::"
+	const pythonRelativeMarker = unresolvedMarker + "pyrel::"
 	// Intern every minted string. A node ID is referenced once on the
 	// node and again on every edge endpoint that points at it; a file
 	// path recurs on every node and edge in that file. Without
@@ -3032,7 +3082,11 @@ func (idx *Indexer) applyRepoPrefix(nodes []*graph.Node, edges []*graph.Edge) {
 	}
 	for _, e := range edges {
 		e.From = intern.String(prefix + e.From)
-		if strings.HasPrefix(e.To, unresolvedMarker) {
+		if stem, ok := strings.CutPrefix(e.To, pythonRelativeMarker); ok {
+			// A relative Python import names a file from the repository's
+			// root, so it takes the prefix the file's ID gets.
+			e.To = intern.String(pythonRelativeMarker + prefix + stem)
+		} else if strings.HasPrefix(e.To, unresolvedMarker) {
 			// Unresolved targets carry no prefix, but many edges name
 			// the same unresolved symbol — still worth interning.
 			e.To = intern.String(e.To)
@@ -3201,16 +3255,19 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	sizeReceiptCtx := ctx
 	var fileFailed atomic.Bool
 	var successfulFiles sync.Map
+	recordFailure := func(path string, err error, isDir bool) {
+		fileFailed.Store(true)
+		successfulFiles.Delete(path)
+		idx.noteIndexFailure(path, err, isDir)
+	}
 	recordFileOutcome := func(path string, err error) {
 		if err != nil {
-			fileFailed.Store(true)
 			if idx.contentSource() == nil && idx.isIncrementalContractManifest(path) {
 				if _, ok := idx.effectiveLanguage(path, nil); !ok {
 					idx.captureColdManifest(&coldManifests, ctx, path, err)
 				}
 			}
-			successfulFiles.Delete(path)
-			idx.noteFileIndexFailure(path, err)
+			recordFailure(path, err, false)
 		} else {
 			successfulFiles.Store(path, struct{}{})
 		}
@@ -3389,7 +3446,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					if filepath.Clean(path) == absRoot {
 						rootWalkFailed = true
 					}
-					recordFileOutcome(path, err)
+					recordFailure(path, err, true)
 					walkFailures = append(walkFailures, IndexError{FilePath: path, Error: err.Error()})
 				}
 				return nil
@@ -3444,7 +3501,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			recordFileOutcome(absRoot, err)
+			recordFailure(absRoot, err, true)
 		}
 		return nil, err
 	}
@@ -3508,6 +3565,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	idx.warnIfWalkAdmittedNothing(absRoot, len(files))
 	reporter.Report("walking files", len(files), len(files))
+	walked := newGoNestedModules()
+	for _, file := range files {
+		if strings.HasSuffix(file.path, ".go") {
+			walked.add(absRoot, idx.relKey(file.path))
+		}
+	}
+	idx.walkedGoModules.Store(walked)
 	// Capture raw content identities while the parser already owns each source
 	// buffer. A nil collector keeps the disabled path allocation-free.
 	merkleBaseline := newMerkleBaselineCollector(idx.merkleEnabled(), len(files))
@@ -3706,9 +3770,20 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		memoryBudget = processIndexMemoryAdmission
 	}
 	memoryAdmissionStarted := time.Now()
-	memoryLease, err := memoryBudget.acquire(ctx, memoryWeight)
-	if err != nil {
-		return nil, err
+	// Outside the build lane only a pass goes on that is held in memory and gets
+	// that memory at once. Any other one waits for it, and writes, in the lane.
+	var memoryLease *indexMemoryAdmissionLease
+	reserved := false
+	if idx.offLane != nil && shadowTaken {
+		memoryLease, reserved = memoryBudget.reserveOffLane(memoryWeight, idx.offLane.stop)
+	}
+	if !reserved {
+		if err := idx.offLane.enter(ctx); err != nil {
+			return nil, err
+		}
+		if memoryLease, err = memoryBudget.acquire(ctx, memoryWeight); err != nil {
+			return nil, err
+		}
 	}
 	// Logged after both admissions so a request cancelled while it waits
 	// is not reported as a started index.
@@ -5258,6 +5333,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
+		if resolveErr == nil && resolveStats != nil && resolveStats.AttributionSkipped {
+			resolveErr = idx.resolver.MergeCSharpPartialTypes()
+		}
 		switch {
 		case resolveErr != nil && ctx.Err() != nil:
 			return nil, resolveErr
@@ -5377,26 +5455,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			coldManifests.contractsReady = true
 		}
 
-		// Test-edge pass — runs once the call graph is final. Skipped
-		// under deferGlobalPasses so a batch caller can fold this into
-		// one global pass after the per-repo loop.
 		if !idx.deferGlobalPasses.Load() {
-			reporter.Report("test edge pass", 0, 0)
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			marked, emitted := markTestSymbolsAndEmitEdges(idx.graph)
-			if marked > 0 || emitted > 0 {
-				idx.logger.Info("test edges emitted",
-					zap.Int("test_symbols", marked),
-					zap.Int("edges", emitted),
-				)
-			}
-			// The graph-wide projection above already covers every test
-			// caller ResolveAll noted on the retarget frontier; discard it
-			// so the first warm save does not re-project the whole test
-			// corpus under ResolveMutex for nothing.
-			idx.resolver.TakeRetargetedTestCallFiles()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -5462,6 +5521,27 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					zap.Any("per_synthesizer", rep.Per),
 				)
 			}
+			// Project tests after framework resolution: a qualified Rust call
+			// can still be unresolved until the Rust scope pass runs.
+			reporter.Report("test edge pass", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			marked, emitted, err := markTestSymbolsAndEmitEdgesContext(ctx, idx.graph)
+			if err != nil {
+				return nil, err
+			}
+			if marked > 0 || emitted > 0 {
+				idx.logger.Info("test edges emitted",
+					zap.Int("test_symbols", marked),
+					zap.Int("edges", emitted),
+				)
+			}
+			// The graph-wide projection above already covers every test
+			// caller ResolveAll noted on the retarget frontier; discard it
+			// so the first warm save does not re-project the whole test
+			// corpus under ResolveMutex for nothing.
+			idx.resolver.TakeRetargetedTestCallFiles()
 			// External-call placeholder synthesis (opt-in) — runs after
 			// the resolver and stub passes so only genuinely un-indexed
 			// external targets are left to materialise.
@@ -5486,8 +5566,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// impact seed here. The eager pass was retired because the
 			// breakeven was untenable on monorepo graphs (k8s:
 			// ~2000 s build to save ~10 ms per query, ~200 k-query
-			// breakeven). reach.Lookup now computes the BFS on first
-			// access per seed and caches the result. The
+			// breakeven). reach.Lookup now computes the BFS on demand
+			// for a seed with no stamped tiers and does not store the
+			// result. The
 			// InvalidateIndex call bumps the build counter so any
 			// stale stamps from a prior build (e.g. snapshot reload
 			// before a partial mutation) no longer shadow the live
@@ -5556,7 +5637,8 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// refresh must never queue on the store's write gate — and it does not, it
 	// try-locks per index and defers. What this boundary pays under those
 	// wider gates is bounded the same way: the pass budget, plus the one index
-	// already in flight, plus one bounded sqlite_schema reload, with the rest
+	// already in flight, plus one bounded sqlite_schema reload, for each family
+	// of indexes that is due, with the rest
 	// carried to the next boundary on the resume cursor. The two health
 	// probes, the present-index list and the stat-row set sit outside that
 	// bound — read-pool queries taking no store lock.
@@ -5875,7 +5957,8 @@ func (idx *Indexer) indexFile(
 		}
 	}
 	priorEndpointFiles := outgoingEndpointFilesOfIDs(idx.graph, viewmetrics.ReplaceWindowSiteIndexFile, priorIDs)
-	var legacyCarried []*graph.Edge
+	var legacyCarried, coChange []*graph.Edge
+	var sharedNodes []*graph.Node
 	var bindingCallers []string
 	var oldFuncIDs []string
 	var renamedRequireCallers []string
@@ -5904,7 +5987,7 @@ func (idx *Indexer) indexFile(
 		var npmConsumers, batchRenamed []string
 		var err error
 		if len(legacyIDs) == 0 {
-			legacyCarried, npmConsumers, batchRenamed, err = idx.restubIncomingRefsForReplacement(graphPath, result, !parseSkipped(extractionNodes(result)), &bindingCallers, markerBatch)
+			legacyCarried, npmConsumers, batchRenamed, err = idx.restubIncomingRefsForReplacement(graphPath, result, !parseSkipped(extractionNodes(result)), &bindingCallers, &sharedNodes, markerBatch)
 		} else {
 			// Extraction is still unprefixed here. Build only the identity surface
 			// needed by the same incoming frontier used by the structural batch.
@@ -5924,6 +6007,7 @@ func (idx *Indexer) indexFile(
 			stages := []*incrementalBatchStage{stage}
 			legacyCarried, npmConsumers, batchRenamed, err = restubIncomingRefsFromViewWithCallers(idx.graph, stages, loadIncrementalPriorView(idx.graph, stages), markerBatch)
 			bindingCallers = stage.bindingCallers
+			sharedNodes = stage.sharedNodes
 		}
 		if err != nil {
 			return err
@@ -5954,6 +6038,7 @@ func (idx *Indexer) indexFile(
 		// stale ordinary documents; contract lifetime follows its owners.
 		idx.deleteStaleSymbolFTS(oldFTSNodeIDs, freshNodes)
 		idx.noteStdlibStubCandidates(nil, graphPath, legacyPath)
+		coChange = idx.coChangeLinks(graphPath)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
 			evictDetachedRecordedEdges(idx.graph, []string{graphPath})
@@ -6049,7 +6134,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesTouching(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedNodes([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6083,7 +6169,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesTouching(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedNodes([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6168,6 +6255,11 @@ func (idx *Indexer) indexFile(
 	var priorUnresolved []*graph.Edge
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
+	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.resolver.GoModules)
+	if idx.isAddedImporter(absPath) {
+		added.addStored(idx.addedNodes)
+	}
+	addedKeys := added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
 	visCaptured := false
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
 		snapshotStarted := time.Now()
@@ -6177,15 +6269,39 @@ func (idx *Indexer) indexFile(
 		// still unresolved so the forward pass can skip re-trying them
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
-		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
+		captureSrc := []byte(nil)
+		if was := storedExtractionGraphFingerprints(priorNodes); was.semantic != "" && was.metadata != "" {
+			if fresh, _, ok := extractionFingerprints(result); ok && fresh.semantic == was.semantic && fresh.metadata == was.metadata {
+				captureSrc = src
+			}
+		}
+		reuseIdx, priorUnresolved, priorVis = captureIncrementalStateSrc(idx.graph, graphPath, captureSrc)
+		if markerBatch != nil {
+			// The captured prior resolutions carry mount provenance for
+			// every mount edge reuse can represent; its presence is the
+			// trigger for re-deriving this file's mount rows in the
+			// derived tail, recorded here in the prior read itself.
+			for _, v := range reuseIdx {
+				if v != nil && v.semanticMeta["via"] == "rust_test_mount" {
+					markerBatch.rustMount = true
+					break
+				}
+			}
+		}
+		added.dropReuse(reuseIdx)
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))
 		visCaptured = true
 		snapshotDuration = time.Since(snapshotStarted)
 	}
-	if idx.forceReparseDropsResolutions(absPath) {
+	if idx.forceReparseDropsResolutions(absPath) && !idx.importerKeepsLinks(absPath) {
 		reuseIdx, priorUnresolved = nil, nil
+	} else if idx.isDeletionImporter(absPath) || idx.isAddedImporter(absPath) {
+		idx.poisonDeletionImporterReuse(absPath, reuseIdx)
+		idx.poisonAddedImporterReuse(absPath, reuseIdx, added)
+		pruneBuiltinReuse(reuseIdx)
+		priorUnresolved = nil
 	}
 
 	// We hold a usable result: evict the old state now, then add the
@@ -6215,6 +6331,30 @@ func (idx *Indexer) indexFile(
 			}
 		}
 	}
+	var priorPartials []resolver.PriorCSharpPartial
+	if (resolve || deferredResolverCatchup) && !skipped && len(priorNodes) > 0 {
+		var partialIDs []string
+		ownerSet := make(map[string]struct{})
+		for _, n := range priorNodes {
+			if !csharpPartialNode(n) {
+				continue
+			}
+			partialIDs = append(partialIDs, n.ID)
+			if owner := resolver.PartialParentOwner(n); owner != "" && owner != n.ID && n.Meta["partial_out_edges"] != nil {
+				ownerSet[owner] = struct{}{}
+			}
+		}
+		if len(partialIDs) > 0 {
+			for owner := range ownerSet {
+				partialIDs = append(partialIDs, owner)
+			}
+			outMap := graph.OutEdgesForNodes(idx.graph, partialIDs)
+			priorPartials = resolver.CollectPriorCSharpPartials(priorNodes, outMap, outMap)
+			if markerBatch != nil && markerBatch.deferResolverCatchup && len(priorPartials) > 0 {
+				markerBatch.priorCSharpPartials = append(markerBatch.priorCSharpPartials, priorPartials...)
+			}
+		}
+	}
 	// Restub from the raw extraction. The later FTS deletion decision
 	// uses the final, prefixed nodes, including any coverage artifacts.
 	if err := prepareEviction(result); err != nil {
@@ -6236,6 +6376,7 @@ func (idx *Indexer) indexFile(
 	}
 
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
+	carryRustTestMountFiles(graphPath, priorNodes, result.Nodes)
 	evictExisting(result.Nodes)
 
 	// Reuse prior resolutions for edges whose source-side shape is unchanged
@@ -6255,7 +6396,7 @@ func (idx *Indexer) indexFile(
 	// the file — the reuse key carries no visibility evidence, so both the
 	// captured resolutions and the prior-unresolved skip are stale.
 	freshVis := csharpVisibilityStampForNodes(result.Nodes)
-	changedImports := visCaptured && closureJSTSPath(relPath) &&
+	changedImports := visCaptured && importsAffectBinding(relPath) &&
 		importSurfaceChanged(storedDerivedFingerprints(priorNodes), storedDerivedFingerprints(result.Nodes))
 	resolutionStale := idx.inputsStaleForFile(relPath)
 	if resolutionStale || visCaptured && priorVis != freshVis || changedImports {
@@ -6264,13 +6405,19 @@ func (idx *Indexer) indexFile(
 	if len(legacyIDs) > 0 {
 		reuseIdx, priorUnresolved = nil, nil
 	}
-	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
-	if len(reuseIdx) > 0 {
-		addedNames := make(map[string]struct{})
-		collectAddedNames(addedNames, priorNodes, result.Nodes)
-		dropReuseOfAddedNames(reuseIdx, addedNames)
+	if reuseIdx == nil || idx.forceReparseDropsResolutions(absPath) {
+		markerBatch.reopenFiles([]string{graphPath})
 	}
-	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
+	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+	added.dropReuseOfMoreReferences(reuseIdx, result.Edges)
+	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, added.owners)
+	markerBatch.reopenAddedNames([]string{graphPath}, added.owners)
+	var lineReuse map[lineReuseKey]*reuseVal
+	if idx.isDeletionImporter(absPath) && len(reuseIdx) > 0 && fileLinesUnchanged(priorNodes, result.Nodes) {
+		lineReuse = idx.deletionImporterLines[filepath.Clean(absPath)]
+		added.dropLineReuse(lineReuse)
+	}
+	if reused := applyResolvedOutEdgesRestoring(idx.graph, result.Edges, reuseIdx, newNodeIDs, lineReuse); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
@@ -6296,15 +6443,16 @@ func (idx *Indexer) indexFile(
 	if ledgerStamped {
 		stampReparseLedger(result.Nodes)
 	}
-	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
+	idx.graph.AddBatch(append(slices.Clip(result.Nodes), sharedNodes...), append(append(result.Edges, legacyCarried...), coChange...))
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
-	idx.persistConstValues(result)
+	idx.persistConstValues(graphPath, result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
 	bindingCallers = append(bindingCallers, idx.parkReturnedImports(graphPath, priorNodes, result.Nodes, markerBatch)...)
+	bindingCallers = append(bindingCallers, idx.filesOverridingAdded(graphPath, priorNodes, result.Nodes)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	// No subsequent stage reads source bytes or the parse tree. Release both
 	// here instead of retaining them through resolver/enrichment work; the
@@ -6324,7 +6472,7 @@ func (idx *Indexer) indexFile(
 	if batcher != nil {
 		ftsItems = make([]graph.SymbolFTSItem, 0, len(result.Nodes))
 	}
-	for _, n := range result.Nodes {
+	for _, n := range append(slices.Clip(result.Nodes), sharedNodes...) {
 		if !idx.shouldIndexForSearch(n) {
 			continue
 		}
@@ -6361,15 +6509,26 @@ func (idx *Indexer) indexFile(
 		// incoming pass, so a small edit to a reference-heavy file no longer
 		// re-runs the candidate cascade on thousands of stdlib/external calls.
 		idx.resolver.SetIncrementalSkip(priorUnresolved)
+		idx.resolver.SetPriorCSharpPartials(priorPartials)
 		if priorDeclarations != nil {
 			idx.resolver.SetPriorDeclarations(map[string]resolver.DeclarationSurface{graphPath: priorDeclarations})
 		}
 		resolveStarted := time.Now()
 		resolveStats := idx.resolver.ResolveFileAndIncoming(graphPath)
+		if resolveStats != nil && resolveStats.WriteRefused {
+			idx.phpDeletionDispatchWriteRefused = true
+		}
 		markerBatch.recordResolveStats(resolveStats)
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
+		idx.resolver.SetPriorCSharpPartials(nil)
+		if resolveStats != nil && len(resolveStats.RebindPartialNames) > 0 {
+			markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(resolveStats.RebindPartialNames, []string{idx.repoPrefix}))
+		}
+		if idx.isDeletionImporter(absPath) && languages.IsPHPSourcePath(graphPath) {
+			idx.dispatchDeletionImporterPHPFiles([]string{graphPath})
+		}
 		// A global-using edit changes every dependent file's visibility
 		// without touching the files themselves — nothing above re-resolves
 		// them.
@@ -6404,7 +6563,10 @@ func (idx *Indexer) indexFile(
 			// rebuild before its incremental update.
 			if len(oldFuncIDs) > 0 || len(newCloneFuncs) > 0 {
 				if idx.cloneIndex != nil && idx.cloneIndex.Ready() {
-					idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs)
+					if err := idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs); err != nil {
+						idx.logger.Warn("delete of evicted clone rows failed; old rows stay",
+							zap.String("repo", idx.repoPrefix), zap.Error(err))
+					}
 					idx.cloneIndex.UpdateFuncs(idx.graph, idx.repoPrefix, newCloneFuncs, idx.cloneThreshold())
 				} else if idx.cloneIndex != nil {
 					// Never turn the first edit after a warm restart into a hidden
@@ -6431,6 +6593,7 @@ func (idx *Indexer) indexFile(
 			// signature delta so a body-only edit fans out to nothing.
 			affectedStarted := time.Now()
 			markerBatch.recordDropped(idx.reresolveAffectedBy(graphPath, abSnap, result.Nodes))
+			markerBatch.recordResolveStats(idx.rebindIntroducedNamesNow(addedKeys, []string{graphPath}, markerBatch))
 			affectedDuration = time.Since(affectedStarted)
 
 			// Incremental semantic enrichment for this single file. Mirrors the
@@ -6481,6 +6644,10 @@ func (idx *Indexer) indexFile(
 			result:    result,
 			abSnap:    abSnap,
 		}}))
+		markerBatch.recordAddedDeclarations(addedKeys)
+		// Nothing has tried the references of this body yet. A body that joins
+		// this catch-up must not take them for ones that had stayed unresolved.
+		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), []string{graphPath}, nil, nil)
 		// Stamped in the fact write above when the file has a type tier.
 		if !ledgerStamped && markerBatch.add(graphPath, false) {
 			idx.flushReparsePendingEnrichment(markerBatch)
@@ -6688,7 +6855,10 @@ func (idx *Indexer) ResolveAll() {
 
 func (idx *Indexer) resolveAll() error {
 	idx.populateCppIncludeDirs(true)
-	_, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	resolveStats, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	if resolveErr == nil && resolveStats != nil && resolveStats.AttributionSkipped {
+		resolveErr = idx.resolver.MergeCSharpPartialTypes()
+	}
 	if resolveErr != nil && !errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {
 		return resolveErr
 	}
@@ -6856,44 +7026,53 @@ func (idx *Indexer) reresolveFileScopedRaw(filePath string) error {
 // resolver uses, so this behaves identically on the in-memory and disk
 // stores.
 func (idx *Indexer) restubIncomingRefs(graphPath string) ([]string, error) {
-	_, npmConsumers, _, err := idx.restubIncomingRefsForReplacement(graphPath, nil, true, nil, nil)
+	_, npmConsumers, _, err := idx.restubIncomingRefsForReplacement(graphPath, nil, true, nil, nil, nil)
 	return npmConsumers, err
 }
 
 // jsBindings is false for a skipped parse, which says nothing about exports.
-func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *parser.ExtractionResult, jsBindings bool, bindingCallers *[]string, markerBatch *reparsePendingEnrichmentBatch) ([]*graph.Edge, []string, []string, error) {
+func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *parser.ExtractionResult, jsBindings bool, bindingCallers *[]string, sharedNodes *[]*graph.Node, markerBatch *reparsePendingEnrichmentBatch) ([]*graph.Edge, []string, []string, error) {
 	nodes := idx.graph.GetFileNodes(graphPath)
 	if len(nodes) == 0 {
 		return nil, nil, nil, nil
 	}
-	var survivingIDs map[string]struct{}
+	var survivingIDs idKinds
 	if result != nil {
 		freshNodes := extractionNodes(result)
-		survivingIDs = make(map[string]struct{}, len(freshNodes))
+		survivingIDs = make(idKinds, len(freshNodes))
 		for _, fn := range freshNodes {
 			if fn != nil && fn.ID != "" {
-				survivingIDs[idx.prefixPath(fn.ID)] = struct{}{}
+				id := idx.prefixPath(fn.ID)
+				survivingIDs[id] = append(survivingIDs[id], fn.Kind)
 			}
 		}
 	}
 	evicted := make(map[string]struct{}, len(nodes))
 	refIDs := make([]string, 0, len(nodes))
+	var ownerIDs []string
 	for _, n := range nodes {
 		if n == nil {
 			continue
 		}
 		evicted[n.ID] = struct{}{}
-		if n.Kind == graph.KindFile || (n.Name != "" && graph.IsReferenceableSymbol(n.Kind)) {
+		if graph.IsCodeownersOwner(n) {
+			ownerIDs = append(ownerIDs, n.ID)
+		}
+		if n.Kind == graph.KindFile || n.Kind == graph.KindLicense || (n.Name != "" && graph.IsReferenceableSymbol(n.Kind)) {
 			refIDs = append(refIDs, n.ID)
 		}
 	}
-	if len(refIDs) == 0 {
+	if len(refIDs) == 0 && len(ownerIDs) == 0 {
 		return nil, nil, nil, nil
 	}
 	// Fetch the whole changed file's incoming adjacency in one bounded store
 	// operation. On SQLite this is chunked under the parameter limit; more
 	// importantly, it avoids one transaction/query per definition in the file.
 	inEdges := idx.graph.GetInEdgesByNodeIDs(refIDs)
+	var ownerEdges map[string][]*graph.Edge
+	if len(ownerIDs) > 0 {
+		ownerEdges = idx.graph.GetOutEdgesByNodeIDs(ownerIDs)
+	}
 	npmConsumers, err := restubTrackedNpmImportsFromView(idx.graph, evicted, inEdges)
 	if err != nil {
 		return nil, nil, nil, err
@@ -6909,9 +7088,29 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		// The fresh parse is not yet repository-prefixed; node IDs are.
 		fresh = newJSFreshImportIndex(extractionNodes(result), idx.prefixPath)
 	}
-	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
+	typeOwners := newGoTypeOwners(idx.graph, evicted, nodes, idx.prefixedTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
+	batch = append(batch, typeOwners.membersOfNamesakes()...)
+	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
+	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
+		if isSharedNode(n) {
+			statedAt := ""
+			if _, stated := survivingIDs[n.ID]; stated {
+				statedAt = graphPath
+			}
+			links, owner := carrySharedNode(n, sharedNodeLinks(n, inEdges, ownerEdges), func(end string, e *graph.Edge) bool {
+				_, endEvicted := evicted[end]
+				return !endEvicted && e.FilePath != graphPath
+			}, statedAt, idx.graph.GetNode)
+			if len(links) > 0 {
+				carried = append(carried, links...)
+				if owner != nil && sharedNodes != nil {
+					*sharedNodes = append(*sharedNodes, owner)
+				}
+				continue
+			}
+		}
 		if jsModule && n != nil && (!fileSurvives || n.Kind != graph.KindFile) {
 			var files []string
 			carried, batch, files = partitionJSImports(inEdges[n.ID], evicted, fresh, n, fileSurvives, carriedSeen, carried, batch, files)
@@ -6963,8 +7162,19 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			if graph.IsUnresolvedTarget(e.To) {
 				continue // already a pending stub
 			}
-			if graph.EdgeKeptByOtherFile(e.Kind) {
+			if rustOverride(e) {
 				if _, survives := survivingIDs[n.ID]; survives {
+					if _, dup := carriedSeen[e]; !dup {
+						carriedSeen[e] = struct{}{}
+						carried = append(carried, e)
+					}
+				} else if move := openRustOverride(idx.graph, e, n); move != nil {
+					batch = append(batch, *move)
+				}
+				continue
+			}
+			if graph.EdgeKeptByOtherFile(e.Kind) {
+				if _, survives := survivingIDs[n.ID]; survives && !typeOwners.movedInFile(e, n) {
 					if _, dup := carriedSeen[e]; !dup {
 						carriedSeen[e] = struct{}{}
 						carried = append(carried, e)
@@ -6989,6 +7199,10 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				continue
 			}
+			if parkSQLCallsite(e) {
+				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+				continue
+			}
 			edgeStub, isRenamed := restubStubForEdge(e, n, defaultStub)
 			if isRenamed {
 				e.To = edgeStub
@@ -7010,6 +7224,14 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				// rebinds to the same target (idempotent re-parse); a deleted or
 				// moved target leaves the stub honestly unresolved.
 				graph.StashRestubProvenance(e)
+				if !survivingIDs.keeps(n) {
+					marks.Note(e, n)
+					rustMoves.Park(e, n)
+				} else if marks.Shifted(n) {
+					marks.Note(e, n)
+				} else {
+					graph.MarkRestub(e, "", n.FilePath) // it follows its target of today from now on
+				}
 				e.To = goModuleRestubTarget(e, edgeStub)
 				if e.To != edgeStub {
 					e.CrossRepo, e.ConfidenceLabel = false, ""
@@ -7638,12 +7860,18 @@ func (idx *Indexer) excludeMatcher() *excludes.Matcher {
 	return m
 }
 
-// newExcludeMatcher compiles the effective ignore list and warns about
-// re-includes blocked by a parent exclusion or the hard .git rule.
+// newExcludeMatcher compiles patterns with the configured include list, which
+// excludeMu guards: the caller holds it, or no other goroutine can see idx yet.
 func (idx *Indexer) newExcludeMatcher(patterns []string) *excludes.Matcher {
-	m := excludes.NewWithIncludes(effectiveExcludePatterns(patterns), idx.config.Include)
+	return idx.compileExcludeMatcher(patterns, idx.config.Include)
+}
+
+// compileExcludeMatcher compiles the effective ignore list and warns about
+// re-includes blocked by a parent exclusion or the hard .git rule.
+func (idx *Indexer) compileExcludeMatcher(patterns, includes []string) *excludes.Matcher {
+	m := excludes.NewWithIncludes(effectiveExcludePatterns(patterns), includes)
 	idx.warnExcludedNegations(m)
-	idx.warnIncludes(m)
+	idx.warnIncludes(m, includes)
 	return m
 }
 
@@ -8051,6 +8279,7 @@ type incrementalPathMode struct {
 	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
 	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused
 	onRepairedFiles        func(absPaths []string, all bool)
+	stopped                func() bool
 	// hold lets a watcher point attempt park its catch-up (catchup_carry.go);
 	// nil runs it to the end. carried and overtaken are its per-apply halves:
 	// the parked evidence this apply joins, and whether a newer edit is queued.
@@ -8173,6 +8402,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	idx.contractSharedInputsChanged = false
 	idx.contractRestatementErr = nil
 	idx.bindingWriteErr = nil
+	idx.passStopped, idx.passUnread = mode.stopped, nil
+	defer func() { idx.passStopped, idx.passUnread = nil, nil }()
 	idx.contractShortcutReasons = make(map[string]int)
 	idx.contractProjectionTime = 0
 	idx.contractValidationTime = 0
@@ -8273,12 +8504,14 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	}
 
 	// Added discovery roots find implementations without acquiring deletion
-	// authority outside the caller's request. A partial pass instead revisits
-	// only its failed files under the same inputs.
+	// authority outside the caller's request. A partial pass revisits only its
+	// failed files under the same inputs. Under changed ones it needs them too,
+	// because the walk of the root takes JS/TS files only.
 	var extra []string
 	if idx.resolutionInputsChanged && !fullRoot {
 		extra = []string{absRoot}
-	} else if idx.resolutionRetry != nil && !fullRoot {
+	}
+	if idx.resolutionRetry != nil && !fullRoot {
 		for rel := range idx.resolutionRetry.files {
 			extra = append(extra, rel)
 		}
@@ -8349,7 +8582,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				walkErr := idx.walkDisk(absRoot, absPath, func(path string, d os.DirEntry, err error) error {
 					if err != nil {
 						if !os.IsNotExist(err) && !idx.shouldExclude(path, absRoot, d != nil && d.IsDir()) {
-							idx.noteFileIndexFailure(path, err)
+							idx.noteIndexFailure(path, err, true)
 							discoveryFailed = append(discoveryFailed, path)
 						}
 						return nil
@@ -8619,8 +8852,28 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			// later pass takes them again, and their catch-up never runs.
 			finished := appendUniqueSorted(idx.graphFilePaths(reparsedFiles), markerBatch.bindingCallers...)
 			idx.recordPendingResolutionRetry(finished, true, invalidation)
+			if len(discoveryFailed) == 0 {
+				// A retry that names no files reads every JS/TS file of the
+				// repository again. Name those of the rest that no later pass
+				// finds by itself: the files only this pass added, because they
+				// used a deleted one, the ones a changed config or an earlier
+				// stop concerns, and in Merkle mode all of them, because their
+				// new hashes are stored already.
+				completion.retryScoped = true
+				completion.failed = slices.DeleteFunc(appendUniqueSorted(appendUniqueSorted(failedFiles, idx.passUnread...), missingRetry...), func(path string) bool {
+					_, stale := slices.BinarySearch(staleFiles, path)
+					return stale && !merkleMode && !idx.inputsStaleForFile(idx.relKey(path))
+				})
+			}
 		}
 		return nil, err
+	}
+	stoppedShort := len(idx.passUnread) > 0
+	unreadStayChanged := true
+	if stoppedShort {
+		unreadStayChanged = idx.keepUnreadFilesChanged(absRoot, merkleMode)
+		idx.logger.Info("indexer: reindex stopped, the unread files stay changed",
+			zap.String("repo", idx.repoPrefix), zap.Int("unread_files", len(idx.passUnread)))
 	}
 	if len(extractorRestateLangs) > 0 {
 		// The rows inferred from the restated files are inferred again too:
@@ -8637,10 +8890,15 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	failedFiles = appendUniqueSorted(failedFiles, discoveryFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, missingRetry...)
 	invalidation.TypeIDs = appendUniqueSorted(invalidation.TypeIDs, markerBatch.methodOwners...)
-	invalidation.Files = appendUniqueSorted(invalidation.Files, markerBatch.bindingCallers...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.structuralFiles = appendUniqueSorted(invalidation.structuralFiles, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, deletedDependencyFiles...)
+	if markerBatch.exportsChanged {
+		// Through a changed export a name can bind to another declaration.
+		invalidation.Files = appendUniqueSorted(invalidation.Files, markerBatch.bindingCallers...)
+	} else {
+		invalidation.joinCallers(markerBatch.bindingCallers)
+	}
 	mtimes := mode.publication.beginPatchLap(patchMtimes)
 	idx.pruneDeletedFileMtimes(deletedFiles)
 	mtimes.end()
@@ -8737,6 +8995,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		DerivedInvalidation: invalidation,
 		CountsCached:        countsCached,
 		capabilityPrior:     idx.takeCapabilityPrior(),
+		leftUnread:          stoppedShort,
 	}
 	result.pointPublicationCommitted = markerBatch.pointPublicationCommitted
 	result.CrossRepoResolveFiles = appendUniqueSorted(nil, markerBatch.npmConsumerFiles...)
@@ -8755,7 +9014,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// can hide an entire subtree, and torn passes cannot attest a completed
 	// restage. Keep the language-wide fence for either, or for an unsafe ledger.
 	result.failuresRetryable = len(discoveryFailed) == 0 && idx.failedFilesSafelyRetryable(failedFiles)
-	if len(extractorStaleLangs) > 0 && result.mutationErr == nil && result.failuresRetryable {
+	if len(extractorStaleLangs) > 0 && !stoppedShort && result.mutationErr == nil && result.failuresRetryable {
 		idx.reconcileRepoIndexState(context.Background(), absRoot, true)
 	}
 	// A restated language re-derives every stale file it holds, so its stamp
@@ -8763,7 +9022,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// keeps that unstamped, and the next full reconcile would restate the
 	// language again, re-queueing every file for enrichment each time. Stamp
 	// it alone once none of its files failed.
-	if len(extractorRestateLangs) > 0 && result.mutationErr == nil && len(versionChangedFiles) == 0 {
+	if len(extractorRestateLangs) > 0 && !stoppedShort && result.mutationErr == nil && len(versionChangedFiles) == 0 {
 		for lang := range extractorRestateLangs {
 			only := map[string]struct{}{lang: {}}
 			if !slices.ContainsFunc(failedFiles, func(path string) bool { return idx.extractorLangStale(only, path) }) {
@@ -8787,7 +9046,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			idx.clearDeferredPass(graph.DeferredPassEnrich)
 		}
 	}
-	if len(failedFiles) == 0 && !idx.hasStaleGeneratedParserProjections() {
+	if stoppedShort || fullRoot {
+		idx.unreadAfterStop.Store(stoppedShort)
+	}
+	if len(failedFiles) == 0 && !stoppedShort && !idx.hasStaleGeneratedParserProjections() {
 		idx.persistExtractorVersion("c")
 	}
 	// Accepted receipts include inert and metadata-only reparses. Directory
@@ -8796,16 +9058,17 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	recoveredFiles := make([]string, 0, len(staleFiles)+len(walkedDirs))
 	recoveredFiles = append(recoveredFiles, staleFiles...)
 	recoveredFiles = append(recoveredFiles, walkedDirs...)
-	idx.clearRecoveredParseErrors(recoveredFiles, failedFiles, nil)
+	idx.clearRecoveredParseErrors(recoveredFiles, appendUniqueSorted(slices.Clone(failedFiles), idx.passUnread...), nil)
 	finalizeTiming.complete(nil, zap.Int("failed_files", len(failedFiles)),
 		zap.Int("nodes", result.NodeCount), zap.Int("edges", result.EdgeCount),
 		zap.Bool("counts_cached", countsCached))
 	// The failure ledger retries its files under the current inputs and never
 	// reuses their old bindings, so they need not keep this pass uncertified.
-	completion.success = (len(failedFiles) == 0 || result.failuresRetryable) && len(versionChangedFiles) == 0 && result.mutationErr == nil
+	completion.success = (!stoppedShort || (unreadStayChanged && !idx.hasUncertifiedInputChange())) && (len(failedFiles) == 0 || result.failuresRetryable) && len(versionChangedFiles) == 0 && result.mutationErr == nil
 	if !completion.success && len(discoveryFailed) == 0 {
 		completion.failed = appendUniqueSorted(nil, failedFiles...)
 		completion.failed = appendUniqueSorted(completion.failed, versionChangedFiles...)
+		completion.failed = appendUniqueSorted(completion.failed, idx.passUnread...)
 	}
 	if !markerBatch.deferResolverCatchup && !idx.deferResolve.Load() {
 		var carriedRetryFiles []string
@@ -8815,11 +9078,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			retryFull = full
 			result.retriedResolution = true
 			result.DerivedInvalidation.Merge(retryDerived)
-			result.DerivedInvalidation.HierarchyUnchanged = nil
-			result.capabilityPrior = nil
-			result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-			result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+			result.joinRetryFiles(retryFiles)
 			if full {
+				markerBatch.retainParentBindingsForInference(nil, true)
 				if err := idx.resolveAll(); err != nil {
 					idx.logger.Error("indexer: full resolution retry failed", zap.Error(err))
 					markerBatch.recordCatchupErr(err)
@@ -8830,6 +9091,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				idx.persistRefFactsForFiles(retryFiles)
 			}
 		}
+		markerBatch.includeParentRebinds(&result.DerivedInvalidation)
 		if markerBatch.resolutionWriteRefused() {
 			result.ResolutionWriteRefused = true
 			retrySaveFiles := appendUniqueSorted(
@@ -9248,12 +9510,12 @@ func (idx *Indexer) commitContracts(reg *contracts.Registry) {
 		zap.Duration("commit_bulk_elapsed", bulkElapsed))
 }
 
-func (idx *Indexer) warnMissingContractOwners(count int) {
-	if count == 0 {
+func (idx *Indexer) warnMissingContractOwners(missing []contracts.Contract) {
+	if len(missing) == 0 {
 		return
 	}
 	idx.logger.Warn("contract records missing an admitted source owner",
-		zap.String("repo", idx.repoPrefix), zap.Int("count", count))
+		append([]zap.Field{zap.String("repo", idx.repoPrefix)}, contractMissingOwnerFields(missing)...)...)
 }
 
 // recordContractStateMarker persists this repo's contract-tier completion
@@ -9606,7 +9868,7 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 	seenHandlerPaths := make(map[string]struct{})
 	for _, p := range todo {
 		handler := idx.resolveInnermostHandlerFromCandidates(
-			p.trail, p.fallback, p.repoHint, p.srcDir, p.handlerClass, handlerCandidates,
+			p.trail, p.fallback, p.repoHint, p.srcDir, p.handlerClass, p.registrationSymbol, handlerCandidates,
 		)
 		// A handler with no file, such as a stdlib or dependency stub, has no
 		// body to enrich from: the contract keeps its registration. So does a
@@ -9749,7 +10011,7 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 }
 
 func (idx *Indexer) resolveInnermostHandlerFromCandidates(
-	trail, fallback, repoHint, srcDir, handlerClass string,
+	trail, fallback, repoHint, srcDir, handlerClass, registrationSymbol string,
 	byName map[string][]*graph.Node,
 ) *graph.Node {
 	var owner *graph.Node
@@ -9813,6 +10075,16 @@ func (idx *Indexer) resolveInnermostHandlerFromCandidates(
 			}
 		}
 		n := pickHandlerCandidate(nodes, repoHint, srcDir)
+		if n == nil {
+			// Several functions have this name. The extractor has looked in
+			// the route's own file already; without its answer, a wrapper
+			// named before this candidate would win.
+			for _, candidate := range nodes {
+				if candidate != nil && candidate.ID == registrationSymbol {
+					n = candidate
+				}
+			}
+		}
 		if n != nil {
 			best = n
 		}
@@ -10722,7 +10994,8 @@ func (idx *Indexer) lookupVarTypeForContract(
 
 func parseFirstNonErrorReturnType(sig string) string {
 	sig = strings.TrimSpace(sig)
-	if !strings.HasPrefix(sig, "func") {
+	// JavaScript and TypeScript headers start with `function`.
+	if !strings.HasPrefix(sig, "func") || strings.HasPrefix(sig, "function") {
 		return ""
 	}
 	sig = strings.TrimSpace(strings.TrimPrefix(sig, "func"))
@@ -11147,40 +11420,59 @@ func rootManifests() []rootManifest {
 	}
 }
 
-// extractExternalModules reads every manifest rootManifests names and writes
-// KindModule nodes plus EdgeDependsOnModule edges into the graph.
-// A synthetic KindFile node is emitted for each manifest itself so the
-// edges have a real source endpoint that survives applyRepoPrefix.
-// Safe to call when a manifest does not exist.
-//
-// Import-node → module-node edges (per the broader coverage spec)
-// are deferred to v2; the v1 file-level edge is already enough for
-// agents asking "what does this repo depend on".
-func (idx *Indexer) extractExternalModules() {
+// extractExternalModules restores deferred module links on restart.
+func (idx *Indexer) extractExternalModules() error {
 	if !idx.config.Coverage.IsEnabled("modules") {
-		return
+		return nil
 	}
-	for _, m := range rootManifests() {
-		idx.extractOneModuleManifest(m.path, m.parse, m.ownPathFromSrc)
+	// LinkImportsIn only adds edges. If a later read fails and a dependency
+	// changes before retry, links from an earlier manifest would survive.
+	manifests := rootManifests()
+	sources := make([][]byte, len(manifests))
+	for i, m := range manifests {
+		src, err := idx.readModuleManifest(m.path)
+		if err != nil {
+			return err
+		}
+		sources[i] = src
+	}
+	for i, m := range manifests {
+		if src := sources[i]; src != nil {
+			idx.extractOneModuleManifestSource(m.path, src, m.parse, m.ownPathFromSrc)
+		}
 	}
 
 	// After per-manifest module extraction, detect whether this repo's
 	// root is a package-manager workspace and materialise its
 	// root→member edges.
 	idx.extractPackageWorkspace()
+	return nil
 }
 
-// extractOneModuleManifest reads a single manifest file from the
-// repo root, parses it via the supplied parser, and writes the
-// resulting nodes/edges + import-link edges into the graph. Used
-// from extractExternalModules's per-manifest dispatch.
-func (idx *Indexer) extractOneModuleManifest(relPath string, parse func([]byte) []modules.Spec, ownPathFromSrc func([]byte) string) {
-	manifestAbs := filepath.Join(idx.rootPath, relPath)
-	src, err := idx.readFileContent(manifestAbs)
-	if err != nil {
-		return
+func (idx *Indexer) extractOneModuleManifest(relPath string, parse func([]byte) []modules.Spec, ownPathFromSrc func([]byte) string) error {
+	src, err := idx.readModuleManifest(relPath)
+	if err != nil || src == nil {
+		return err
 	}
 	idx.extractOneModuleManifestSource(relPath, src, parse, ownPathFromSrc)
+	return nil
+}
+
+// readModuleManifest returns nil without an error for absent manifests.
+func (idx *Indexer) readModuleManifest(relPath string) ([]byte, error) {
+	manifestAbs := filepath.Join(idx.rootPath, relPath)
+	src, err := idx.readFileContent(manifestAbs)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, source.ErrNotInSource) {
+		return nil, nil
+	}
+	if err != nil {
+		// Match FilesystemSource: a directory is not a manifest.
+		if idx.contentSource() == nil && dirExists(manifestAbs) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading module manifest %s: %w", relPath, err)
+	}
+	return src, nil
 }
 
 // extractOneModuleManifestSource materialises a manifest from caller-owned
@@ -11218,12 +11510,9 @@ func (idx *Indexer) extractOneModuleManifestSource(
 			manifestNode.Meta = map[string]any{"php_autoload_roots": encodeComposerAutoloadRoots(roots)}
 		}
 	}
-	// The TOML extractor stamps the same name on its own node for this file.
-	// This node replaces it, so carry the name the Rust resolver reads.
+	// Preserve the same Cargo targets as the TOML extractor on replacement.
 	if filepath.Base(relPath) == "Cargo.toml" {
-		if name := modules.CargoLibraryName(src); name != "" {
-			manifestNode.Meta = map[string]any{"cargo_library_name": name}
-		}
+		modules.ApplyCargoTargets(manifestNode, src)
 	}
 	allNodes := append([]*graph.Node{manifestNode}, nodes...)
 	idx.applyRepoPrefix(allNodes, edges)

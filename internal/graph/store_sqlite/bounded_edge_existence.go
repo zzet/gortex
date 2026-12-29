@@ -90,9 +90,9 @@ SELECT wanted.from_id, wanted.to_id, wanted.kind
 FROM wanted
 WHERE EXISTS (
     SELECT 1
-    FROM edges
-    WHERE edges.from_id = wanted.from_id
-      AND edges.to_id = wanted.to_id
+    FROM edges INDEXED BY edges_by_from_to
+    WHERE edges.from_key = (SELECT key FROM symbol_ids WHERE text = wanted.from_id)
+      AND edges.to_key = (SELECT key FROM symbol_ids WHERE text = wanted.to_id)
       AND edges.kind = wanted.kind
       AND edges.view_gen = ?
     LIMIT 1

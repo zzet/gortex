@@ -2,6 +2,7 @@ package agents
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,16 +22,36 @@ import (
 // when the target client uses a different shape (e.g. Cline's
 // alwaysAllow list, Kiro's autoApprove list).
 func UpsertMCPServer(root map[string]any, serverName string, entry map[string]any, opts ApplyOpts) (changed bool) {
-	servers, ok := root["mcpServers"].(map[string]any)
-	if !ok {
-		servers = make(map[string]any)
+	changed, _ = UpsertMCPServerChecked(root, serverName, entry, opts)
+	return changed
+}
+
+// UpsertMCPServerChecked is UpsertMCPServer with an error when an existing
+// mcpServers value is not a JSON object. In that case the root is left
+// unchanged rather than replacing the user's data with a fresh map.
+func UpsertMCPServerChecked(root map[string]any, serverName string, entry map[string]any, opts ApplyOpts) (bool, error) {
+	servers, err := mcpServersForUpsert(root)
+	if err != nil {
+		return false, err
 	}
 	if _, exists := servers[serverName]; exists && !opts.Force {
-		return false
+		return false, nil
 	}
 	servers[serverName] = entry
 	root["mcpServers"] = servers
-	return true
+	return true, nil
+}
+
+func mcpServersForUpsert(root map[string]any) (map[string]any, error) {
+	raw, exists := root["mcpServers"]
+	if !exists || raw == nil {
+		return make(map[string]any), nil
+	}
+	servers, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("mcpServers is not a JSON object; the file was left unchanged")
+	}
+	return servers, nil
 }
 
 // RemoveMCPServer deletes serverName from the {"mcpServers": {...}}
@@ -66,21 +87,29 @@ func RemoveMCPServer(root map[string]any, serverName string) (changed bool) {
 // rewrite. User-customized entries (anything that doesn't look like
 // Gortex authored it) are left untouched unless opts.Force is set.
 func UpsertMCPServerWithMigration(root map[string]any, serverName string, entry map[string]any, opts ApplyOpts) (changed bool) {
-	servers, ok := root["mcpServers"].(map[string]any)
-	if !ok {
-		servers = make(map[string]any)
+	changed, _ = UpsertMCPServerWithMigrationChecked(root, serverName, entry, opts)
+	return changed
+}
+
+// UpsertMCPServerWithMigrationChecked is UpsertMCPServerWithMigration with an
+// error when an existing mcpServers value is not a JSON object. In that case
+// the root is left unchanged.
+func UpsertMCPServerWithMigrationChecked(root map[string]any, serverName string, entry map[string]any, opts ApplyOpts) (bool, error) {
+	servers, err := mcpServersForUpsert(root)
+	if err != nil {
+		return false, err
 	}
 	if existing, exists := servers[serverName]; exists {
 		if MCPEntriesEqual(existing, entry) {
-			return false
+			return false, nil
 		}
 		if !opts.Force && !IsGortexAuthoredMCPEntry(existing) {
-			return false
+			return false, nil
 		}
 	}
 	servers[serverName] = entry
 	root["mcpServers"] = servers
-	return true
+	return true, nil
 }
 
 // IsGortexAuthoredMCPEntry returns true for MCP server stanzas that

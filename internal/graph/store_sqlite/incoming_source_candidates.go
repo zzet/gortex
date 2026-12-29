@@ -13,9 +13,9 @@ var _ graph.BoundedIncomingSourceCandidateReader = (*Store)(nil)
 // Same checked indexed incoming shape as boundedIncomingAdjacencySQL, but
 // retain only the two columns needed for post-cursor ownership and dedup.
 // No DISTINCT: a raw row is charged even when its source repeats.
-const readIncomingSourceCandidatesSQL = `SELECT from_id, file_path
+const readIncomingSourceCandidatesSQL = `SELECT ` + edgeFromText + `, ` + edgeFileText + `
 FROM edges INDEXED BY edges_by_to
-WHERE to_id = ? AND kind = ? AND from_id <> '' AND view_gen = ?
+WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND from_key <> 0 AND view_gen = ?
 LIMIT ?`
 
 func (s *Store) ReadIncomingSourceCandidates(ctx context.Context, targetIDs []string, kind graph.EdgeKind) (map[string][]graph.IncomingSourceCandidate, error) {

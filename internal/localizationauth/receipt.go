@@ -1,5 +1,11 @@
-// Package localizationauth carries one-shot terminal receipts between the
-// Gortex MCP server and short-lived Claude Code hook processes.
+// Package localizationauth carries one-shot terminal and batch receipts
+// between the Gortex MCP server and short-lived native hook processes.
+//
+// The daemon and hooks must share the same private session directory. If
+// GORTEX_HOOK_SESSION_DIR overrides the default cache, set it for both and
+// allow access only to their user. Nonces pair calls across processes, not
+// across mutually untrusted users. A batch receipt is not proof by itself:
+// the hook checks the requested edits and both file digests against disk.
 package localizationauth
 
 import (
@@ -90,6 +96,15 @@ func Publish(token string, receipt Receipt) bool {
 		Receipt:         receipt,
 		CreatedUnixNano: time.Now().UnixNano(),
 	}
+	return writeReceipt(path, envelope, true)
+}
+
+// Batch pairing files need atomic visibility to the next process, not
+// durability across a machine restart. Terminal receipts retain their sync.
+func writeReceipt(path string, envelope any, durable bool) bool {
+	if path == "" {
+		return false
+	}
 	data, err := json.Marshal(envelope)
 	if err != nil {
 		return false
@@ -116,8 +131,10 @@ func Publish(token string, receipt Receipt) bool {
 	if _, err := tmp.Write(data); err != nil {
 		return false
 	}
-	if err := tmp.Sync(); err != nil {
-		return false
+	if durable {
+		if err := tmp.Sync(); err != nil {
+			return false
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return false
@@ -189,14 +206,19 @@ func receiptPath(token string) (string, string, bool) {
 }
 
 func receiptRoot() string {
-	base := strings.TrimSpace(os.Getenv(hookSessionDirEnvVar))
-	if base == "" {
-		base = filepath.Join(platform.OSCacheDir(), "sessions")
-	}
+	base := receiptBase()
 	if base == "" {
 		return ""
 	}
 	return filepath.Join(base, "localization-terminal-v3", "receipts")
+}
+
+func receiptBase() string {
+	base := strings.TrimSpace(os.Getenv(hookSessionDirEnvVar))
+	if base == "" {
+		base = filepath.Join(platform.OSCacheDir(), "sessions")
+	}
+	return base
 }
 
 func fresh(createdUnixNano int64) bool {

@@ -71,3 +71,36 @@ func TestDExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+// The grammar's tags query also names aliases and mixin templates.
+func TestDExtractor_AliasAndMixinTemplate(t *testing.T) {
+	src := []byte("module m;\n\nalias Id = int;\n\nmixin template Logging(T) {\n    void log() {}\n}\n")
+
+	res, err := NewDExtractor().Extract("m.d", src)
+	require.NoError(t, err)
+
+	var names []string
+	for _, n := range res.Nodes {
+		if n.Kind != graph.KindFile {
+			names = append(names, n.Name)
+		}
+	}
+	assert.Contains(t, names, "Id")
+	assert.Contains(t, names, "Logging")
+}
+
+// An alias or a mixin template takes a name only when nothing else declares it.
+func TestDExtractor_AliasYieldsToDefinition(t *testing.T) {
+	src := []byte("module m;\n\nclass V : Base {\n    alias visit = Base.visit;\n    override void visit(Type t) {}\n}\n\n" +
+		"mixin template Init(R) {}\n\nR Init(R)(R r) {\n    return r;\n}\n")
+
+	res, err := NewDExtractor().Extract("m.d", src)
+	require.NoError(t, err)
+
+	kinds := map[string]graph.NodeKind{}
+	for _, n := range res.Nodes {
+		kinds[n.Name] = n.Kind
+	}
+	assert.Equal(t, graph.KindFunction, kinds["visit"])
+	assert.Equal(t, graph.KindFunction, kinds["Init"])
+}

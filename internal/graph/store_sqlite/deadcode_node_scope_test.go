@@ -82,6 +82,7 @@ func TestDeadCodeWorkspaceIndexSeeksAndUpgradePreservesGenerations(t *testing.T)
 	}
 	require.NoError(t, s.Close())
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`DROP INDEX nodes_by_effective_workspace; PRAGMA user_version = 40`)
 		require.NoError(t, err)
 	})

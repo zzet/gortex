@@ -2,6 +2,7 @@ package trigram
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"math/bits"
@@ -124,7 +125,7 @@ func GrepRegexpPathsBounded(
 		}
 		paths = kept
 	}
-	return grepPathsBoundedMatch(ctx, root, paths, re.MatchString, limit, maxFiles)
+	return grepPathsBoundedMatch(ctx, root, paths, re.Match, limit, maxFiles)
 }
 
 func grepPathsBounded(
@@ -138,9 +139,10 @@ func grepPathsBounded(
 	if query == "" {
 		return nil, BoundedSearchStats{CandidateFiles: len(paths), Incomplete: ctx.Err() != nil}
 	}
+	needle := []byte(query)
 	return grepPathsBoundedMatch(
 		ctx, root, paths,
-		func(text string) bool { return strings.Contains(text, query) },
+		func(text []byte) bool { return bytes.Contains(text, needle) },
 		limit, maxFiles,
 	)
 }
@@ -152,7 +154,7 @@ func grepPathsBoundedMatch(
 	ctx context.Context,
 	root string,
 	paths []string,
-	match func(string) bool,
+	match func([]byte) bool,
 	limit int,
 	maxFiles int,
 ) ([]Match, BoundedSearchStats) {
@@ -207,11 +209,10 @@ func grepPathsBoundedMatch(
 				cancelled = true
 				break
 			}
-			text := scanner.Text()
-			if !match(text) {
+			if !match(scanner.Bytes()) {
 				continue
 			}
-			matches = append(matches, Match{Path: rel, Line: line, Text: text})
+			matches = append(matches, Match{Path: rel, Line: line, Text: scanner.Text()})
 			if limit > 0 && len(matches) >= limit {
 				stats.Incomplete = true
 				_ = f.Close()
@@ -243,6 +244,7 @@ func grepLiteralPathsBounded(
 		stats.Incomplete = ctx.Err() != nil
 		return nil, stats
 	}
+	needle := []byte(query)
 	candidateCount := len(paths)
 	paths = selectBoundedPaths(paths, maxFiles, preferPath, query)
 	if len(paths) < candidateCount {
@@ -289,11 +291,10 @@ func grepLiteralPathsBounded(
 				cancelled = true
 				break
 			}
-			text := scanner.Text()
-			if !containsIdentifierBounded(text, query) {
+			if !containsIdentifierBounded(scanner.Bytes(), needle) {
 				continue
 			}
-			matches = append(matches, Match{Path: rel, Line: line, Text: text})
+			matches = append(matches, Match{Path: rel, Line: line, Text: scanner.Text()})
 			accepted = true
 			break
 		}
@@ -410,30 +411,31 @@ func prioritizeBoundedPaths(paths []string, prefer func(string) bool) []string {
 	return prioritized
 }
 
-func containsIdentifierBounded(text, query string) bool {
+func containsIdentifierBounded(text, query []byte) bool {
 	for offset := 0; offset <= len(text)-len(query); {
-		rel := strings.Index(text[offset:], query)
+		rel := bytes.Index(text[offset:], query)
 		if rel < 0 {
 			return false
 		}
 		start := offset + rel
 		end := start + len(query)
-		first, _ := utf8.DecodeRuneInString(query)
-		last, _ := utf8.DecodeLastRuneInString(query)
+		first, _ := utf8.DecodeRune(query)
+		last, _ := utf8.DecodeLastRune(query)
 		leftOK := !isIdentifierRune(first) || start == 0
 		if !leftOK {
-			previous, _ := utf8.DecodeLastRuneInString(text[:start])
+			previous, _ := utf8.DecodeLastRune(text[:start])
 			leftOK = !isIdentifierRune(previous)
 		}
 		rightOK := !isIdentifierRune(last) || end == len(text)
 		if !rightOK {
-			next, _ := utf8.DecodeRuneInString(text[end:])
+			next, _ := utf8.DecodeRune(text[end:])
 			rightOK = !isIdentifierRune(next)
 		}
 		if leftOK && rightOK {
 			return true
 		}
-		offset = start + len(query)
+		// A rejected occurrence can overlap a valid one. Advance only one byte.
+		offset = start + 1
 	}
 	return false
 }

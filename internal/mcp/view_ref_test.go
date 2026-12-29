@@ -579,6 +579,9 @@ func TestRefViewBuildingServesTheOlderGenerationAsAFallback(t *testing.T) {
 		RefViewID:  views[0].RefViewID,
 		State:      store_sqlite.RefViewBuilding,
 		BuildToken: "build-token-1",
+		Progress: &indexer.RefViewBuildProgress{
+			Phase: indexer.RefViewBuildQueued, Place: 3, Since: time.Unix(1767225600, 0),
+		},
 	}, rider)
 	if err != nil {
 		t.Fatalf("refViewBuilding: %v", err)
@@ -598,6 +601,14 @@ func TestRefViewBuildingServesTheOlderGenerationAsAFallback(t *testing.T) {
 	}
 	if view.rider.RetryAfter <= 0 {
 		t.Error("a building answer carries no retry hint")
+	}
+	const progress = "build-token-1 (number 3 in the build queue, waiting since 2026-01-01T00:00:00Z)"
+	if !strings.Contains(view.rider.FallbackReason, progress) {
+		t.Errorf("fallback_reason = %q, want it to say %q", view.rider.FallbackReason, progress)
+	}
+	fields := viewRiderFields(view)
+	if fields["build_phase"] != "queued" || fields["build_place"] != 3 || fields["build_since"] != "2026-01-01T00:00:00Z" {
+		t.Errorf("the rider does not say what the build waits for: %v", fields)
 	}
 	if view.reader == nil {
 		t.Error("the labelled fallback served nothing at all")

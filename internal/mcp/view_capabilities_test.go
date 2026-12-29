@@ -331,11 +331,9 @@ func TestWithdrawnSourceSnapshotFailsReadsNotSearches(t *testing.T) {
 	}
 }
 
-// The impact ranking blends an already-published transitive reach index into
-// its reach axis. Those records are built over the base corpus and stamped on
-// base node metadata, so under a routed view they describe a corpus the caller
-// did not ask about — the ranking has to fall back to the view's own depth-1
-// fan-in, which is what it does whenever nothing has been published at all.
+// Published reach records are built over the base corpus, so under a routed
+// view they describe a corpus the caller did not ask about. The ranking counts
+// the direct callers its own reader shows, on the base and in the view alike.
 func TestImpactReachIndexIsNotBlendedIntoAViewRanking(t *testing.T) {
 	stack := newViewStack(t)
 	// Two callers chained into Keeper, both in the file the commit
@@ -357,21 +355,19 @@ func TestImpactReachIndexIsNotBlendedIntoAViewRanking(t *testing.T) {
 	})
 	reach.BuildIndex(stack.store)
 
-	// The control, and the proof the fixture is not vacuous: on the base the
-	// record is consumed and carries the ranking past the direct fan-in.
 	base := stack.impactRow(t, nil, "repo/keep.go::Keeper")
-	baseReach, baseFanIn := base["reach_count"], base["fan_in"]
-	if toFloat(t, baseReach) <= toFloat(t, baseFanIn) {
-		t.Fatalf("the base ranking consumed no reach record: reach_count=%v fan_in=%v", baseReach, baseFanIn)
-	}
-
 	view := stack.impactRow(t,
 		map[string]any{"kind": "worktree", "checkout_id": viewTestWorktree},
 		"repo/keep.go::Keeper")
-	viewReach, viewFanIn := view["reach_count"], view["fan_in"]
-	if toFloat(t, viewReach) != toFloat(t, viewFanIn) {
-		t.Errorf("the routed ranking blended base reach records in: reach_count=%v, view fan_in=%v",
-			viewReach, viewFanIn)
+	for name, row := range map[string]map[string]any{"base": base, "view": view} {
+		if toFloat(t, row["reach_count"]) != toFloat(t, row["fan_in"]) {
+			t.Errorf("the %s ranking blended reach records in: reach_count=%v, fan_in=%v",
+				name, row["reach_count"], row["fan_in"])
+		}
+	}
+	// The proof the fixture is not vacuous: the view hides a direct caller.
+	if toFloat(t, view["fan_in"]) >= toFloat(t, base["fan_in"]) {
+		t.Errorf("the view kept the base's callers: view fan_in=%v, base fan_in=%v", view["fan_in"], base["fan_in"])
 	}
 }
 

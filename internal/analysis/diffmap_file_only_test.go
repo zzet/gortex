@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -152,6 +153,27 @@ func BenchmarkMapGitDiffWithoutGraph(b *testing.B) {
 			}
 		})
 	}
+}
+
+// A deleted line and a changed line can share a report hunk while they map to
+// different symbols, so the identity must tell the two diffs apart.
+func TestDiffIdentityTellsADeletedFromAChangedLine(t *testing.T) {
+	fileOnly := func(hunk string) *DiffResult {
+		parsed := ParseUnifiedDiff("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n" + hunk)
+		hunks, files := ReportHunksAndChanges(parsed)
+		diff, _, err := MapDiffSpansContext(t.Context(), nil, "", MatchSpansFromParsed(parsed), hunks, files)
+		require.NoError(t, err)
+		return diff
+	}
+	identity := func(diff *DiffResult) string {
+		var b strings.Builder
+		diff.WriteIdentity(&b)
+		return b.String()
+	}
+	deleted, changed := fileOnly("@@ -10 +9,0 @@\n-gone\n"), fileOnly("@@ -9 +9 @@\n-old\n+new\n")
+	require.Len(t, deleted.Hunks, 1)
+	require.Equal(t, deleted.Hunks, changed.Hunks)
+	require.NotEqual(t, identity(deleted), identity(changed))
 }
 
 func BenchmarkJoinHunksFileOnlyMode(b *testing.B) {

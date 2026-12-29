@@ -36,7 +36,7 @@ const expressInlineCallCap = 64
 
 // ExpressInlineHandlerNodeID is the deterministic id of the synthetic
 // handler node a route's inline arrow is attributed to. The contracts layer
-// reconstructs it from the route call line to anchor the route Contract.
+// finds the node by its line to anchor the route Contract.
 func ExpressInlineHandlerNodeID(filePath string, line int) string {
 	return filePath + "::express-handler@" + strconv.Itoa(line)
 }

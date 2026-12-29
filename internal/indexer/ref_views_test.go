@@ -174,6 +174,94 @@ func waitRefViewIdle(t *testing.T, m *RefViewManager) {
 	}, 15*time.Second, 5*time.Millisecond)
 }
 
+func TestRefViewAliasQueuedClaimHasOneOwner(t *testing.T) {
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	f.setRef("refs/heads/feature", commit)
+	gate := NewViewBuildGate()
+	tune := func(cfg *RefViewManagerConfig) { cfg.Gate = gate }
+	owner := f.certifiedManager(nil, tune)
+	follower := f.certifiedManager(nil, tune)
+	t.Cleanup(func() {
+		require.NoError(t, follower.Close())
+		require.NoError(t, owner.Close())
+	})
+	ctx := t.Context()
+	branch, exact := f.request("refs/heads/feature"), f.commitRequest(commit)
+	waiting, err := owner.EnsureRefView(ctx, branch)
+	require.NoError(t, err)
+	require.NotNil(t, waiting.Progress)
+	require.Equal(t, RefViewBuildWarmup, waiting.Progress.Phase)
+	claim := f.builds(waiting.RefViewID)[0]
+	// A queued owner writes no heartbeats. Age its stamp past the window
+	// before the alias first claims (writer), then polls (read pool).
+	require.NoError(t, f.catalog.TouchRefViewBuild(ctx, claim.BuildID, claim.BuildToken, 1))
+	joined, err := follower.EnsureRefView(ctx, exact)
+	require.NoError(t, err)
+	require.Equal(t, waiting.BuildToken, joined.BuildToken)
+	require.Equal(t, waiting.Progress, joined.Progress)
+	written := f.store.WALWriteMark()
+	poll, err := owner.EnsureRefView(ctx, exact)
+	require.NoError(t, err)
+	require.Equal(t, waiting.BuildToken, poll.BuildToken)
+	require.Equal(t, waiting.Progress, poll.Progress)
+	require.Equal(t, written, f.store.WALWriteMark())
+
+	// Cancelling the follower must not close the claim or lose the run.
+	require.NoError(t, follower.Close())
+	again, err := owner.EnsureRefView(ctx, exact)
+	require.NoError(t, err)
+	require.Equal(t, waiting.BuildToken, again.BuildToken)
+	require.Equal(t, waiting.Progress, again.Progress)
+	require.Equal(t, store_sqlite.ViewGenerationBuilding, f.builds(waiting.RefViewID)[0].State)
+	gate.Open()
+	waitRefViewIdle(t, owner)
+	ready := f.view(waiting.RefViewID)
+	require.Equal(t, store_sqlite.RefViewReady, ready.State)
+	require.Positive(t, ready.ActiveGenerationID)
+	require.Equal(t, ready.ActiveGenerationID, f.view(joined.RefViewID).ActiveGenerationID)
+	require.Len(t, f.generations(), 1)
+}
+
+func TestRefViewAliasClaimEndsWhenAdoptionFails(t *testing.T) {
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	f.setRef("refs/heads/feature", commit)
+	graph, found, err := f.catalog.GetDedicatedGraph(t.Context(), f.graphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	graph.State = store_sqlite.DedicatedGraphClosing
+	gate := NewViewBuildGate()
+	m := f.certifiedManager(func() {
+		// Close after the physical build, before either selector can adopt.
+		if err := f.catalog.UpsertDedicatedGraph(t.Context(), graph); err != nil {
+			t.Errorf("close graph: %v", err)
+		}
+	}, func(cfg *RefViewManagerConfig) { cfg.Gate = gate })
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+	owner, err := m.EnsureRefView(t.Context(), f.request("refs/heads/feature"))
+	require.NoError(t, err)
+	follower, err := m.EnsureRefView(t.Context(), f.commitRequest(commit))
+	require.NoError(t, err)
+	require.Equal(t, owner.BuildToken, follower.BuildToken)
+	require.Equal(t, owner.Progress, follower.Progress)
+	gate.Open()
+	waitRefViewIdle(t, m)
+	for _, id := range []string{owner.RefViewID, follower.RefViewID} {
+		view := f.view(id)
+		require.Equal(t, store_sqlite.RefViewFailed, view.State)
+		require.NotEmpty(t, view.LastError)
+		require.Zero(t, view.ActiveGenerationID)
+	}
+	require.Equal(t, store_sqlite.ViewGenerationFailed, f.builds(owner.RefViewID)[0].State)
+	require.Empty(t, f.builds(follower.RefViewID))
+	generations := f.generations()
+	require.Len(t, generations, 1)
+	require.Equal(t, store_sqlite.ViewGenerationSuperseded, generations[0].State)
+}
+
 func TestRefViewAliasFailedBuildReachesFollower(t *testing.T) {
 	f := newRefViewFixture(t)
 	publishCommittedBase(t, f)

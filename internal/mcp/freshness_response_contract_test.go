@@ -4,7 +4,9 @@ package mcp
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,6 +43,12 @@ func TestFreshnessResponseContractNormalizesFileReadPaths(t *testing.T) {
 						require.False(t, res.IsError, resultText(res))
 						freshness, ok := resultJSON(t, res)["freshness"].(map[string]any)
 						require.True(t, ok, "pending file read lacks freshness: %s", resultText(res))
+						if tool == "read_file" {
+							require.Equal(t, "exact", freshness["content_freshness"])
+							require.NotContains(t, freshness, "stale")
+						} else {
+							require.NotContains(t, freshness, "content_freshness")
+						}
 						require.Equal(t, "pending", freshness["graph_freshness"])
 						require.Equal(t, expectedScope, freshness["freshness_scope"])
 						require.EqualValues(t, 1, freshness["pending_file_count"])
@@ -50,6 +58,36 @@ func TestFreshnessResponseContractNormalizesFileReadPaths(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFreshnessResponseContractTruncatedReadIsNotExact(t *testing.T) {
+	s, root := newRelationFixture(t)
+	path := filepath.Join(root, "target.go")
+	s.SetWatcher(&watchedTierFixture{paths: map[string]indexer.MutationTierState{path: {Generation: 1, AckAt: time.Now()}}})
+	ctx := withRequestProjectionFacts(t.Context())
+	read := s.wrapToolHandler(s.handleReadFile)
+	args := map[string]any{"path": "target.go", "format": "json"}
+	first, err := read(ctx, makeReq("read_file", args))
+	require.NoError(t, err)
+	require.Equal(t, "exact", resultJSON(t, first)["freshness"].(map[string]any)["content_freshness"])
+
+	args["max_chars"] = float64(4)
+	res, err := read(ctx, makeReq("read_file", args))
+	require.NoError(t, err)
+	answer := resultJSON(t, res)
+	require.Equal(t, true, answer["content_truncated"])
+	freshness := answer["freshness"].(map[string]any)
+	require.Equal(t, "pending", freshness["graph_freshness"])
+	require.NotContains(t, freshness, "content_freshness")
+
+	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("// updated\n", 500)), 0o600))
+	res, err = read(ctx, makeReq("read_file", map[string]any{"path": "target.go", "format": "json", "max_bytes": float64(350)}))
+	require.NoError(t, err)
+	answer = resultJSON(t, res)
+	require.NotContains(t, answer, "content")
+	freshness = answer["freshness"].(map[string]any)
+	require.Equal(t, "pending", freshness["graph_freshness"])
+	require.NotContains(t, freshness, "content_freshness")
 }
 
 func TestFreshnessResponseContractRequireFreshRefusalNamesSelectedTier(t *testing.T) {

@@ -239,17 +239,45 @@ func movedPast(g graph.Reader, entries []parkedEntry) map[uint64]bool {
 // for a JS/TS target it also reads the references that bind through target's
 // module, on a store that indexes them.
 func PersistedParkedReferences(g graph.Store, target *graph.Node, goModule string) []ParkedReference {
-	if g == nil || target == nil {
+	return PersistedParkedReferencesOf(g, []*graph.Node{target}, func(string) string { return goModule })
+}
+
+// PersistedParkedReferencesOf is PersistedParkedReferences for several
+// targets. It reads each placeholder once: every method of one name in a
+// repository shares the same ones.
+func PersistedParkedReferencesOf(g graph.Store, targets []*graph.Node, goModule func(repoPrefix string) string) []ParkedReference {
+	if g == nil {
 		return nil
 	}
-	ids := graph.UnresolvedNameCandidateIDs(target)
-	if spec := goModuleSpec(target, goModule); spec != "" {
-		ids = append(ids, graph.UnresolvedMarker+"extern::"+spec)
+	var ids []string
+	wanted := make(map[string]bool, len(targets))
+	placeholders := make(map[string]bool)
+	modules := make(map[string]string)
+	for _, target := range targets {
+		if target == nil {
+			continue
+		}
+		wanted[target.ID] = true
+		candidates := graph.UnresolvedNameCandidateIDs(target)
+		module, known := modules[target.RepoPrefix]
+		if !known {
+			module = goModule(target.RepoPrefix)
+			modules[target.RepoPrefix] = module
+		}
+		if spec := goModuleSpec(target, module); spec != "" {
+			candidates = append(candidates, graph.UnresolvedMarker+"extern::"+spec)
+		}
+		for _, id := range candidates {
+			if !placeholders[id] {
+				placeholders[id] = true
+				ids = append(ids, id)
+			}
+		}
 	}
 	var out []ParkedReference
 	seen := make(map[ParkedReference]bool)
 	add := func(e *graph.Edge, placeholder string) {
-		if e == nil || graph.RestubPrevTo(e) != target.ID {
+		if e == nil || !wanted[graph.RestubPrevTo(e)] {
 			return
 		}
 		ref := ParkedReference{FromID: e.From, Kind: e.Kind, FilePath: e.FilePath, Line: e.Line, Placeholder: placeholder}
@@ -265,8 +293,10 @@ func PersistedParkedReferences(g graph.Store, target *graph.Node, goModule strin
 			}
 		}
 	}
-	for _, e := range jsModuleUnresolvedBindings(g, target) {
-		add(e, e.To)
+	for _, target := range targets {
+		for _, e := range jsModuleUnresolvedBindings(g, target) {
+			add(e, e.To)
+		}
 	}
 	return out
 }
@@ -279,7 +309,7 @@ func PersistedParkedReferences(g graph.Store, target *graph.Node, goModule strin
 // that holds its ledger.
 func jsModuleUnresolvedBindings(g graph.Store, target *graph.Node) []*graph.Edge {
 	indexed, ok := g.(interface{ JSModuleDependents(string) []*graph.Edge })
-	if !ok || !closureJSTSPath(target.FilePath) {
+	if !ok || target == nil || !closureJSTSPath(target.FilePath) {
 		return nil
 	}
 	var queue []string

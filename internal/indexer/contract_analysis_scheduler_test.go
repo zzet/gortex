@@ -11,10 +11,90 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
+
+func TestContractSchedulerReportsMissingOwnerToWaiter(t *testing.T) {
+	f := newContractWorkerFixture(t)
+	req := f.request(t, "repo-a", "missing-owner")
+	snapshot := req.Snapshot
+	files := make(map[string]ContractFollowupFile)
+	for _, file := range snapshot.Files {
+		files[file.Path] = file
+	}
+	engine := newContractConvergence(t.Context(), req, files, map[string]bool{"repo-a": true, "repo-b": true}, &ContractFollowupReport{})
+	defer engine.closeEnrichment()
+	scan, clock, err := engine.fullScan()
+	require.NoError(t, err)
+	// A retained record still refers to a symbol no longer in the selected core.
+	record := missingOwnerRecord()
+	engine.units[record.FilePath] = &contractUnit{path: record.FilePath, raw: []contracts.Contract{record}}
+	_, enrichErr := engine.enrichFrom(scan, clock)
+	require.ErrorAs(t, enrichErr, new(contractMissingOwnerError))
+	snapshot.ReadAccepted = func(context.Context, ContractFollowupFile) (ContractAcceptedSource, error) {
+		return ContractAcceptedSource{}, enrichErr
+	}
+	capture := func(_ context.Context, source *ContractCaptureSource, _ *graphview.SelectedContractInputs, _, _ string) (ContractFollowupSnapshot, []ContractFollowupTarget, error) {
+		defer source.Release()
+		return snapshot, []ContractFollowupTarget{{Key: snapshot.Key, Work: snapshot.Work, Catalog: f.store}}, nil
+	}
+	c, err := NewContractAnalysisCoordinator(ContractAnalysisCoordinatorOptions{
+		Store: f.store, Leases: f.leases, Registry: f.registry, Config: f.cfg,
+		Capture: capture, Yield: context.Context.Err,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	inputs := &graphview.SelectedContractInputs{State: graph.ContractInputState{Accepted: true}, Witnesses: f.inputs}
+	_, status := scheduleAndWait(t, ctx, c, []string{"repo-a", "repo-b"}, "repo-a", inputs)
+	require.Equal(t, ContractActorFailed, status.Result)
+	require.Contains(t, status.FailureReason, "http::GET::/v1/items")
+	require.Contains(t, status.FailureReason, `"repo-a/server.go":4`)
+}
+
+func missingOwnerRecord() contracts.Contract {
+	return contracts.Contract{
+		ID: "http::GET::/v1/items", RepoPrefix: "repo-a", FilePath: "repo-a/server.go", Line: 4, SymbolID: "repo-a/server.go::gone",
+	}
+}
+
+func TestContractMissingOwnerPreparedPayload(t *testing.T) {
+	f := newContractWorkerFixture(t)
+	req := f.request(t, "repo-a", "missing-owner")
+	registry := contracts.NewRegistry()
+	registry.Add(missingOwnerRecord())
+	prepared := &contractFollowupPrepared{
+		registry: registry,
+		evidence: &contractFollowupEvidence{Store: f.store, scratch: f.store, core: f.store, ctx: t.Context()},
+	}
+	_, err := buildContractFollowupPrepared(t.Context(), req, prepared)
+	var reason contractMissingOwnerError
+	require.ErrorAs(t, err, &reason)
+	require.Contains(t, reason.Error(), `"http::GET::/v1/items" in "repo-a/server.go":4`)
+}
+
+func TestContractSchedulerFailureReasonBelongsToFailedInputs(t *testing.T) {
+	p := newSchedulerProbe(t, nil)
+	p.c.run = func(job *contractAnalysisJob) string {
+		if job.snapshot.Key.InputFingerprint == "r/@bad" {
+			job.failureReason = "missing source owner"
+			return viewmetrics.ContractJobFailed
+		}
+		return viewmetrics.ContractJobPublished
+	}
+	first := p.schedule("", []string{"r"}, "r", "bad")
+	require.Equal(t, "missing source owner", p.wait(first).FailureReason)
+	require.Equal(t, "missing source owner", p.c.Status(first.Actor).FailureReason)
+	next := p.schedule("", []string{"r"}, "r", "fixed")
+	require.Equal(t, ContractActorPublished, p.wait(next).Result)
+	require.Empty(t, p.wait(first).FailureReason)
+	require.Empty(t, p.c.Status(first.Actor).FailureReason)
+}
 
 // TestContractScheduleDoesNoStoreOrCaptureWork: a request records interest
 // and returns while another actor's capture is blocked; no capture runs on

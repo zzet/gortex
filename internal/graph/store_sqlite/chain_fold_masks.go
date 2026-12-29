@@ -3,7 +3,9 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -14,6 +16,86 @@ type foldMaskOperation struct {
 	keys  []string
 	query string
 	args  func(member, to int64) []any
+	// skipsRepaired: the query ends in a parameter for the JSON list of the
+	// member's repaired producers (generationMaskSet.repaired).
+	skipsRepaired bool
+}
+
+// bind returns the arguments of the operation's query for one member.
+func (op foldMaskOperation) bind(member, to int64, repaired []string) ([]any, error) {
+	args := op.args(member, to)
+	if !op.skipsRepaired {
+		return args, nil
+	}
+	if len(repaired) == 0 {
+		return append(args, "[]"), nil // a nil slice would encode as null, and NOT IN (NULL) drops every row
+	}
+	list, err := json.Marshal(repaired)
+	if err != nil {
+		return nil, err
+	}
+	return append(args, string(list)), nil
+}
+
+// repairedProducers lists the producers one member left incomplete that the
+// members above it in the fold (above) made up for, by the rule a view applies
+// to the separate layers (graphview.followupSatisfied): the reason is one
+// repairable accepts, and members above that record the producer complete cover
+// every path the member covers. A path deleted here or above owes nothing. The
+// fold holds what those members wrote, so it must not carry the row: it would
+// mark the fold's whole path set incomplete, and owed, again.
+func repairedProducers(masks generationMaskSet, above []flattenSpeaker, repairable func(ProducerCompleteness) bool) []string {
+	if repairable == nil {
+		return nil
+	}
+	var repaired []string
+	for _, row := range masks.producers {
+		if repairable(row) && masks.repairedAbove(above, row.Producer) {
+			repaired = append(repaired, row.Producer)
+		}
+	}
+	return repaired
+}
+
+func (set generationMaskSet) repairedAbove(above []flattenSpeaker, producer string) bool {
+	settled := func(path string) bool {
+		for _, member := range above {
+			if mode, claimed := member.covered[path]; claimed && mode == string(OwnershipDelete) {
+				return true
+			}
+			if member.covers(path) && member.records(producer, ProducerStateComplete) {
+				return true
+			}
+		}
+		return false
+	}
+	for path, mode := range set.covered {
+		if mode != string(OwnershipDelete) && !settled(path) {
+			return false
+		}
+	}
+	// A context path claims nothing, but the view counts it on both sides.
+	for path := range set.context {
+		if !settled(path) {
+			return false
+		}
+	}
+	return true
+}
+
+// covers reports whether the generation has a mask on path, of any mode.
+func (set generationMaskSet) covers(path string) bool {
+	if _, claimed := set.covered[path]; claimed {
+		return true
+	}
+	_, read := set.context[path]
+	return read
+}
+
+func (set generationMaskSet) records(producer string, state ProducerState) bool {
+	return slices.ContainsFunc(set.producers, func(row ProducerCompleteness) bool {
+		return row.Producer == producer && row.State == state
+	})
 }
 
 var foldMaskOperations = []foldMaskOperation{
@@ -37,9 +119,10 @@ SELECT ?, node_id, claim_kind FROM generation_node_tombstones
 INSERT OR IGNORE INTO generation_edge_sources (view_gen, source_id, ownership_mode)
 SELECT ?, source_id, ownership_mode FROM generation_edge_sources
  WHERE view_gen = ?`, args: func(member, to int64) []any { return []any{to, member} }},
-	{table: "generation_producer_completeness", keys: []string{"producer"}, query: `
+	{table: "generation_producer_completeness", keys: []string{"producer"}, skipsRepaired: true, query: `
 INSERT INTO generation_producer_completeness (view_gen, producer, state, reason)
-SELECT ?, producer, state, reason FROM generation_producer_completeness WHERE view_gen = ?
+SELECT ?, producer, state, reason FROM generation_producer_completeness
+ WHERE view_gen = ? AND producer NOT IN (SELECT CAST(value AS TEXT) FROM json_each(?))
 ON CONFLICT(view_gen, producer) DO UPDATE SET
   state  = CASE WHEN excluded.state <> 'complete' AND generation_producer_completeness.state = 'complete'
                 THEN excluded.state ELSE generation_producer_completeness.state END,
@@ -53,7 +136,7 @@ var chainFoldMaskStepHook func(context.Context, string) error
 
 // Suppressed rows also advance the source-key cursor. All reads and writes
 // remain in the same checked writer transaction.
-func foldMaskPageTx(ctx context.Context, tx *sql.Tx, op foldMaskOperation, member, to int64, after []any, budget int) ([]any, bool, error) {
+func foldMaskPageTx(ctx context.Context, tx *sql.Tx, op foldMaskOperation, member, to int64, repaired []string, after []any, budget int) ([]any, bool, error) {
 	keys := strings.Join(op.keys, ", ")
 	tuple := "(" + keys + ")"
 	if len(op.keys) == 1 {
@@ -103,7 +186,11 @@ func foldMaskPageTx(ctx context.Context, tx *sql.Tx, op foldMaskOperation, membe
 	pageArgs := append(append([]any(nil), args...), last...)
 	query := strings.Replace(op.query, "FROM "+op.table, "FROM fold_mask_page", 1)
 	query = "WITH fold_mask_page AS (SELECT * FROM " + op.table + " WHERE " + bounded + ") " + query
-	_, err = tx.ExecContext(ctx, query, append(pageArgs, op.args(member, to)...)...)
+	opArgs, err := op.bind(member, to, repaired)
+	if err != nil {
+		return nil, false, err
+	}
+	_, err = tx.ExecContext(ctx, query, append(pageArgs, opArgs...)...)
 	if err != nil {
 		return nil, false, fmt.Errorf("store_sqlite: fold mask page %s: %w", op.table, err)
 	}

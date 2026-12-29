@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 )
 
 func TestIdentityBudgetOnlyExtendsTheDefault(t *testing.T) {
@@ -78,4 +80,38 @@ func TestIdentityBudgetExtendsOnlyItsCaller(t *testing.T) {
 		close(release)
 		require.ErrorIs(t, (<-stuck).err, context.DeadlineExceeded)
 	})
+}
+
+// lateTimerContext is a caller whose deadline has passed but whose own timer
+// has not fired yet, so it still reports no error.
+type lateTimerContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c lateTimerContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+// The naming worker and its caller share a deadline but not a timer. When the
+// worker's fires first, its Git inventory fails while the caller still looks
+// live. That is a missed deadline to retry, not a directory without Git: a
+// linked worktree must not lose its workspace from its prefix.
+func TestNamingWorkerDeadlineBeforeCallersStaysPending(t *testing.T) {
+	main := setupRepoDir(t, "src")
+	runGit(t, main, "init", "-q")
+	runGit(t, main, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "base")
+	linked := filepath.Join(t.TempDir(), "src")
+	runGit(t, main, "worktree", "add", "-q", "-b", "review", linked)
+	writeFile(t, filepath.Join(linked, ".gortex.yaml"), "workspace: team\n")
+	mi := &MultiIndexer{}
+	entry := config.RepoEntry{Path: linked}
+	far := time.Now().Add(time.Hour)
+
+	prefix, err := mi.effectiveTrackPrefix(WithIdentityBudget(t.Context(), time.Hour), entry, far)
+	require.NoError(t, err)
+	require.Equal(t, "src@team", prefix)
+
+	late := lateTimerContext{Context: t.Context(), deadline: time.Now().Add(-time.Second)}
+	prefix, err = mi.effectiveTrackPrefix(late, entry, far)
+	require.ErrorIs(t, err, ErrRepoIdentityPending, "accepted prefix %q", prefix)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

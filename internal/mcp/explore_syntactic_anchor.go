@@ -466,24 +466,7 @@ func exploreSourceRangeDefinitions(index *fileSymbolIndex, start, end int) []*gr
 	seen := make(map[string]struct{})
 	out := make([]*graph.Node, 0, 2)
 	for line := start; line <= end; line++ {
-		var best *graph.Node
-		bestSpan := int(^uint(0) >> 1)
-		for _, node := range index.syms {
-			if node == nil {
-				continue
-			}
-			if node.StartLine > line {
-				break
-			}
-			if node.Kind == graph.KindClosure || node.EndLine < line {
-				continue
-			}
-			span := node.EndLine - node.StartLine
-			if best == nil || span < bestSpan {
-				best = node
-				bestSpan = span
-			}
-		}
+		best := index.enclosingLine(line, true)
 		if best == nil {
 			best = index.smallestEnclosing(line)
 		}

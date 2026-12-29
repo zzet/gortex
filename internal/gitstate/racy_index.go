@@ -37,8 +37,13 @@ import (
 type RacyIndexReport struct {
 	// Known is false when the index could not be read or is in a form this
 	// reader does not parse (a split index, an unknown version, a hash other
-	// than SHA-1 or SHA-256); the other fields are then zero.
+	// than SHA-1 or SHA-256); every field but Missing is then zero.
 	Known bool
+	// Missing reports a checkout without an index file: `git worktree add`
+	// writes it after every other file of the new worktree.
+	Missing bool
+	// Written is when git last wrote the index file.
+	Written time.Time
 	// Entries is the number of index entries.
 	Entries int
 	// Smudged counts non-empty regular-file or symlink entries recorded with
@@ -93,6 +98,9 @@ func repositoryHashSize(commonDir string) int {
 
 func readRacyIndex(path string, hashSize int) RacyIndexReport {
 	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return RacyIndexReport{Missing: true}
+	}
 	if err != nil || info.Size() < 12 || info.Size() > racyIndexMaxBytes {
 		return RacyIndexReport{}
 	}
@@ -111,7 +119,7 @@ func readRacyIndex(path string, hashSize int) RacyIndexReport {
 		emptyBlob = emptyBlobSHA256
 	}
 	fixed := 40 + hashSize + 2 // stat fields, object id, flags
-	report := RacyIndexReport{Entries: count}
+	report := RacyIndexReport{Entries: count, Written: info.ModTime()}
 	offset := 12
 	var previousPath []byte
 	for i := 0; i < count; i++ {

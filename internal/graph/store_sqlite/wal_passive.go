@@ -69,8 +69,8 @@ func (p *passiveCheckpointer) run(forced bool) (complete, retry bool) {
 	p.store.walPassive.observed(out)
 	if !out.stopped && ctx.Err() == nil && out.zeroProgress() && out.result.Busy == 0 && errors.Is(out.err, errSQLiteCheckpointIncomplete) {
 		if reader, ok := p.store.readGate.oldestReaderAtCheckpointStart(started, time.Now()); ok {
-			log.Printf("store_sqlite: wal checkpoint mode=PASSIVE outcome=zero_progress oldest_gated_reader_age=%s admitted_epoch=%d statement=%q",
-				reader.Age.Round(time.Millisecond), reader.Epoch, reader.Label)
+			log.Printf("store_sqlite: wal checkpoint mode=PASSIVE outcome=zero_progress wal_frames=%d backfilled=%d%s",
+				out.result.WALFrames, out.result.CheckpointedFrames, reader.logSuffix())
 		}
 	}
 	return out.complete, out.retry

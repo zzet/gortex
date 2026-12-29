@@ -194,7 +194,7 @@ func TestContractFTSBackendSharedOwnerLifecycle(t *testing.T) {
 					ordinary[id] = backendFTSForNode(t, f.db, 0, id)
 				}
 				bNode := backendFTSRows(t, f.db, "SELECT * FROM nodes WHERE view_gen = 0 AND id = ?", backendFTSSourceB)
-				bEdges := backendFTSRows(t, f.db, "SELECT * FROM edges WHERE view_gen = 0 AND from_id = ?", backendFTSSourceB)
+				bEdges := backendFTSRows(t, f.db, "SELECT * FROM edges_text WHERE view_gen = 0 AND from_id = ?", backendFTSSourceB)
 				require.Len(t, bNode, 1)
 				require.Len(t, bEdges, 1)
 				f.remove(t, mode, "repo-a", backendFTSFileA)
@@ -206,8 +206,8 @@ func TestContractFTSBackendSharedOwnerLifecycle(t *testing.T) {
 				assert.NotNil(t, f.store.GetNode(backendFTSCanonical), "B keeps the shared canonical alive")
 				assert.Equal(t, canonical, backendFTSForNode(t, f.db, 0, backendFTSCanonical), "retained canonical FTS payload and rowid must be untouched")
 				assert.Equal(t, bNode, backendFTSRows(t, f.db, "SELECT * FROM nodes WHERE view_gen = 0 AND id = ?", backendFTSSourceB))
-				assert.Equal(t, bEdges, backendFTSRows(t, f.db, "SELECT * FROM edges WHERE view_gen = 0 AND from_id = ?", backendFTSSourceB), "B ownership metadata must not be rewritten")
-				assert.Empty(t, backendFTSRows(t, f.db, "SELECT * FROM edges WHERE view_gen = 0 AND from_id = ? AND to_id = ?", backendFTSSourceA, backendFTSCanonical))
+				assert.Equal(t, bEdges, backendFTSRows(t, f.db, "SELECT * FROM edges_text WHERE view_gen = 0 AND from_id = ?", backendFTSSourceB), "B ownership metadata must not be rewritten")
+				assert.Empty(t, backendFTSRows(t, f.db, "SELECT * FROM edges_text WHERE view_gen = 0 AND from_id = ? AND to_id = ?", backendFTSSourceA, backendFTSCanonical))
 				f.reopen(t)
 				assert.NotNil(t, f.store.GetNode(backendFTSCanonical), "retention must be durable")
 				assert.Equal(t, canonical, backendFTSForNode(t, f.db, 0, backendFTSCanonical))
@@ -218,7 +218,7 @@ func TestContractFTSBackendSharedOwnerLifecycle(t *testing.T) {
 					assert.NotNil(t, f.store.GetNode(backendFTSSourceB))
 				}
 				assert.Nil(t, f.store.GetNode(backendFTSCanonical), "final owner removal prunes the off-file canonical")
-				assert.Empty(t, backendFTSRows(t, f.db, "SELECT * FROM edges WHERE view_gen = 0 AND (from_id = ? OR to_id = ?)", backendFTSCanonical, backendFTSCanonical))
+				assert.Empty(t, backendFTSRows(t, f.db, "SELECT * FROM edges_text WHERE view_gen = 0 AND (from_id = ? OR to_id = ?)", backendFTSCanonical, backendFTSCanonical))
 				backendFTSAssertGone(t, f.db, 0, backendFTSCanonical, canonical)
 				for id, before := range ordinary {
 					assert.Equal(t, before, backendFTSForNode(t, f.db, 0, id), "raw backend operations must preserve preexisting ordinary FTS behavior for %s", id)

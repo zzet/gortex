@@ -115,3 +115,25 @@ func TestComposedConstantValuesDeletedFileDoesNotRestoreInventory(t *testing.T) 
 	require.Empty(t, metadata)
 	require.Equal(t, []string{nodes[0].FilePath}, dw.Payload(nil).DeletePaths)
 }
+
+func TestDeltaReplaceConstantValuesByFilesOwnsTheFile(t *testing.T) {
+	base, nodes := constantProjectionFixture(t)
+	file := nodes[0].FilePath
+	ids := []string{nodes[1].ID, nodes[2].ID}
+	dw := NewDeltaWriter(base, New())
+	require.NoError(t, dw.ReplaceConstantValuesByFiles("repo", []string{file},
+		[]ConstantValueRow{{NodeID: ids[0], FilePath: file, Value: "new-A"}}))
+	values, err := dw.ConstantValuesByNodeIDs(ids)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{ids[0]: "new-A"}, values, "a value the file no longer has must not show through")
+
+	missing := New()
+	missing.AddBatch(nodes, nil)
+	sidecar := New()
+	dw = NewDeltaWriter(missing, sidecar)
+	require.ErrorIs(t, dw.ReplaceConstantValuesByFiles("repo", []string{file},
+		[]ConstantValueRow{{NodeID: ids[0], FilePath: file, Value: "new-A"}}), ErrConstantProjectionIncomplete)
+	values, err = sidecar.ConstantValuesByNodeIDs(ids)
+	require.NoError(t, err)
+	require.Empty(t, values, "a refused claim writes nothing")
+}

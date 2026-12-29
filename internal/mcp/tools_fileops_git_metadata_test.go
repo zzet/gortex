@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // gitMetadataFixture lays out, inside one tracked repository, every shape of
@@ -567,6 +568,17 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		"buildServer.json", ".bsp/conn", ".sourcekit-lsp/config.json",
 		// Build server configs are refused at any depth outside fixture trees.
 		"docs/buildServer.json", "a/b/.bsp/conn",
+		// Files of the tools Gortex integrates with that define MCP servers,
+		// hooks, extensions or tool permissions.
+		".kilocode/mcp.json", ".kilo/mcp.json", ".kilo/plugin/p.js", "kilo.json", "kilo.jsonc",
+		".continue/mcpServers/x.json", ".continue/mcpServers/x.yaml", ".continue/agents/a.yaml",
+		".continue/assistants/a.yaml", ".continue/configs/c.yaml", ".continue/settings.json",
+		".continue/settings.local.json", ".continuerc.json",
+		".omp/mcp.json", ".omp/.mcp.json", ".omp/gortex.json", ".omp/hooks/pre/x.ts", "mcp.json",
+		".kimi-code/mcp.json", ".kimi-code/local.toml",
+		".pi/settings.json", ".pi/gortex.json", ".pi/extensions/x.ts",
+		".clinerules/hooks/PreToolUse", ".codex/hooks.json",
+		"pkg/.kilocode/mcp.json", ".Continue/MCPServers/x.yaml",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
 		txt, _ := singleTextContent(res)
@@ -587,6 +599,12 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		"testdata/.vscode/tasks.json", "testdata/fixtures/app/.mcp.json", "docs/examples/.claude/settings.json",
 		"testdata/fixtures/app/.devcontainer/devcontainer.json", "templates/.vscode/settings.json",
 		"testdata/fixtures/app/.claude/skills/x/SKILL.md", "examples/.claude/commands/x.md",
+		// Instruction files of integrated tools, and copies of their config in
+		// fixtures.
+		".kilocoderules", ".continue/rules/style.md", ".clinerules/style.md",
+		"testdata/.pi/settings.json", "examples/.continue/mcpServers/x.yaml",
+		// Tools Gortex does not integrate with: ordinary project content.
+		"crush.json", ".crush.json", ".qwen/settings.json", ".junie/mcp/mcp.json", ".trae/mcp.json",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
 		txt, _ := singleTextContent(res)
@@ -641,6 +659,10 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 		"rs/rust-toolchain", "rs/rust-analyzer.toml", "examples/rs/.cargo/config.toml",
 		// Installed dependency trees language servers load as code.
 		"node_modules/typescript/lib/tsserver.js", "web/node_modules/x/index.js",
+		".yarn/sdks/typescript/lib/tsserver.js", "pkg/.yarn/sdks/typescript/package.json",
+		".pnpm/sdks/typescript/lib/tsserver.js", "infra/.pnpm/sdks/typescript/lib",
+		".vscode/pnpify/typescript/lib/tsserver.js", "examples/.vscode/pnpify/typescript/lib",
+		".pnp.cjs", "pkg/.pnp.loader.mjs",
 		".ruby-lsp/Gemfile", "infra/.terraform/providers/x",
 		// Skills and commands other agents load, like .claude/skills.
 		".agents/skills/x/SKILL.md", "pkg/.agents/skills/y/SKILL.md", ".github/skills/x/SKILL.md",
@@ -702,6 +724,63 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 		"Package.swift", "tools/gen/Package.swift", "rs/Cargo.toml", "rs/build.rs", "Gemfile",
 		"docs/rust-toolchain.md", "docs/build-notes.md", ".github/workflows/ci.yml", "src/node_modules.go",
 		"pyproject.toml", "requirements.txt", "src/venv_utils.py", "docs/pth.md", "docs/pyvenv.cfg.md",
+		".yarn/patches/react.patch", ".pnpm/patched/package.json", ".vscode/pnpify-notes.md",
+		".pnp.cjs.map", "docs/.pnp.loader.mjs.md",
+	} {
+		refused, txt := write(path)
+		require.False(t, refused, "%s must stay writable: %s", path, txt)
+	}
+}
+
+// TestAgentWritesRefuseFullCaseLookAlikeProtectedPaths covers the APFS-style
+// spellings the reporter found: full Unicode case folding makes a protected
+// name's look-alike resolve to the same entry, so the lexical guard has to
+// fold those equivalents too rather than only simple case.
+func TestAgentWritesRefuseFullCaseLookAlikeProtectedPaths(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	gitMetadataFixture(t, root)
+
+	previous := pathkey.CaseInsensitivePaths
+	pathkey.CaseInsensitivePaths = true
+	t.Cleanup(func() { pathkey.CaseInsensitivePaths = previous })
+
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".githooks"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".gitconfig"), []byte("[user]\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "config"), []byte(
+		"[core]\n\tbare = false\n\thooksPath = .githooks\n[include]\n\tpath = ../.gitconfig\n"), 0o644))
+
+	ctx := WithSessionCWD(context.Background(), root)
+	write := func(path string) (bool, string) {
+		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
+		txt, _ := singleTextContent(res)
+		return res.IsError, txt
+	}
+	for _, path := range []string{
+		".githook\u017f/pre-commit",
+		".gitcon\ufb01g",
+		".vibe/con\ufb01g.toml",
+		".idea/runCon\ufb01gurations/x.xml",
+		".github/hooks/x.j\u017fon",
+		"app.code-work\u017fpace",
+		".cargo/con\ufb01g.toml",
+		"ru\ufb06-toolchain.toml",
+		"ru\ufb06-project.json",
+	} {
+		refused, txt := write(path)
+		require.True(t, refused, "%s must be refused: %s", path, txt)
+	}
+	for _, path := range []string{
+		".githookx/pre-commit",
+		".gitcon\ufb01gx",
+		".vibe/notes.md",
+		".idea/notes.md",
+		".github/hooks/README.md",
+		"app.code-workspace.txt",
+		".cargo/checksum.txt",
+		"rust-toolchain.md",
+		"rust-project.json.txt",
 	} {
 		refused, txt := write(path)
 		require.False(t, refused, "%s must stay writable: %s", path, txt)

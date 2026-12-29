@@ -2,10 +2,13 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/localizationauth"
 )
 
 const batchHandoffMeta = "gortex/commit_evidence"
@@ -56,6 +59,24 @@ type batchHandoffSlot struct {
 }
 
 type batchHandoffKey struct{}
+type batchReceiptKey struct{}
+
+// Only the outer deadline frame writes this note, after selecting a result.
+// A detached worker never participates in deciding which reply was returned.
+type batchReplyWindow struct{ late bool }
+
+func (w *batchReplyWindow) publishBatchReceipt(ctx context.Context, claim *localizationauth.BatchClaim, result *mcp.CallToolResult) {
+	if w.late || receiptDeadlineExpired(ctx) || result == nil || result.IsError || result.Meta == nil {
+		return
+	}
+	handoff, _ := result.Meta.AdditionalFields[batchHandoffMeta].(*batchHandoff)
+	if handoff == nil || handoff.DiskStatus != "committed" || len(handoff.Files) == 0 {
+		return
+	}
+	if evidence, err := json.Marshal(handoff); err == nil {
+		claim.Publish(evidence)
+	}
+}
 
 func requestBatchHandoff(ctx context.Context, req mcp.CallToolRequest) (context.Context, *batchHandoffSlot) {
 	version, _ := req.GetArguments()["commit_evidence"].(string)

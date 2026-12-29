@@ -296,6 +296,9 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 		return nil, projectionSuperseded
 	}
 	if before.info == nil {
+		if expected != nil && !expected.tombstone {
+			pendingFileProjections.noteExternalWrite(expected)
+		}
 		if expected != nil && expected.tombstone && liveProjectionForAcknowledgement(expected) {
 			if sameVersion == nil && s.retireCaughtUpProjection(buildCtx, requestCtx, root, idx, expected) {
 				return nil, nil // the graph has published this deletion
@@ -344,8 +347,8 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 	if err := buildCtx.Err(); err != nil {
 		return nil, err
 	}
-	// This path already read the bounded, confined current bytes. Never call
-	// legacy lookup/onDisk here: its suspect rehash performs another raw read.
+	// This path already read the bounded, confined current bytes: hash those,
+	// never read the file again to check a suspect entry.
 	var rawHash [32]byte
 	if expected != nil {
 		rawHash = blake3.Sum256(raw)
@@ -416,6 +419,9 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 			return entry, nil
 		}
 	}
+	if sameVersion == nil && expected != nil && (expected.tombstone || expected.rawHash != rawHash) {
+		pendingFileProjections.noteExternalWrite(expected)
+	}
 	if sameVersion != nil {
 		return nil, projectionSuperseded // no new bytes, SQL admission or parse may prove this old selection
 	}
@@ -482,6 +488,19 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 	// Use the registered parser identity while retaining the physical
 	// checkout path as the registry key and disk identity.
 	projection, err := idx.ProjectSource(buildCtx, s.overlayOwnerAbsPath(requestCtx, abs), raw)
+	if errors.Is(err, indexer.ErrProjectionLanguage) && expected == nil && requestViewFromContext(requestCtx).routed() {
+		// Nothing can be projected for this language, but a linked checkout's
+		// selected view may hold these very bytes already. Read it then, as the
+		// canonical match above does for the main checkout. Bytes it does not
+		// hold keep the refusal.
+		held, heldErr := s.selectedViewHoldsSource(buildCtx, requestCtx, idx.RepoPrefix(), abs, graphPath, idx.IndexedSource(rel, raw))
+		if heldErr != nil {
+			return nil, heldErr
+		}
+		if held {
+			return nil, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -667,9 +686,15 @@ func requestProjectionStageRefusal(ctx context.Context, stage projectionReadStag
 	return projectionOwnerLive, nil
 }
 
+// Disk content belongs to this read only. Projection facts can be shared by
+// multiple tools, including repeated reads of the same path in one request.
+type diskReadFileKey struct{}
+
 func withProjectedReadToolFacts(ctx context.Context, name string) context.Context {
 	switch name {
-	case "get_symbol", "get_symbol_source", "batch_symbols", "get_file_summary", "get_editing_context", "get_cfg", "search_symbols", "read_file", "get_callers", "get_call_chain":
+	case "read_file":
+		return context.WithValue(withRequestProjectionFacts(ctx), diskReadFileKey{}, new(string))
+	case "get_symbol", "get_symbol_source", "batch_symbols", "get_file_summary", "get_editing_context", "get_cfg", "search_symbols", "get_callers", "get_call_chain":
 		return withRequestProjectionFacts(ctx)
 	default:
 		return ctx

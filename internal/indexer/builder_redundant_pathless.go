@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -32,6 +34,10 @@ import (
 // drops the node's edge-source marker, since the generation no longer carries
 // the node). A pathless node that is new, or differs from its layer-below
 // copy, or has an out-edge at no file the layer below lacks, stays as before.
+//
+// An external symbol of the type checker (`ext::go:strings::ToUpper`) is the
+// same class of identity: its path, `external::go:strings`, names no file, and
+// its module edge is recorded there. "Pathless" and "at no file" cover it.
 type redundantPathlessPlan struct {
 	pruned      []string
 	redundant   map[string]struct{}
@@ -56,11 +62,11 @@ func planRedundantPathless(corpus contextCorpus, base LayerBase) (redundantPathl
 	}
 	pathless := make(map[string]*graph.Node)
 	for _, node := range corpus.AllNodes() {
-		// Builtin stubs stay: the generation claims them to serve the
-		// repository-stamped row (their boundary columns are stamped at the
-		// write, and a builtin is a target-only sentinel with no adjacency
-		// of its own to hide).
-		if node != nil && node.ID != "" && node.FilePath == "" && node.Kind != graph.KindBuiltin {
+		// Builtin stubs stay. The store writes a missing one back, without its
+		// workspace and project, with the first edge into it, so pruning the
+		// stamped row would publish an unstamped one. writeMasks claims a
+		// builtin by identity only, which leaves its edges below visible.
+		if node != nil && node.ID != "" && !graph.IsAuditableRepoSourcePath(node.FilePath) && node.Kind != graph.KindBuiltin {
 			pathless[node.ID] = node
 		}
 	}
@@ -86,7 +92,7 @@ func planRedundantPathless(corpus contextCorpus, base LayerBase) (redundantPathl
 		if edge == nil {
 			continue
 		}
-		if _, isPathless := pathless[edge.From]; isPathless && edge.FilePath == "" {
+		if _, isPathless := pathless[edge.From]; isPathless && !graph.IsAuditableRepoSourcePath(edge.FilePath) {
 			unpathedOut[edge.From] = append(unpathedOut[edge.From], edge)
 		}
 	}
@@ -100,8 +106,14 @@ func planRedundantPathless(corpus contextCorpus, base LayerBase) (redundantPathl
 			// bring that back silently.
 			return redundantPathlessPlan{}, fmt.Errorf("indexer: the layer below (%T) serves no edges by recording file; redundant pathless identities cannot be pruned", base)
 		}
+		pathSet := map[string]struct{}{}
+		for _, edges := range unpathedOut {
+			for _, edge := range edges {
+				pathSet[edge.FilePath] = struct{}{}
+			}
+		}
 		belowUnpathed = make(map[string][]*graph.Edge)
-		for _, edge := range reader.RecordedEdgesAt([]string{""}) {
+		for _, edge := range reader.RecordedEdgesAt(slices.Sorted(maps.Keys(pathSet))) {
 			if edge == nil {
 				continue
 			}
@@ -156,7 +168,7 @@ func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base Laye
 		if !fromPruned && !toPruned {
 			continue
 		}
-		if edge.FilePath == "" && fromPruned {
+		if fromPruned && !graph.IsAuditableRepoSourcePath(edge.FilePath) {
 			continue // served identically by the layer below
 		}
 		restore = append(restore, edge)

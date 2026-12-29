@@ -28,7 +28,8 @@ func generationIndexDDLByName(t *testing.T, db *sql.DB, name string) (string, bo
 }
 
 // TestGenerationIndexesExistOnFreshStore pins the dense shape a fresh store
-// gets: both indexes lead with view_gen then id and cover generation zero as
+// gets: both indexes lead with view_gen then the row's id (which SQLite appends to
+// every entry of an edges index) and cover generation zero as
 // well as derived generations.
 func TestGenerationIndexesExistOnFreshStore(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "generation-index-fresh.sqlite"))
@@ -37,16 +38,16 @@ func TestGenerationIndexesExistOnFreshStore(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	for _, tc := range []struct{ name, table string }{
-		{nodesByGenerationIndexName, "nodes"},
-		{edgesByGenerationIndexName, "edges"},
+	for _, tc := range []struct{ name, key string }{
+		{nodesByGenerationIndexName, "nodes(view_gen, id)"},
+		{edgesByGenerationIndexName, "edges(view_gen)"},
 	} {
 		ddl, ok := generationIndexDDLByName(t, store.writerDB, tc.name)
 		if !ok {
 			t.Fatalf("fresh store is missing %s", tc.name)
 		}
-		if !strings.Contains(ddl, "ON "+tc.table+"(view_gen, id)") {
-			t.Fatalf("%s must lead with view_gen then id: %s", tc.name, ddl)
+		if !strings.Contains(ddl, "ON "+tc.key) {
+			t.Fatalf("%s must hold view_gen then the row key: %s", tc.name, ddl)
 		}
 		if strings.Contains(ddl, "WHERE view_gen > 0") {
 			t.Fatalf("%s must remain dense for generation 0: %s", tc.name, ddl)

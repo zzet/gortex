@@ -212,6 +212,21 @@ func TestRenameMemory_GlobalToWorkspace(t *testing.T) {
 	assert.Equal(t, 1, s.memories.Count())
 }
 
+func TestRenameMemory_PreservesZeroConfidence(t *testing.T) {
+	s := newHierarchyTestServer(t)
+	res := callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"body":       "muted",
+		"confidence": 0.0,
+	})
+	id := unmarshalMemResult(t, res)["id"].(string)
+
+	moved := unmarshalMemResult(t, callMemHandler(t, s.handleRenameMemory, map[string]any{
+		"id":       id,
+		"to_scope": "global",
+	}))
+	assert.Equal(t, float64(0), moved["confidence"], "a scope move must keep confidence 0")
+}
+
 func TestRenameMemory_RejectsSameScope(t *testing.T) {
 	s := newHierarchyTestServer(t)
 	res := callMemHandler(t, s.handleStoreMemory, map[string]any{"body": "x"})

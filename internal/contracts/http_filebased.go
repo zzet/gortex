@@ -126,7 +126,8 @@ func deriveFileRoutes(filePath, text string) []fileRoute {
 		return []fileRoute{{"GET", rp, "nextjs"}}
 
 	// Astro: src/pages/** — .astro pages (GET) and .ts/.js endpoints (scanned).
-	case strings.Contains(norm, "/src/pages/"):
+	// Next.js allows its pages router there too, and falls through.
+	case strings.Contains(norm, "/src/pages/") && !isNextPagesModule(ext, text):
 		rel, _ := afterSegment(norm, "pages")
 		rp := fileToRoutePath(rel)
 		if ext == ".astro" {
@@ -173,6 +174,20 @@ func deriveFileRoutes(filePath, text string) []fileRoute {
 		return []fileRoute{{"GET", rp, "nextjs"}}
 	}
 	return nil
+}
+
+// jsDefaultExportRE matches the default export of a module.
+var jsDefaultExportRE = regexp.MustCompile(`(?m)^\s*export\s+(?:default\b|\{[^}]*\bas\s+default\b)`)
+
+// isNextPagesModule reports whether a file under src/pages belongs to Next.js
+// rather than Astro. Next.js pages and API handlers are default exports; an
+// Astro endpoint exports its methods by name and is never .tsx or .jsx.
+func isNextPagesModule(ext, text string) bool {
+	switch ext {
+	case ".tsx", ".jsx":
+		return true
+	}
+	return isJSFamily(ext) && len(scanExportedHTTPMethods(text)) == 0 && jsDefaultExportRE.MatchString(text)
 }
 
 // apiRoutes builds one route per exported request-method handler; an API module
@@ -301,10 +316,13 @@ func hasReactRouterMarkers(src []byte) bool {
 // extractReactRouterRoutes mines `<Route path=...>` JSX elements and
 // createBrowserRouter object `path:` entries into GET provider contracts on the
 // canonical path model so they pair with fetch consumers.
-func (h *HTTPExtractor) extractReactRouterRoutes(filePath, text string, lines []string, fileNodes []*graph.Node, lang string, tree *parser.ParseTree) []Contract {
+func (h *HTTPExtractor) extractReactRouterRoutes(filePath, text string, lines []string, fileNodes []*graph.Node, lang string, tree *parser.ParseTree, syntax *jsSyntax) []Contract {
 	var out []Contract
 	seen := map[string]bool{}
 	emit := func(p string, off int) {
+		if syntax.inComment(off) {
+			return
+		}
 		p = strings.TrimSpace(p)
 		if p == "" || p == "*" {
 			return

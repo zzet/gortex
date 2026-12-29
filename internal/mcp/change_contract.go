@@ -154,6 +154,15 @@ type prediction struct {
 	guarded bool // guards holds a finished evaluation, possibly an empty one
 }
 
+// whole reports whether the prediction read all it was asked about: every seed
+// is in the graph, and neither the simulation nor the impact walk stopped early.
+func (p *prediction) whole() bool {
+	if len(p.nodes) != len(p.impactIDs) || p.step != nil && p.step.issues != 0 {
+		return false
+	}
+	return p.impact == nil || !p.impact.LowerBound && !p.impact.Pending && p.impact.Risk != riskUnknown
+}
+
 // nodesForIDs resolves symbol IDs to graph nodes, dropping any that no longer
 // exist.
 func (s *Server) nodesForIDs(ctx context.Context, ids []string) []*graph.Node {
@@ -443,7 +452,7 @@ func (s *Server) lowerRangeSource(ctx context.Context, req mcp.CallToolRequest) 
 }
 
 func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {
-	ids := splitCSV(req.GetString("symbols", ""))
+	ids := splitSymbolIDField(req.GetString("symbols", ""))
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("source=symbols requires a comma-separated `symbols` list")
 	}
@@ -785,7 +794,9 @@ func buildVerificationCommand(p *prediction, locate review.GoPackageLocator) (st
 	testFiles := map[string]bool{}
 	if p.impact != nil {
 		for _, f := range p.impact.TestFiles {
-			if verificationPathInRepo(f, repoPrefix) {
+			// Rust tests have target-specific Cargo selectors. A directory is
+			// neither a Cargo invocation nor a Go package to pass to go test.
+			if path.Ext(f) != ".rs" && verificationPathInRepo(f, repoPrefix) {
 				testFiles[f] = true
 			}
 		}
@@ -893,6 +904,7 @@ func buildStopCondition(p *prediction, risk changeRisk, verCmd string) string {
 // assembleEnvelope is the EMIT stage — fold prediction + violations + risk +
 // classification into one verdict.
 func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations []analysis.GuardViolation) changeEnvelope {
+	p, cargoCommands := s.rustContractTests(ctx, p)
 	risk := s.scoreChangeRisk(p)
 	verdict := verdictAllow
 	var reasons []changeReason
@@ -987,6 +999,17 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 	inference := contractRustInference(p)
 	candidates, commands := s.rustTestCandidates(ctx, &inference)
 	verCmd, verificationErr := buildVerificationCommand(p, s.goPackageLocator(ctx))
+	if verificationErr == nil && len(cargoCommands) != 0 {
+		if strings.HasPrefix(verCmd, "go ") {
+			cargoCommands = append(cargoCommands, verCmd)
+		} else if verCmd != "" {
+			// A directory hint is useful guidance, not a shell command.
+			reasons = append(reasons, changeReason{
+				Family: "verification", Severity: "info", Message: verCmd, Confidence: 1,
+			})
+		}
+		verCmd = strings.Join(cargoCommands, " && ")
+	}
 	if verificationErr != nil {
 		reasons = append(reasons, changeReason{
 			Family:     "verification",
@@ -1053,6 +1076,13 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 	return env
 }
 
+func changeLoweringError(ctx context.Context, err error) (*mcp.CallToolResult, error) {
+	if ctxErr := requestContextError(ctx, err); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return mcp.NewToolResultError(err.Error()), nil
+}
+
 func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if s == nil || s.graph == nil {
 		return mcp.NewToolResultError("change_contract: server not fully initialised"), nil
@@ -1062,20 +1092,38 @@ func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolReque
 	gaps := s.laggingMutationReceipts(ctx)
 	p, err := s.lowerChange(ctx, req)
 	if err != nil {
-		if ctxErr := requestContextError(ctx, err); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return mcp.NewToolResultError(err.Error()), nil
+		return changeLoweringError(ctx, err)
 	}
 	if req.GetBool("ack", false) {
 		return s.handleRiskAck(ctx, req, p)
 	}
+	freshness := takeRequestFreshness(&req)
+	behind := freshness.requireFresh &&
+		s.labelRelations(ctx, gaps, p.changedIDs, p.touchedFiles).state != ""
+	waitStarted := time.Now()
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", p.changedIDs, p.touchedFiles, time.Time{}); err != nil {
 		return nil, err
+	}
+	waited := time.Since(waitStarted)
+	// The change had to be read to learn what to wait for. If an edit in that
+	// scope was unpublished then and is published now, that read is out of
+	// date: take new evidence and read again. Otherwise the label still says
+	// what the answer lacks.
+	if behind && s.freshnessFor(ctx, "relations", p.changedIDs, p.touchedFiles).state == "" {
+		var release func()
+		ctx, gaps, release = s.renewReadEvidence(ctx, req)
+		defer release()
+		if p, err = s.lowerChange(ctx, req); err != nil {
+			return changeLoweringError(ctx, err)
+		}
 	}
 	violations := s.evaluateChange(ctx, p)
 	env := s.assembleEnvelope(ctx, p, violations)
 	label := s.labelRelations(ctx, gaps, p.changedIDs, nil)
 	res, err := s.respondJSONOrTOON(ctx, req, label.labelled(env))
-	return label.decorate(res), err
+	res = label.decorate(res)
+	if err == nil && freshness.requireFresh && label.state == "" && p.whole() {
+		res = s.proveConsumerFreshness(ctx, req, freshness, p.changedIDs, p.touchedFiles, waited, res)
+	}
+	return res, err
 }

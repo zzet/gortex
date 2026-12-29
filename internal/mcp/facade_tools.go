@@ -22,11 +22,12 @@ import (
 )
 
 const batchSchemaExample = `domain:"edit",operation:"batch",detail:"schema"`
+const capabilityFullSchema = "full_schema"
 
 // Catalogs that show only the first line still need the operation and argument names.
 var facadeDescriptions = map[string]string{
 	"explore":         "Investigate or locate code.",
-	"search":          "Search code/artifacts. text: literal by default; options.regexp:true for regex. files: filenames.",
+	"search":          "Search code/artifacts. text: literal by default; options.regexp:true. files: filenames.",
 	"read":            "Read files/symbols/context.",
 	"relations":       "Symbol relationships.",
 	"trace":           "Trace graph/data flow.",
@@ -35,7 +36,7 @@ var facadeDescriptions = map[string]string{
 	"change":          "Assess changes.",
 	"edit":            `Guarded edits. batch changes:[{op:"edit_file",path,old_string,new_string}].`,
 	"refactor":        "Semantic refactors.",
-	"review":          "Build or critique reviews.",
+	"review":          "Review code or patches.",
 	"publish_review":  "Publish a forge review.",
 	"pr":              "Inspect PRs.",
 	"recall":          "Read notes/memories.",
@@ -163,7 +164,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			operation,
 			mcpgo.WithString("query"),
 			mcpgo.WithObject("options",
-				mcpgo.Description("path,limit,repo,project,scope,regexp"),
+				mcpgo.Description("path(glob),limit,repo,project,scope,regexp"),
 				mcpgo.AdditionalProperties(true),
 			),
 			output,
@@ -225,7 +226,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 		opts = []mcpgo.ToolOption{
 			mcpgo.WithString("domain", mcpgo.Description("Omit to list domains.")),
 			mcpgo.WithString("operation", mcpgo.Description("Omit to list operations.")),
-			mcpgo.WithString("detail", mcpgo.Description("summary or schema")),
+			mcpgo.WithString("detail", mcpgo.Description("summary|schema|full_schema")),
 		}
 	default:
 		opts = []mcpgo.ToolOption{operation, target, options, output}
@@ -696,17 +697,15 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		s.recordFacadeTelemetry(facade, "unknown", facadeOutcomeInvalidOperation, time.Since(started))
 		return result, nil
 	}
-	if s.facadeOperationBlocked(ctx, spec) {
-		s.recordFacadeTelemetry(facade, operation, facadeOutcomeBlocked, time.Since(started))
-		return facadeBlockedByPolicy(spec), nil
-	}
-	if invalid := s.validateFacadeInput(spec, input); invalid != nil {
-		if completion, consumed := terminal.consumeInvalidRecovery(facade, operation, recoveryGeneration); consumed {
-			invalid, _ = decorateExhaustedLocalizationReadFailure(invalid, nil, completion, spec)
+	if refusal, outcome := s.checkFacadeRequest(ctx, spec, &req); refusal != nil {
+		if outcome == facadeOutcomeInvalidArgument {
+			if completion, consumed := terminal.consumeInvalidRecovery(facade, operation, recoveryGeneration); consumed {
+				refusal, _ = decorateExhaustedLocalizationReadFailure(refusal, nil, completion, spec)
+			}
+			publishLocalizationAuthReceipt(localizationAuthToken, refusal)
 		}
-		s.recordFacadeTelemetry(facade, operation, facadeOutcomeInvalidArgument, time.Since(started))
-		publishLocalizationAuthReceipt(localizationAuthToken, invalid)
-		return invalid, nil
+		s.recordFacadeTelemetry(facade, operation, outcome, time.Since(started))
+		return refusal, nil
 	}
 	// Every localize call and explicit new-user task boundary starts a
 	// transactional reservation. Task text and directed-read arguments never
@@ -1244,6 +1243,18 @@ func (s *Server) facadeOperationBlocked(ctx context.Context, spec facadeOperatio
 	return !IsOperatorRole(ctx) && s.toolPolicyOperatorDeny[spec.Legacy]
 }
 
+// Check policy before inspecting arguments, including for operations that
+// need to wait before the request middleware binds a graph reader.
+func (s *Server) checkFacadeRequest(ctx context.Context, spec facadeOperationSpec, req *mcpgo.CallToolRequest) (*mcpgo.CallToolResult, string) {
+	if s.facadeOperationBlocked(ctx, spec) {
+		return facadeBlockedByPolicy(spec), facadeOutcomeBlocked
+	}
+	if invalid := s.validateFacadeInput(spec, req.GetArguments()); invalid != nil {
+		return invalid, facadeOutcomeInvalidArgument
+	}
+	return nil, ""
+}
+
 // facadeBlockedByPolicy is the refusal for a compact-surface operation whose
 // tool the session's tool policy blocks.
 func facadeBlockedByPolicy(spec facadeOperationSpec) *mcpgo.CallToolResult {
@@ -1411,23 +1422,35 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		}
 	}
 	handler := legacy.handler
-	if spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation) {
-		if raw, supplied := normalized["path"]; supplied {
-			selected, refusal := s.changeFileSymbols(ctx, raw, normalized)
-			if refusal != nil && spec.Operation == "impact" && selected.State == fileStateAbsent {
-				// The file is about to be created. That has an answer, so the
-				// pre-edit check does not fail on it.
-				refusal = nil
-				delete(normalized, "path")
-				handler = s.newFileImpactHandler(selected.File)
-			}
-			if refusal != nil {
-				outcome = facadeOutcomeInvalidArgument
-				return refusal, nil
-			}
-			if spec.Operation == "impact" {
-				ctx = withImpactTargetFile(ctx, selected.File)
-			}
+	targetFile, byFile := normalized["path"]
+	byFile = byFile && spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation)
+	lookUpFile := func() *mcpgo.CallToolResult {
+		handler = legacy.handler
+		selected, refusal := s.changeFileSymbols(ctx, targetFile, normalized)
+		if refusal != nil && spec.Operation == "impact" && selected.Partial {
+			// A partial parse may leave only the file. Walk its incoming
+			// edges without claiming that every definition was checked.
+			refusal = nil
+			delete(normalized, "path")
+			normalized["ids"] = encodeSymbolIDField([]string{selected.File})
+		}
+		if refusal != nil && spec.Operation == "impact" && selected.State == fileStateAbsent {
+			// The file is about to be created. That has an answer, so the
+			// pre-edit check does not fail on it.
+			refusal = nil
+			delete(normalized, "path")
+			delete(normalized, "ids")
+			handler = s.newFileImpactHandler(selected.File)
+		}
+		if refusal == nil && spec.Operation == "impact" {
+			ctx = withImpactTargetFile(ctx, selected)
+		}
+		return refusal
+	}
+	if byFile {
+		if refusal := lookUpFile(); refusal != nil {
+			outcome = facadeOutcomeInvalidArgument
+			return refusal, nil
 		}
 	}
 	forwarded := req
@@ -1435,8 +1458,35 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	forwarded.Params.Arguments = normalized
 	forwarded.Params.RawArguments = nil
 	freshness := takeRequestFreshness(&forwarded)
-	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
-		return refusal, nil
+	ctx = withConsumerWaitDeadline(ctx, spec.Legacy, freshness)
+	if byFile && freshness.requireFresh {
+		// The rounds below share one budget.
+		ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
+	}
+	for {
+		if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
+			return refusal, nil
+		}
+		// The middleware took its witnesses before this wait. The edit just waited
+		// for voids them, so the answer needs ones taken after it.
+		pinned, releaseExplicitFreshness := s.captureExplicitFreshness(ctx, forwarded)
+		if releaseExplicitFreshness != nil {
+			defer releaseExplicitFreshness()
+		}
+		ctx = pinned
+		if !byFile || !freshness.requireFresh {
+			break
+		}
+		// An edit published since the lookup can have changed which symbols the
+		// target file defines. Look again, and wait for what the new ones need.
+		before := normalized["ids"]
+		if refusal := lookUpFile(); refusal != nil {
+			outcome = facadeOutcomeInvalidArgument
+			return refusal, nil
+		}
+		if normalized["ids"] == before {
+			break
+		}
 	}
 	ctx = withFacadeCall(ctx, spec)
 	ctx = withProjectedReadToolFacts(ctx, spec.Legacy)
@@ -1455,7 +1505,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		raw := result
 		afterFreshSymbolAcceptance(ctx, func() { s.recordRetrievalSavings(ctx, spec.Legacy, raw) })
 		result = ensureExplicitJSONPayload(ctx, spec.Facade, forwarded, result)
-		if spec.Legacy == "get_file_summary" || spec.Legacy == "get_symbol_source" || spec.Legacy == "get_callers" || spec.Legacy == "get_call_chain" ||
+		if spec.Legacy == "get_file_summary" || spec.Legacy == "get_symbol_source" || spec.Legacy == "get_callers" || spec.Legacy == "get_call_chain" || spec.Legacy == "find_usages" ||
 			spec.Legacy == "get_editing_context" && auditedProjectionReadRetry(spec.Legacy, forwarded) {
 			// Keep a proven file-read transition typed until the outer audited
 			// attempt owner can discard this entire response and its bookkeeping.
@@ -1617,14 +1667,22 @@ func (s *Server) sessionNameCandidates(ctx context.Context, reader graph.Reader,
 // public dispatcher before choosing an operation. This closes nested bypasses
 // such as options.kind=coverage while keeping the wire shape compact.
 func requestedAnalyzeKind(input map[string]any) string {
-	normalized := normalizeFacadeArguments(facadeOperationSpec{
-		Facade: "analyze", Legacy: "analyze", Effect: facadeEffectRead,
-	}, input)
-	raw, ok := normalized["kind"]
-	if !ok || raw == nil {
-		return ""
+	raw, present := input["kind"]
+	if !present {
+		containers := facadeArgumentContainers(input)
+		for i := len(containers) - 1; !present && i >= 0; i-- {
+			object, _ := containers[i].(map[string]any)
+			raw, present = object["kind"]
+		}
 	}
-	return normalizeFacadeOperation(fmt.Sprint(raw))
+	switch kind := raw.(type) {
+	case nil:
+		return ""
+	case string:
+		return normalizeFacadeOperation(kind)
+	default:
+		return normalizeFacadeOperation(fmt.Sprint(kind))
+	}
 }
 
 // facadeBespokeSelectorOperations are the operations whose selectors are
@@ -1937,10 +1995,16 @@ func facadeJSONType(value any) string {
 }
 
 func (s *Server) facadeAcceptedTopLevelFields(spec facadeOperationSpec) []string {
-	capability := s.facadeCapability(spec, true)
+	capability := s.facadeCapability(spec, "schema")
 	schema, _ := capability["input_schema"].(map[string]any)
 	properties, _ := schema["properties"].(map[string]any)
-	fields := sortedFacadeMapKeys(properties)
+	fields := make([]string, 0, len(properties))
+	for field := range properties {
+		if _, freshness := requestFreshnessArgKeys[field]; freshness {
+			continue
+		}
+		fields = append(fields, field)
+	}
 	fieldRank := func(field string) int {
 		switch field {
 		case "operation":
@@ -2196,6 +2260,10 @@ func facadeUnknownFieldResult(
 		data["container"] = containerName
 	}
 	message := fmt.Sprintf("unknown field %q", path)
+	if spec.Legacy == "list_checkouts" {
+		// This operation publishes its repository selector as family, not repo.
+		canonicalPath = "arguments.family"
+	}
 	switch {
 	case canonicalPath != "":
 		data["suggested_field"] = canonicalPath
@@ -2308,7 +2376,7 @@ func (s *Server) facadePublicRepositoryField(spec facadeOperationSpec) string {
 }
 
 func (s *Server) resolveFacadePublicRepositoryField(spec facadeOperationSpec) string {
-	capability := s.facadeCapability(spec, true)
+	capability := s.facadeCapability(spec, "schema")
 	schema, _ := capability["input_schema"].(map[string]any)
 	properties, _ := schema["properties"].(map[string]any)
 	if _, ok := properties["repo"]; ok {
@@ -2545,14 +2613,16 @@ func (s *Server) recordFacadeTelemetry(facade, operation, outcome string, elapse
 	}
 }
 
+// facadeArgumentContainers are merged in increasing order of precedence.
+func facadeArgumentContainers(input map[string]any) [6]any {
+	return [6]any{input["arguments"], input["options"], input["source"], input["context"], input["guard"], input["output"]}
+}
+
 func normalizeFacadeArguments(spec facadeOperationSpec, input map[string]any) map[string]any {
 	out := make(map[string]any)
-	mergeFacadeObject(out, input["arguments"])
-	mergeFacadeObject(out, input["options"])
-	mergeFacadeObject(out, input["source"])
-	mergeFacadeObject(out, input["context"])
-	mergeFacadeObject(out, input["guard"])
-	mergeFacadeObject(out, input["output"])
+	for _, container := range facadeArgumentContainers(input) {
+		mergeFacadeObject(out, container)
+	}
 	for key, value := range input {
 		if isFacadeEnvelopeKey(key) {
 			continue
@@ -2670,27 +2740,6 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 			out[key] = string(raw)
 		}
 	}
-	commaString := func(from, to string) {
-		value, ok := out[from]
-		if !ok {
-			return
-		}
-		switch values := value.(type) {
-		case []any:
-			parts := make([]string, 0, len(values))
-			for _, item := range values {
-				parts = append(parts, fmt.Sprint(item))
-			}
-			out[to] = strings.Join(parts, ",")
-		case []string:
-			out[to] = strings.Join(values, ",")
-		default:
-			out[to] = value
-		}
-		if from != to {
-			delete(out, from)
-		}
-	}
 	flattenRange := func() {
 		raw, ok := out["range"]
 		if !ok {
@@ -2745,17 +2794,21 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 		// Compatibility source fields are lowered first. An explicit target
 		// is the canonical selector and therefore wins deterministically when
 		// a caller supplies both forms during migration.
-		commaString("symbols", "ids")
-		if symbol := facadeSelector(input["target"], "symbol"); symbol != nil {
-			out["ids"] = symbol
+		alias("symbols", "ids")
+		if target := facadeSelector(input["target"], "symbols", "symbol"); target != nil {
+			out["ids"] = target
 		}
-		if symbols := facadeSelector(input["target"], "symbols"); symbols != nil {
-			out["symbols"] = symbols
-			commaString("symbols", "ids")
+		switch values := out["ids"].(type) {
+		case []any:
+			parts := make([]string, len(values))
+			for i, item := range values {
+				parts[i] = fmt.Sprint(item)
+			}
+			out["ids"] = encodeSymbolIDField(parts)
+		case []string:
+			out["ids"] = encodeSymbolIDField(values)
 		}
 		delete(out, "id")
-	case "change.edit_plan", "change.guards", "change.tests":
-		commaString("symbols", "ids")
 	case "change.pattern":
 		// suggest_pattern accepts one anchor. Preserve an explicit id; when the
 		// public source carries a one-element symbols list, lower its first item.
@@ -2788,7 +2841,6 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 	case "change.simulate":
 		jsonString("steps")
 	case "change.contract":
-		commaString("symbols", "symbols")
 		jsonString("ranges")
 		jsonString("workspace_edit")
 	case "trace.flow", "trace.path":
@@ -2894,7 +2946,7 @@ func normalizeFacadeChangeTargets(spec facadeOperationSpec, input, out map[strin
 				return fmt.Errorf("change.contract symbol targets conflict with source=%s", source)
 			}
 			out["source"] = "symbols"
-			out["symbols"] = strings.Join(ids, ",")
+			out["symbols"] = encodeSymbolIDField(ids)
 			delete(out, "id")
 			delete(out, "ids")
 			return nil
@@ -2914,7 +2966,7 @@ func normalizeFacadeChangeTargets(spec facadeOperationSpec, input, out map[strin
 		}
 		return fmt.Errorf("change.%s requires target.symbol, target.symbols, or ids", spec.Operation)
 	}
-	out["ids"] = strings.Join(ids, ",")
+	out["ids"] = encodeSymbolIDField(ids)
 	delete(out, "id")
 	delete(out, "symbols")
 	return nil
@@ -2924,10 +2976,10 @@ func facadeChangeTargetIDs(raw any, singular bool) ([]string, error) {
 	var values []string
 	switch value := raw.(type) {
 	case string:
-		if singular && strings.Contains(value, ",") {
+		values = splitSymbolIDList(value)
+		if singular && len(values) > 1 {
 			return nil, fmt.Errorf("singular selector contains multiple IDs")
 		}
-		values = strings.Split(value, ",")
 	case []string:
 		values = append(values, value...)
 	case []any:
@@ -3146,6 +3198,14 @@ func (s *Server) handleCapabilities(ctx context.Context, req mcpgo.CallToolReque
 	domain := normalizeFacadeOperation(req.GetString("domain", ""))
 	operation := normalizeFacadeOperation(req.GetString("operation", ""))
 	detail := normalizeFacadeOperation(req.GetString("detail", "summary"))
+	if detail == capabilityFullSchema && (domain == "" || operation == "") {
+		telemetryOperation = "unknown"
+		outcome = facadeOutcomeInvalidArgument
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   `detail:"full_schema" requires domain and operation; use detail:"schema" to list a domain's schemas`,
+		}), nil
+	}
 	if domain == "" {
 		domains := make([]map[string]any, 0, len(facadeToolNames()))
 		for _, name := range facadeToolNames() {
@@ -3176,11 +3236,11 @@ func (s *Server) handleCapabilities(ctx context.Context, req mcpgo.CallToolReque
 				ErrorCode: ErrCodeInvalidArgument, Message: s.unknownFacadeOperationMessage(ctx, domain, operation),
 			}), nil
 		}
-		return mcpgo.NewToolResultJSON(s.sessionFacadeCapability(ctx, spec, detail == "schema"))
+		return mcpgo.NewToolResultJSON(s.sessionFacadeCapability(ctx, spec, detail))
 	}
 	ops := make([]map[string]any, 0)
 	for _, spec := range s.capabilityOperations(domain) {
-		ops = append(ops, s.sessionFacadeCapability(ctx, spec, detail == "schema"))
+		ops = append(ops, s.sessionFacadeCapability(ctx, spec, detail))
 	}
 	return mcpgo.NewToolResultJSON(map[string]any{
 		"surface_version": FacadeSurfaceVersion, "domain": domain, "operations": ops,
@@ -3275,8 +3335,8 @@ func publicAnalyzeFixedArguments(kind string) map[string]any {
 
 // sessionFacadeCapability is facadeCapability marked unavailable when the
 // session's tool policy blocks the operation's tool.
-func (s *Server) sessionFacadeCapability(ctx context.Context, spec facadeOperationSpec, includeSchema bool) map[string]any {
-	capability := s.facadeCapability(spec, includeSchema)
+func (s *Server) sessionFacadeCapability(ctx context.Context, spec facadeOperationSpec, detail string) map[string]any {
+	capability := s.facadeCapability(spec, detail)
 	if s.facadeOperationBlocked(ctx, spec) {
 		capability["available"] = false
 		capability["blocked_by"] = "tool policy"
@@ -3285,7 +3345,7 @@ func (s *Server) sessionFacadeCapability(ctx context.Context, spec facadeOperati
 	return capability
 }
 
-func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) map[string]any {
+func (s *Server) facadeCapability(spec facadeOperationSpec, detail string) map[string]any {
 	legacy, available := s.facades.legacy(spec.Legacy)
 	out := map[string]any{
 		"surface_version": FacadeSurfaceVersion, "domain": spec.Facade, "operation": spec.Operation,
@@ -3304,10 +3364,14 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 		} else if summary := AnalyzeKindDescription(spec.Operation); spec.Legacy == "analyze" && summary != "" {
 			out["summary"] = summary
 		} else {
-			out["summary"] = firstSentence(legacy.tool.Description)
+			summary := firstSentence(legacy.tool.Description)
+			if spec.Legacy == "detect_changes" {
+				summary += " For post-edit symbols, use " + detectWaitOptions + "."
+			}
+			out["summary"] = summary
 		}
-		if includeSchema {
-			inputSchema := any(legacy.tool.InputSchema)
+		if detail == "schema" || detail == capabilityFullSchema {
+			var inputSchema map[string]any
 			properties := legacy.tool.InputSchema.Properties
 			if spec.Facade == "read" && spec.Operation == "symbols" {
 				properties = cloneFacadeSchemaMap(properties)
@@ -3333,49 +3397,35 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 				required = []string{"channel"}
 			}
 			requestShape := facadeRequestShape(spec, properties, required)
-			if spec.Facade != "analyze" && !sessionSubscription && (spec.Facade != "workspace_admin" || spec.Legacy != "analyze") {
+			if inputSchema == nil {
 				inputSchema = facadePublicCapabilitySchema(spec, properties, required, requestShape)
 			}
-			schema, ok := inputSchema.(map[string]any)
-			if !ok {
-				schema = map[string]any{
-					"type":       legacy.tool.InputSchema.Type,
-					"properties": properties,
-				}
-				if len(required) > 0 {
-					schema["required"] = append([]string(nil), required...)
-				}
-				inputSchema = schema
-			}
-			schemaProperties, _ := schema["properties"].(map[string]any)
-			publishedProperties := make(map[string]any, len(schemaProperties)+1)
-			for name, property := range schemaProperties {
-				publishedProperties[name] = property
-			}
-			publishedProperties[viewArgName] = viewSelectorSchema()
-			schema["properties"] = publishedProperties
+			// Each builder owns its properties map. Add request context once,
+			// after operation-specific fields and before hashing the public schema.
+			schemaProperties := inputSchema["properties"].(map[string]any)
+			schemaProperties[viewArgName] = viewSelectorSchemaFor(spec, detail == capabilityFullSchema)
 			if spec.Facade == "read" && spec.Operation == "symbols" {
-				if schema, ok := inputSchema.(map[string]any); ok {
-					schemaProperties, _ := schema["properties"].(map[string]any)
-					options, _ := schemaProperties["options"].(map[string]any)
-					optionProperties, _ := options["properties"].(map[string]any)
-					if optionProperties == nil {
-						optionProperties = make(map[string]any)
-						options["properties"] = optionProperties
-					}
-					includeSource, _ := optionProperties["include_source"].(map[string]any)
-					if includeSource == nil {
-						includeSource = map[string]any{"type": "boolean"}
-						optionProperties["include_source"] = includeSource
-					}
-					includeSource["default"] = true
-					includeSource["description"] = "Include source code for each symbol (default: true; pass false for metadata only)."
+				options, _ := schemaProperties["options"].(map[string]any)
+				optionProperties, _ := options["properties"].(map[string]any)
+				if optionProperties == nil {
+					optionProperties = make(map[string]any)
+					options["properties"] = optionProperties
 				}
+				includeSource, _ := optionProperties["include_source"].(map[string]any)
+				if includeSource == nil {
+					includeSource = map[string]any{"type": "boolean"}
+					optionProperties["include_source"] = includeSource
+				}
+				includeSource["default"] = true
+				includeSource["description"] = "Include source code for each symbol (default: true; pass false for metadata only)."
 			}
+			publishCapabilityRequestFreshnessSchema(inputSchema, spec)
 			out["input_schema"] = inputSchema
 			out["request_shape"] = requestShape
 			if spec.Legacy == changeToolName {
 				out["examples"] = changeExamples()
+			} else if spec.Facade == "review" {
+				addReviewOutputCapability(out, spec.Operation)
 			}
 			out["request_shape_note"] = fmt.Sprintf("Pass each request_shape field directly in the %s tool call; do not nest the object under arguments or params.", spec.Facade)
 			if raw, err := json.Marshal(inputSchema); err == nil {
@@ -3385,6 +3435,69 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 		}
 	}
 	return out
+}
+
+// Response documentation is separate from the public input schema and its hash.
+func addReviewOutputCapability(out map[string]any, operation string) {
+	patch := func(cursor string) map[string]any {
+		options := map[string]any{"base_ref": "HEAD^", "paths": []string{"internal/**/*.go"}}
+		if cursor != "" {
+			options["cursor"] = cursor
+		}
+		return map[string]any{
+			"operation": "patch",
+			"source":    map[string]any{"scope": "compare"},
+			"options":   options,
+			"output":    map[string]any{"format": "json", "max_bytes": 2048},
+		}
+	}
+	switch operation {
+	case "patch":
+		out["response_schema"] = map[string]string{
+			"patch.files[]":                 "File and header; file-only records (e.g. mode changes) can have no hunks.",
+			"patch.files[].hunks[].hunk_id": "Source hunk ID in this changeset, stable across pages.",
+			"patch.files[].hunks[].old":     "Old line range: start and count.",
+			"patch.files[].hunks[].new":     "New line range: start and count.",
+			"patch.files[].hunks[].diff":    "Exact unified text including @@, removals, additions and context.",
+			"patch.files[].partial":         "Split file header; reassemble by byte offset and total_bytes.",
+			"patch.files[].hunks[].partial": "Split diff; reassemble by hunk_id, byte offset and total_bytes.",
+			"patch.complete":                "True only at the end of the selected stream with no unavailable files.",
+			"patch.unavailable_files":       "Count of unreadable entries; see files[].unavailable_reason even if no cursor remains.",
+			"next_cursor":                   "While present, repeat the same source and filters. Replace <next_cursor> in options.cursor with this value.",
+		}
+		out["examples"] = []map[string]any{patch(""), patch("<next_cursor>")}
+	case "diff_context":
+		out["response_schema"] = map[string]string{
+			"files[].file_path":    "Changed file with graph context, not a patch. For exact lines use patch with the same scope/base and selected paths.",
+			"files[].risk":         "File risk ranking.",
+			"files[].symbols[].id": "Changed declaration; source, callers and callees may be available.",
+			"next_cursor":          "Continue symbol context via options.cursor, not patch pagination.",
+		}
+		out["examples"] = []map[string]any{{
+			"operation": "diff_context",
+			"source":    map[string]any{"scope": "compare"},
+			"options":   map[string]any{"base_ref": "HEAD^"},
+			"output":    map[string]any{"format": "json"},
+		}, patch("")}
+	case "pack":
+		out["response_schema"] = map[string]string{
+			"verdict":                  "Review gate decision. Set options.include_pack=true for the optional symbol tiers.",
+			"checks":                   "Rulepack and impact status, including incomplete checks.",
+			"pack.changed[].id":        "Changed symbol ID.",
+			"pack.changed[].file":      "Symbol file path.",
+			"pack.changed[].diff":      "Review fragment; may overlap or be absent. Use patch for completeness, not deduplication.",
+			"pack.callers[].source":    "Direct caller source when available.",
+			"pack.outline[].signature": "Wider context by signature.",
+			"pack.truncated":           "Pack token budget exceeded before transport (GCX summary: pack_truncated).",
+			"_truncated_by_budget":     "Transport cut the response (GCX summary: truncated_by_budget).",
+		}
+		out["examples"] = []map[string]any{{
+			"operation": "pack",
+			"source":    map[string]any{"base": "HEAD^"},
+			"options":   map[string]any{"include_pack": true},
+			"output":    map[string]any{"format": "gcx"},
+		}}
+	}
 }
 
 // analyzeFacadeCapabilitySchema turns the legacy unified dispatcher schema
@@ -3660,7 +3773,13 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 			args["source"] = source
 		}
 	case "review":
-		args["source"] = map[string]any{}
+		if spec.Operation == "patch" {
+			args["source"] = map[string]any{"base": "HEAD^", "head": "HEAD"}
+			args["options"] = map[string]any{"paths": []string{"internal/**/*.go"}, "context_lines": 3, "max_tokens": 5000}
+			args["output"] = map[string]any{"format": "gcx"}
+		} else {
+			args["source"] = map[string]any{}
+		}
 	case "edit":
 		switch spec.Operation {
 		case "file":

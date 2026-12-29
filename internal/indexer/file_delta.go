@@ -421,6 +421,17 @@ func semanticFingerprintCoversDerived(meta map[string]any, keepPresentation bool
 	return true
 }
 
+// isRustLineMeta reports whether key holds the number of a line, which moves with
+// every line above it, like StartLine.
+func isRustLineMeta(key string) bool {
+	switch key {
+	case "rust_source_line", "rust_header_line", "rust_use_scope_start", "rust_match":
+		return true
+	default:
+		return false
+	}
+}
+
 type fingerprintDigest [sha256.Size]byte
 
 // A SHA-256 writer accepts byte slices through an interface. Reuse scratch
@@ -481,6 +492,13 @@ func writeFingerprintMeta(h *fingerprintHasher, meta map[string]any, mode finger
 	keys := fingerprintMetaKeys(meta, mode, keepPresentation)
 	writeFingerprintUint(h, uint64(len(keys)))
 	for _, key := range keys {
+		if mode != fingerprintMetadata && isRustLineMeta(key) {
+			// That a row has the key says something about the source, for example
+			// that a match has no wildcard. Which line it is doesn't.
+			writeFingerprintString(h, key)
+			writeFingerprintBytes(h, nil)
+			continue
+		}
 		encoded, err := json.Marshal(meta[key])
 		if err != nil {
 			return false
@@ -634,7 +652,9 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		if isHierarchyNodeKind(node.Kind) {
 			hierarchy = append(hierarchy, derived)
 		}
-		if isImportNodeKind(node.Kind) {
+		// Cargo's test roots and library settings live on the file node.
+		// Changing just a target path must still invalidate the Rust pass.
+		if isImportNodeKind(node.Kind) || node.Kind == graph.KindFile && node.Meta["cargo_library_name"] != nil {
 			imports = append(imports, derived)
 		}
 		if artifact {
@@ -705,7 +725,9 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		}
 		metadataRows = append(metadataRows, metadata)
 		semanticRows = append(semanticRows, semantic)
-		if isDeclarationEdgeKind(edge.Kind) {
+		// An empty split Rust impl has only file-owned references. Moving
+		// it changes dispatch even when no method or import changed.
+		if isDeclarationEdgeKind(edge.Kind) || edge.Kind == graph.EdgeReferences && edge.Meta["rust_impl_owner"] != nil {
 			declarations = append(declarations, derived)
 			hierarchy = append(hierarchy, derived)
 		}
@@ -869,6 +891,29 @@ func (idx *Indexer) rawEdgesPriorCompleted(graphPath string, prior []*graph.Node
 	return before == after
 }
 
+// A structural manifest replacement discards derived metadata. Retain the
+// prior mount worklist (never the old Cargo settings) until reconciliation
+// can detach calls sourced by tests that the new manifest no longer runs.
+func carryRustTestMountFiles(file string, prior, fresh []*graph.Node) {
+	if !strings.HasSuffix(file, "Cargo.toml") {
+		return
+	}
+	for _, old := range prior {
+		if old.ID != file || old.Meta["rust_test_mount_files"] == nil {
+			continue
+		}
+		for _, n := range fresh {
+			if n.ID == file {
+				if n.Meta == nil {
+					n.Meta = make(map[string]any)
+				}
+				n.Meta["rust_test_mount_files"] = old.Meta["rust_test_mount_files"]
+				return
+			}
+		}
+	}
+}
+
 func mergeRefreshMeta(oldMeta, freshMeta map[string]any) map[string]any {
 	merged := make(map[string]any, len(oldMeta)+len(freshMeta))
 	for key, value := range oldMeta {
@@ -972,12 +1017,12 @@ func pairMetadataEdgeRefreshes(graphPath string, priorByID map[string]*graph.Nod
 }
 
 func metadataEdgeRefreshes(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge) ([]graph.EdgeReindex, bool) {
-	return metadataEdgeRefreshesWithNuxt(g, graphPath, priorNodes, freshNodes, freshEdges, nil)
+	return metadataEdgeRefreshesWithNuxt(g, graphPath, priorNodes, freshNodes, freshEdges, nil, nil)
 }
 
 // metadataEdgeRefreshesWithNuxt is metadataEdgeRefreshes with the indexer's
 // Nuxt auto-import predicate for the scoped JS/TS reuse pruning.
-func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge, hasNuxtBinding func(caller, name string) bool) ([]graph.EdgeReindex, bool) {
+func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge, hasNuxtBinding func(caller, name string) bool, src []byte) ([]graph.EdgeReindex, bool) {
 	if len(freshNodes) == 0 {
 		return nil, false
 	}
@@ -1001,7 +1046,7 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 		newIDs[n.ID] = struct{}{}
 	}
 
-	reuse, _, priorVis := captureIncrementalState(g, graphPath)
+	reuse, _, priorVis := captureIncrementalStateSrc(g, graphPath, priorCallSource(fileLinesUnchanged(priorNodes, freshNodes), src))
 	if priorVis != csharpVisibilityStampForNodes(freshNodes) {
 		// A using-stamp change re-prices visibility-narrowed resolutions —
 		// a metadata-only refresh could keep verdicts the new usings
@@ -1074,7 +1119,7 @@ func (idx *Indexer) applyPreparedMetadataRefresh(filePath string, priorNodes []*
 	var edgeUpdates []graph.EdgeReindex
 	if !preserveRawEdges {
 		var ok bool
-		edgeUpdates, ok = metadataEdgeRefreshesWithNuxt(idx.graph, graphPath, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+		edgeUpdates, ok = metadataEdgeRefreshesWithNuxt(idx.graph, graphPath, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker(), prepared.src)
 		if !ok {
 			return nil, false, false
 		}

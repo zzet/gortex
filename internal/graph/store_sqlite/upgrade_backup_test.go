@@ -97,7 +97,8 @@ func TestUpgradeBackupCreatedWhenSpaceAllows(t *testing.T) {
 	created := events.only(t, MigrationBackupCreated)
 	require.Equal(t, backup, created.Detail)
 	require.Equal(t, 40, created.Version)
-	require.Equal(t, MigrationBackupCreated, events.phases()[0], "the backup precedes the first step")
+	require.Equal(t, []MigrationPhase{MigrationBackupStarted, MigrationBackupCreated}, events.phases()[:2],
+		"the backup is announced before the copy and precedes the first step")
 	require.Contains(t, events.phases(), MigrationStarted)
 
 	snap := readBackupSnapshot(t, backup)
@@ -217,8 +218,9 @@ func TestPruneUpgradeBackupsRemovesOnlyExpired(t *testing.T) {
 		write("store.sqlite.bak", 30*24*time.Hour),
 		write("other.sqlite.v21.backup", 30*24*time.Hour),
 		write("store.sqlite.vX.backup", 30*24*time.Hour),
-		write("store.sqlite", 30*24*time.Hour),
+		store,
 	}
+	require.NoError(t, os.WriteFile(store, nil, 0o600)) // an empty file is an empty database
 
 	removed, err := PruneUpgradeBackups(store, UpgradeBackupRetention, now)
 	require.NoError(t, err)

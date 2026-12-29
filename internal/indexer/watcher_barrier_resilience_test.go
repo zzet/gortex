@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -24,7 +25,6 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 type controllableBackend struct {
@@ -593,7 +593,7 @@ func TestWatcherStart_BackgroundRetryPromotesFromPollerToLive(t *testing.T) {
 		}
 		foundPromoteInfo := false
 		for _, entry := range logs.FilterLevelExact(zapcore.InfoLevel).All() {
-			if entry.Message == "watcher: live watcher promoted — scheduling catch-up reconcile" {
+			if entry.Message == "watcher: scheduling catch-up reconcile" {
 				foundPromoteInfo = true
 				break
 			}

@@ -312,7 +312,7 @@ func importParityVocabulary(t *testing.T, walk *closureWalk, tree map[string]str
 	sort.Strings(rels)
 	semantic := newBuilderSemanticTarget(present)
 	refs := &closureRefs{
-		names:    map[string]struct{}{},
+		names:    map[string]closureNameUse{},
 		imports:  map[string]map[string]struct{}{},
 		defines:  map[string]struct{}{},
 		semantic: &semantic,

@@ -43,7 +43,7 @@ const tsQAll = `
         (as_expression (as_expression (parenthesized_expression (arrow_function) @arrow.body)))
         (satisfies_expression (arrow_function) @arrow.body)
         (satisfies_expression (parenthesized_expression (arrow_function) @arrow.body))
-      ])) @arrow.def
+      ]) @arrow.binding) @arrow.def
 
   (pair
     key: (property_identifier) @objfn.name
@@ -54,6 +54,9 @@ const tsQAll = `
 
   (abstract_class_declaration
     name: (type_identifier) @class.name) @class.def
+
+  (class
+    name: (type_identifier) @classexpr.name) @classexpr.def
 
   (interface_declaration
     name: (type_identifier) @iface.name) @iface.def
@@ -72,6 +75,9 @@ const tsQAll = `
 
   (call_expression
     function: (identifier) @call.name) @call.expr
+
+  (decorator
+    (identifier) @deco.name) @deco.expr
 
   (call_expression
     function: (member_expression
@@ -249,9 +255,9 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	// post-pass can disambiguate generic pub/sub method names and infer
 	// the broker transport.
 	var importPaths []string
-	// namedImports maps local named-import bindings to their module path
+	// namedImports maps local named-import bindings to their module and export
 	// so bare static receivers (`Buffer.from`) can carry import evidence.
-	namedImports := map[string]string{}
+	namedImports := map[string]jsNamedImport{}
 	// classCarries accumulates (class_declaration node, classID) pairs
 	// as they're matched, so the post-pass can run a single
 	// walkClassMembers per class — covering @Inject consumer edges,
@@ -265,6 +271,17 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	// base ID; the disambiguator keeps each as a distinct node instead of
 	// letting the graph silently overwrite all but one.
 	seenIDs := map[string]bool{}
+	var classExprs []*parser.CapturedNode
+	var classMembers []parser.QueryResult
+	var classIDs map[uint32]string
+
+	addClass := func(name, id string, def, decl *parser.CapturedNode) {
+		e.emitClass(name, id, def, decl, filePath, fileID, src, result)
+		if def.Node != nil {
+			classCarries = append(classCarries, classCarry{node: def.Node, id: id})
+			emitTSAnnotationEdges(classDecorators(def.Node), id, filePath, src, result, annotationSeen)
+		}
+	}
 
 	parser.EachMatch(qAll, root, src, func(m parser.QueryResult) {
 		switch {
@@ -285,12 +302,12 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 
 		case m.Captures["class.def"] != nil:
 			types.record(m.Captures["class.name"])
-			classID := e.emitClass(m, filePath, fileID, src, result)
+			name := m.Captures["class.name"].Text
 			def := m.Captures["class.def"]
-			if def.Node != nil && classID != "" {
-				classCarries = append(classCarries, classCarry{node: def.Node, id: classID})
-				emitTSAnnotationEdges(classDecorators(def.Node), classID, filePath, src, result, annotationSeen)
-			}
+			addClass(name, filePath+"::"+name, def, def)
+
+		case m.Captures["classexpr.def"] != nil:
+			classExprs = append(classExprs, retainMatch(m).Captures["classexpr.def"])
 
 		case m.Captures["iface.def"] != nil:
 			types.record(m.Captures["iface.name"])
@@ -318,10 +335,18 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 			e.emitReExport(m, filePath, fileID, src, result)
 
 		case m.Captures["method.def"] != nil:
-			registerObjMember(e.emitMethod(m, filePath, src, result, annotationSeen, seenIDs))
+			if inClassExpression(m.Captures["method.def"].Node) {
+				classMembers = append(classMembers, retainMatch(m))
+				break
+			}
+			registerObjMember(e.emitMethod(m, filePath, src, result, classIDs, annotationSeen, seenIDs))
 
 		case m.Captures["prop.def"] != nil:
-			e.emitClassProperty(m, filePath, src, result, annotationSeen)
+			if inClassExpression(m.Captures["prop.def"].Node) {
+				classMembers = append(classMembers, retainMatch(m))
+				break
+			}
+			e.emitClassProperty(m, filePath, src, result, classIDs, annotationSeen)
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
@@ -330,6 +355,17 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 				line:        expr.StartLine + 1,
 				expr:        expr.Node,
 				returnUsage: classifyReturnUsage(expr.Node, src, jsTSReturnUsageSpec),
+			})
+
+		case m.Captures["deco.expr"] != nil:
+			// `@name` with no call: the decorator function is called with
+			// the decorated target, the same call `@name(...)` makes
+			// through the call.expr pattern.
+			expr := m.Captures["deco.expr"]
+			calls = append(calls, deferredCall{
+				name: m.Captures["deco.name"].Text,
+				line: expr.StartLine + 1,
+				expr: expr.Node,
 			})
 
 		case m.Captures["callm.expr"] != nil:
@@ -364,6 +400,34 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 			})
 		}
 	})
+
+	var varNames []string
+	if len(classExprs) > 0 {
+		for _, v := range vars {
+			if v.defNode != nil && jsIsTopLevelDeclaration(v.defNode) {
+				varNames = append(varNames, v.name)
+			}
+		}
+	}
+	classExprNames := nameClassExpressions(filePath, src, classExprs, result.Nodes, varNames)
+	classIDs = classExprNames.ids
+	for _, def := range classExprs {
+		name := def.Node.ChildByFieldName("name").Content(src)
+		id := classIDs[def.Node.StartByte()]
+		docDef := def
+		if decl := classExprNames.bound[name]; decl != nil && id == filePath+"::"+name {
+			arrowNames[name] = true
+			docDef = &parser.CapturedNode{Node: decl, StartLine: int(decl.StartPoint().Row)}
+		}
+		addClass(name, id, def, docDef)
+	}
+	for _, m := range classMembers {
+		if m.Captures["method.def"] != nil {
+			e.emitMethod(m, filePath, src, result, classIDs, annotationSeen, seenIDs)
+		} else {
+			e.emitClassProperty(m, filePath, src, result, classIDs, annotationSeen)
+		}
+	}
 
 	types.bindParams(result, imports, "")
 
@@ -436,7 +500,7 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	// interface heritage (`extends` / `implements`). Each emits a
 	// usage-counted edge (references / extends / implements) attributed to
 	// the enclosing function (JSX) or the declaring type / file.
-	emitTSReferenceForms(root, src, filePath, fileID, funcRanges, result)
+	emitTSReferenceForms(root, src, filePath, fileID, classIDs, funcRanges, result)
 
 	// Instantiation edges: `new Foo(...)` constructs Foo. Emitted as a typed
 	// EdgeInstantiates (not a flat call) attributed to the enclosing function,
@@ -720,6 +784,7 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	captureExpressInlineHandlers(result, root, filePath, src)
 	captureReactContextRefs(result, root, filePath, src)
 	captureVueSFCImportRefs(result, root, filePath, fileID, src)
+	stampJSParentImports(result.Edges, namedImports)
 	return result, nil
 }
 
@@ -750,7 +815,7 @@ func (e *TypeScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNod
 	if !ok {
 		return
 	}
-	meta := map[string]any{"signature": fmt.Sprintf("function %s()", name)}
+	meta := headerMeta("typescript", jsFunctionHeader(def.Node, src), def.Node, src)
 	docRow, exported := tsDocStartRow(def)
 	if doc := ExtractDocAbove(src, docRow, DocLangBlockStar); doc != "" {
 		meta["doc"] = doc
@@ -810,7 +875,8 @@ func (e *TypeScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID s
 	if !ok {
 		return ""
 	}
-	meta := map[string]any{"signature": fmt.Sprintf("const %s = () =>", name)}
+	arrow := m.Captures["arrow.body"].Node
+	meta := headerMeta("typescript", jsArrowBindingHeader(def.Node, m.Captures["arrow.binding"].Node, arrow, src), arrow, src)
 	docRow, exported := tsDocStartRow(def)
 	if doc := ExtractDocAbove(src, docRow, DocLangBlockStar); doc != "" {
 		meta["doc"] = doc
@@ -871,7 +937,8 @@ func (e *TypeScriptExtractor) emitArrowField(m parser.QueryResult, filePath, fil
 	// file by suffixing the start line. Cheap, deterministic, keeps
 	// the human-readable name visible as Node.Name.
 	id := fmt.Sprintf("%s::%s@%d", filePath, name, def.StartLine+1)
-	meta := map[string]any{"signature": fmt.Sprintf("%s: () =>", name)}
+	value := def.Node.ChildByFieldName("value")
+	meta := headerMeta("typescript", name+": "+jsArrowHeader(value, src), value, src)
 	if storeFactory != "" {
 		meta["store_factory"] = storeFactory
 		meta["store_member"] = prop
@@ -950,12 +1017,9 @@ func tsArrowFieldOwner(pair *sitter.Node, src []byte) string {
 // (constructor / fields / static factories) is deferred to the
 // post-pass walkClassMembers loop so all three concerns can share
 // one walkNodes traversal.
-func (e *TypeScriptExtractor) emitClass(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult) string {
-	name := m.Captures["class.name"].Text
-	def := m.Captures["class.def"]
-	id := filePath + "::" + name
+func (e *TypeScriptExtractor) emitClass(name, id string, def, decl *parser.CapturedNode, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
 	meta := map[string]any{}
-	docRow, exported := tsDocStartRow(def)
+	docRow, exported := tsDocStartRow(decl)
 	if doc := ExtractDocAbove(src, docRow, DocLangBlockStar); doc != "" {
 		meta["doc"] = doc
 	}
@@ -1004,7 +1068,6 @@ func (e *TypeScriptExtractor) emitClass(m parser.QueryResult, filePath, fileID s
 		// ExcalidrawElement>`) so a type named only as a bound is reachable.
 		emitTSConstraintRefs(def.Node, id, filePath, src, result)
 	}
-	return id
 }
 
 func (e *TypeScriptExtractor) emitInterface(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
@@ -1110,16 +1173,15 @@ func emitTSInterfaceMethodNodes(ifaceNode *sitter.Node, src []byte, ifaceName, i
 			ID: methodID, Kind: graph.KindMethod, Name: name,
 			FilePath: filePath, StartLine: startLine + 1, EndLine: int(member.EndPoint().Row) + 1,
 			Language: "typescript",
-			Meta: map[string]any{
-				"receiver":     ifaceName,
-				"iface_member": true,
-				// A signature only: the dead-code report must not call it
-				// dead for having no caller of its own.
-				"bodyless": true,
-				// Interface members carry no accessibility modifier; they are public.
-				"visibility": VisibilityPublic,
-			},
+			Meta:     headerMeta("typescript", jsFunctionHeader(member, src), member, src),
 		}
+		node.Meta["receiver"] = ifaceName
+		node.Meta["iface_member"] = true
+		// A signature only: the dead-code report must not call it dead for
+		// having no caller of its own.
+		node.Meta["bodyless"] = true
+		// Interface members carry no accessibility modifier; they are public.
+		node.Meta["visibility"] = VisibilityPublic
 		if rt := extractTSMethodReturnType(member, src); rt != "" {
 			node.Meta["return_type"] = rt
 		}
@@ -1458,7 +1520,7 @@ func (e *TypeScriptExtractor) emitReExport(m parser.QueryResult, filePath, fileI
 // The returned (owner, member, id) triple is non-empty only for an
 // object-literal shorthand and lets Extract register the member so a
 // later `owner.method()` call resolves to it directly.
-func (e *TypeScriptExtractor) emitMethod(m parser.QueryResult, filePath string, src []byte, result *parser.ExtractionResult, annotationSeen map[string]bool, seenIDs map[string]bool) (owner, member, id string) {
+func (e *TypeScriptExtractor) emitMethod(m parser.QueryResult, filePath string, src []byte, result *parser.ExtractionResult, classIDs map[uint32]string, annotationSeen map[string]bool, seenIDs map[string]bool) (owner, member, id string) {
 	def := m.Captures["method.def"]
 	if def.Node == nil {
 		return "", "", ""
@@ -1472,7 +1534,7 @@ func (e *TypeScriptExtractor) emitMethod(m parser.QueryResult, filePath string, 
 		return "", "", ""
 	}
 	className := classNameNode.Content(src)
-	classID := filePath + "::" + className
+	classID := jsClassID(classNode, className, filePath, classIDs)
 	name := m.Captures["method.name"].Text
 	methodID, methodOK := disambiguateID(seenIDs, classID+"."+name, def.StartLine+1)
 	if !methodOK {
@@ -1482,8 +1544,9 @@ func (e *TypeScriptExtractor) emitMethod(m parser.QueryResult, filePath string, 
 		ID: methodID, Kind: graph.KindMethod, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
 		Language: "typescript",
-		Meta:     map[string]any{"receiver": className},
+		Meta:     headerMeta("typescript", jsFunctionHeader(def.Node, src), def.Node, src),
 	}
+	node.Meta["receiver"] = className
 	if rt := extractTSMethodReturnType(def.Node, src); rt != "" {
 		node.Meta["return_type"] = rt
 	}
@@ -1558,7 +1621,7 @@ func (e *TypeScriptExtractor) emitObjectLiteralMethod(m parser.QueryResult, file
 		name = owner + "." + member
 	}
 	id = fmt.Sprintf("%s::%s@%d", filePath, name, def.StartLine+1)
-	meta := map[string]any{"signature": fmt.Sprintf("%s()", name)}
+	meta := headerMeta("typescript", jsObjectMethodHeader(def.Node, m.Captures["method.name"].Node, name, src), def.Node, src)
 	if storeFactory != "" {
 		meta["store_factory"] = storeFactory
 		meta["store_member"] = member
@@ -1589,7 +1652,7 @@ func (e *TypeScriptExtractor) emitObjectLiteralMethod(m parser.QueryResult, file
 	return owner, member, id
 }
 
-func (e *TypeScriptExtractor) emitClassProperty(m parser.QueryResult, filePath string, src []byte, result *parser.ExtractionResult, annotationSeen map[string]bool) {
+func (e *TypeScriptExtractor) emitClassProperty(m parser.QueryResult, filePath string, src []byte, result *parser.ExtractionResult, classIDs map[uint32]string, annotationSeen map[string]bool) {
 	def := m.Captures["prop.def"]
 	if def.Node == nil {
 		return
@@ -1603,7 +1666,7 @@ func (e *TypeScriptExtractor) emitClassProperty(m parser.QueryResult, filePath s
 		return
 	}
 	className := classNameNode.Content(src)
-	classID := filePath + "::" + className
+	classID := jsClassID(classNode, className, filePath, classIDs)
 	name := m.Captures["prop.name"].Text
 	id := classID + "." + name
 	meta := map[string]any{"receiver": className, "kind": "class_property"}
@@ -1642,15 +1705,25 @@ func (e *TypeScriptExtractor) emitClassProperty(m parser.QueryResult, filePath s
 }
 
 // findEnclosingClass walks up the parent chain looking for the nearest
-// class_declaration or abstract_class_declaration ancestor. Returns nil
-// when the node is not inside a class.
+// class_declaration, abstract_class_declaration or owning class expression.
+// Returns nil when the node is not inside a class.
 func findEnclosingClass(n *sitter.Node) *sitter.Node {
 	for p := n.Parent(); p != nil; p = p.Parent() {
-		if p.Type() == "class_declaration" || p.Type() == "abstract_class_declaration" {
+		switch p.Type() {
+		case "class_declaration", "abstract_class_declaration":
 			return p
+		case "class":
+			if jsOwnsMember(p, n) {
+				return p
+			}
 		}
 	}
 	return nil
+}
+
+func inClassExpression(member *sitter.Node) bool {
+	class := findEnclosingClass(member)
+	return class != nil && class.Type() == "class"
 }
 
 // --- helpers (unchanged) ---------------------------------------------
@@ -1823,39 +1896,42 @@ type classCarry struct {
 // emitDynamicModuleBindings, collectThisParamTypesInClass).
 func walkClassMembers(classNode *sitter.Node, src []byte, classID, filePath string, result *parser.ExtractionResult, tenv typeEnv) {
 	seenInject := make(map[string]struct{})
-	walkNodes(classNode, func(n *sitter.Node) {
+	walkTSNodes(classNode, func(n *sitter.Node) bool {
 		switch n.Type() {
+		case "class":
+			return n.StartByte() == classNode.StartByte()
 		case "method_definition":
 			nameNode := n.ChildByFieldName("name")
 			if nameNode == nil {
-				return
+				return true
 			}
 			methodName := nameNode.Content(src)
 			if methodName == "constructor" {
 				dispatchConstructorMembers(n, src, classID, filePath, result, tenv, seenInject)
-				return
+				return true
 			}
 			// NestJS DynamicModule factory: only static methods named
 			// from the dynamicModuleMethods set qualify.
 			if _, ok := dynamicModuleMethods[methodName]; !ok {
-				return
+				return true
 			}
 			if !methodIsStatic(n) {
-				return
+				return true
 			}
 			body := n.ChildByFieldName("body")
 			if body == nil {
-				return
+				return true
 			}
 			cfg := findReturnedConfigObject(body)
 			if cfg == nil {
-				return
+				return true
 			}
 			emitProvidersFromObject(cfg, src, classID, filePath, result, methodName)
 
 		case "public_field_definition":
 			dispatchClassField(n, src, classID, filePath, result, tenv, seenInject)
 		}
+		return true
 	})
 }
 

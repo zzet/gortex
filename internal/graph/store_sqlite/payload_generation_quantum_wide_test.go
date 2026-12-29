@@ -38,9 +38,16 @@ func TestWideRetirementQuantumDeletesMoreWhenNobodyWaits(t *testing.T) {
 	// Fence with an ordinary quantum.
 	_, err := s.RetirePayloadGenerationQuantum(t.Context(), generationID, nil)
 	require.ErrorIs(t, err, ErrPayloadSweepBudgetExhausted)
+	// A clock that moves by the chunk target per look, so the disk's speed
+	// decides neither the chunk size nor how many chunks fit the budget.
+	now := time.Now()
+	wide := context.WithValue(WithWideRetirementQuantum(t.Context()), payloadQuantumClockKey{}, func() time.Time {
+		now = now.Add(payloadWideQuantumChunkTarget)
+		return now
+	})
 	var wideRows int64
 	for attempt := 0; attempt < 64 && wideRows == 0; attempt++ {
-		progress, err := s.RetirePayloadGenerationQuantumFenced(WithWideRetirementQuantum(t.Context()), generationID, nil)
+		progress, err := s.RetirePayloadGenerationQuantumFenced(wide, generationID, nil)
 		require.ErrorIs(t, err, ErrPayloadSweepBudgetExhausted)
 		require.EqualValues(t, 1, progress.ChunksCommitted, "a wide quantum is still one transaction")
 		wideRows = progress.RowsDeleted

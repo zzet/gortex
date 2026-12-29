@@ -3,20 +3,25 @@ package store_sqlite
 import "context"
 
 const (
-	fileOwnEdgesSQL = `WITH own AS MATERIALIZED (
-SELECT id, from_id, to_id, kind, file_path, line FROM edges INDEXED BY edges_by_file
-WHERE file_path = ?1 AND view_gen = ?2 LIMIT ?3)
-SELECT count(*) FROM own CROSS JOIN edges AS hit `
+	fileOwnEdgeRowsSQL = `WITH own AS MATERIALIZED (
+SELECT id, from_key, to_key, kind, file_key, line FROM edges INDEXED BY edges_by_file
+WHERE view_gen = ?2 AND file_key = (SELECT key FROM edge_paths WHERE text = ?1) LIMIT ?3)
+`
+	fileOwnEdgesSQL = fileOwnEdgeRowsSQL + `SELECT count(*) FROM own CROSS JOIN edges AS hit `
+	// fileOwnTargetsSQL looks up each target's key by its text, as a write does.
+	fileOwnTargetsSQL = fileOwnEdgeRowsSQL + `SELECT count(*) FROM own CROSS JOIN symbol_ids AS target ON target.key = own.to_key
+CROSS JOIN symbol_ids AS hit ON hit.text = target.text`
 	fileEnteringEdgesSQL = `WITH own AS MATERIALIZED (
-SELECT from_id, to_id, kind, file_path, line FROM edges INDEXED BY edges_by_to
-WHERE view_gen = ?2 AND to_id IN (SELECT id FROM nodes WHERE file_path = ?1 AND view_gen = ?2) LIMIT ?3)
+SELECT from_key, to_key, kind, file_key, line FROM edges INDEXED BY edges_by_to
+WHERE view_gen = ?2 AND to_key IN (SELECT known.key FROM nodes AS n INDEXED BY nodes_by_file CROSS JOIN symbol_ids AS known ON known.text = n.id
+ WHERE n.file_path = ?1 AND n.view_gen = ?2) LIMIT ?3)
 SELECT count(*) FROM own CROSS JOIN edges AS hit `
 	fileOwnNodesSQL = `WITH own AS MATERIALIZED (
 SELECT id, name, repo_prefix, language FROM nodes INDEXED BY nodes_by_file
 WHERE file_path = ?1 AND view_gen = ?2 AND name <> '' LIMIT ?3)
 SELECT count(*) FROM own CROSS JOIN nodes AS hit `
-	sameEdgeIdentity = `ON hit.from_id = own.from_id AND hit.to_id = own.to_id AND hit.kind = own.kind
-AND hit.file_path = own.file_path AND hit.line = own.line AND hit.view_gen = ?2`
+	sameEdgeIdentity = `INDEXED BY edges_by_from_line_kind ON hit.view_gen = ?2 AND hit.from_key = own.from_key AND hit.line = own.line
+AND hit.kind = own.kind AND hit.to_key = own.to_key AND hit.file_key = own.file_key`
 )
 
 // fileInputPageReads seek the index entries a rewrite of a file changes or
@@ -24,10 +29,10 @@ AND hit.file_path = own.file_path AND hit.line = own.line AND hit.view_gen = ?2`
 // Left out are the indexes that keep a file's entries on a few pages.
 var fileInputPageReads = []string{
 	fileOwnEdgesSQL + sameEdgeIdentity,
-	fileOwnEdgesSQL + `INDEXED BY edges_by_to ON hit.view_gen = ?2 AND hit.to_id = own.to_id AND hit.kind = own.kind AND hit.id = own.id`,
-	fileOwnEdgesSQL + `INDEXED BY edges_by_from_line ON hit.view_gen = ?2 AND hit.from_id = own.from_id AND hit.line = own.line AND hit.id = own.id`,
-	fileOwnEdgesSQL + `INDEXED BY edges_by_from_line_kind ON hit.view_gen = ?2 AND hit.from_id = own.from_id AND hit.line = own.line AND hit.kind = own.kind AND hit.id = own.id`,
-	fileOwnEdgesSQL + `INDEXED BY edges_by_kind ON hit.kind = own.kind AND hit.id = own.id`,
+	fileOwnEdgesSQL + `INDEXED BY edges_by_from_to ON hit.view_gen = ?2 AND hit.from_key = own.from_key AND hit.to_key = own.to_key AND hit.id = own.id`,
+	fileOwnEdgesSQL + `INDEXED BY edges_by_to ON hit.view_gen = ?2 AND hit.to_key = own.to_key AND hit.kind = own.kind AND hit.id = own.id`,
+	fileOwnEdgesSQL + `INDEXED BY edges_by_kind ON hit.view_gen = ?2 AND hit.kind = own.kind AND hit.id = own.id`,
+	fileOwnTargetsSQL,
 	// The rewrite states the kept incoming edges again, which looks up each.
 	fileEnteringEdgesSQL + sameEdgeIdentity,
 	fileOwnNodesSQL + `INDEXED BY nodes_by_name ON hit.name = own.name AND hit.view_gen = ?2 AND hit.id = own.id`,

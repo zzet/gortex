@@ -108,9 +108,13 @@ claude plugin install gortex@gortex
 
 The plugin covers Claude Code's MCP server, workflow skills, sub-agents and hooks. While it is enabled, `gortex install` (enabled in your user settings) and `gortex init` (enabled in your user or project settings) leave those to it and write only what a plugin cannot: the permission rule for the plugin's read-only tools, the `CLAUDE.md` blocks and the per-repo community skills under `.claude/skills/generated/`. `gortex doctor` reports a setup that registers Gortex twice. If you remove the plugin, run `gortex install` again to restore the user-level setup.
 
-The plugin's hooks run in the default `deny` posture. To pick another, set `GORTEX_HOOK_MODE` to `deny`, `enrich`, `consult-unlock` or `nudge` (the same postures as `gortex install --hook-mode`), for example in the `env` block of Claude Code's `settings.json`: `{ "env": { "GORTEX_HOOK_MODE": "enrich" } }`. An unrecognised value is ignored with a warning and the default applies. Only the plugin reads the variable: hooks written by `gortex install` keep the posture they were installed with.
+The plugin's hooks run in the default `deny` posture. To pick another, set `GORTEX_HOOK_MODE` to `deny`, `enrich`, `consult-unlock` or `nudge` (the same postures as `gortex install --hook-mode`), for example in the `env` block of Claude Code's `settings.json`: `{ "env": { "GORTEX_HOOK_MODE": "enrich" } }`. An unrecognised value is ignored with a warning and the default applies. Only the plugin reads the variable: hooks written by `gortex install` keep the posture they were installed with. `deny` blocks a call only under [these conditions](agents.md#when-claude-codes-deny-posture-blocks-a-call).
+
+The hooks start `gortex` directly rather than through a shell, so on Windows they don't need Git Bash. This needs Claude Code 2.1.139 or newer: older versions run plain `gortex` instead of `gortex hook`, so the hooks do nothing and the help text ends up in the session. If `gortex` is not on `PATH`, Claude Code shows a hook error and carries on. Update the plugin and the binary together: an older binary ignores `GORTEX_HOOK_MODE` when a newer plugin starts it.
 
 The workflows appear as `/gortex:<name>`, for example `/gortex:explore`. The marketplace at [gortexhq/claude-plugin](https://github.com/gortexhq/claude-plugin) is generated from this repository by `gortex plugin emit` on each release.
+
+To measure whether the plugin's skills and hooks lead Claude to use Gortex, run `make claude-plugin-eval` in a checkout. It calls a model on your account; [bench/plugin-eval](../bench/plugin-eval/README.md) covers the cost and how to read the result.
 
 ### For a team or an organization
 
@@ -226,14 +230,8 @@ CGO_CFLAGS="-O2 -g -fno-strict-aliasing" CGO_CXXFLAGS="-O2 -g -fno-strict-aliasi
 sudo mv gortex /usr/local/bin/
 ```
 
-Or without cloning:
-
-```bash
-CGO_CFLAGS="-O2 -g -fno-strict-aliasing" CGO_CXXFLAGS="-O2 -g -fno-strict-aliasing" \
-  go install github.com/zzet/gortex/cmd/gortex@latest
-```
-
-`go install` drops the binary into `$(go env GOBIN)` (default `~/go/bin`) — make sure that's on your `PATH`.
+`go install github.com/zzet/gortex/cmd/gortex@latest` works from the first release whose `go.mod` has no `replace`
+line. Go refuses to install an earlier release this way. It needs the same C toolchain and flags as the build above.
 
 ## Telemetry
 

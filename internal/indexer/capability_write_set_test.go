@@ -41,6 +41,11 @@ var capabilityWriteSetEdits = map[string]string{
 	// unchanged) lose the indirect mutation they had through it.
 	"use:touch_stops": strings.Replace(capabilityWriteSetTree()["pkg/use.go"],
 		"func (s *Store) Touch() { s.Bump() }", "func (s *Store) Touch() { _ = s }", 1),
+	// use.go: the same, and Outer prints a field. It changed but mutates
+	// nothing new itself: Far, which only calls Outer, still loses its row.
+	"use:touch_stops_outer_reads": strings.NewReplacer(
+		"func (s *Store) Touch() { s.Bump() }", "func (s *Store) Touch() { _ = s }",
+		"\ts.Touch()\n}", "\ts.Touch()\n\tprintln(s.n)\n}").Replace(capabilityWriteSetTree()["pkg/use.go"]),
 	// use.go: Far is renamed; Touch, Outer and Both keep their inputs and
 	// their indirect mutations come from the prior.
 	"use:rename_in_place": strings.Replace(capabilityWriteSetTree()["pkg/use.go"],

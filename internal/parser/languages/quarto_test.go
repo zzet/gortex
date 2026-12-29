@@ -292,3 +292,21 @@ func TestQuartoTildeFenceAndBraceLabel(t *testing.T) {
 		t.Fatalf("chunk_language = %v, want r", n.Meta["chunk_language"])
 	}
 }
+
+func TestQuartoBlocksThatAreNotRunAreNoChunks(t *testing.T) {
+	doc := "```{=html}\n<b>raw</b>\n```\n\n" +
+		"```{.python filename=\"run.py\"}\nshown()\n```\n\n" +
+		"```{#lst-sum .r}\nsum(1)\n```\n\n" +
+		"```{{python}}\nescaped()\n```\n\n" +
+		"```{python}\nrun()\n```\n"
+	r := extractQuarto(t, "blocks.qmd", doc)
+	var chunks []string
+	for _, n := range r.nodes {
+		if n.Kind == graph.KindFunction {
+			chunks = append(chunks, n.Name)
+		}
+	}
+	if len(chunks) != 1 || chunks[0] != "chunk-python-1" {
+		t.Fatalf("chunks = %v, want [chunk-python-1]", chunks)
+	}
+}

@@ -60,7 +60,7 @@ func freshReadReplaceGuarded(ctx context.Context, name string, req mcp.CallToolR
 		return false
 	}
 	switch name {
-	case "verify_change", "get_edit_plan", "change_contract", "preview_edit":
+	case "verify_change", "get_edit_plan", "get_test_targets", "change_contract", "preview_edit":
 		return false
 	}
 	if view := requestViewFromContext(ctx); view != nil && view.readsOwnCheckout() {

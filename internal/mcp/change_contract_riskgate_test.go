@@ -37,7 +37,7 @@ func TestRiskGateAckLifecycle(t *testing.T) {
 	t.Setenv("GORTEX_RISK_ACK_TTL", "1h")
 	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "1") // Foo has 1 caller (Bar) -> gated
 	srv, g := setupAPIServer(t)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 
 	var fooID string
 	for _, n := range g.AllNodes() {
@@ -87,7 +87,7 @@ func TestRiskGateAckLifecycleScanLimits(t *testing.T) {
 			} else {
 				srv = gateServer(t, graph.New())
 			}
-			srv.memories = newMemoryManager("", "")
+			srv.memories = newMemoryManager("", "", nil)
 			for _, tc := range []struct {
 				id                      string
 				kind                    graph.EdgeKind
@@ -132,7 +132,7 @@ func TestRiskGateAckLifecycleSharedBudget(t *testing.T) {
 	addRiskGateRows(g, "First", graph.EdgeCalls, analysis.ImpactNeighborLimit, 2)
 	addRiskGateRows(g, "Second", graph.EdgeCalls, 1, 1)
 	srv := gateServer(t, g)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 	// A stale review of Second and a fresh review merely mentioning Gone
 	// must not clear either target when the first target exhausts the scan.
 	srv.memories.store.Entries = []persistence.MemoryEntry{
@@ -219,7 +219,7 @@ func riskGateMetricsServer(t *testing.T) (*Server, *riskGateMetricsStore, string
 	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "2")
 	t.Setenv("GORTEX_RISK_ACK_TTL", "1h")
 	srv, store := newEmptySQLiteBackedServer(t)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 	addRiskGateRows(store, "Hub", graph.EdgeCalls, 2, 2)
 	addRiskGateRows(store, "Low", graph.EdgeCalls, 1, 1)
 	srv.analysisMu.Lock()
@@ -383,7 +383,7 @@ func TestRiskGateReadFailuresRefuseFreshAck(t *testing.T) {
 	g := graph.New()
 	addRiskGateRows(g, "Hub", graph.EdgeCalls, 1, 1)
 	srv := gateServer(t, g)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 	ackRiskSymbols(t, srv, "Hub")
 	p := &prediction{impactIDs: []string{"Hub"}, nodes: []*graph.Node{g.GetNode("Hub")}}
 	requireRiskGateReason(t, srv.riskGateReasons(t.Context(), p, changeRisk{}), "Hub", "info")
@@ -424,7 +424,7 @@ func TestRiskGateOffByDefault(t *testing.T) {
 	t.Setenv("GORTEX_RISK_GATE", "")
 	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "1")
 	srv, g := setupAPIServer(t)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 
 	var fooID string
 	for _, n := range g.AllNodes() {

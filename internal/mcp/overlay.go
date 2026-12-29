@@ -112,8 +112,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		terminalPending := func(selected context.Context, request mcp.CallToolRequest, failure error) (*mcp.CallToolResult, error) {
 			legacy, _ := s.legacyToolName(&request)
 			// Auditing a complete-response replay does not add a data-free
-			// pending response to symbol metadata or caller traversals.
-			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" {
+			// pending response to symbol metadata, usages or caller traversals.
+			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" || legacy == "find_usages" {
 				return nil, nil
 			}
 			pending, err := s.lateStormTransitionPending(selected, request, failure)
@@ -291,6 +291,16 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 			ctx = withBareOwnerExclusions(ctx, excluded)
 		}
+		if controlOperation == "detect_changes" && detectPublicationRequested(req) {
+			publication, refusal := s.prepareDetectPublication(ctx, req, freshness)
+			if refusal != nil {
+				return refusal, nil
+			}
+			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
+			// An explicit route wait spends only what remains of the same bound.
+			freshness = publication.freshness
+			viewless = viewless || publication.status != mutationGraphFresh
+		}
 		ctx = s.withMutationPublicationStamps(ctx, req.Params.Name)
 		byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities)
 		if byteRefusal != nil {
@@ -325,6 +335,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if view != nil {
 			view.selectedAutomatically = selector.Kind == graphview.SelectorAuto
 			view.requestedSelector = selector
+			view.sourceCapabilities = capabilities
 			ctx = withRequestView(ctx, view)
 			defer view.close()
 		}
@@ -343,6 +354,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Publishing is a no-op when no firewall frame is above us (an
 		// unbounded call).
 		noteRetainedRequest(ctx, view, scope)
+		ctx = withConsumerWaitDeadline(ctx, legacyName, freshness)
 		if refusal := s.awaitWatchedFreshness(ctx, legacyName, req, freshness); refusal != nil {
 			return refusal, nil
 		}
@@ -498,7 +510,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				}
 			}
 		}
-		if view != nil && view.sourceFallback != nil {
+		for view != nil && view.sourceFallback != nil {
 			view = view.sourceFallback
 			ctx = withRequestView(ctx, view)
 		}
@@ -662,7 +674,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// remind the agent that what it already holds is citeable
 		// (momentum.go). No-op for non-read tools and error results.
 		if hErr == nil {
-			res = s.maybeAttachMomentumNote(ctx, req.Params.Name, res)
+			// Keep facade counting, but route both file-read entry points alike.
+			momentumTool := req.Params.Name
+			if legacyName == "read_file" {
+				momentumTool = legacyName
+			}
+			res = s.maybeAttachMomentumNote(ctx, momentumTool, res)
 			res = separateExplicitJSONDiagnostics(req, res)
 			fitReq := s.normalizeFacadeFitRequest(req)
 			_, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget)
@@ -670,7 +687,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			if activeView == nil {
 				activeView = view
 			}
-			if reserved || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
+			if reserved || reviewPackWithTiers(fitReq) || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
 				res = s.fitToolFreshnessBudgetForServer(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)
@@ -1008,25 +1025,28 @@ func separateExplicitJSONDiagnostics(req mcp.CallToolRequest, res *mcp.CallToolR
 	}
 	out := *res
 	out.Content = kept
-	res = &out
-	if len(extracted) > 0 {
-		var combined []string
-		if res.Meta != nil && res.Meta.AdditionalFields != nil {
-			switch prev := res.Meta.AdditionalFields["diagnostics"].(type) {
-			case []string:
-				combined = append(combined, prev...)
-			case []any:
-				for _, item := range prev {
-					if s, ok := item.(string); ok {
-						combined = append(combined, s)
-					}
+	return appendResultDiagnostics(&out, extracted...)
+}
+
+func appendResultDiagnostics(res *mcp.CallToolResult, diagnostics ...string) *mcp.CallToolResult {
+	if len(diagnostics) == 0 {
+		return res
+	}
+	var combined []string
+	if res.Meta != nil && res.Meta.AdditionalFields != nil {
+		switch prev := res.Meta.AdditionalFields["diagnostics"].(type) {
+		case []string:
+			combined = append(combined, prev...)
+		case []any:
+			for _, v := range prev {
+				if s, ok := v.(string); ok {
+					combined = append(combined, s)
 				}
 			}
 		}
-		combined = append(combined, extracted...)
-		res = mergeResultMeta(res, map[string]any{"diagnostics": combined})
 	}
-	return res
+	combined = append(combined, diagnostics...)
+	return mergeResultMeta(res, map[string]any{"diagnostics": combined})
 }
 
 // refuseWithdrawnExactness is require_exact's post-handler half: it refuses an

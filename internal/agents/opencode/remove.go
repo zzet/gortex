@@ -18,7 +18,7 @@ package opencode
 // checked: `plugin/gortex.js` is deleted only when it carries PluginMarker,
 // so a same-named plugin somebody else wrote is left alone.
 //
-// The user-level `mcp.gortex` entry is stripped from
+// The user-level Gortex MCP entry is stripped from
 // ~/.config/opencode/opencode.json, leaving every other server and every
 // other top-level key untouched. The file itself is never deleted: it is
 // the user's config, and we only ever added one key to it.
@@ -63,7 +63,7 @@ func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed i
 	removed += packRemoved
 	failures = append(failures, packFailures...)
 
-	// 3. The user-level mcp.gortex entry.
+	// 3. The user-level MCP entry.
 	mcpRemoved, mcpFailures := removeGlobalMCPServer(env, opts)
 	removed += mcpRemoved
 	failures = append(failures, mcpFailures...)
@@ -71,7 +71,7 @@ func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed i
 	return removed, failures
 }
 
-// removeGlobalMCPServer strips `mcp.gortex` from the user config. The
+// removeGlobalMCPServer strips either layout from the user config. The
 // `mcp` map itself is dropped only when our entry was the last one in it,
 // so a user who also runs other servers keeps their section — and the
 // config file is never deleted, because everything else in it is theirs.
@@ -83,15 +83,24 @@ func removeGlobalMCPServer(env agents.Env, opts agents.ApplyOpts) (removed int, 
 	if _, err := os.Stat(path); err != nil {
 		return 0, nil
 	}
-	action, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
+	action, err := agents.MergeJSONC(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
 		section, ok := root["mcp"].(map[string]any)
 		if !ok {
 			return false, nil
 		}
-		if _, exists := section["gortex"]; !exists {
+		servers, _ := section["servers"].(map[string]any)
+		_, direct := section["gortex"]
+		_, nested := servers["gortex"]
+		if !direct && !nested {
 			return false, nil
 		}
 		delete(section, "gortex")
+		if nested {
+			delete(servers, "gortex")
+			if len(servers) == 0 {
+				delete(section, "servers")
+			}
+		}
 		if len(section) == 0 {
 			delete(root, "mcp")
 		} else {
@@ -282,6 +291,8 @@ func hasGortexMCPServer(path string) bool {
 	if !ok {
 		return false
 	}
-	_, exists := section["gortex"]
-	return exists
+	servers, _ := section["servers"].(map[string]any)
+	_, direct := section["gortex"]
+	_, nested := servers["gortex"]
+	return direct || nested
 }

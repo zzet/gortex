@@ -43,7 +43,7 @@ func TestWriteMarkReturningAndFTSRows(t *testing.T) {
 		inserted, _, keys, err := insertEdgeChunksTx(tx, 0, []*graph.Edge{{From: "repo::a", To: "repo::b", Kind: graph.EdgeCalls}}, true)
 		require.NoError(t, err)
 		require.Equal(t, 1, inserted)
-		require.Len(t, keys, 1)
+		require.Len(t, keys.rows, 1)
 		require.NoError(t, tx.Commit())
 	}()
 	d := WriteMark().Since(before)

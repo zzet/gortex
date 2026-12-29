@@ -1156,7 +1156,7 @@ func TestImportEvidence_LocalRequireRenamedDestructuringAndMember(t *testing.T) 
 				{From: argFrom, To: "src/lib/foo/index.js::foo", Kind: graph.EdgeArgOf, FilePath: "src/app/caller.js", Line: 1, Meta: map[string]any{"arg_position": 0}},
 			},
 		)
-		materializeDataflowParamsForFilesInGraph(g, []string{"src/app/caller.js"})
+		require.NoError(t, materializeDataflowParamsForFilesInGraph(t.Context(), g, []string{"src/app/caller.js"}))
 		var gotArgOf []string
 		for _, e := range g.GetOutEdges(argFrom) {
 			if e != nil && e.Kind == graph.EdgeArgOf {

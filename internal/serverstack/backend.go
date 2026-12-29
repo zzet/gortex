@@ -130,9 +130,10 @@ func openSqliteBackendWithUpgradeOption(path string, allowRebuild bool, upgradeO
 	}
 	s, err := store_sqlite.Open(path, opts...)
 	if err != nil {
-		if errors.Is(err, store_sqlite.ErrSchemaTooNew) || errors.Is(err, store_sqlite.ErrInsufficientUpgradeSpace) {
+		var conversion *store_sqlite.GraphConversionError
+		if errors.Is(err, store_sqlite.ErrSchemaTooNew) || errors.Is(err, store_sqlite.ErrInsufficientUpgradeSpace) || errors.As(err, &conversion) {
 			// Restarting another process cannot make this binary compatible,
-			// nor free the disk space an upgrade needs.
+			// free the disk space an upgrade needs, or repair a damaged store.
 			return nil, nil, fmt.Errorf("open sqlite store at %q: %w", path, err)
 		}
 		hint := "if another gortex daemon is using this store, stop it first (`gortex daemon status` / `gortex daemon stop`)"

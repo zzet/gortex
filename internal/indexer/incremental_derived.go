@@ -2,12 +2,15 @@ package indexer
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/entrypoints"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/resolver"
 )
@@ -83,7 +86,7 @@ type IncrementalDerivedReport struct {
 	PassFaults map[string]int64
 	// PassCPUMs is the process CPU per derived pass, keyed like PassFaults:
 	// set beside the pass's wall time, it says whether a slow pass worked or
-	// waited.
+	// waited. Nil when the platform reports no process CPU.
 	PassCPUMs       map[string]int64
 	PassWrites      map[string]store_sqlite.VFSIOSplit
 	FrameworkMs     int64
@@ -178,7 +181,14 @@ func (mi *MultiIndexer) RunIncrementalDerivedPasses(
 	ctx context.Context,
 	plans map[string]DerivedInvalidationPlan,
 ) IncrementalDerivedReport {
-	if mi == nil || mi.graph == nil || len(plans) == 0 {
+	if mi == nil {
+		return IncrementalDerivedReport{}
+	}
+	return mi.runIncrementalDerivedPasses(ctx, mi.graph, plans)
+}
+
+func (mi *MultiIndexer) runIncrementalDerivedPasses(ctx context.Context, g graph.Store, plans map[string]DerivedInvalidationPlan) IncrementalDerivedReport {
+	if g == nil || len(plans) == 0 {
 		return IncrementalDerivedReport{}
 	}
 	if ctx != nil {
@@ -209,7 +219,18 @@ func (mi *MultiIndexer) RunIncrementalDerivedPasses(
 	}
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
-	return mi.runIncrementalDerivedPassesTopologyHeld(ctx, plans)
+	return mi.runIncrementalDerivedPassesOn(ctx, g, plans, nil)
+}
+
+// RunStartupDerivedPasses is RunIncrementalDerivedPasses for a startup: if the
+// store refuses a write, it derives once more with a limited wait, and it
+// returns an error if that repeat loses a write too.
+func (mi *MultiIndexer) RunStartupDerivedPasses(ctx context.Context, plans map[string]DerivedInvalidationPlan) (IncrementalDerivedReport, error) {
+	var report IncrementalDerivedReport
+	err := mi.repeatRefusedDerivation(ctx, func(g graph.Store) {
+		report = mi.runIncrementalDerivedPasses(ctx, g, plans)
+	})
+	return report, err
 }
 
 // runIncrementalDerivedPassesTopologyHeld is the non-reentrant implementation
@@ -233,9 +254,21 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	plans map[string]DerivedInvalidationPlan,
 	prior *capabilityPrior,
 ) IncrementalDerivedReport {
+	if mi == nil {
+		return IncrementalDerivedReport{}
+	}
+	return mi.runIncrementalDerivedPassesOn(ctx, mi.graph, plans, prior)
+}
+
+func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
+	ctx context.Context,
+	g graph.Store,
+	plans map[string]DerivedInvalidationPlan,
+	prior *capabilityPrior,
+) IncrementalDerivedReport {
 	started := time.Now()
 	report := IncrementalDerivedReport{}
-	if mi == nil || mi.graph == nil || len(plans) == 0 {
+	if g == nil || len(plans) == 0 {
 		return report
 	}
 
@@ -253,7 +286,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	if len(prefixSet) == 0 {
 		return report
 	}
-	merged = merged.rederiveUncovered(mi.graph, prior)
+	merged = merged.rederiveUncovered(g, prior)
 	report.Repos = len(prefixSet)
 	report.Files = len(merged.Files)
 	report.TypeIDs = len(merged.TypeIDs)
@@ -261,21 +294,23 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	// Major page faults per pass (the store's pages read from disk), keyed
 	// like the *_ms fields.
 	report.PassFaults = map[string]int64{}
-	faultsAt, cpuAt := editDeltaProcessIO(), processCPUTime()
+	faultsAt, cpuAt := editDeltaProcessIO(), platform.MarkProcessCPU()
 	writesAt := mi.writeCounterMark()
 	report.PassWrites = make(map[string]store_sqlite.VFSIOSplit)
 	notePassFaults := func(pass string) {
-		now, cpu := editDeltaProcessIO(), processCPUTime()
+		now, cpu := editDeltaProcessIO(), platform.MarkProcessCPU()
 		writes := mi.writeCounterMark()
 		report.PassWrites[pass] = addVFSIOSplit(report.PassWrites[pass], writes.Since(writesAt))
 		writesAt = writes
 		if f := now.since(faultsAt).majorFaults; f > 0 {
 			report.PassFaults[pass] += f
 		}
-		if report.PassCPUMs == nil {
-			report.PassCPUMs = make(map[string]int64)
+		if used, ok := cpu.Since(cpuAt); ok {
+			if report.PassCPUMs == nil {
+				report.PassCPUMs = make(map[string]int64)
+			}
+			report.PassCPUMs[pass] += used.Milliseconds()
 		}
-		report.PassCPUMs[pass] += (cpu - cpuAt).Milliseconds()
 		faultsAt, cpuAt = now, cpu
 	}
 
@@ -314,33 +349,25 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	}
 	mi.mu.RUnlock()
 
-	republishHierarchy := merged.hierarchyUnchanged() && prior.covers(merged.Files)
-	// A save the plan does not flag for declarations still re-derived its
-	// files (the eviction took the rows recorded at them): their hierarchy,
-	// unchanged, is republished as well, or a delta that covers the path
-	// masks the lower copy and the rows are lost.
-	if !merged.Flags.Has(DerivedInvalidatesDeclarations) && republishHierarchy && len(prior.hierarchy) > 0 {
-		phase := time.Now()
-		hierarchy := prior.hierarchyNow(mi.graph)
-		mi.graph.AddBatch(nil, hierarchy)
-		report.HierarchyRepublished = len(prior.hierarchy)
-		// The prior rows of a store indexed by an earlier version can hold
-		// implements guesses for languages that implement by declaration;
-		// republishing must not keep them alive.
-		resolver.New(mi.graph).DropDeclaredLanguageGuesses(hierarchy)
-		report.HierarchyMs += time.Since(phase).Milliseconds()
-	} else if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 && republishHierarchy {
+	// The files that only have references bound again kept their rows.
+	changed := merged.changedFiles()
+	if merged.hierarchyUnchanged() && prior.covers(changed) {
 		// The files' hierarchy is as it was, so the inference would land
 		// exactly the rows it landed before the eviction took them: they are
 		// republished instead of re-inferred over the repository's
-		// interfaces.
+		// interfaces. The flags and types do not matter here: a save of
+		// methods whose types are declared elsewhere names no type, and
+		// without its rows a delta that covers the path masks the lower copy.
 		phase := time.Now()
 		if len(prior.hierarchy) > 0 {
-			hierarchy := prior.hierarchyNow(mi.graph)
-			mi.graph.AddBatch(nil, hierarchy)
-			resolver.New(mi.graph).DropDeclaredLanguageGuesses(hierarchy)
+			hierarchy := prior.hierarchyNow(g)
+			g.AddBatch(nil, hierarchy)
+			// The prior rows of a store indexed by an earlier version can hold
+			// implements guesses for languages that implement by declaration;
+			// republishing must not keep them alive.
+			resolver.New(g).DropDeclaredLanguageGuesses(hierarchy)
+			report.HierarchyRepublished = len(hierarchy)
 		}
-		report.HierarchyRepublished = len(prior.hierarchy)
 		report.HierarchyMs += time.Since(phase).Milliseconds()
 	} else if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 {
 		typeFrontier := make(map[string]bool, len(merged.TypeIDs))
@@ -351,46 +378,21 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		// Same edges as InferImplementsScoped / InferOverridesScoped over the
 		// frontier, read from the frontier's own adjacency rather than the
 		// repository's member_of and parent-edge streams (4-12 s per save).
-		r := resolver.New(mi.graph)
+		r := resolver.New(g)
 		report.Implements = r.InferImplementsForFrontier(typeFrontier)
 		report.Overrides = r.InferOverridesForFrontier(typeFrontier)
 		report.HierarchyMs += time.Since(phase).Milliseconds()
 	}
 	notePassFaults("hierarchy")
 
-	// The resolution step of this same apply may have bound pending calls
-	// whose TEST callers live outside merged.Files (the definition-side
-	// plan never names the caller file, and its flags may be declaration-
-	// only). Drain that retargeted frontier and reconcile those callers
-	// regardless of plan flags — without it a call that resolves later
-	// than its projection pass never gains its EdgeTests.
 	notePassFaults("prelude")
-	phase := time.Now()
-	retargeted := mi.drainRetargetedTestCallFiles(prefixSet)
-	// A re-parsed test file lost its tests rows with the eviction, also when
-	// the save changed nothing they are derived from.
-	for _, file := range merged.structuralFiles {
-		if looksLikeTestPath(file) {
-			retargeted = appendUniqueSorted(retargeted, file)
-		}
-	}
-	if merged.Flags.Has(DerivedInvalidatesRuntime) || merged.Flags.Has(DerivedInvalidatesTests) {
-		files := merged.Files
-		if len(files) > 0 && len(retargeted) > 0 {
-			files = appendUniqueSorted(append([]string(nil), files...), retargeted...)
-		}
-		report.TestSymbols, report.TestEdges = markTestSymbolsAndEmitEdgesScoped(mi.graph, scopedPrefixes, files...)
-	} else if len(retargeted) > 0 {
-		report.TestSymbols, report.TestEdges = markTestSymbolsAndEmitEdgesScoped(mi.graph, scopedPrefixes, retargeted...)
-	}
-	report.TestsMs = time.Since(phase).Milliseconds()
-	notePassFaults("tests")
+	var phase time.Time
 	if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 {
 		phase = time.Now()
 		// A save that adds/re-parents a type can hang a new derived type
 		// off a stamped hierarchy (or stamp a new base); the changed-type
 		// frontier drives seed discovery, like the scoped passes above.
-		report.EntryPointHierarchy = entrypoints.PropagateEntryPointsDownHierarchyScoped(mi.graph, merged.TypeIDs)
+		report.EntryPointHierarchy = entrypoints.PropagateEntryPointsDownHierarchyScoped(g, merged.TypeIDs)
 		report.HierarchyMs += time.Since(phase).Milliseconds()
 		notePassFaults("hierarchy")
 	}
@@ -399,21 +401,21 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		phase = time.Now()
 		var readsEnv, execProc, fields int
 		if prior.covers(merged.Files) {
-			readsEnv, execProc, fields = synthesizeCapabilityEdgesForFilesWithPrior(mi.graph, prior, merged.Files)
+			readsEnv, execProc, fields = synthesizeCapabilityEdgesForFilesWithPrior(g, prior, merged.Files)
 		} else {
-			readsEnv, execProc, fields = synthesizeCapabilityEdgesScoped(mi.graph, scopedPrefixes, merged.Files...)
+			readsEnv, execProc, fields = synthesizeCapabilityEdgesScoped(g, scopedPrefixes, merged.Files...)
 		}
 		report.Capability = readsEnv + execProc + fields
 		report.CapabilityMs = time.Since(phase).Milliseconds()
 		notePassFaults("capability")
-	} else if prior.covers(merged.Files) {
+	} else if prior.covers(changed) {
 		// The runtime fingerprint is unchanged, but every file here was
 		// structurally re-parsed: the eviction deleted the capability rows its
 		// nodes source (and the ones pointing at its re-keyed definitions), and
 		// nothing else re-derives them. The prior bounds that to the files and
 		// the sources whose rows the eviction deleted.
 		phase = time.Now()
-		readsEnv, execProc, fields := synthesizeCapabilityEdgesForFilesWithPrior(mi.graph, prior, merged.Files)
+		readsEnv, execProc, fields := synthesizeCapabilityEdgesForFilesWithPrior(g, prior, changed)
 		report.Capability = readsEnv + execProc + fields
 		report.CapabilityMs = time.Since(phase).Milliseconds()
 		notePassFaults("capability")
@@ -421,46 +423,60 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	frameworkRuns := merged.Flags.Has(DerivedInvalidatesDeclarations) ||
 		merged.Flags.Has(DerivedInvalidatesImports) ||
 		merged.Flags.Has(DerivedInvalidatesRuntime)
-	if !frameworkRuns && prior.covers(merged.Files) && prior.fnValue != nil {
+	if fnValues := prior.fnValues(g, merged); !frameworkRuns && fnValues != nil {
 		// The files were re-parsed, so their fn-value registrations went with
 		// the eviction; no framework pass runs to land them again.
 		phase = time.Now()
-		report.Framework = resolver.ResolveFnValueCallbacksForFiles(mi.graph, merged.Files, prior.fnValue)
+		report.Framework = resolver.ResolveFnValueCallbacksForFiles(g, changed, fnValues)
 		report.FrameworkMs = time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 	}
+	var externalFiles []string
+	phase = time.Now()
 	if !frameworkRuns && len(merged.structuralFiles) > 0 {
 		// Unchanged framework inputs do not imply that their output rows
 		// survived a structural reparse. Rebind the fresh file-local reads and
 		// external terminals evicted with these files, without a registry run.
-		phase = time.Now()
 		selection := mi.frameworkSynthesizerSelection(scopedPrefixes)
 		report.Framework += resolver.ResolveValueRefsForFilesWithSelection(
-			mi.graph, scopedPrefixes, merged.structuralFiles,
+			g, scopedPrefixes, merged.structuralFiles,
 			selection,
 		)
 		report.Framework += resolver.ResolveStoreFactoryCallsForFilesWithSelection(
-			mi.graph, scopedPrefixes, merged.structuralFiles,
+			g, scopedPrefixes, merged.structuralFiles,
 			selection,
 		)
 		report.FrameworkMs += time.Since(phase).Milliseconds()
 		notePassFaults("framework")
+		// The Rust scope pass binds overrides, enum variants, calls through
+		// fields and mounts. Its rows of a reparsed file went with the
+		// eviction, also when a comment is all that changed. The resolver's
+		// scoped loader follows the manifest frontier and annotations. The
+		// other passes already did their part above.
+		var rustFiles []string
+		for _, file := range merged.structuralFiles {
+			if strings.HasSuffix(file, ".rs") || merged.rustMount && strings.HasSuffix(file, "Cargo.toml") {
+				rustFiles = append(rustFiles, file)
+			}
+		}
+		if len(rustFiles) > 0 {
+			phase = time.Now()
+			framework := resolver.RunFrameworkSynthesizersScopedForFilesWithSelection(
+				g, scopedPrefixes, rustFiles, false, selection.Only(resolver.SynthRustScope),
+			)
+			report.Framework += framework.Total
+			report.FrameworkMs += time.Since(phase).Milliseconds()
+			notePassFaults("framework")
+		}
 		phase = time.Now()
-		report.ExternalCalls = resolver.SynthesizeExternalCallsForFiles(
-			mi.graph, mi.externalCallSynthesisEnabled(), merged.structuralFiles,
-		)
-		report.ExternalCallsMs = time.Since(phase).Milliseconds()
-		notePassFaults("external_calls")
-	}
-	if merged.Flags.Has(DerivedInvalidatesDeclarations) ||
-		merged.Flags.Has(DerivedInvalidatesImports) ||
-		merged.Flags.Has(DerivedInvalidatesRuntime) {
-		phase = time.Now()
-		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes)
-		if prior.covers(merged.Files) && prior.fnValue != nil {
+		externalFiles = merged.structuralFiles
+	} else if frameworkRuns {
+		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes).WithSQLCallsitePrior(merged.sqlPriorNames)
+		fnValues := prior.fnValues(g, merged)
+		if fnValues != nil {
 			// The fn-value gate republishes what the save cannot have moved
 			// (resolver.FnValuePrior).
-			frameworkSelection = frameworkSelection.WithFnValuePrior(prior.fnValue)
+			frameworkSelection = frameworkSelection.WithFnValuePrior(fnValues)
 		}
 		if prior.covers(merged.Files) && prior.factoryChain != nil {
 			frameworkSelection = frameworkSelection.WithFactoryChainPrior(prior.factoryChain)
@@ -468,7 +484,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		factoryChainSkippedAt := resolver.FactoryChainPriorSkipped()
 		fnReusedAt, fnResolvedAt := resolver.FnValueGateCounts()
 		framework := resolver.RunFrameworkSynthesizersScopedForFilesWithSelection(
-			mi.graph,
+			g,
 			scopedPrefixes,
 			merged.Files,
 			merged.CSharpHierarchyChanged,
@@ -484,7 +500,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		report.FrameworkCandidateCheckMs = framework.CandidateCheckMillis
 		fnReused, fnResolved := resolver.FnValueGateCounts()
 		report.FnValueReused, report.FnValueResolved = fnReused-fnReusedAt, fnResolved-fnResolvedAt
-		report.FnValuePriorUsed = prior.covers(merged.Files) && prior.fnValue != nil
+		report.FnValuePriorUsed = fnValues != nil
 		report.FrameworkCensusMs = framework.CensusMillis
 		report.FrameworkScopeMs = framework.ScopeMillis
 		report.FrameworkGateMs = framework.GateMillis
@@ -495,15 +511,56 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		report.FrameworkMs = time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 		phase = time.Now()
+		externalFiles = merged.Files
+	}
+
+	// The resolution step of this same apply may have bound pending calls
+	// whose TEST callers live outside merged.Files (the definition-side
+	// plan never names the caller file, and its flags may be declaration-
+	// only). Drain that retargeted frontier and reconcile those callers
+	// regardless of plan flags — without it a call that resolves later
+	// than its projection pass never gains its EdgeTests.
+	retargeted := mi.drainRetargetedTestCallFiles(prefixSet)
+	// A re-parsed test file lost its tests rows with the eviction, also when
+	// the save changed nothing they are derived from.
+	for _, file := range merged.structuralFiles {
+		if looksLikeTestPath(file) {
+			retargeted = appendUniqueSorted(retargeted, file)
+		}
+	}
+	if merged.Flags.Has(DerivedInvalidatesRuntime) || merged.Flags.Has(DerivedInvalidatesTests) {
+		files := merged.Files
+		if len(files) > 0 && len(retargeted) > 0 {
+			files = appendUniqueSorted(append([]string(nil), files...), retargeted...)
+		}
+		report.TestSymbols, report.TestEdges = markTestSymbolsAndEmitEdgesScoped(g, scopedPrefixes, files...)
+	} else if len(retargeted) > 0 {
+		report.TestSymbols, report.TestEdges = markTestSymbolsAndEmitEdgesScoped(g, scopedPrefixes, retargeted...)
+	}
+	report.TestsMs = time.Since(phase).Milliseconds()
+	notePassFaults("tests")
+
+	// External placeholders are not coverage targets. Only materialize them
+	// once test edges have been projected from the resolved calls.
+	if len(externalFiles) > 0 {
+		phase = time.Now()
 		report.ExternalCalls = resolver.SynthesizeExternalCallsForFiles(
-			mi.graph, mi.externalCallSynthesisEnabled(), merged.Files,
+			g, mi.externalCallSynthesisEnabled(), externalFiles,
 		)
 		report.ExternalCallsMs = time.Since(phase).Milliseconds()
 		notePassFaults("external_calls")
+	}
+	if frameworkRuns {
 		phase = time.Now()
-		report.CrossRepo = resolver.DetectCrossRepoEdgesForFiles(mi.graph, merged.Files)
+		report.CrossRepo = resolver.DetectCrossRepoEdgesForFiles(g, merged.Files)
 		report.CrossRepoMs = time.Since(phase).Milliseconds()
 		notePassFaults("cross_repo")
+	}
+	if prior != nil && len(prior.values) > 0 {
+		phase = time.Now()
+		report.Framework += resolver.ResolveFnValuesAgain(g, prior.values)
+		report.FrameworkMs += time.Since(phase).Milliseconds()
+		notePassFaults("framework")
 	}
 	if merged.Flags.Has(DerivedInvalidatesContracts) {
 		phase = time.Now()
@@ -571,9 +628,11 @@ func (mi *MultiIndexer) logIncrementalDerived(report IncrementalDerivedReport, p
 		zap.Int64("cross_repo_ms", report.CrossRepoMs),
 		zap.Int64("contracts_ms", report.ContractsMs),
 		zap.Any("derived_faults", report.PassFaults),
-		zap.Any("derived_cpu_ms", report.PassCPUMs),
 		zap.Int("hierarchy_republished", report.HierarchyRepublished),
 		zap.Int64("duration_ms", report.DurationMs)}
+	if report.PassCPUMs != nil {
+		fields = append(fields, zap.Any("derived_cpu_ms", report.PassCPUMs))
+	}
 	for _, family := range []string{"prelude", "hierarchy", "tests", "capability", "framework", "external_calls", "cross_repo", "contracts"} {
 		fields = append(fields, writeCounterFields(family+"_", report.PassWrites[family])...)
 	}

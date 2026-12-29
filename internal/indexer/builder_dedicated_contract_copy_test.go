@@ -60,7 +60,13 @@ func TestClaimedAsyncBaseCopiesCertifiedPrimaryWithoutReparse(t *testing.T) {
 }
 
 func TestClaimedAsyncBaseRefusesUncertifiedOrForeignPrimaryPolicy(t *testing.T) {
-	for _, kind := range []string{"legacy", "pending", "accepted_without_census", "extractor_changed", "runtime_absent"} {
+	for kind, want := range map[string]string{
+		"legacy":                  "generation zero has no accepted contract inputs",
+		"pending":                 "generation zero has no accepted contract inputs",
+		"accepted_without_census": "generation zero has no certified contract receipts",
+		"extractor_changed":       "generation zero was indexed by different extractor versions",
+		"runtime_absent":          "generation zero was indexed by different extractor versions",
+	} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := context.Background()
 			b, req, _ := asyncClaimedCopyFixture(t)
@@ -88,8 +94,9 @@ func TestClaimedAsyncBaseRefusesUncertifiedOrForeignPrimaryPolicy(t *testing.T) 
 			}
 			empty, err := b.Store.AtManagedGeneration(1)
 			require.NoError(t, err)
-			copy, _, _ := b.claimedBaseCopyPlan(ctx, empty, req.RootPath, req.RepoPrefix, req.Identity.TreeOID, req.Identity.ExtractorVersions, true, "")
+			copy, _, reason := b.claimedBaseCopyPlan(ctx, empty, req.RootPath, req.RepoPrefix, req.Identity.TreeOID, req.Identity.ExtractorVersions, true, "")
 			require.False(t, copy, "policy proof must not bless a legacy, pending, missing-baseline or mismatched source")
+			require.Equal(t, want, reason)
 		})
 	}
 }

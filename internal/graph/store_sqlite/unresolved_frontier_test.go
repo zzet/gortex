@@ -87,9 +87,8 @@ func TestSQLiteUnresolvedFrontierIsOneGroupedIndexedQuery(t *testing.T) {
 
 	assertFrontier(store)
 
-	baseSource, baseGeneration := store.unresolvedScanSource(unresolvedFrontierBaseSource)
 	plan := strings.ToLower(sqliteExplainPlan(t, store.db,
-		unresolvedFrontierSQL(baseSource, baseGeneration), baseViewGeneration))
+		unresolvedFrontierSQL, baseViewGeneration))
 	if !strings.Contains(plan, "edges_by_unresolved") {
 		t.Fatalf("frontier query did not use unresolved index:\n%s", plan)
 	}
@@ -135,7 +134,10 @@ func TestSQLiteUnresolvedFrontierCapsBucketsButKeepsExactTotals(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	const extraGroups = 17
+	const (
+		unresolvedFrontierBucketLimit = 128
+		extraGroups                   = 17
+	)
 	edges := make([]*graph.Edge, 0, unresolvedFrontierBucketLimit+extraGroups)
 	for i := 0; i < unresolvedFrontierBucketLimit+extraGroups; i++ {
 		edges = append(edges, &graph.Edge{

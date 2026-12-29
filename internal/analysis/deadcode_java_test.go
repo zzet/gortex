@@ -46,22 +46,28 @@ func TestFindDeadCode_JavaVisibility(t *testing.T) {
 // TestFindDeadCode_JavaOverrideRescued guards the false positive the
 // visibility fix would otherwise introduce: a non-public @Override
 // implements a supertype contract and is reached through it, so it must
-// not be reported even with no direct caller.
+// not be reported even with no direct caller. The indexer stores node IDs
+// behind the repository prefix, the annotation node's included.
 func TestFindDeadCode_JavaOverrideRescued(t *testing.T) {
-	g := graph.New()
-	g.AddNode(&graph.Node{ID: "Cmp.java", Kind: graph.KindFile, FilePath: "Cmp.java", Language: "java"})
+	for name, prefix := range map[string]string{"bare": "", "repo prefix": "app/"} {
+		t.Run(name, func(t *testing.T) {
+			g := graph.New()
+			file := prefix + "Cmp.java"
+			g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, FilePath: file, Language: "java"})
 
-	plainPkg := addJavaMethod(g, "Cmp.java", "unusedPkgHelper", "package")
-	overridePkg := addJavaMethod(g, "Cmp.java", "compareTo", "package")
-	g.AddEdge(&graph.Edge{From: overridePkg, To: javaOverrideAnnoID, Kind: graph.EdgeAnnotated})
+			plainPkg := addJavaMethod(g, file, "unusedPkgHelper", "package")
+			overridePkg := addJavaMethod(g, file, "compareTo", "package")
+			g.AddEdge(&graph.Edge{From: overridePkg, To: prefix + javaOverrideAnnoID, Kind: graph.EdgeAnnotated})
 
-	dead := map[string]bool{}
-	for _, d := range FindDeadCode(g, nil, nil) {
-		dead[d.ID] = true
+			dead := map[string]bool{}
+			for _, d := range FindDeadCode(g, nil, nil) {
+				dead[d.ID] = true
+			}
+
+			require.True(t, dead[plainPkg], "a plain uncalled package-private method is dead")
+			require.False(t, dead[overridePkg], "a package-private @Override is reached via its contract")
+		})
 	}
-
-	require.True(t, dead[plainPkg], "a plain uncalled package-private method is dead")
-	require.False(t, dead[overridePkg], "a package-private @Override is reached via its contract")
 }
 
 // TestFindDeadCode_JavaEntryPointRescued confirms a framework-stamped

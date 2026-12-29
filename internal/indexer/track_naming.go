@@ -58,6 +58,10 @@ func readTrackNaming(ctx context.Context, root string) trackNamingFacts {
 	}
 	// Non-git directories retain basename naming, as ordinary track does.
 	facts.inventory, _ = gitstate.Inventory(ctx, root)
+	// The caller's own timer for this deadline may not have fired yet.
+	if err := ctx.Err(); err != nil {
+		return trackNamingFacts{err: err}
+	}
 	if facts.inventory != nil {
 		facts.record = recordForRoot(facts.inventory, root)
 	}

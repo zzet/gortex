@@ -35,7 +35,7 @@ import (
 // arguments is delegated to tsTypeRefs (same gate as every other TS
 // type-use form), so primitives, builtins, and lowercase non-components
 // never become bogus targets. De-duplicated per (owner, kind, name, line).
-func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string, funcRanges []funcRange, result *parser.ExtractionResult) {
+func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string, classIDs map[uint32]string, funcRanges []funcRange, result *parser.ExtractionResult) {
 	if root == nil {
 		return
 	}
@@ -44,11 +44,19 @@ func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string
 		if ownerID == "" || name == "" {
 			return
 		}
+		base := name
+		if kind == graph.EdgeExtends || kind == graph.EdgeImplements {
+			name = lastDottedSegment(base)
+		}
 		key := ownerID + "\x00" + string(kind) + "\x00" + name + "\x00" + strconv.Itoa(line)
 		if seen[key] {
 			return
 		}
 		seen[key] = true
+		meta := map[string]any{"ref_context": refContext}
+		if base != name {
+			meta["base_path"] = base
+		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     ownerID,
 			To:       "unresolved::" + name,
@@ -56,7 +64,7 @@ func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string
 			FilePath: filePath,
 			Line:     line,
 			Origin:   graph.OriginASTResolved,
-			Meta:     map[string]any{"ref_context": refContext},
+			Meta:     meta,
 		})
 	}
 	ownerFor := func(line int) string {
@@ -82,8 +90,10 @@ func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string
 			emitTSTypeOnlyImportRefs(n, src, fileID, graph.EdgeReferences, "import_type", emit)
 		case "export_statement":
 			emitTSTypeOnlyExportRefs(n, src, fileID, graph.EdgeReferences, "export_type", emit)
-		case "class_declaration", "abstract_class_declaration", "class":
-			emitTSClassHeritageRefs(n, src, filePath, emit)
+		case "class_declaration", "abstract_class_declaration":
+			emitTSClassHeritageRefs(n, tsTypeDeclID(n, src, filePath), src, emit)
+		case "class":
+			emitTSClassHeritageRefs(n, classIDs[n.StartByte()], src, emit)
 		case "interface_declaration":
 			emitTSInterfaceHeritageRefs(n, src, filePath, emit)
 		}
@@ -228,8 +238,7 @@ func tsSpecifierTypeOnly(spec *sitter.Node, src []byte) bool {
 // (`extends React.Component`), or carry type arguments
 // (`extends Component<Props, State>`) — each surfaces the named base type
 // plus any user-defined type arguments via tsTypeRefs.
-func emitTSClassHeritageRefs(classNode *sitter.Node, src []byte, filePath string, emit func(ownerID, name string, kind graph.EdgeKind, refContext string, line int)) {
-	classID := tsTypeDeclID(classNode, src, filePath)
+func emitTSClassHeritageRefs(classNode *sitter.Node, classID string, src []byte, emit func(ownerID, name string, kind graph.EdgeKind, refContext string, line int)) {
 	if classID == "" {
 		return
 	}
@@ -306,9 +315,9 @@ func emitTSInterfaceHeritageRefs(ifaceNode *sitter.Node, src []byte, filePath st
 	}
 }
 
-// tsHeritageName returns the bare base-type name from a heritage node —
+// tsHeritageName returns the written base-type name from a heritage node —
 // an identifier / type_identifier (`Base`), a member / nested expression
-// (`React.Component` → `Component`), or a generic_type (`W<Foo>` → `W`).
+// (`React.Component`), or a generic_type (`W<Foo>` → `W`).
 // Returns "" when the name is a primitive (defensive — a heritage base
 // is never `string`, but the gate keeps the contract uniform).
 func tsHeritageName(n *sitter.Node, src []byte) string {
@@ -325,10 +334,7 @@ func tsHeritageName(n *sitter.Node, src []byte) string {
 	case "member_expression", "nested_type_identifier", "nested_identifier":
 		// `React.Component` / `ns.Base` — the last segment is the type.
 		txt := strings.TrimSpace(n.Content(src))
-		if i := strings.LastIndex(txt, "."); i >= 0 {
-			txt = txt[i+1:]
-		}
-		if isTSPrimitive(txt) || !isTSTypeName(txt) {
+		if name := lastDottedSegment(txt); isTSPrimitive(name) || !isTSTypeName(name) {
 			return ""
 		}
 		return txt

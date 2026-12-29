@@ -87,10 +87,22 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
 	}
 
+	fk := Config{Provider: "flatkey"}
+	cp, ok = fk.ActiveCustom()
+	if !ok || cp.BaseURL != "https://router.flatkey.ai/v1" || cp.Model != "deepseek-v4-1-flash-1214" || cp.APIKeyEnv != "FLATKEY_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(fk) != ProfileFrontier {
+		t.Errorf("flatkey preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(fk))
+	}
+
 	flu := Config{Provider: "fluence"}
 	cp, ok = flu.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.fluence.cloud/v1" || cp.Model != "openai/gpt-4.1-mini" || cp.APIKeyEnv != "FLUENCE_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "" || ProfileFor(flu) != ProfileFrontier {
 		t.Errorf("fluence preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(flu))
+	}
+
+	ha := Config{Provider: "haryai"}
+	cp, ok = ha.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.haryai.com/v1" || cp.Model != "gpt-6-luna" || cp.APIKeyEnv != "HARYAI_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(ha) != ProfileFrontier {
+		t.Errorf("haryai preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ha))
 	}
 
 	hop := Config{Provider: "hopscotch"}

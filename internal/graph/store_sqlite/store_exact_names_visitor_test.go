@@ -189,7 +189,7 @@ func TestVisitNodesByNamesContext7168NamesNineLayersQueryCount(t *testing.T) {
 	}
 	t.Logf("7168 names x9 layers: batch %d statements in %s; single-name reference %d in %s", batchQueries, batchElapsed, queries, time.Since(start))
 	plan := planOf(t, s, exactNamesSeekSQL, `["One","Two"]`, int64(0))
-	if !strings.Contains(plan, "nodes_by_name (name=? AND view_gen=?)") {
+	if !strings.Contains(plan, "nodes_by_name (view_gen=? AND name=?)") {
 		t.Fatalf("batch plan = %s", plan)
 	}
 }

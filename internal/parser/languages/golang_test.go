@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -145,6 +146,109 @@ import (
 	assert.Contains(t, targets, "unresolved::import::fmt")
 	assert.Contains(t, targets, "unresolved::import::os")
 	assert.Contains(t, targets, "unresolved::import::github.com/me/lib")
+}
+
+// An import without an alias whose path ends in a major version is called by
+// the element before it, also in a parameter type and in an argument. The path
+// does not tell a package that is really called `v2`, so that name counts too,
+// and an import that is really called like the first one keeps it.
+func TestGoExtractor_ImportOfMajorVersion(t *testing.T) {
+	for _, tc := range []struct{ name, imports, pkg, want string }{
+		{"module root", `"github.com/caddyserver/caddy/v2"`, "caddy", "github.com/caddyserver/caddy/v2"},
+		{"go- before the name", `"github.com/redis/go-redis/v9"`, "redis", "github.com/redis/go-redis/v9"},
+		{"-go after the name", `"oras.land/oras-go/v2"`, "oras", "oras.land/oras-go/v2"},
+		{"package called v2", `"k8s.io/api/autoscaling/v2"`, "v2", "k8s.io/api/autoscaling/v2"},
+		{"after the import of that name", "\"a.io/autoscaling\"\n\"a.io/autoscaling/v2\"", "autoscaling", "a.io/autoscaling"},
+		{"before the import of that name", "\"a.io/autoscaling/v2\"\n\"a.io/autoscaling\"", "autoscaling", "a.io/autoscaling"},
+		{"before an alias of that name", "\"a.io/autoscaling/v2\"\nautoscaling \"a.io/scale\"", "autoscaling", "a.io/scale"},
+		{"own alias", `c "github.com/caddyserver/caddy/v2"`, "caddy", ""},
+		{"no major version", `"k8s.io/api/core/v1"`, "core", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf("package p\n\nimport (\n%s\n)\n\nfunc F(c %s.Config) { use(%s.Load(c)) }\n", tc.imports, tc.pkg, tc.pkg)
+			load := "unresolved::*.Load"
+			if tc.want != "" {
+				load = "unresolved::extern::" + tc.want + "::Load"
+			}
+			checkGoLoad(t, src, load, tc.want)
+		})
+	}
+}
+
+// In a body, a parameter or receiver hides an import of its name. In the
+// parameter list that name still means the import.
+func TestGoExtractor_ImportHidden(t *testing.T) {
+	for _, tc := range []struct{ imp, head, paramType string }{
+		{`"github.com/redis/go-redis/v9"`, "F(redis redis.Config)", "github.com/redis/go-redis/v9"},
+		{`"github.com/redis/go-redis/v9"`, "(redis *Cache) F(c redis.Config)", "github.com/redis/go-redis/v9"},
+		{`"net/url"`, "F(url url.Values)", "net/url"},
+		{`"net/url"`, "(url *Cache) F(c url.Values)", "net/url"},
+		{`"net/url"`, "F(url *Config)", ""},
+		{`redis "github.com/redis/go-redis"`, "F(redis *Cache)", ""},
+		{`"net/url"`, "F(url ...*Config)", ""},
+	} {
+		t.Run(tc.head, func(t *testing.T) {
+			name := "redis"
+			if strings.Contains(tc.imp, "url") {
+				name = "url"
+			}
+			src := "package p\n\nimport " + tc.imp + "\n\nfunc " + tc.head + " { use(" + name + ".Load()) }\n"
+			checkGoLoad(t, src, "unresolved::*.Load", tc.paramType)
+		})
+	}
+}
+
+// Only the first name takes the type of a constructor with several results.
+func TestGoExtractor_ReceiverTypeFirstResultOnly(t *testing.T) {
+	src := []byte(`package p
+
+func F() {
+	c, err := NewClient()
+	_, other := NewServer()
+	a, b := NewPool(), lookup()
+	c.Do()
+	err.Error()
+	other.Error()
+	a.Do()
+	b.Do()
+}
+`)
+	result, err := NewGoExtractor().Extract("p.go", src)
+	require.NoError(t, err)
+
+	types := map[int]any{}
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+		if rt := e.Meta["receiver_type"]; rt != nil {
+			types[e.Line] = rt
+		}
+	}
+	assert.Equal(t, map[int]any{7: "Client", 10: "Pool"}, types)
+}
+
+// checkGoLoad extracts src, which passes the result of Load to use. The call
+// and the argument must refer to load, and the type of the last parameter to
+// the import paramType.
+func checkGoLoad(t *testing.T, src, load, paramType string) {
+	t.Helper()
+	result, err := NewGoExtractor().Extract("p.go", []byte(src))
+	require.NoError(t, err)
+
+	seen := map[graph.EdgeKind]bool{}
+	for _, e := range result.Edges {
+		for _, end := range []string{e.From, e.To} {
+			if strings.HasSuffix(end, "Load") {
+				seen[e.Kind] = true
+				assert.Equal(t, load, end, e.Kind)
+			}
+		}
+	}
+	assert.True(t, seen[graph.EdgeCalls], "no call of Load")
+	assert.True(t, seen[graph.EdgeArgOf], "Load is no argument of use")
+
+	params := nodesOfKind(result.Nodes, graph.KindParam)
+	require.NotEmpty(t, params)
+	got, _ := params[len(params)-1].Meta[graph.MetaParamTypeImport].(string)
+	assert.Equal(t, paramType, got)
 }
 
 func TestGoExtractor_CallSites(t *testing.T) {
@@ -925,6 +1029,29 @@ type User struct{}
 	}
 }
 
+func TestGoExtractor_SpecialImportAliases(t *testing.T) {
+	result, err := NewGoExtractor().Extract("x.go", []byte(`package x
+import (
+ . "example.com/dotpkg"
+ _ "example.com/blankpkg"
+)
+func f() { dotpkg.F(); blankpkg.G() }
+`))
+	require.NoError(t, err)
+	imports := nodesOfKind(result.Nodes, graph.KindImport)
+	require.Len(t, imports, 2)
+	aliases := map[string]any{}
+	for _, n := range imports {
+		aliases[n.Name] = n.Meta["alias"]
+	}
+	assert.Equal(t, map[string]any{"dotpkg": ".", "blankpkg": "_"}, aliases)
+	calls := edgesOfKind(result.Edges, graph.EdgeCalls)
+	require.Len(t, calls, 2)
+	for _, edge := range calls {
+		assert.NotContains(t, edge.To, "extern::")
+	}
+}
+
 func TestGoExtractor_ImportNodes(t *testing.T) {
 	src := []byte(`package x
 
@@ -1273,5 +1400,53 @@ func TestGoExtractor_GroupedTypeDoc(t *testing.T) {
 		n := nodeByName(result.Nodes, name)
 		require.NotNil(t, n, name)
 		assert.Equal(t, want, n.Meta["doc"], name)
+	}
+}
+
+func TestGoExtractor_FieldReads_SameLineKeepsTypedRead(t *testing.T) {
+	src := []byte(`package main
+
+type Package struct {
+	ID      string
+	GoFiles []string
+}
+
+func join(a, b []string) []string { return append(a, b...) }
+
+func merge(p *Package, seen map[string]*Package) {
+	prev := seen[p.ID]
+	prev.GoFiles = join(prev.GoFiles, p.GoFiles)
+}
+`)
+	e := NewGoExtractor()
+	result, err := e.Extract("main.go", src)
+	require.NoError(t, err)
+
+	type key struct {
+		from, to string
+		kind     graph.EdgeKind
+		line     int
+	}
+	seen := map[key][]*graph.Edge{}
+	for _, ed := range result.Edges {
+		if ed.To != "unresolved::*.GoFiles" || ed.Kind != graph.EdgeReads {
+			continue
+		}
+		k := key{ed.From, ed.To, ed.Kind, ed.Line}
+		seen[k] = append(seen[k], ed)
+	}
+	for k, eds := range seen {
+		if len(eds) > 1 {
+			t.Errorf("%d edges share key %+v; want one", len(eds), k)
+		}
+		hasType := false
+		for _, ed := range eds {
+			if rt, _ := ed.Meta["receiver_type"].(string); rt == "Package" {
+				hasType = true
+			}
+		}
+		if !hasType {
+			t.Errorf("edge at key %+v lacks receiver_type=Package", k)
+		}
 	}
 }

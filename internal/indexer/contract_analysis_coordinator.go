@@ -90,11 +90,12 @@ type ContractAnalysisCoordinatorOptions struct {
 }
 
 type contractAnalysisJob struct {
-	id          string
-	publication *ContractPublishedCohort
-	delta       *contractDeltaSession
-	snapshot    ContractFollowupSnapshot
-	targets     []ContractFollowupTarget
+	id            string
+	publication   *ContractPublishedCohort
+	failureReason string
+	delta         *contractDeltaSession
+	snapshot      ContractFollowupSnapshot
+	targets       []ContractFollowupTarget
 	// trigger is what queued the job and queuedAt when; capture is how long
 	// capturing its snapshot took.
 	trigger           string
@@ -436,6 +437,11 @@ func (c *ContractAnalysisCoordinator) execute(job *contractAnalysisJob) string {
 	}
 	elapsed := time.Since(started)
 	outcome := contractJobOutcome(err)
+	// Only the missing-owner diagnostic is safe to return to a waiting client.
+	var missing contractMissingOwnerError
+	if outcome == viewmetrics.ContractJobFailed && errors.As(err, &missing) {
+		job.failureReason = missing.Error()
+	}
 	if c.ctx.Err() != nil && err != nil {
 		outcome = viewmetrics.ContractJobPreempted
 	}

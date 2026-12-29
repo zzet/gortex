@@ -282,26 +282,6 @@ func TestTrigramBudgetEvictsOnBytes(t *testing.T) {
 	}
 }
 
-// TestTrigramBudgetNeverEvictsTheCaller pins the deliberate choice that a
-// repo larger than the whole budget parks over it rather than thrashing:
-// evicting the build being paid for right now would rebuild it immediately.
-func TestTrigramBudgetNeverEvictsTheCaller(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	b := newTestTrigramBudget(time.Hour, 10, &now)
-	b.maxBytes = 10
-
-	released := false
-	huge := &Indexer{}
-	b.touch(huge, func() { released = true }, 1<<30)
-
-	if released {
-		t.Error("the budget evicted the searcher its own caller is using")
-	}
-	if b.live() != 1 {
-		t.Errorf("live = %d, want 1", b.live())
-	}
-}
-
 // TestTrigramBudgetReTouchAdjustsBytes verifies the byte total follows a
 // repo whose index grew or shrank between searches rather than double
 // counting it.
@@ -396,7 +376,7 @@ func TestWarmTrigramSearcherRequiresDemand(t *testing.T) {
 	require.Zero(t, budget.live(), "an unpromoted repo holds no index")
 
 	// The unpromoted searches still return results, via the streaming path.
-	matches := idx.GrepText("Warm", 10)
+	matches := idx.GrepText(t.Context(), "Warm", 10)
 	require.NotEmpty(t, matches, "streaming must answer while unpromoted")
 
 	require.NotNil(t, idx.warmTrigramSearcher(), "sustained demand earns an index")
@@ -446,8 +426,8 @@ func TestWarmTrigramSearcherPatchesDirtyFiles(t *testing.T) {
 	require.NotNil(t, idx.warmTrigramSearcher())
 	require.Same(t, built, idx.trigramSearcher, "a small delta must patch, not rebuild")
 	require.Empty(t, idx.trigramDirty, "the dirty set is consumed by the patch")
-	require.NotEmpty(t, idx.GrepText("Renamed", 10), "the edit is visible")
-	require.Empty(t, idx.GrepText("Original", 10), "the old content is gone")
+	require.NotEmpty(t, idx.GrepText(t.Context(), "Renamed", 10), "the edit is visible")
+	require.Empty(t, idx.GrepText(t.Context(), "Original", 10), "the old content is gone")
 }
 
 // TestWarmTrigramSearcherRebuildsOnLargeDelta pins the other side of the
@@ -475,4 +455,103 @@ func TestWarmTrigramSearcherRebuildsOnLargeDelta(t *testing.T) {
 
 	require.NotNil(t, idx.warmTrigramSearcher())
 	require.NotSame(t, built, idx.trigramSearcher, "a large delta must rebuild")
+}
+
+// A single repo larger than the whole budget parks over it rather than
+// thrashing: evicting the build being paid for right now would rebuild it on
+// its next search, and with no other index there is nothing to make room for.
+func TestTrigramBudgetKeepsALoneIndexLargerThanTheBudget(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := newTestTrigramBudget(time.Hour, 10, &now)
+	b.maxBytes = 10
+
+	released := false
+	huge := &Indexer{}
+	b.touch(huge, func() { released = true }, 1<<30)
+	now = now.Add(time.Second)
+	b.touch(huge, nil, 1<<30)
+
+	require.False(t, released, "the budget evicted the searcher its own caller is using")
+	require.Equal(t, 1, b.live())
+	require.True(t, b.earnsBuild(huge), "a lone large repo must keep its right to an index")
+}
+
+// Two repos searched in turn, one of them larger than the whole budget, must
+// stop evicting each other: the large one gives up its index, whichever came
+// first, and the small one keeps its own.
+func TestTrigramBudgetStopsCyclingWithAnIndexLargerThanTheBudget(t *testing.T) {
+	for _, largeFirst := range []bool{false, true} {
+		t.Run("large first "+strconv.FormatBool(largeFirst), func(t *testing.T) {
+			now := time.Unix(1_700_000_000, 0)
+			b := newTestTrigramBudget(time.Hour, 3, &now)
+			b.maxBytes = 100
+			small, large := &Indexer{}, &Indexer{}
+			var released []string
+			touch := func(owner *Indexer, name string, bytes int64) {
+				now = now.Add(time.Second)
+				b.touch(owner, func() { released = append(released, name) }, bytes)
+			}
+
+			if largeFirst {
+				touch(large, "large", 101)
+			}
+			touch(small, "small", 60)
+			if !largeFirst {
+				touch(large, "large", 101)
+			}
+
+			require.Equal(t, []string{"large"}, released, "only the oversized index may go")
+			require.Equal(t, TrigramCacheStats{Live: 1, MaxLive: 3, Bytes: 60, MaxBytes: 100, IdleTTL: time.Hour, Evictions: 1}, b.stats())
+			require.False(t, b.earnsBuild(large), "the oversized index would be built again")
+			require.True(t, b.earnsBuild(small))
+
+			// Once the small index is past its idle TTL, even before a sweep
+			// drops it, the large repo is alone again and builds. The small
+			// repo's return drops it again.
+			now = now.Add(2 * time.Hour)
+			require.True(t, b.earnsBuild(large), "an oversized repo alone again must build")
+			touch(large, "large", 101)
+			require.Equal(t, []string{"large", "small"}, released, "the large index is kept alone")
+			touch(small, "small", 60)
+			require.Equal(t, []string{"large", "small", "large"}, released)
+			require.False(t, b.earnsBuild(large), "the large repo must stream while the small index is live")
+		})
+	}
+}
+
+// An index exactly the size of the budget fits: it is evicted for room like
+// any other, but never marked oversized.
+func TestTrigramBudgetKeepsAnIndexExactlyAtTheBudget(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := newTestTrigramBudget(time.Hour, 3, &now)
+	b.maxBytes = 100
+	small, full := &Indexer{}, &Indexer{}
+	var released []string
+
+	b.touch(full, func() { released = append(released, "full") }, 100)
+	now = now.Add(time.Second)
+	b.touch(small, func() { released = append(released, "small") }, 60)
+
+	require.Equal(t, []string{"full"}, released, "the byte rule makes room for the newer search")
+	require.True(t, b.earnsBuild(full), "an index at the budget is not oversized")
+	now = now.Add(time.Second)
+	b.touch(full, func() { released = append(released, "full") }, 100)
+	require.Equal(t, []string{"full", "small"}, released)
+	require.Equal(t, 1, b.live())
+}
+
+// forget is a repo untrack: tracked again, the repo starts over and may build.
+func TestTrigramBudgetForgetClearsOversized(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := newTestTrigramBudget(time.Hour, 3, &now)
+	b.maxBytes = 100
+	small, large := &Indexer{}, &Indexer{}
+
+	b.touch(small, func() {}, 60)
+	now = now.Add(time.Second)
+	b.touch(large, func() {}, 101)
+	require.False(t, b.earnsBuild(large))
+
+	b.forget(large)
+	require.True(t, b.earnsBuild(large), "forget must clear the oversized mark")
 }

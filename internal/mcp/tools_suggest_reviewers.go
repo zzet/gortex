@@ -168,12 +168,8 @@ func (s *Server) resolveReviewerChangeset(ctx context.Context, req mcp.CallToolR
 	case idsStr != "":
 		reader := s.readerFor(ctx)
 		fileSeen := map[string]bool{}
-		for _, id := range strings.Split(idsStr, ",") {
-			id = strings.TrimSpace(id)
-			if id == "" {
-				continue
-			}
-			symbolIDs = append(symbolIDs, id)
+		symbolIDs = splitSymbolIDField(idsStr)
+		for _, id := range symbolIDs {
 			if n := reader.GetNode(id); n != nil && n.FilePath != "" && !fileSeen[n.FilePath] {
 				fileSeen[n.FilePath] = true
 				files = append(files, n.FilePath)

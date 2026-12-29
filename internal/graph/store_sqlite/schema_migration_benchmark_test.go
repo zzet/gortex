@@ -92,6 +92,7 @@ func BenchmarkOpenV18MigrationSuccessBoundary(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+		useTextEdges(b, db)
 		if _, err := db.Exec(`
 INSERT INTO analysis_generations (
     format_version, build_revision, created_at_unix, state,

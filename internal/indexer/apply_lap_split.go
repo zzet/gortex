@@ -6,6 +6,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // An apply step's wall time is its work, its waits and the time it was
@@ -23,7 +24,7 @@ type writeLockWaiter interface {
 
 // applyLapSplit is one lap's running marks.
 type applyLapSplit struct {
-	cpu  time.Duration
+	cpu  platform.ProcessCPUMark
 	wait time.Duration
 	// store is the store's cumulative waits (store_sqlite.ReaderWaitMark),
 	// when the indexer has a source for them; blockReads the process's block
@@ -36,7 +37,7 @@ type applyLapSplit struct {
 }
 
 func (idx *Indexer) applyLapSplitMark() applyLapSplit {
-	mark := applyLapSplit{cpu: processCPUTime(), blockReads: editDeltaProcessIO().blockReads, sched: readSchedMark()}
+	mark := applyLapSplit{cpu: platform.MarkProcessCPU(), blockReads: editDeltaProcessIO().blockReads, sched: readSchedMark()}
 	if idx.storeWaits != nil {
 		mark.store = idx.storeWaits()
 	} else {
@@ -53,10 +54,20 @@ func (idx *Indexer) applyLapSplitMark() applyLapSplit {
 func applyLapSplitFields(name string, start, now applyLapSplit) []zap.Field {
 	waits, waited := now.sched.since(start.sched)
 	return append(append([]zap.Field{
-		zap.Float64(name+"_cpu_ms", float64((now.cpu-start.cpu).Microseconds())/1000),
+		processCPUField(name+"_cpu_ms", start.cpu, now.cpu),
 		zap.Float64(name+"_lock_wait_ms", float64((now.wait-start.wait).Microseconds())/1000),
 		zap.Int64(name+"_block_reads", now.blockReads-start.blockReads),
 	}, append(storeWaitFields(name+"_", now.store.Split(start.store)), schedWaitFields(name+"_", waits, waited)...)...), writeCounterFields(name+"_", now.store.VFS.Since(start.store.VFS))...)
+}
+
+// processCPUField is the process CPU spent from start to now, left out when a
+// sample is missing: a zero would read as a measured one.
+func processCPUField(key string, start, now platform.ProcessCPUMark) zap.Field {
+	used, ok := now.Since(start)
+	if !ok {
+		return zap.Skip()
+	}
+	return zap.Float64(key, float64(used.Microseconds())/1000)
 }
 
 // schedWaitFields renders the process's runnable waits that ended over a

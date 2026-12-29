@@ -54,7 +54,7 @@ func TestGlobalStatsRowAuthorityTracksLaterWrites(t *testing.T) {
 	s.AddNode(&graph.Node{ID: "external::Target", Kind: graph.KindFunction, Name: "Target", FilePath: "external.go"})
 	requirePhysicalStats(t, s, 6, 5)
 	s.writeMu.Lock()
-	_, err = s.writerDB.Exec(`DELETE FROM edges WHERE view_gen = 0 AND file_path = 'repo/later.go' AND line = 0`)
+	_, err = s.writerDB.Exec(`DELETE FROM edges WHERE view_gen = 0 AND file_key = (SELECT key FROM edge_paths WHERE text = 'repo/later.go') AND line = 0`)
 	s.writeMu.Unlock()
 	require.NoError(t, err)
 	requirePhysicalStats(t, s, 6, 4)

@@ -36,7 +36,7 @@ import (
 // commit and not as a byte quota: one gate hold, which may span several
 // commits (a resolver pass reindexing in chunks under one hold), commits
 // everything it writes past the bound, and so does one transaction larger
-// than the bound (a lazy index build, an index seal). On the gortex
+// than the bound (an index seal). On the gortex
 // repository the warm-up peak at the 1 GiB bound was 1.09-1.46 GB (median
 // 1.12 GB) for that reason.
 //

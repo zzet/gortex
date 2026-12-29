@@ -197,6 +197,11 @@ func TestTSTypeRefs_Decompose(t *testing.T) {
 		{"number", nil},
 		{"string | null", nil},
 		{"Record<string, Foo | Bar>", []string{"Foo", "Bar"}},
+		{"(Foo | Bar)[]", []string{"Foo", "Bar"}},
+		{"((Foo))", []string{"Foo"}},
+		{"(Foo) | (Bar)", []string{"Foo", "Bar"}},
+		{"(A & B) | (C & D)", []string{"A", "B", "C", "D"}},
+		{"Promise<(A & B) | (C & D)>", []string{"A", "B", "C", "D"}},
 	}
 	for _, c := range cases {
 		got := tsTypeRefs(c.in)

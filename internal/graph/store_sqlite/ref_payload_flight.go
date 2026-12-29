@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Claims are durable; these waiters are not. Keep the rendezvous on the store
@@ -26,6 +27,40 @@ type RefPayloadFlight struct {
 	peers    map[string]int64 // selector -> most recent enrolled epoch
 	adopted  bool
 	recheck  bool
+	progress func() (phase string, place int, since time.Time)
+}
+
+// A queued build deliberately writes no heartbeats. Its flight, unlike the
+// selector's key or its manager, is common to every alias of this claim.
+func (r *refPayloadFlights) abandoned(build RefViewBuild, before int64) bool {
+	if before <= 0 || build.LastProgress >= before {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.live[build.BuildToken] == nil
+}
+
+// SetProgress lets a follower on another manager report the owner's lane.
+func (f *RefPayloadFlight) SetProgress(progress func() (string, int, time.Time)) {
+	f.registry.mu.Lock()
+	f.progress = progress
+	f.registry.mu.Unlock()
+}
+
+// RefPayloadProgress consults the owner's gate outside the registry lock.
+func (c *Catalog) RefPayloadProgress(token string) (string, int, time.Time) {
+	r := &c.store.refFlights
+	r.mu.Lock()
+	var progress func() (string, int, time.Time)
+	if f := r.live[token]; f != nil {
+		progress = f.progress
+	}
+	r.mu.Unlock()
+	if progress == nil {
+		return "", 0, time.Time{}
+	}
+	return progress()
 }
 
 // RegisterRefPayload precedes claiming: a reader can see the token as soon as

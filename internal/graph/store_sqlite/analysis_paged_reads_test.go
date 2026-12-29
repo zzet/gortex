@@ -48,10 +48,10 @@ func legacyDeadCodeCandidates(s *Store, kinds []graph.NodeKind, allowedIn map[gr
 		var q string
 		var args []any
 		if len(allowed) == 0 {
-			q = `SELECT ` + lookupNodeCols + ` FROM nodes n WHERE n.kind = ? AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.view_gen = n.view_gen) AND n.view_gen = ? ORDER BY n.id`
+			q = `SELECT ` + lookupNodeCols + ` FROM nodes n WHERE n.kind = ? AND NOT EXISTS (SELECT 1 FROM edges_text e WHERE e.to_id = n.id AND e.view_gen = n.view_gen) AND n.view_gen = ? ORDER BY n.id`
 			args = []any{string(nk), s.viewGen}
 		} else {
-			q = `SELECT ` + lookupNodeCols + ` FROM nodes n WHERE n.kind = ? AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.kind IN (` + inPlaceholders(len(allowed)) + `) AND e.view_gen = n.view_gen) AND n.view_gen = ? ORDER BY n.id`
+			q = `SELECT ` + lookupNodeCols + ` FROM nodes n WHERE n.kind = ? AND NOT EXISTS (SELECT 1 FROM edges_text e WHERE e.to_id = n.id AND e.kind IN (` + inPlaceholders(len(allowed)) + `) AND e.view_gen = n.view_gen) AND n.view_gen = ? ORDER BY n.id`
 			args = append(args, string(nk))
 			for _, ek := range allowed {
 				args = append(args, string(ek))
@@ -197,10 +197,10 @@ func TestAnalysisPageReadsLockedAcrossStatisticsRegimes(t *testing.T) {
 		}
 		for name, rows := range plans {
 			plan := strings.Join(rows, "\n")
-			// A keyset seek: nodes_by_generation (view_gen, id) or, with the
-			// kind pinned, nodes_by_kind (kind, view_gen, id); either way the
-			// page starts at the last id.
-			if !strings.Contains(plan, "nodes_by_generation (view_gen=? AND id>?)") && !strings.Contains(plan, "nodes_by_kind (kind=? AND view_gen=? AND id>?)") {
+			// A keyset seek: the primary key or nodes_by_generation, both
+			// (view_gen, id), or, with the kind pinned, nodes_by_kind (kind,
+			// view_gen, id); every way the page starts at the last id.
+			if !strings.Contains(plan, "USING PRIMARY KEY (view_gen=? AND id>?)") && !strings.Contains(plan, "nodes_by_generation (view_gen=? AND id>?)") && !strings.Contains(plan, "nodes_by_kind (kind=? AND view_gen=? AND id>?)") {
 				t.Errorf("%s: not a keyset seek:\n%s", name, plan)
 			}
 			for _, bad := range []string{"SCAN n", "SCAN nodes", "USE TEMP B-TREE"} {

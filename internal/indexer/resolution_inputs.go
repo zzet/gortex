@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser/nuxtimports"
 	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
@@ -411,12 +412,13 @@ type resolutionCompletion struct {
 	failed                []string // absolute paths; empty on a failure of unknown extent
 	dropped               []string // graph paths from partially applied invalidation reindexes requiring re-extraction
 	retryResolveFiles     []string // graph paths from refused binding writes retried by resolution without re-extraction
-	retryScoped           bool     // true when catchupErr is a scoped refusal captured in pendingResolutionRetry
+	retryScoped           bool     // true when pendingResolutionRetry and failed hold all that a refused or stopped pass left
 	alwaysSuppressRefusal bool     // true on full index / eviction: suppress post-parse ErrReindexWriteRefused while surfacing DB invalidation errors
 	returnRefusal         bool     // true on watcher point/storm retry and forced single-file ReresolveFile
 	catchupErr            error    // interrupted whole-pass or refused-write catch-up error
 	warm                  bool
 	frontier              []string // nil means a deferred full build
+	vanished              []string // removed names that the file frontier cannot enumerate
 	// The fields below are guarded by resolutionMu. A mutation that overtook
 	// this pending warmup holds its certificate until it finishes. claimed
 	// records that a shared resolve picked the warmup up and is running;
@@ -432,7 +434,10 @@ type resolutionRetry struct {
 	inputs     *resolutionInputs
 	files      map[string]bool // relative paths; nil means the pass did not complete discovery
 	scopedOnly bool            // true when created solely by a scoped refusal on already-certified inputs
-	parked     bool            // true when it only stands for a catch-up a watcher hold left behind (catchup_carry.go)
+	// parked is true when it only stands for work that a later catch-up does
+	// anyway: one that a watcher hold left behind (catchup_carry.go), or the
+	// incoming backlog.
+	parked bool
 }
 
 // persistedInputsStamp identifies an inputs record this indexer wrote or
@@ -776,7 +781,7 @@ func (idx *Indexer) certifiesAtRefFacts(batch *reparsePendingEnrichmentBatch) (*
 		work.inputs == nil || work.inputs.digest == "" || batch.resolutionWriteRefused() {
 		return nil, false
 	}
-	if idx.resolutionInputsChanged || idx.resolutionRetry != nil || idx.hasPendingResolutionRetry() || idx.warmupPending() {
+	if idx.resolutionInputsChanged || idx.resolutionRetry != nil || idx.owesResolution() || idx.warmupPending() {
 		return nil, false
 	}
 	store, ok := idx.graph.(*store_sqlite.Store)
@@ -930,6 +935,26 @@ func (idx *Indexer) missingParentsOf(plan buildPlan) []tsalias.MissingParent {
 	return out
 }
 
+// treeLacksExtendedConfig reports whether an index of the whole committed tree
+// would be marked with graphview.ReasonExtendedConfigMissing: whether one of its
+// JS/TS files looks its aliases up in a config whose parent the tree lacks.
+func treeLacksExtendedConfig(ctx context.Context, repoDir, treeOID string) (bool, error) {
+	src, err := source.NewGitTreeSource(ctx, repoDir, treeOID)
+	if err != nil {
+		return false, err
+	}
+	defer src.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
+	tree := sourceManifestTree{rootPath: repoDir, src: src}
+	aliases, missing := tsalias.LoadTreeMissing(tree)
+	lacks := false
+	tree.Files(func(rel string) {
+		lacks = lacks || closureJSTSPath(rel) && slices.ContainsFunc(missing, func(parent tsalias.MissingParent) bool {
+			return aliases.Misses(parent, rel)
+		})
+	})
+	return lacks, ctx.Err()
+}
+
 func resolutionInputsForTree(tree manifestTree) *resolutionInputs {
 	if tree.sourced() {
 		src, _ := tree.(tsalias.Tree)
@@ -1045,7 +1070,7 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 		return passErr
 	}
 	prior := idx.appliedResolution.Load()
-	pendingRetry := idx.hasPendingResolutionRetry()
+	pendingRetry := idx.owesResolution()
 	needsStamp := prior == nil || work.inputs == nil || prior.digest != work.inputs.digest || idx.resolutionRetry != nil || idx.resolutionInputsChanged || pendingRetry
 	idx.resolutionInputsChanged = false
 	idx.resolutionAffected = nil
@@ -1085,7 +1110,8 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 		if prev := idx.resolutionRetry; prev != nil && prev.files != nil {
 			files = prev.files
 		}
-		idx.resolutionRetry = &resolutionRetry{inputs: work.inputs, files: files, scopedOnly: !hadUncertifiedInputs}
+		idx.resolutionRetry = &resolutionRetry{inputs: work.inputs, files: files, scopedOnly: !hadUncertifiedInputs,
+			parked: !hadUncertifiedInputs && len(files) == 0 && !idx.hasPendingResolutionRetry()}
 		idx.appliedResolution.Store(nil)
 		return errors.Join(passErr, invErr)
 	} else {
@@ -1099,6 +1125,7 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 				work.frontier = nil
 			} else {
 				work.frontier = appendUniqueSorted(work.frontier, prev.frontier...)
+				work.vanished = appendUniqueSorted(work.vanished, prev.vanished...)
 			}
 		}
 		idx.warmResolution = &work

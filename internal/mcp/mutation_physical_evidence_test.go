@@ -330,7 +330,7 @@ func TestMutationPhysicalEvidenceIsPublishedByFacadeSchema(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			spec, ok := srv.facades.operation("edit", operation)
 			require.True(t, ok, "edit.%s must be a registered facade operation", operation)
-			capability := srv.facadeCapability(spec, true)
+			capability := srv.facadeCapability(spec, "schema")
 			schema := capability["input_schema"].(map[string]any)
 			properties := schema["properties"].(map[string]any)
 			options := properties["options"].(map[string]any)

@@ -8,13 +8,27 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 )
 
+// clojureMeta matches the reader metadata that may precede a defined name:
+// `^:private`, `^String`, `^"[B"`, `^[String]`, `^{:doc "..."}` and the old
+// `#^` forms, any number of them. The space after a bare word is required, so
+// `^:private ~name` cannot give up its last letter as the name.
+// Maps inside a metadata map are read two levels deep.
+const (
+	clojureString  = `"(?:[^"\\]|\\(?s:.))*"`
+	clojureMap     = `\{(?:[^{}"]|` + clojureString + `)*\}`
+	clojureMapMap  = `\{(?:[^{}"]|` + clojureString + `|` + clojureMap + `)*\}`
+	clojureMetaMap = `\{(?:[^{}"]|` + clojureString + `|` + clojureMapMap + `)*\}`
+	clojureMeta    = `(?:#?\^(?:[^\s,"(){}\[\]]+[\s,]+|(?:` + clojureMetaMap + `|` + clojureString + `|\[[^\[\]]*\])[\s,]*))*`
+)
+
 var (
-	clojureNsRe      = regexp.MustCompile(`(?m)\(ns\s+([\w.\-]+)`)
-	clojureDefnRe    = regexp.MustCompile(`(?m)\(defn-?\s+([\w\-!?*+<>=]+)`)
-	clojureMacroRe   = regexp.MustCompile(`(?m)\(defmacro\s+([\w\-!?*+<>=]+)`)
-	clojureRecordRe  = regexp.MustCompile(`(?m)\(defrecord\s+(\w+)`)
-	clojureTypeRe    = regexp.MustCompile(`(?m)\(deftype\s+(\w+)`)
-	clojureProtoRe   = regexp.MustCompile(`(?m)\(defprotocol\s+(\w+)`)
+	clojureNsRe      = regexp.MustCompile(`(?m)\(ns\s+` + clojureMeta + `([\w.\-]+)`)
+	clojureDefnRe    = regexp.MustCompile(`(?m)\(defn-?\s+` + clojureMeta + `([\w\-!?*+<>=]+)`)
+	clojureMacroRe   = regexp.MustCompile(`(?m)\(defmacro\s+` + clojureMeta + `([\w\-!?*+<>=]+)`)
+	clojureRecordRe  = regexp.MustCompile(`(?m)\(defrecord\s+` + clojureMeta + `(\w+)`)
+	clojureTypeRe    = regexp.MustCompile(`(?m)\(deftype\s+` + clojureMeta + `(\w+)`)
+	clojureProtoRe   = regexp.MustCompile(`(?m)\(defprotocol\s+` + clojureMeta + `(\w+)`)
+	clojureDefRe     = regexp.MustCompile(`(?m)\(def\s+` + clojureMeta + `([\w\-!?*+<>=]+)`)
 	clojureRequireRe = regexp.MustCompile(`(?m)(?:\(require|\(:require|\(use|\(:import)\s+[\[\s]*(?:\[?\s*)?(['\s]?[\w.\-]+)`)
 	clojureCallRe    = regexp.MustCompile(`\(([\w\-!?*+<>=]+)[\s)]`)
 )
@@ -125,8 +139,7 @@ func (e *ClojureExtractor) Extract(filePath string, src []byte) (*parser.Extract
 	}
 
 	// Variables (def, excluding defn/defmacro/defrecord/deftype/defprotocol)
-	defAllRe := regexp.MustCompile(`(?m)\(def\s+([\w\-!?*+<>=]+)`)
-	for _, m := range defAllRe.FindAllSubmatchIndex(src, -1) {
+	for _, m := range clojureDefRe.FindAllSubmatchIndex(src, -1) {
 		// Check that "def" is not followed by n, macro, record, type, protocol
 		afterDef := string(src[m[0]+4 : m[2]])
 		if strings.HasPrefix(strings.TrimSpace(afterDef), "n") ||

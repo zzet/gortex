@@ -48,7 +48,7 @@ func publishedStampGeneration(t *testing.T) (*Store, int64) {
 
 func stampEdgesAt(t *testing.T, store *Store, generationID int64) []string {
 	t.Helper()
-	rows, err := store.db.Query(`SELECT from_id, to_id, kind FROM edges WHERE view_gen = ?`, generationID)
+	rows, err := store.db.Query(`SELECT from_id, to_id, kind FROM edges_text WHERE view_gen = ?`, generationID)
 	if err != nil {
 		t.Fatal(err)
 	}

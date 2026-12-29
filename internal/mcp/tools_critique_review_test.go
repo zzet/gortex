@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -66,6 +67,43 @@ func TestCritiqueReview_DisabledLLMKeepsAll(t *testing.T) {
 	require.False(t, out.LLMUsed)
 	require.Empty(t, out.Dropped)
 	require.Contains(t, strings.ToLower(out.Summary), "llm not configured")
+
+	// Nothing was adjudicated, so the given findings come back with their own
+	// verdict — an error finding must not turn into an APPROVE.
+	require.Equal(t, 3, out.Total)
+	require.Equal(t, 3, out.KeptCount)
+	require.Len(t, out.Kept, 3)
+	require.Equal(t, "nil-deref", out.Kept[0].Rule)
+	require.Equal(t, string(review.VerdictBlock), out.Verdict)
+}
+
+// TestCritiqueReview_DisabledLLMVerdict walks the verdict ladder and the other
+// input forms of the no-LLM path.
+func TestCritiqueReview_DisabledLLMVerdict(t *testing.T) {
+	srv := critiqueTestServer(t)
+	for _, tc := range []struct {
+		name    string
+		args    map[string]any
+		verdict review.Verdict
+		kept    int
+	}{
+		{"warning only", map[string]any{"findings": `[{"rule":"w","severity":"warning"}]`}, review.VerdictReview, 1},
+		{"prior_review alias", map[string]any{"prior_review": `[{"rule":"c","severity":"critical"}]`}, review.VerdictBlock, 1},
+		{"no findings", map[string]any{"findings": `[]`}, review.VerdictApprove, 0},
+		{"findings derived from a diff", map[string]any{
+			"diff": "diff --git a/app.py b/app.py\nnew file mode 100644\n--- /dev/null\n+++ b/app.py\n@@ -0,0 +1,2 @@\n+def f(x=[]):\n+    return x\n",
+		}, review.VerdictReview, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := decodeCritique(t, callToolByName(t, srv, context.Background(), "critique_review", tc.args))
+			require.Equal(t, string(tc.verdict), out.Verdict)
+			require.Equal(t, tc.kept, out.KeptCount)
+			require.False(t, out.LLMUsed)
+		})
+	}
+
+	res := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{"findings": "{ not json"})
+	require.True(t, res.IsError, "malformed findings must not read as approved")
 }
 
 // TestCritiqueReview_GarbageLLMKeepsAll proves an unparseable model response is a
@@ -164,6 +202,36 @@ func TestCritiqueReview_MaxBytesBudget(t *testing.T) {
 	require.LessOrEqual(t, len(toolText(res)), 4096, "the response respects a tight byte budget")
 }
 
+// Findings are critiqued against the changeset diff. When git cannot produce
+// it, the call fails before the model is asked.
+func TestCritiqueReview_GitFailureIsAnError(t *testing.T) {
+	dir, _, _, _ := siblingDiffGitRepo(t)
+	srv := indexedSiblingServer(t, dir)
+	var prompts []string
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, prompt string, _ int) (string, error) {
+			prompts = append(prompts, prompt)
+			return "[]", nil
+		}
+	}
+	call := func(base string) (bool, string) {
+		res := callToolByName(t, srv, t.Context(), "critique_review", map[string]any{
+			"findings": critiqueFindingsJSON, "base": base,
+		})
+		return res.IsError, toolText(res)
+	}
+
+	isErr, text := call("no-such-ref")
+	require.True(t, isErr, "got: %s", text)
+	require.Contains(t, text, "git diff failed")
+	require.Empty(t, prompts, "the model must not be asked without the diff")
+
+	isErr, text = call("base-ref")
+	require.False(t, isErr, "got: %s", text)
+	require.Len(t, prompts, 1)
+	require.Contains(t, prompts[0], "diff --git")
+}
+
 // TestCritiqueReview_InvalidFindingsJSON returns a structured error for malformed
 // findings input.
 func TestCritiqueReview_InvalidFindingsJSON(t *testing.T) {
@@ -177,4 +245,101 @@ func TestCritiqueReview_InvalidFindingsJSON(t *testing.T) {
 	})
 	require.True(t, res.IsError)
 	require.Contains(t, strings.ToLower(toolText(res)), "invalid findings json")
+}
+
+// TestCritiqueReview_FindingsArrayMatchesString proves passing findings or
+// prior_review as a JSON array produces the same kept and dropped sets as
+// passing the same array serialized as a string.
+func TestCritiqueReview_FindingsArrayMatchesString(t *testing.T) {
+	var findingsArr []any
+	require.NoError(t, json.Unmarshal([]byte(critiqueFindingsJSON), &findingsArr))
+
+	srv := critiqueTestServer(t)
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, _ string, _ int) (string, error) {
+			return `[{"index":1,"verdict":"drop","reason":"nitpick"}]`, nil
+		}
+	}
+
+	for _, arg := range []string{"findings", "prior_review"} {
+		t.Run(arg, func(t *testing.T) {
+			strRes := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{
+				arg: critiqueFindingsJSON,
+			})
+			require.False(t, strRes.IsError, "string arg errored: %s", toolText(strRes))
+			strOut := decodeCritique(t, strRes)
+
+			arrRes := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{
+				arg: findingsArr,
+			})
+			require.False(t, arrRes.IsError, "array arg errored: %s", toolText(arrRes))
+			arrOut := decodeCritique(t, arrRes)
+
+			require.Equal(t, strOut.Verdict, arrOut.Verdict)
+			require.Equal(t, strOut.Total, arrOut.Total)
+			require.Equal(t, strOut.KeptCount, arrOut.KeptCount)
+			require.Equal(t, strOut.Kept, arrOut.Kept)
+			require.Equal(t, strOut.Dropped, arrOut.Dropped)
+		})
+	}
+}
+
+// TestCritiqueReview_InvalidFindingsType proves non-string, non-array values
+// for findings or prior_review return an error naming the argument instead of
+// falling back silently to the review rules.
+func TestCritiqueReview_InvalidFindingsType(t *testing.T) {
+	srv := critiqueTestServer(t)
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, _ string, _ int) (string, error) { return `[]`, nil }
+	}
+
+	for _, arg := range []string{"findings", "prior_review"} {
+		for _, tc := range []struct {
+			name string
+			val  any
+		}{
+			{name: "object", val: map[string]any{"rule": "nil-deref"}},
+			{name: "number", val: float64(42)},
+		} {
+			t.Run(arg+"_"+tc.name, func(t *testing.T) {
+				res := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{
+					arg: tc.val,
+				})
+				require.True(t, res.IsError, "expected error for %s=%v, got: %s", arg, tc.val, toolText(res))
+				require.Contains(t, toolText(res), arg)
+				require.NotContains(t, toolText(res), "no findings supplied")
+			})
+		}
+	}
+}
+
+// TestCritiqueReview_EmptyArrayDoesNotFallBack proves an explicit empty JSON
+// array is honored as zero findings instead of falling back to review rules.
+func TestCritiqueReview_EmptyArrayDoesNotFallBack(t *testing.T) {
+	srv := critiqueTestServer(t)
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, _ string, _ int) (string, error) { return `[]`, nil }
+	}
+
+	res := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{
+		"findings": []any{},
+	})
+	require.False(t, res.IsError, "empty array errored: %s", toolText(res))
+	out := decodeCritique(t, res)
+	require.Equal(t, 0, out.Total)
+	require.Equal(t, 0, out.KeptCount)
+	require.Empty(t, out.Dropped)
+}
+
+// TestCritiqueReview_FallbackWhenOmitted proves the fallback to the review
+// rulepack still happens only when neither findings nor prior_review is given.
+func TestCritiqueReview_FallbackWhenOmitted(t *testing.T) {
+	srv := critiqueTestServer(t)
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, _ string, _ int) (string, error) { return `[]`, nil }
+	}
+
+	res := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{})
+	require.True(t, res.IsError)
+	require.Contains(t, toolText(res), "no findings supplied")
 }

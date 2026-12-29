@@ -3,11 +3,17 @@
 package indexer
 
 import (
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
@@ -63,6 +69,53 @@ func TestJSImportHeadKeepsEveryImport(t *testing.T) {
 			if !tc.whole {
 				require.Equal(t, want, got)
 			}
+		})
+	}
+}
+
+// While a module is away, an import of it goes to its neighbour: the statement and each of its
+// names, all to one row. The row must stay the statement's, because the calls find their way back
+// by the names it lists. That must not depend on which file named the module first, a file that
+// exports one name of it again or one that imports it whole.
+func TestCallsReturnToAModuleThatAnotherFileExportsAgain(t *testing.T) {
+	files := map[string]string{
+		"package.json":                 "{\"name\": \"root\", \"private\": true, \"workspaces\": [\"packages/*\"]}\n",
+		"tsconfig.json":                "{\"compilerOptions\": {\"baseUrl\": \".\", \"paths\": {\"@app/*\": [\"./packages/*/src\"]}}}\n",
+		"packages/shared/package.json": "{\"name\": \"@app/shared\", \"main\": \"index.js\"}\n",
+		"packages/shared/index.js":     "module.exports = {}\n",
+		"packages/shared/src/index.ts": "export * from './text'\n",
+		"packages/shared/src/text.ts":  "export function frame() { return 1 }\nexport function list() { return 2 }\n",
+		"packages/core/src/index.ts":   "export { frame } from '@app/shared'\n",
+		"packages/form/src/use.ts":     "import { list, frame } from '@app/shared'\nexport function use() {\n  frame()\n  list()\n}\n",
+	}
+	calls := func(g graph.Reader) []string {
+		return slices.DeleteFunc(linksOfFile(g, "use.ts"), func(link string) bool { return !strings.Contains(link, " calls ") })
+	}
+	for name, before := range map[string]string{"a name first": "export const all = 1\n", "the module first": "import * as shared from '@app/shared'\nexport const all = shared\n"} {
+		t.Run(name, func(t *testing.T) {
+			dir := builderTempDir(t, "repo")
+			tree := maps.Clone(files)
+			tree["packages/all/src/index.ts"] = before
+			builderWriteTree(t, dir, tree)
+			store := builderOpenStore(t, "saves")
+			idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
+			defer idx.Close()
+			idx.SetRepoPrefix(builderRepoPrefix)
+			_, err := idx.Index(dir)
+			require.NoError(t, err)
+			want := calls(store)
+			require.Equal(t, []string{"3 calls repo/packages/shared/src/text.ts::frame", "4 calls repo/packages/shared/src/text.ts::list"}, want)
+
+			const module = "packages/shared/src/index.ts"
+			path := filepath.Join(dir, filepath.FromSlash(module))
+			require.NoError(t, os.Remove(path))
+			_, err = idx.IncrementalReindexPaths(dir, []string{module})
+			require.NoError(t, err)
+			require.NotEqual(t, want, calls(store), "the calls are open while the module is away")
+			require.NoError(t, os.WriteFile(path, []byte(files[module]), 0o600))
+			_, err = idx.IncrementalReindexPaths(dir, []string{module})
+			require.NoError(t, err)
+			require.Equal(t, want, calls(store))
 		})
 	}
 }

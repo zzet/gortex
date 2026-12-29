@@ -227,6 +227,63 @@ use crate::real::Actual;
 	}}, facts)
 }
 
+func TestParseRustUseFactsMasksCharacterLiterals(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want rustUseFact
+	}{
+		{
+			name: "char literal holding a double quote",
+			src: `
+const QUOTE: char = '"';
+pub use crate::types::Foo;
+`,
+			want: rustUseFact{
+				fromFile: "crate/src/types.rs", sourceModule: "crate::types",
+				sourceName: "Foo", localName: "Foo", visibility: "pub",
+			},
+		},
+		{
+			name: "byte literal holding a double quote",
+			src: `
+const BYTE: u8 = b'"';
+pub use crate::types::Bar;
+`,
+			want: rustUseFact{
+				fromFile: "crate/src/types.rs", sourceModule: "crate::types",
+				sourceName: "Bar", localName: "Bar", visibility: "pub",
+			},
+		},
+		{
+			name: "escaped and unicode char literals",
+			src: `
+const ESCAPED: char = '\'';
+const UNICODE: char = '\u{1F600}';
+pub use crate::types::Baz;
+`,
+			want: rustUseFact{
+				fromFile: "crate/src/types.rs", sourceModule: "crate::types",
+				sourceName: "Baz", localName: "Baz", visibility: "pub",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Len(t, maskRustNonCode(tt.src), len(tt.src), "masking must preserve byte positions")
+			require.Equal(t, []rustUseFact{tt.want}, parseRustUseFacts(tt.src, "crate/src/lib.rs"))
+		})
+	}
+}
+
+func TestMaskRustNonCodeLeavesLifetimesAndLabelsAlone(t *testing.T) {
+	src := `fn borrow<'a>(s: &'a str) -> &'a str { s }
+fn longest<'a, 'b>(a: &'a str, b: &'b str) -> &'a str { a }
+'outer: loop { break 'outer; }
+`
+	require.Equal(t, src, maskRustNonCode(src), "lifetimes and labels are code, not character literals")
+}
+
 func TestResolveBareTypeViaImportsRustDuplicateAliasInOneSourceIsUnsafe(t *testing.T) {
 	g := graph.New()
 	g.AddBatch([]*graph.Node{

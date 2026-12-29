@@ -8,6 +8,13 @@ package graphview
 // similarity); the writer, the debt's derivation and the rider compare it.
 const ReasonDeferredToFollowup = "deferred_to_followup"
 
+// ReasonGoTypecheckFailed is the reason of an incomplete graph.semantic row
+// whose Go pass ended in a way that running it again would not change. Nothing
+// is owed for the paths of such a generation, including what a generation
+// below it owed for them. A view reads it as incomplete until layers above
+// that finished their pass cover its paths.
+const ReasonGoTypecheckFailed = "go_typecheck_failed"
+
 // ReasonContractsPending records external contract work separately from graph
 // publication. Only acknowledgment of its exact work tokens clears the debt;
 // replacing or deleting a file does not establish completion.

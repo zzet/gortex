@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync/atomic"
+	"time"
 )
 
 type mcpDispatchRequestContextKey struct{}
@@ -13,6 +14,33 @@ type mcpDispatchRequestInfo struct {
 	session  string
 	protocol bool
 	occupant mcpDispatchOccupant
+	// tool, budget and received describe a tools/call: its wire name, its
+	// budget class and when the transport handed it over. A long mutating
+	// call is admitted outside the mutation reserve.
+	tool     string
+	budget   MCPToolBudget
+	received time.Time
+}
+
+// mcpToolCallPreparation carries a tools/call's decoded arguments and budget
+// class from the socket reader, which needs the budget before it can start the
+// request lifetime, to admission, so the frame is decoded and lowered once.
+type mcpToolCallPreparationKey struct{}
+type mcpToolCallPreparation struct {
+	arguments map[string]any
+	budget    MCPToolBudget
+}
+
+func withMCPToolCallPreparation(ctx context.Context, prepared mcpToolCallPreparation) context.Context {
+	return context.WithValue(ctx, mcpToolCallPreparationKey{}, prepared)
+}
+
+// prepareMCPToolCall decodes a tools/call's arguments and classifies its
+// budget through the dispatcher's lowering when it has one.
+func prepareMCPToolCall(envelope mcpRequestEnvelope, classifier any) mcpToolCallPreparation {
+	var arguments map[string]any
+	_ = json.Unmarshal(envelope.Params.Arguments, &arguments)
+	return mcpToolCallPreparation{arguments: arguments, budget: classifyMCPToolBudget(classifier, envelope.Params.Name, arguments)}
 }
 
 var mcpDispatchConnectionSequence atomic.Uint64
@@ -37,20 +65,25 @@ func prepareMCPDispatchContext(ctx context.Context, session string, envelope mcp
 	// apply. Do not invent remote effects from a spelling or claim census parity.
 	class, _ := ToolDispatchClass(envelope.Params.Name)
 	var occupant mcpDispatchOccupant
-	if envelope.Method == "tools/call" && (classifier != nil || mcpDispatchProcess.observeOccupancy) {
-		var arguments map[string]any
-		_ = json.Unmarshal(envelope.Params.Arguments, &arguments)
+	info := mcpDispatchRequestInfo{session: session, protocol: isMCPInitializationRequest(envelope.Method) || len(envelope.ID) == 0 && envelope.Method != ""}
+	if envelope.Method == "tools/call" {
+		prepared, decoded := ctx.Value(mcpToolCallPreparationKey{}).(mcpToolCallPreparation)
+		if !decoded {
+			prepared = prepareMCPToolCall(envelope, classifier)
+		}
 		if classifier != nil {
-			class = classifier.DispatchClass(envelope.Params.Name, arguments)
+			class = classifier.DispatchClass(envelope.Params.Name, prepared.arguments)
 		}
 		if mcpDispatchProcess.observeOccupancy {
-			occupant = mcpDispatchOccupantFor(envelope.Params.Name, arguments)
+			occupant = mcpDispatchOccupantFor(envelope.Params.Name, prepared.arguments)
 		}
+		info.tool, info.budget, info.received = envelope.Params.Name, prepared.budget, time.Now()
 	}
 	if envelope.Method != "tools/call" {
 		class = MCPDispatchFast
 	}
-	ctx = withMCPDispatchRequest(ctx, mcpDispatchRequestInfo{class: class, session: session, occupant: occupant, protocol: isMCPInitializationRequest(envelope.Method) || len(envelope.ID) == 0 && envelope.Method != ""})
+	info.class, info.occupant = class, occupant
+	ctx = withMCPDispatchRequest(ctx, info)
 	if isLongLivedMCPRequest(envelope.Method) || isMCPCancellation(envelope.Method) {
 		ctx = withMCPDispatchUnbounded(ctx)
 	}
@@ -90,7 +123,24 @@ func DispatchMCPFrame(ctx context.Context, sess *Session, frame []byte, dispatch
 		}
 		return reply, err
 	})
+	if errors.Is(err, errMCPDispatchSaturated) {
+		// The call never reached a tool handler, so the tool firewall cannot
+		// record it. Both transports end their busy refusals here.
+		reportRefusedMCPToolCall(ctx)
+	}
 	return reply, err
+}
+
+func reportRefusedMCPToolCall(ctx context.Context) {
+	info := mcpDispatchRequestForContext(ctx)
+	if info.tool == "" {
+		return
+	}
+	var elapsed time.Duration
+	if !info.received.IsZero() {
+		elapsed = time.Since(info.received)
+	}
+	reportMCPToolOutcome(MCPToolOutcome{Tool: info.tool, Outcome: MCPToolOutcomeRefused, Elapsed: elapsed, Budget: info.budget, Session: StatusSessionID(info.session)})
 }
 
 // MCPDispatchBusyResponse gives HTTP the same retryable JSON-RPC refusal as

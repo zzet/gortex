@@ -43,12 +43,17 @@ func (r *Resolver) clearGoPackageOwnership() {
 	r.goPackageOwnershipPrepared = nil
 }
 
-func goPackagePending(edge *graph.Edge) bool {
+func (r *Resolver) goPackagePending(edge *graph.Edge) bool {
 	if edge == nil || !graph.IsUnresolvedTarget(edge.To) {
 		return false
 	}
 	name := graph.UnresolvedName(edge.To)
-	return strings.HasPrefix(name, "import::") || strings.HasPrefix(name, "extern::")
+	if strings.HasPrefix(name, "import::") || strings.HasPrefix(name, "extern::") {
+		return true
+	}
+	// A use of the root package that has lost its target (goRootPackageByClause).
+	// With a go.mod the module path is enough.
+	return edge.Meta[goSelectorMeta] != nil && r.goModules[""] == "" && r.goModules[graph.RepoPrefixOfID(edge.FilePath)] == ""
 }
 
 // prepareGoPackageOwnership runs under r.mu before any candidate loop. sources
@@ -66,7 +71,7 @@ func (r *Resolver) prepareGoPackageOwnership(ctx context.Context, pending []*gra
 	}
 	ids := make(map[string]struct{})
 	for _, edge := range pending {
-		if goPackagePending(edge) && edge.From != "" {
+		if r.goPackagePending(edge) && edge.From != "" {
 			ids[edge.From] = struct{}{}
 		}
 	}
@@ -137,7 +142,7 @@ func (r *Resolver) prepareGoPackageFileFrontier(filePaths []string, nodesByFile 
 				continue
 			}
 			for _, edge := range outByNode[node.ID] {
-				if goPackagePending(edge) && !r.incrementalSkipped(edge) {
+				if r.goPackagePending(edge) && !r.incrementalSkipped(edge) {
 					pending = append(pending, edge)
 					sources[node.ID] = node
 				}
@@ -154,7 +159,7 @@ func (r *Resolver) prepareGoPackageIncomingFrontier(stubKeys []string, inByStub 
 	var pending []*graph.Edge
 	for _, key := range stubKeys {
 		for _, edge := range inByStub[key] {
-			if goPackagePending(edge) {
+			if r.goPackagePending(edge) {
 				pending = append(pending, edge)
 			}
 		}

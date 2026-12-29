@@ -506,7 +506,7 @@ Semantic enrichment (`go/types`, LSP). Setup: [lsp.md](lsp.md). Only `skip_embed
 | `semantic.lsp_open_docs` | `string` | `""` | `didOpen`/`didClose` lifecycle: empty (each server spec decides), `on` or `off`. Env: `GORTEX_LSP_OPEN_DOCS`. |
 | `semantic.lsp_max_parallel` | `int` | `0` (per server) | Concurrent requests per LSP server when positive. Env: `GORTEX_LSP_MAX_PARALLEL`. |
 | `semantic.additional_workspace_folders` | `[]string` | `[]` | Extra workspace folders sent in LSP `initialize`. |
-| `semantic.exclude_globs` | `[]string` | `[]` | Extra path globs skipped by enrichment. |
+| `semantic.exclude_globs` | `[]string` | `[]` | Extra path globs skipped by enrichment. Only a standalone `**` spans directories. For example, `src/**.ts` matches files directly in `src`, while `src/**/*.ts` also matches files in subdirectories. |
 | `semantic.providers[]` | `object` | built-in | Custom or overridden provider specs: `name`, `command`, `args`, `languages`, `priority`, `enabled`, `mode`, `daemon`, `max_parallel`, `env`, `connect` (`network`, `address`, `fallback_spawn`). |
 | `semantic.skip_embed` | `[{language, kinds}]` | built-in baseline | `(language, kind)` pairs kept in the graph but not embedded. |
 | `semantic.skip_search` | `[{language, kinds}]` | built-in baseline | `(language, kind)` pairs kept in the graph but left out of the text search index. |
@@ -618,8 +618,8 @@ sweep. Ref-view budgets don’t get this allowance.
 Both byte limits count shared ancestors once per budget and exclude dedicated
 bases. They estimate indexed payload, not immediately recoverable disk space.
 **Review custom byte limits on upgrade.** The same number can evict eligible
-layers sooner: in one sample of 12 ref views, indexed size was about 58 times
-the source size. This ratio varies by repository. See the [upgrade guide](upgrade-v0.64.15.md#retained-cache-byte-limits).
+layers sooner: the indexed size is often tens of times the source size. This
+ratio varies by repository. See the [upgrade guide](upgrade-v0.64.15.md#retained-cache-byte-limits).
 
 **When row counts are unavailable, neither byte limit is enforced.** Unlike
 previous versions, the daemon does not fall back to source file sizes. Only

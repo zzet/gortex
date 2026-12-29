@@ -237,3 +237,58 @@ void freeFn() {
 	assert.Equal(t, "ns", freeFn.Meta["scope_ns"])
 	assert.Contains(t, byLine[9], "unresolved::freeWork")
 }
+
+// The resolver looks in the caller's class first for a call written as the name
+// alone, so only such a call in a method may be marked.
+func TestCppExtractor_BareCallInMethodIsMarked(t *testing.T) {
+	src := []byte(`#include "key.h"
+
+int Key::sign(Key other) {
+  size();
+  scaled<int>(2);
+  ::size();
+  std::size(other);
+  Key::size();
+  other.size();
+  this->size();
+}
+
+int free_function() {
+  return size();
+}
+`)
+	res, err := NewCppExtractor().Extract("key.cc", src)
+	require.NoError(t, err)
+
+	calls := map[int]any{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls {
+			calls[e.Line] = e.Meta["scope_kind"]
+		}
+	}
+	assert.Equal(t, map[int]any{
+		4: "unqualified", 5: "unqualified",
+		6: nil, 7: nil, 8: nil, 9: nil, 10: nil, 14: nil,
+	}, calls)
+}
+
+func TestCppExtractor_RecordsEveryBase(t *testing.T) {
+	src := []byte(`class Later;
+class Plain { int depth; };
+class Key final : public Base, private virtual ns::Other, Holder<int>, public a::b::List<Key> {
+  int depth;
+};
+struct Slot : Key {
+  int depth;
+};
+`)
+	res, err := NewCppExtractor().Extract("key.h", src)
+	require.NoError(t, err)
+	byID := cppNodeByID(res)
+
+	assert.Contains(t, byID["key.h::Later"].Meta, "declaration_only")
+	assert.NotContains(t, byID["key.h::Plain"].Meta, "declaration_only")
+	assert.NotContains(t, byID["key.h::Plain"].Meta, "scope_bases")
+	assert.Equal(t, "Base,ns::Other,Holder,a::b::List", byID["key.h::Key"].Meta["scope_bases"])
+	assert.Equal(t, "Key", byID["key.h::Slot"].Meta["scope_bases"])
+}

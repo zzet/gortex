@@ -28,6 +28,7 @@ import (
 	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/savings"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/semantic/goanalysis"
@@ -83,6 +84,9 @@ type SharedServerConfig struct {
 	Logger            *zap.Logger
 	Version           string
 	MigrationObserver store_sqlite.MigrationObserver
+	// UpgradeContext stops a long store upgrade when it ends; the next open
+	// continues from the same place. Nil never stops one.
+	UpgradeContext context.Context
 	// Set only by the acceptance-tagged per-invocation configurator.
 	sqliteUpgradeOption store_sqlite.Option
 	Embedder            EmbedderRequest
@@ -118,8 +122,8 @@ type SharedServerConfig struct {
 // persistence.RepoCacheKey); an empty dir OR repo yields an in-memory
 // store that never flushes. The zero value therefore makes every store
 // ephemeral — entry points opt into persistence explicitly, encoding
-// whether the server owns one repo (per-repo keying) or many (a
-// workspace-global key).
+// whether the server owns one repo (per-repo keying) or many (a scope such
+// as persistence.DaemonScope).
 type SideStores struct {
 	// NotesDir / NotesRepo back the durable, repo-partitioned notes and
 	// development-memory stores.
@@ -207,10 +211,15 @@ func (s *SharedServer) BeginSemanticClose() {
 }
 
 // BeginBackgroundClose cancels the MCP notifier before lifecycle's analysis
-// lane is joined. Its actual completion remains the mcp_background step.
+// lane is joined. Its actual completion remains the mcp_background step. It
+// also announces the close to the store, so that a writer the shutdown joins
+// does not sit out one of the store's own index builds first.
 func (s *SharedServer) BeginBackgroundClose() {
 	if s == nil {
 		return
+	}
+	if store, ok := s.Graph.(interface{ BeginClose() }); ok {
+		store.BeginClose()
 	}
 	if s.MCP != nil {
 		s.MCP.BeginBackgroundClose()
@@ -263,6 +272,29 @@ func (s *SharedServer) Close() error {
 		s.closeErr = errors.Join(errs...)
 	})
 	return s.closeErr
+}
+
+// joinDaemonRows takes over the notes, memories, suppressions and learned tools
+// of earlier versions, which kept them under a key for each folder that the
+// daemon was started in.
+func joinDaemonRows(dir string, global *config.GlobalConfig, logger *zap.Logger) {
+	folders := append(global.ConfiguredRepoRoots(), string(filepath.Separator))
+	if home, err := os.UserHomeDir(); err == nil {
+		folders = append(folders, home)
+	}
+	moved, left, err := persistence.JoinDaemonRows(dir, folders)
+	if err != nil {
+		logger.Warn("could not take over all notes and memories of an earlier version; the next start tries again",
+			zap.String("dir", dir), zap.Error(err))
+	}
+	if len(moved) > 0 {
+		logger.Info("took over the notes and memories of an earlier version",
+			zap.String("dir", dir), zap.Strings("keys", moved))
+	}
+	if len(left) > 0 {
+		logger.Info("left notes and memories where they are that may belong to a single project",
+			zap.String("dir", dir), zap.Strings("keys", left))
+	}
 }
 
 // telemetrySendInterval bounds how often the daemon flushes the in-memory
@@ -393,6 +425,8 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	}
 
 	s := &SharedServer{logger: logger}
+	// Each leftover file has to be opened, and nothing waits for the result.
+	go resolver.RemoveStaleLSPSpools(os.TempDir(), logger)
 
 	// Resolve the store path once: the lock, the open, and the path published
 	// on SharedServer must all name the same file. The backend name was
@@ -438,13 +472,17 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 
 	// allowRebuild is gated on actually holding the store lock: only then may
 	// the sqlite backend rebuild a supported older schema when necessary.
-	g, backendCleanup, err := openBackendWithUpgradeOption(cfg.Backend, storePath, logger, storeLockHeld, cfg.sqliteUpgradeOption, cfg.MigrationObserver)
+	g, backendCleanup, err := openBackendWithUpgradeOption(cfg.Backend, storePath, logger, storeLockHeld,
+		store_sqlite.WithOptions(cfg.sqliteUpgradeOption, store_sqlite.WithUpgradeContext(cfg.UpgradeContext)), cfg.MigrationObserver)
 	if err != nil {
 		// Backend initialization can fail after the store lock was acquired.
 		return nil, errors.Join(err, s.Close())
 	}
 	s.addCleanup("backend", backendCleanup)
 	s.Graph = g
+	if cfg.MigrationObserver != nil {
+		cfg.MigrationObserver(store_sqlite.MigrationProgress{Phase: store_sqlite.MigrationStoreOpened})
+	}
 
 	reg := parser.NewRegistry()
 	languages.RegisterAll(reg)
@@ -980,6 +1018,9 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 		if dir != "" {
 			s.sidecarPaths = append(s.sidecarPaths, persistence.DefaultSidecarPath(dir))
 		}
+	}
+	if sideCfg.NotesDir != "" && sideCfg.NotesRepo == persistence.DaemonScope {
+		joinDaemonRows(sideCfg.NotesDir, cfg.Global, logger)
 	}
 	srv.InitFeedback(sideCfg.FeedbackDir, sideCfg.FeedbackRepo)
 	srv.InitNotes(sideCfg.NotesDir, sideCfg.NotesRepo)

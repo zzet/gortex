@@ -147,7 +147,7 @@ func TestChainFoldInStepsEqualsTheOneShotFlatten(t *testing.T) {
 	ctx := context.Background()
 	chain := foldChain(t, store, 1500)
 	oneShot := reservedGeneration(t, store, "one-shot")
-	_, err := store.FlattenGenerationChain(ctx, chain, oneShot)
+	_, err := store.FlattenGenerationChain(ctx, chain, oneShot, nil)
 	require.NoError(t, err)
 
 	smallFoldSteps(t)
@@ -270,7 +270,7 @@ func runChainFoldStepGivesWayToAnEdit(t *testing.T, checkLatency bool) {
 	runFold(t, fold, nil)
 	require.NoError(t, fold.Release(ctx))
 	oneShot := reservedGeneration(t, store, "one-shot")
-	_, err = store.FlattenGenerationChain(ctx, chain, oneShot)
+	_, err = store.FlattenGenerationChain(ctx, chain, oneShot, nil)
 	require.NoError(t, err)
 	require.Equal(t, renderGenerationNodes(t, store, oneShot), renderGenerationNodes(t, store, to))
 	require.Equal(t, renderGenerationEdges(t, store, oneShot), renderGenerationEdges(t, store, to))
@@ -420,7 +420,7 @@ func TestChainFoldFailedStepPutsTheCursorBack(t *testing.T) {
 	ctx := context.Background()
 	chain := foldChain(t, store, 1500)
 	oneShot := reservedGeneration(t, store, "one-shot")
-	_, err := store.FlattenGenerationChain(ctx, chain, oneShot)
+	_, err := store.FlattenGenerationChain(ctx, chain, oneShot, nil)
 	require.NoError(t, err)
 	smallFoldSteps(t)
 	chainFoldStepTarget = time.Second // many phases per step

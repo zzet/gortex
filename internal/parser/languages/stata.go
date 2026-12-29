@@ -14,19 +14,80 @@ import (
 //	...
 //	end
 //
-// A `capture program drop NAME` line is bookkeeping rather than a real
-// definition — we capture the name as a variable marker. `local NAME`
+// Most follow a `capture program drop NAME` line, so that the file can run
+// again. A name that is only dropped is kept as a variable marker. `local NAME`
 // and `global NAME` are scalar/macro variables. Data load is `use "X"`
-// and script inclusion is `do "X"` or `include "X"`.
+// and script inclusion is `do "X"`, `run "X"` or `include "X"`.
+//
+// A program is called by its name, as built-in commands are, so only calls of
+// the programs in the same file are known here.
+//
+// Commands can be abbreviated: `cap prog drop NAME`, `pr de NAME`, `qui use X`.
+const (
+	stataPrefix  = `(?m)^[ \t]*(?:(?:cap(?:t|tu|tur|ture)?|qui(?:e|et|etl|etly)?|n(?:o|oi|ois|oisi|oisil|oisily)?)\b[ \t]*:?[ \t]*)*`
+	stataProgram = `pr(?:o|og|ogr|ogra|ogram)?[ \t]+`
+	stataFile    = "(?:`?" + `"([^"\n]+)"|([^"\s,{][^"\s,]*))`
+	// A condition ends where a value is followed by a word instead of an operator.
+	stataIf = `(?:if\b(?:"[^"\n]*"|[^"\n])*?(?:"[^"\n]*"|[\w)'\]])[ \t]+)?`
+	// Commands that run the one after their colon, as in `simulate b=r(b): NAME`.
+	stataPrefixCommand = `(?:(?:by|bys|byso|bysor|bysort|svy|xi|simulate|bootstrap|bs|jackknife|permute|statsby|rolling|mi[ \t]+est\w*|version|frame)\b[^:"\n]*:[ \t]*)*`
+)
+
 var (
-	stataProgDefRe  = regexp.MustCompile(`(?m)^\s*(?:capture\s+)?program\s+(?:define\s+)?(\w+)`)
-	stataProgDropRe = regexp.MustCompile(`(?m)^\s*capture\s+program\s+drop\s+(\w+)`)
+	stataProgDefRe  = regexp.MustCompile(stataPrefix + stataProgram + `(de(?:f|fi|fin|fine)?[ \t]+)?(\w+)`)
+	stataProgDropRe = regexp.MustCompile(stataPrefix + stataProgram + `drop[ \t]+(\w+)`)
 	stataLocalRe    = regexp.MustCompile(`(?m)^\s*local\s+(\w+)`)
 	stataGlobalRe   = regexp.MustCompile(`(?m)^\s*global\s+(\w+)`)
-	stataUseRe      = regexp.MustCompile(`(?m)^\s*use\s+["']?([^"'\s,]+)`)
-	stataDoRe       = regexp.MustCompile(`(?m)^\s*do\s+["']?([^"'\s,]+)`)
-	stataIncludeRe  = regexp.MustCompile(`(?m)^\s*include\s+["']?([^"'\s,]+)`)
+	stataUseRe      = regexp.MustCompile(stataPrefix + `use[ \t]+(?:[^"\n]*?\busing[ \t]+)?` + stataFile)
+	stataDoRe       = regexp.MustCompile(stataPrefix + `(?:do|run|include)[ \t]+` + stataFile)
+	stataCommandRe  = regexp.MustCompile(stataPrefix + `(?:else[ \t]+)?` + stataIf + stataPrefixCommand + `(\w+)`)
+	stataEndRe      = regexp.MustCompile(`(?m)^[ \t]*end(?:[ \t\r;]|$)`)
 )
+
+// stataWithoutComments returns src with a space for each byte of a comment, so
+// that positions stay as they are. The end of a line inside a comment or after
+// `///` does not end the command, and becomes a space as well.
+func stataWithoutComments(src []byte) []byte {
+	out := append([]byte(nil), src...)
+	depth := 0                   // of /* */, which can be nested
+	quoted, start := false, true // in "...", and at the start of a line
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		next := byte(0)
+		if i+1 < len(src) {
+			next = src[i+1]
+		}
+		switch {
+		case !quoted && c == '/' && next == '*' || depth > 0 && c == '*' && next == '/':
+			if c == '/' {
+				depth++
+			} else {
+				depth--
+			}
+			out[i], out[i+1] = ' ', ' '
+			i++
+		case depth > 0:
+			out[i] = ' '
+		case c == '\n':
+			quoted, start = false, true
+		case c == '"':
+			quoted, start = !quoted, false
+		case start && c == '*', !quoted && c == '/' && next == '/' && (i == 0 || src[i-1] <= ' '):
+			continues := c == '/' && i+2 < len(src) && src[i+2] == '/'
+			for ; i < len(src) && src[i] != '\n'; i++ {
+				out[i] = ' '
+			}
+			if continues && i < len(src) {
+				out[i] = ' '
+			} else {
+				i--
+			}
+		case c != ' ' && c != '\t':
+			start = false
+		}
+	}
+	return out
+}
 
 // StataExtractor extracts Stata source using regex.
 type StataExtractor struct{}
@@ -68,55 +129,83 @@ func (e *StataExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 		})
 	}
 
-	// `capture program drop NAME` first — so those lines are not mis-
-	// attributed as real definitions.
-	dropLines := make(map[int]bool)
-	for _, m := range stataProgDropRe.FindAllSubmatchIndex(src, -1) {
-		name := string(src[m[2]:m[3]])
-		line := lineAt(src, m[0])
-		dropLines[line] = true
-		add(name, graph.KindVariable, line, line)
-	}
-	for _, m := range stataProgDefRe.FindAllSubmatchIndex(src, -1) {
-		name := string(src[m[2]:m[3]])
-		line := lineAt(src, m[0])
-		if dropLines[line] {
+	code := stataWithoutComments(src)
+	starts := lineStartOffsets(src)
+	programs := make(map[string]bool)
+	for _, m := range stataProgDefRe.FindAllSubmatchIndex(code, -1) {
+		name := string(code[m[4]:m[5]])
+		if m[2] < 0 && isStataProgramSubcommand(name) {
 			continue
 		}
-		end := findKeywordBlockEnd(lines, line, "end")
+		line := lineForOffset(starts, m[4])
+		end := line
+		// Stata reads the lines of a program up to the first `end`, also if that is
+		// the one of a `mata` or `python` block.
+		if at := stataEndRe.FindIndex(code[m[5]:]); at != nil {
+			end = lineForOffset(starts, m[5]+at[1]-1)
+		}
 		add(name, graph.KindFunction, line, end)
+		programs[name] = true
 	}
-	for _, m := range stataLocalRe.FindAllSubmatchIndex(src, -1) {
-		name := string(src[m[2]:m[3]])
-		line := lineAt(src, m[0])
-		add(name, graph.KindVariable, line, line)
+	for _, m := range stataProgDropRe.FindAllSubmatchIndex(code, -1) {
+		if name := string(code[m[2]:m[3]]); name != "_all" && name != "_allado" {
+			line := lineForOffset(starts, m[2])
+			add(name, graph.KindVariable, line, line)
+		}
 	}
-	for _, m := range stataGlobalRe.FindAllSubmatchIndex(src, -1) {
-		name := string(src[m[2]:m[3]])
-		line := lineAt(src, m[0])
-		add(name, graph.KindVariable, line, line)
+	for _, re := range []*regexp.Regexp{stataLocalRe, stataGlobalRe} {
+		for _, m := range re.FindAllSubmatchIndex(code, -1) {
+			line := lineForOffset(starts, m[2])
+			add(string(code[m[2]:m[3]]), graph.KindVariable, line, line)
+		}
 	}
 
-	emitImport := func(mod string, line int) {
-		if mod == "" {
-			return
+	for _, re := range []*regexp.Regexp{stataUseRe, stataDoRe} {
+		for _, m := range re.FindAllSubmatchIndex(code, -1) {
+			at, end := m[2], m[3]
+			if at < 0 {
+				at, end = m[4], m[5]
+			}
+			mod := string(code[at:end])
+			if strings.Contains(mod, "`") {
+				// The name comes from a macro.
+				continue
+			}
+			result.Edges = append(result.Edges, &graph.Edge{
+				From: fileNode.ID, To: "unresolved::import::" + mod,
+				Kind: graph.EdgeImports, FilePath: filePath, Line: lineForOffset(starts, at),
+			})
+		}
+	}
+
+	funcRanges := buildFuncRanges(result)
+	for _, m := range stataCommandRe.FindAllSubmatchIndex(code, -1) {
+		name := string(code[m[2]:m[3]])
+		if !programs[name] || m[3] < len(code) && code[m[3]] == '(' {
+			continue
+		}
+		line := lineForOffset(starts, m[2])
+		callerID := findEnclosingFunc(funcRanges, line)
+		if callerID == "" || strings.HasSuffix(callerID, "::"+name) {
+			continue
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
-			From: fileNode.ID, To: "unresolved::import::" + mod,
-			Kind: graph.EdgeImports, FilePath: filePath, Line: line,
+			From: callerID, To: "unresolved::" + name,
+			Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
 		})
-	}
-	for _, m := range stataUseRe.FindAllSubmatchIndex(src, -1) {
-		emitImport(string(src[m[2]:m[3]]), lineAt(src, m[0]))
-	}
-	for _, m := range stataDoRe.FindAllSubmatchIndex(src, -1) {
-		emitImport(string(src[m[2]:m[3]]), lineAt(src, m[0]))
-	}
-	for _, m := range stataIncludeRe.FindAllSubmatchIndex(src, -1) {
-		emitImport(string(src[m[2]:m[3]]), lineAt(src, m[0]))
 	}
 
 	return result, nil
+}
+
+// isStataProgramSubcommand reports whether `program NAME` manages programs
+// instead of defining one.
+func isStataProgramSubcommand(name string) bool {
+	switch name {
+	case "drop", "dir", "di", "list", "lis", "li", "l":
+		return true
+	}
+	return false
 }
 
 var _ parser.Extractor = (*StataExtractor)(nil)

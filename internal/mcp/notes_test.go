@@ -21,7 +21,7 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestNotesManager_SaveQueryDelete(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 
 	id1, err := nm.Save(persistence.NoteEntry{
 		SessionID: "s1",
@@ -67,7 +67,7 @@ func TestNotesManager_SaveQueryDelete(t *testing.T) {
 }
 
 func TestNotesManager_Update(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	id, err := nm.Save(persistence.NoteEntry{
 		SessionID: "s1",
 		Body:      "first body",
@@ -77,7 +77,7 @@ func TestNotesManager_Update(t *testing.T) {
 
 	newBody := "second body"
 	pinned := true
-	updated, err := nm.Update(id, &newBody, []string{"final"}, &pinned, []string{"pkg/x.go::Bar"})
+	updated, err := nm.Update(id, &newBody, []string{"final"}, &pinned, []string{"pkg/x.go::Bar"}, nil, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, newBody, updated.Body)
@@ -92,8 +92,8 @@ func TestNotesManager_Update(t *testing.T) {
 }
 
 func TestNotesManager_UpdateMissingID(t *testing.T) {
-	nm := newNotesManager("", "")
-	_, err := nm.Update("nope", nil, nil, nil, nil)
+	nm := newNotesManager("", "", nil)
+	_, err := nm.Update("nope", nil, nil, nil, nil, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
 }
@@ -102,12 +102,12 @@ func TestNotesManager_PersistenceRoundTrip(t *testing.T) {
 	cache := tempSidecarDir(t)
 	repo := "/tmp/notes-test-repo"
 
-	nm1 := newNotesManager(cache, repo)
+	nm1 := newNotesManager(cache, repo, nil)
 	id, err := nm1.Save(persistence.NoteEntry{SessionID: "s1", Body: "first"})
 	require.NoError(t, err)
 
 	// New manager pointed at the same cache — simulates server restart.
-	nm2 := newNotesManager(cache, repo)
+	nm2 := newNotesManager(cache, repo, nil)
 	assert.True(t, nm2.HasData())
 	got, ok := nm2.Get(id)
 	require.True(t, ok)
@@ -115,7 +115,7 @@ func TestNotesManager_PersistenceRoundTrip(t *testing.T) {
 }
 
 func TestNotesManager_Distill(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	g := graph.New()
 	g.AddNode(&graph.Node{
 		ID:       "pkg/foo.go::Bar",
@@ -158,14 +158,14 @@ func TestNotesManager_Distill(t *testing.T) {
 }
 
 func TestNotesManager_DistillEmpty(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	res := nm.DistillSession("missing", "", "", defaultDistillOptions(), nil)
 	assert.Equal(t, 0, res.NoteCount)
 	assert.Empty(t, res.Summary)
 }
 
 func TestNotesManager_QueryLimit(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	for range 5 {
 		_, _ = nm.Save(persistence.NoteEntry{SessionID: "s1", Body: "n"})
 	}
@@ -174,7 +174,7 @@ func TestNotesManager_QueryLimit(t *testing.T) {
 }
 
 func TestNotesManager_QuerySince(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	id1, _ := nm.Save(persistence.NoteEntry{SessionID: "s1", Body: "old"})
 	time.Sleep(5 * time.Millisecond)
 	cutoff := time.Now().UTC()
@@ -360,6 +360,22 @@ func TestHandleSaveNote_Update(t *testing.T) {
 	assert.Equal(t, true, out2["pinned"])
 	links, _ := out2["links"].([]any)
 	require.NotEmpty(t, links)
+}
+
+func TestHandleSaveNote_UpdateSymbolAndFile(t *testing.T) {
+	s := newTestServer(t)
+	res := callHandler(t, s.handleSaveNote, map[string]any{"body": "draft"})
+	id := unmarshalResult(t, res)["id"].(string)
+
+	callHandler(t, s.handleSaveNote, map[string]any{
+		"id":        id,
+		"symbol_id": "pkg/foo.go::Bar",
+		"file_path": "pkg/foo.go",
+	})
+	stored, ok := s.notes.Get(id)
+	require.True(t, ok)
+	assert.Equal(t, "pkg/foo.go::Bar", stored.SymbolID)
+	assert.Equal(t, "pkg/foo.go", stored.FilePath)
 }
 
 func TestHandleQueryNotes_FilterBySymbolAndTag(t *testing.T) {

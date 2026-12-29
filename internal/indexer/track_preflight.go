@@ -9,6 +9,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // configuredTrackEntry inspects selected lexical/known canonical candidates.
@@ -101,12 +102,22 @@ func (l *CheckoutLifecycle) prepareRegistrationEntry(ctx context.Context, entry 
 	return prepared, err
 }
 
+// ConfiguredNameError refuses another name for a path that is already in the
+// configuration. It does not suggest to change `name:` there: the graph, notes
+// and memories are stored under the present name, so after a restart requests
+// about the checkout would fail.
+func ConfiguredNameError(path, current, requested string) error {
+	arg := textsafe.ShellArg(path, "<path>")
+	return fmt.Errorf("%s is already configured as %q and keeps that name; for another name run `gortex untrack %s --confirm`, then `gortex track --name %s %s` (this indexes it again, and its notes and memories stay with the old name)",
+		path, current, arg, textsafe.ShellArg(requested, "<name>"), arg)
+}
+
 func applyConfiguredTrackEntry(entry config.RepoEntry, configured *config.RepoEntry) (config.RepoEntry, error) {
 	if configured == nil {
 		return entry, nil
 	}
 	if entry.Name != "" && entry.Name != config.ResolvePrefix(*configured) {
-		return entry, fmt.Errorf("%s is already configured; set name: %s in the global config and run `gortex daemon reload`", entry.Path, entry.Name)
+		return entry, ConfiguredNameError(entry.Path, config.ResolvePrefix(*configured), entry.Name)
 	}
 	return configuredTrackAnchor(entry, configured), nil
 }

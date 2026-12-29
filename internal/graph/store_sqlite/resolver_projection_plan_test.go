@@ -45,18 +45,18 @@ func TestResolverScopedProjectionQueriesUseRepoKindIndex(t *testing.T) {
 	}{
 		{
 			name:  "high water",
-			query: `SELECT id FROM nodes WHERE repo_prefix = ? AND kind = ? ORDER BY id DESC LIMIT 1`,
-			args:  []any{"repo", graph.KindFile},
+			query: resolverScopedProjectionHighWaterQuery,
+			args:  []any{"repo", graph.KindFile, int64(0)},
 		},
 		{
 			name:  "first page",
-			query: `SELECT id, file_path, repo_prefix, workspace_id FROM nodes WHERE repo_prefix = ? AND kind = ? AND id <= ? ORDER BY id LIMIT ?`,
-			args:  []any{"repo", graph.KindFile, "repo::z", resolverProjectionPageSize},
+			query: resolverScopedProjectionPageQuery("id, file_path, repo_prefix, workspace_id", false),
+			args:  []any{"repo", graph.KindFile, "repo::z", int64(0), resolverProjectionPageSize},
 		},
 		{
 			name:  "next page",
-			query: `SELECT id, file_path, repo_prefix, workspace_id FROM nodes WHERE repo_prefix = ? AND kind = ? AND id > ? AND id <= ? ORDER BY id LIMIT ?`,
-			args:  []any{"repo", graph.KindFile, "repo::a", "repo::z", resolverProjectionPageSize},
+			query: resolverScopedProjectionPageQuery("id, file_path, repo_prefix, workspace_id", true),
+			args:  []any{"repo", graph.KindFile, "repo::a", "repo::z", int64(0), resolverProjectionPageSize},
 		},
 	}
 

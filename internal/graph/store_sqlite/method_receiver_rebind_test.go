@@ -355,7 +355,11 @@ func TestSQLiteReceiverColumnsMigratePopulatedCurrentSchema(t *testing.T) {
         ('pkg/m.go::T.M', 'method', 'M', 'pkg/m.go', 'go')`); err != nil {
 		t.Fatalf("seed legacy nodes: %v", err)
 	}
-	if _, err := raw.Exec(`INSERT INTO edges (from_id, to_id, kind, file_path, line)
+	if _, err := raw.Exec(edgesTextViewDDL); err != nil {
+		t.Fatalf("create edges_text: %v", err)
+	}
+	writeTextEdges(t, raw)
+	if _, err := raw.Exec(`INSERT INTO edges_text (from_id, to_id, kind, file_path, line)
         VALUES ('pkg/m.go::T.M', 'pkg/m.go::T', 'member_of', 'pkg/m.go', 1)`); err != nil {
 		t.Fatalf("seed legacy edge: %v", err)
 	}
@@ -368,8 +372,8 @@ func TestSQLiteReceiverColumnsMigratePopulatedCurrentSchema(t *testing.T) {
 		t.Fatalf("open populated pre-column schema: %v", err)
 	}
 	for table, columns := range map[string][]string{
-		"nodes": {"file_dir"},
-		"edges": {"member_receiver", "member_receiver_dir"},
+		"nodes":      {"file_dir"},
+		"symbol_ids": {"receiver", "receiver_dir"},
 	} {
 		for _, column := range columns {
 			var count int

@@ -82,7 +82,7 @@ func (s *Server) handleFindDeclaration(ctx context.Context, req mcp.CallToolRequ
 	// use sites, the scan count and the truncation signal never depend on a
 	// withheld value (see redactTextMatches).
 	matches, scanned, refusal := searchRedactedTextMatches(limit, func(n int) ([]trigram.Match, *mcp.CallToolResult) {
-		found, err := s.findUseSiteMatches(useSite, isRegex, pathPrefix, n)
+		found, err := s.findUseSiteMatches(ctx, useSite, isRegex, pathPrefix, n)
 		if err != nil {
 			return nil, mcp.NewToolResultError("find_declaration: " + err.Error())
 		}
@@ -90,6 +90,9 @@ func (s *Server) handleFindDeclaration(ctx context.Context, req mcp.CallToolRequ
 	}, func(found []trigram.Match) ([]trigram.Match, int) {
 		return s.redactTextMatches(ctx, found, useSite, isRegex, nil)
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err // the scan stopped early, so its matches are not the whole answer
+	}
 	if refusal != nil {
 		return refusal, nil
 	}
@@ -170,16 +173,16 @@ const findDeclTruncationNote = "the use-site scan stopped at `limit`, so `use_si
 // tracked per-repo Indexer — the singleton s.indexer has no rootPath
 // in that mode, so its trigram index is empty and a direct call
 // returns no matches.
-func (s *Server) findUseSiteMatches(useSite string, isRegex bool, pathPrefix string, limit int) ([]trigram.Match, error) {
+func (s *Server) findUseSiteMatches(ctx context.Context, useSite string, isRegex bool, pathPrefix string, limit int) ([]trigram.Match, error) {
 	if isRegex {
 		var (
 			matches []trigram.Match
 			err     error
 		)
 		if s.multiIndexer != nil {
-			matches, err = s.multiIndexer.GrepRegexp(useSite, pathPrefix, limit)
+			matches, err = s.multiIndexer.GrepRegexp(ctx, useSite, pathPrefix, limit)
 		} else if s.indexer != nil {
-			matches, err = s.indexer.GrepRegexp(useSite, pathPrefix, limit)
+			matches, err = s.indexer.GrepRegexp(ctx, useSite, pathPrefix, limit)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("invalid regex: %v", err)
@@ -188,9 +191,9 @@ func (s *Server) findUseSiteMatches(useSite string, isRegex bool, pathPrefix str
 	}
 	var raw []trigram.Match
 	if s.multiIndexer != nil {
-		raw = s.multiIndexer.GrepText(useSite, 0)
+		raw = s.multiIndexer.GrepText(ctx, useSite, 0)
 	} else if s.indexer != nil {
-		raw = s.indexer.GrepText(useSite, 0)
+		raw = s.indexer.GrepText(ctx, useSite, 0)
 	}
 	var matches []trigram.Match
 	for _, m := range raw {
