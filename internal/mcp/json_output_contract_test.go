@@ -391,6 +391,105 @@ func TestGuardExploreTaskExplicitBudget(t *testing.T) {
 	})
 }
 
+func TestExploreTaskCappedStaysBoundedWhileWarming(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	srv.readinessBroadcaster = newReadinessBroadcaster(&fakeSpecificSender{}, zap.NewNop())
+	srv.readinessBroadcaster.publish(map[string]any{"phase": "deferred_passes_all", "ready": false})
+	ctx := t.Context()
+	call := func(args map[string]any) *mcp.CallToolResult {
+		return callFacadeThroughMiddleware(t, srv, ctx, "explore", args)
+	}
+
+	markdown := call(map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_bytes": 3000},
+	})
+	require.False(t, markdown.IsError, toolResultText(markdown))
+	mdText := resultText(markdown)
+	require.LessOrEqual(t, len(mdText), 3000, "warming must not push a capped Markdown task over its cap")
+	require.Contains(t, mdText, "EXPLORE — ")
+	require.NotContains(t, mdText, `"warming"`, "warming stays out of capped content")
+	env, ok := markdown.Meta.AdditionalFields["warming"].(warmupEnvelope)
+	require.True(t, ok, "warming envelope preserved typed in meta")
+	require.Equal(t, "deferred_passes_all", env.Phase)
+	require.Contains(t, markdown.Meta.AdditionalFields, "gortex_facade", "existing meta preserved")
+
+	jsonRes := call(map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"format": "json", "max_bytes": 8000},
+	})
+	require.False(t, jsonRes.IsError, toolResultText(jsonRes))
+	jsonText, ok := singleTextContent(jsonRes)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(jsonText), 8000)
+	require.True(t, json.Valid([]byte(jsonText)))
+	require.NotContains(t, jsonText, `"warming"`, "warming key stays out of capped JSON content")
+	_, ok = jsonRes.Meta.AdditionalFields["warming"].(warmupEnvelope)
+	require.True(t, ok, "warming envelope preserved typed in meta for JSON too")
+
+	tiny := call(map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_bytes": 200},
+	})
+	require.True(t, tiny.IsError, toolResultText(tiny))
+	msg := resultText(tiny)
+	require.Contains(t, msg, "does not fit the output budget of 200 bytes")
+	_, after, found := strings.Cut(msg, "at least ")
+	require.True(t, found)
+	var retryBytes int
+	_, err := fmt.Sscanf(after, "%d", &retryBytes)
+	require.NoError(t, err)
+	require.Greater(t, retryBytes, 200)
+	retry := call(map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_bytes": retryBytes},
+	})
+	require.False(t, retry.IsError, toolResultText(retry))
+	require.LessOrEqual(t, len(resultText(retry)), retryBytes, "retry at the quoted size must succeed while warming")
+}
+
+func TestExploreTaskCappedArgGuardRiderStaysOutOfContent(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	h := srv.wrapToolHandler(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if p := pendingArgGuardRider(ctx); p != nil {
+			p.text = "Note: ignored unknown option: bogus_opt"
+			p.ignored = "bogus_opt"
+		}
+		return srv.handleExplore(ctx, req)
+	})
+
+	markdown, err := h(withArgGuardRiderSlot(t.Context()), makeReq("explore", map[string]any{
+		"task": "how does main call helper", "max_bytes": 3000,
+	}))
+	require.NoError(t, err)
+	require.False(t, markdown.IsError, toolResultText(markdown))
+	mdText := resultText(markdown)
+	require.LessOrEqual(t, len(mdText), 3000)
+	require.Contains(t, mdText, "EXPLORE — ")
+	require.NotContains(t, mdText, "ignored unknown option", "arg-guard rider stays out of capped content")
+	diagnostics, ok := markdown.Meta.AdditionalFields["diagnostics"].([]string)
+	require.True(t, ok)
+	require.Contains(t, diagnostics, "Note: ignored unknown option: bogus_opt")
+
+	jsonRes, err := h(withArgGuardRiderSlot(t.Context()), makeReq("explore", map[string]any{
+		"task": "how does main call helper", "format": "json", "max_bytes": 8000,
+	}))
+	require.NoError(t, err)
+	require.False(t, jsonRes.IsError, toolResultText(jsonRes))
+	jsonText, ok := singleTextContent(jsonRes)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(jsonText), 8000)
+	require.True(t, json.Valid([]byte(jsonText)))
+	require.NotContains(t, jsonText, "bogus_opt", "ignored-option signal stays out of capped JSON content")
+	diagnostics, ok = jsonRes.Meta.AdditionalFields["diagnostics"].([]string)
+	require.True(t, ok)
+	require.Contains(t, diagnostics, "Note: ignored unknown option: bogus_opt")
+}
+
 func TestExploreTaskExplicitJSONEmptyResult(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	res := callFacadeThroughMiddleware(t, srv, t.Context(), "explore", map[string]any{

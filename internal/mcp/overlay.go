@@ -588,7 +588,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			isTextReadResp = res != nil && !res.IsError && ((activeWarmView != nil && activeWarmView.textReadResponse) ||
 				((fitReqForWarming.Params.Name == "read_file" || fitReqForWarming.Params.Name == "search_text") &&
 					s.useTextReadFormat(ctx, fitReqForWarming) && looksLikeRenderedTextReadOrSearch(res)))
-			if isTextReadResp {
+			if cappedExploreTaskMarked(ctx) {
+				// Marked capped task: keep the warming envelope typed in
+				// meta instead of wrapping/escaping or merging it into
+				// content, which would break the caller's byte cap.
+				res = mergeResultMeta(res, map[string]any{"warming": env})
+			} else if isTextReadResp {
 				res = decorateTextResultWithWarming(res, env)
 			} else {
 				res = decorateResultWithWarming(res, env)
@@ -938,6 +943,19 @@ func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *
 	excluded := bareOwnerExclusions(ctx)
 	if !hasIgnored && len(excluded) == 0 {
 		return res
+	}
+	if cappedExploreTaskMarked(ctx) && hasIgnored {
+		// Marked capped task: only the ignored-option rider moves to
+		// diagnostics (screened inside attachPendingArgGuardRider);
+		// exclusions below still merge visibly into the JSON body.
+		res = s.attachPendingArgGuardRider(ctx, res)
+		if pending.text == "" {
+			res = appendResultDiagnostics(res, pending.ignored)
+		}
+		hasIgnored = false
+		if len(excluded) == 0 {
+			return res
+		}
 	}
 	text, ok := singleTextContent(res)
 	if !ok || !json.Valid([]byte(text)) {
