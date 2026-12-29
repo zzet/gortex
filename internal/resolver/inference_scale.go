@@ -576,7 +576,7 @@ func loadOverrideParamShapes(store graph.Store, methods []*graph.Node) map[strin
 	if len(ids) == 0 {
 		return nil
 	}
-	incoming := store.GetInEdgesByNodeIDs(ids)
+	incoming := graph.InEdgesByNodeIDsOfKinds(store, ids, []graph.EdgeKind{graph.EdgeParamOf})
 	paramIDs := make([]string, 0)
 	for _, id := range ids {
 		for _, edge := range incoming[id] {
@@ -643,11 +643,22 @@ func loadOverrideParamShapes(store graph.Store, methods []*graph.Node) map[strin
 	return shapes
 }
 
+func allowsSingleChildOptionalParamMatch(lang string) bool {
+	switch lang {
+	case "typescript", "javascript", "python", "php":
+		return true
+	default:
+		return false
+	}
+}
+
 // matchOverrideOverloads pairs each child method with the parent method of
 // the same name it overrides (#3576). A single method on each side pairs
 // directly without reading parameters. Otherwise parameter types decide first,
 // then parameter count alone, then declaration order, skipping pairs whose
-// counts are both known and differ.
+// counts are both known and differ. For a single TypeScript, JavaScript,
+// Python, or PHP child method against multiple parent signatures, keep one
+// link (best match from the rounds above, else the parent's first declaration).
 func matchOverrideOverloads(children, parents []*graph.Node, shapes map[string]overrideParamShape) []overridePair {
 	if len(children) == 0 || len(parents) == 0 {
 		return nil
@@ -740,6 +751,14 @@ func matchOverrideOverloads(children, parents []*graph.Node, shapes map[string]o
 			continue
 		}
 		pairs = append(pairs, overridePair{child: childLeft[i], parent: parentLeft[i]})
+	}
+	if len(pairs) == 0 && len(children) == 1 && allowsSingleChildOptionalParamMatch(children[0].Language) {
+		for _, parent := range parents {
+			if parent.ID != children[0].ID {
+				pairs = append(pairs, overridePair{child: children[0], parent: parent})
+				break
+			}
+		}
 	}
 	return pairs
 }

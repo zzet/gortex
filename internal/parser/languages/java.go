@@ -678,6 +678,9 @@ func javaHasModifier(decl *sitter.Node, name string) bool {
 // javaParamCount counts formal and spread parameters on a Java method
 // declaration, including zero (#3576).
 func javaParamCount(methodNode *sitter.Node) (int, bool) {
+	if methodNode == nil {
+		return 0, false
+	}
 	params := javaFormalParameters(methodNode)
 	if params == nil {
 		return 0, false

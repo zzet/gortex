@@ -371,6 +371,84 @@ func TestInferOverrides_FrontierMatchesFreshIndex(t *testing.T) {
 	}
 }
 
+// TestInferOverrides_SingleChildOptionalParams pins that a single TypeScript
+// implementation with optional parameters keeps one override link (to the
+// parent's first declaration when no count matches) in both a fresh pass and
+// InferOverridesForFrontier, while Java keeps the strict count check (#3576).
+func TestInferOverrides_SingleChildOptionalParams(t *testing.T) {
+	build := func(lang, ext, methodName string) (*graph.Graph, string, string, string) {
+		g := graph.New()
+		parentID := "p." + ext + "::Parent"
+		childID := "c." + ext + "::Child"
+		parent := &graph.Node{ID: parentID, Kind: graph.KindInterface, Name: "Parent", Language: lang}
+		child := &graph.Node{ID: childID, Kind: graph.KindType, Name: "Child", Language: lang}
+		g.AddNode(parent)
+		g.AddNode(child)
+		add := func(id, owner string, line int, params ...string) *graph.Node {
+			node := &graph.Node{
+				ID:        id,
+				Kind:      graph.KindMethod,
+				Name:      methodName,
+				Language:  lang,
+				FilePath:  id[:strings.Index(id, "::")],
+				StartLine: line,
+				Meta:      map[string]any{graph.MetaParamCount: len(params)},
+			}
+			g.AddNode(node)
+			g.AddEdge(&graph.Edge{From: id, To: owner, Kind: graph.EdgeMemberOf})
+			for i, typ := range params {
+				paramID := id + "#param:" + strconv.Itoa(i)
+				g.AddNode(&graph.Node{ID: paramID, Kind: graph.KindParam, Name: "p" + strconv.Itoa(i), Language: lang, Meta: map[string]any{"position": i, "type": typ}})
+				g.AddEdge(&graph.Edge{From: paramID, To: id, Kind: graph.EdgeParamOf})
+			}
+			return node
+		}
+		p1 := add(parentID+"."+methodName+"(1)", parentID, 4, "where")
+		add(parentID+"."+methodName+"(2)", parentID, 8, "where", "a")
+		c := add(childID+"."+methodName+"(3)", childID, 12, "where", "a", "b")
+		g.AddEdge(&graph.Edge{From: childID, To: parentID, Kind: graph.EdgeImplements, Origin: graph.OriginASTResolved})
+		return g, childID, c.ID, p1.ID
+	}
+	collect := func(g *graph.Graph) []string {
+		var out []string
+		for e := range g.EdgesByKind(graph.EdgeOverrides) {
+			out = append(out, e.From+"->"+e.To)
+		}
+		return out
+	}
+
+	// TypeScript: orWhere(where, a?, b?) keeps one link to the first parent declaration.
+	for _, mode := range []string{"fresh", "frontier"} {
+		g, childID, cmID, p1ID := build("typescript", "ts", "orWhere")
+		var added int
+		if mode == "fresh" {
+			added = New(g).InferOverrides()
+		} else {
+			added = New(g).InferOverridesForFrontier(map[string]bool{childID: true})
+		}
+		want := cmID + "->" + p1ID
+		got := collect(g)
+		if added != 1 || len(got) != 1 || got[0] != want {
+			t.Errorf("typescript/%s: added=%d overrides=%v, want [%s]", mode, added, got, want)
+		}
+	}
+
+	// Java: strict count rule drops the link when no parent signature has 3 params.
+	for _, mode := range []string{"fresh", "frontier"} {
+		g, childID, _, _ := build("java", "java", "orWhere")
+		var added int
+		if mode == "fresh" {
+			added = New(g).InferOverrides()
+		} else {
+			added = New(g).InferOverridesForFrontier(map[string]bool{childID: true})
+		}
+		got := collect(g)
+		if added != 0 || len(got) != 0 {
+			t.Errorf("java/%s: added=%d overrides=%v, want empty", mode, added, got)
+		}
+	}
+}
+
 // TestInferOverrides_Idempotent runs the pass twice and confirms no
 // duplicate edges are emitted.
 func TestInferOverrides_Idempotent(t *testing.T) {
