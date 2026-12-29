@@ -117,10 +117,10 @@ func (s *Store) reclaimCompletionCause(ctx context.Context, r *walReclaimResult)
 		return err
 	}
 	completionBurst := s.editBurstActive()
-	if r.warmupShrink && s.warmupWALWaiters.Load() > 0 {
+	if r.warmupShrink && s.walShrinkOwed() {
 		// The producer holds no store lock while it waits for this shrink.
 		// Exempt its build lane; competing writers and interactive reads still win.
-		completionBurst = s.writeDemandCause() != nil
+		completionBurst = s.reclaimDemandCause(r) != nil
 	}
 	if !r.burstException() && completionBurst {
 		r.deferredEditBurst = true
