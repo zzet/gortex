@@ -16,6 +16,7 @@ import (
 // same package and over an `import x.*;`. So if the result is empty, the name means a
 // type that is not in the graph. A type that the file declares itself is nested if its
 // name is imported too, and hides the import: then only the types of the file are left.
+// A reference to an annotation that is not in the graph keeps the node that all its uses share.
 func (r *Resolver) javaKeepImportedType(e *graph.Edge, name string, candidates []*graph.Node) []*graph.Node {
 	if !strings.HasSuffix(e.FilePath, ".java") {
 		return candidates
@@ -24,13 +25,14 @@ func (r *Resolver) javaKeepImportedType(e *graph.Edge, name string, candidates [
 	if imported == "" {
 		return candidates
 	}
-	var own, named, possible []*graph.Node
+	var own, named, possible, shared []*graph.Node
 	for _, c := range candidates {
 		if c.Kind != graph.KindType && c.Kind != graph.KindInterface {
 			continue
 		}
 		if synthetic, _ := c.Meta["synthetic"].(bool); synthetic {
-			continue // the node that all uses of an annotation share, not a declaration
+			shared = append(shared, c) // the node that all uses of an annotation share, not a declaration
+			continue
 		}
 		if c.FilePath == e.FilePath {
 			own = append(own, c)
@@ -62,6 +64,8 @@ func (r *Resolver) javaKeepImportedType(e *graph.Edge, name string, candidates [
 		return own
 	case len(named) > 0:
 		return named
+	case len(possible) == 0 && e.Kind == graph.EdgeReferences:
+		return shared
 	}
 	return possible
 }

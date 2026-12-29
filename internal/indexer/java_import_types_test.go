@@ -79,6 +79,21 @@ func TestJavaTypeFollowsItsImport(t *testing.T) {
 		})
 	}
 
+	// The annotation has no declaration in the project, so its uses share one node.
+	for name, files := range map[string]map[string]string{
+		"a library annotation":                          {},
+		"a library annotation, a type of the same name": {"app/other/Test.java": otherTest, "app/Test.java": samePackage},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := builderTempDir(t, "repo")
+			files["app/Use.java"] = "package app;\n\nimport org.junit.jupiter.api.Test;\n\nclass Use {\n    @Test\n    void make() {}\n}\n"
+			builderWriteTree(t, dir, files)
+			store := builderOpenStore(t, "new")
+			builderIndex(t, store, dir)
+			require.Equal(t, []string{"6 references repo/annotation::java::Test"}, typeLinksOf(store, "repo/app/Use.java"))
+		})
+	}
+
 	// Only the imports of Java files count here. These are the links that a Kotlin file had before.
 	kotlinLinks := []string{"5 extends repo/app/Test.java::Test", "6 instantiates repo/app/Test.java::Test"}
 	t.Run("a Kotlin file", func(t *testing.T) {
