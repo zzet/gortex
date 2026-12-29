@@ -216,7 +216,11 @@ func TestResolveCargoDeps_OversizedRequirementComponents(t *testing.T) {
 	assert.True(t, cargoReqProvablyIncompatible("1.2.3", "^1.2.3.4"))
 }
 
-func TestParseCargoToml_RenamedAndTargetDeps(t *testing.T) {
+// The generic scanner is verbatim legacy behaviour: Path is the
+// manifest key, unversioned git/path deps are skipped, and
+// workspace inheritance / target-specific blocks are the lock
+// linker's job, not the generic module pass's.
+func TestParseCargoToml_GenericVerbatim(t *testing.T) {
 	src := []byte(`[package]
 name = "app"
 version = "0.1.0"
@@ -230,17 +234,13 @@ helper = { path = "../helper" }
 libc = "0.2"
 `)
 	specs := ParseCargoToml(src)
-	byPath := make(map[string]Spec, len(specs))
-	for _, s := range specs {
-		byPath[s.Path] = s
-	}
-	require.Len(t, specs, 2, "%+v", specs)
-	assert.Equal(t, "myserde", byPath["serde"].Alias)
-	assert.Equal(t, "1.0", byPath["serde"].Version)
-	assert.Equal(t, "0.2", byPath["libc"].Version, "target-specific dependencies are declared deps too")
+	require.Len(t, specs, 1, "%+v", specs)
+	assert.Equal(t, "myserde", specs[0].Path)
+	assert.Equal(t, "", specs[0].Alias)
+	assert.Equal(t, "1.0", specs[0].Version)
 }
 
-func TestParseCargoToml_WorkspaceSelfInheritance(t *testing.T) {
+func TestParseCargoToml_WorkspaceInheritedSkippedInGeneric(t *testing.T) {
 	manifest := []byte(`[package]
 name = "app"
 version = "0.1.0"
@@ -251,9 +251,99 @@ serde = "1.0"
 [dependencies]
 serde.workspace = true
 `)
-	specs := ParseCargoToml(manifest)
-	require.Len(t, specs, 1)
-	assert.Equal(t, "1.0", specs[0].Version)
+	assert.Empty(t, ParseCargoToml(manifest))
+}
+
+func TestResolveCargoDeps_RenamedMajorsExplicitEntries(t *testing.T) {
+	manifest := []byte(`[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+rand = "0.8"
+rand07 = { package = "rand", version = "0.7" }
+`)
+	lock := []CargoLockPackage{
+		{Name: "app", Version: "0.1.0", Dependencies: []CargoLockDependency{
+			{Name: "rand", Version: "0.8.5", Source: testRegistrySource},
+			{Name: "rand", Version: "0.7.1", Source: testRegistrySource},
+		}},
+		{Name: "rand", Version: "0.8.5", Source: testRegistrySource},
+		{Name: "rand", Version: "0.7.1", Source: testRegistrySource},
+	}
+	resolved := ResolveCargoDeps(manifest, nil, lock)
+	require.Len(t, resolved, 2, "%+v", resolved)
+	byKey := make(map[string]string, len(resolved))
+	for _, r := range resolved {
+		byKey[r.Decl.Key] = lock[r.LockIndex].Version
+	}
+	assert.Equal(t, "0.8.5", byKey["rand"], "explicit owner spellings + requirement exclusion resolves each major")
+	assert.Equal(t, "0.7.1", byKey["rand07"])
+}
+
+func TestResolveCargoDeps_SparseRegistry(t *testing.T) {
+	manifest := []byte(`[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+serde = { version = "1.0", registry = "my-reg" }
+`)
+	lock := []CargoLockPackage{
+		{Name: "app", Version: "0.1.0", Dependencies: []CargoLockDependency{
+			{Name: "serde", Version: "1.0.219", Source: "sparse+https://index.example.com/"},
+		}},
+		{Name: "serde", Version: "1.0.219", Source: "sparse+https://index.example.com/"},
+	}
+	resolved := ResolveCargoDeps(manifest, nil, lock)
+	require.Len(t, resolved, 1, "sparse+ registry sources must match registry declarations")
+	assert.Equal(t, "sparse+https://index.example.com/", lock[resolved[0].LockIndex].Source)
+}
+
+func TestResolveCargoDeps_OmittedPackageVersion(t *testing.T) {
+	// No [package] version: Cargo defaults to 0.0.0, NOT the
+	// workspace.package.version. Only an explicit
+	// `version.workspace = true` inherits.
+	manifest := []byte(`[package]
+name = "app"
+
+[dependencies]
+serde = "1.0"
+`)
+	root := []byte(`[workspace]
+[workspace.package]
+version = "9.9.9"
+`)
+	lock := []CargoLockPackage{
+		{Name: "app", Version: "0.1.0", Dependencies: []CargoLockDependency{
+			{Name: "serde", Version: "1.0.219", Source: testRegistrySource},
+		}},
+		{Name: "serde", Version: "1.0.219", Source: testRegistrySource},
+	}
+	assert.Len(t, ResolveCargoDeps(manifest, root, lock), 1, "omitted version must not inherit 9.9.9")
+
+	inherited := []byte(`[package]
+name = "app"
+version.workspace = true
+
+[dependencies]
+serde = "1.0"
+`)
+	root2 := []byte(`[workspace]
+[workspace.package]
+version = "0.1.0"
+`)
+	assert.Len(t, ResolveCargoDeps(inherited, root2, lock), 1, "explicit workspace=true inherits the root version")
+}
+
+func TestParseCargoLock_HeaderTrailingComment(t *testing.T) {
+	src := []byte("version = 4\n\n[[package]] # the app\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.219\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n")
+	pkgs := ParseCargoLock(src)
+	require.Len(t, pkgs, 2)
+	assert.Equal(t, 3, pkgs[0].Line)
+	assert.Equal(t, 5, pkgs[0].EndLine)
+	assert.Equal(t, 7, pkgs[1].Line)
+	assert.Equal(t, 10, pkgs[1].EndLine)
 }
 
 func TestCargoWorkspaceClaims(t *testing.T) {
@@ -267,4 +357,12 @@ func TestCargoWorkspaceClaims(t *testing.T) {
 	noMembers := CargoWorkspaceInfo{HasWorkspace: true}
 	assert.True(t, CargoWorkspaceClaims(noMembers, "."))
 	assert.False(t, CargoWorkspaceClaims(noMembers, "crates/app"))
+
+	globstar := CargoWorkspaceInfo{HasWorkspace: true, HasMembers: true, Members: []string{"crates/**"}}
+	assert.True(t, CargoWorkspaceClaims(globstar, "crates/a/b/c"), "** spans multiple segments")
+	assert.True(t, CargoWorkspaceClaims(globstar, "crates/a"))
+	assert.False(t, CargoWorkspaceClaims(globstar, "other/deep/nested"))
+	single := CargoWorkspaceInfo{HasWorkspace: true, HasMembers: true, Members: []string{"*"}}
+	assert.True(t, CargoWorkspaceClaims(single, "app"))
+	assert.False(t, CargoWorkspaceClaims(single, "a/b"), "* stays within one segment")
 }

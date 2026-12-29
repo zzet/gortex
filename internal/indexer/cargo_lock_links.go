@@ -14,31 +14,35 @@ import (
 //
 // The TOML extractor indexes every Cargo.lock as file-owned package
 // entries. This pass adds, per workspace, an EdgeReferences edge
-// from each manifest's existing dependency node (its TOML pair node,
-// dependency subtable node, or block table node) to the exact lock
-// entry the lock proves for that declaration — via the manifest
-// package's own lock entry, never a name-only guess, and never
-// another workspace's lock (a member-local lock beside a claimed
-// member is an orphan and is ignored). Generic root-manifest module
-// artifacts are untouched; this pass only owns these references
-// edges, and only inside the workspace being refreshed.
+// from each manifest's existing dependency node (its TOML pair node
+// inside a dependency table, dependency subtable node, or block
+// table node) to the exact lock entry the lock proves for that
+// declaration — via the manifest package's own lock entry, never a
+// name-only guess, and never another workspace's lock (a
+// member-local lock beside a claimed member is an orphan and is
+// ignored). Generic root-manifest module artifacts are untouched;
+// this pass only owns these references edges, and only inside the
+// workspace being refreshed.
 //
 // Cold refresh groups indexed Cargo files once and refreshes each
-// lock's workspace. Per-save refresh is scoped: the touched
-// workspace's root is found by ancestor lookups; membership is
-// derived from the workspace root's own claims over grouped
-// candidates under the root (grouped once per batch when a lock or
-// the root manifest changed), never from surviving edges to new
-// lock entries; other saves use the touched manifests plus
-// previous-link evidence. Departed members and removed
-// declarations have their stale links reconciled away.
+// lock's workspace. Per-save refresh runs inside the batch commit
+// window (structural and metadata commits), scoped to the touched
+// workspace: membership is derived from the workspace root's own
+// claims over grouped candidates under the root (grouped once per
+// batch when a lock or the root manifest changed), never from
+// surviving edges to new lock entries; other saves use the touched
+// manifests plus previous-link evidence. Departed members and
+// removed declarations have their stale links reconciled away.
+// Manifest sources, parsed manifests, and lock parses are cached
+// for the duration of one refresh.
 func (idx *Indexer) refreshAllCargoLinks() {
 	if idx == nil || idx.rootPath == "" || !idx.config.Coverage.IsEnabled("modules") {
 		return
 	}
+	cache := newCargoRefreshCache()
 	group := idx.groupCargoFiles()
 	for _, dir := range group.lockDirs {
-		idx.refreshCargoLinksForRoot(dir, group, nil, nil)
+		idx.refreshCargoLinksForRoot(dir, group, nil, nil, cache)
 	}
 }
 
@@ -49,6 +53,7 @@ func (idx *Indexer) refreshCargoLinksForTouched(files []string) {
 	if idx == nil || idx.rootPath == "" || !idx.config.Coverage.IsEnabled("modules") {
 		return
 	}
+	cache := newCargoRefreshCache()
 	var touchedManifests []string
 	roots := make(map[string]struct{})
 	rootTouched := make(map[string]struct{})
@@ -58,19 +63,16 @@ func (idx *Indexer) refreshCargoLinksForTouched(files []string) {
 		case "Cargo.lock":
 			dir := path.Dir(rel)
 			root := dir
-			manifestRel := "Cargo.toml"
-			if dir != "." {
-				manifestRel = dir + "/Cargo.toml"
-			}
+			manifestRel := cargoJoin(dir, "Cargo.toml")
 			if idx.graph.GetNode(idx.prefixPath(manifestRel)) != nil {
-				root = idx.cargoRootDirForManifest(manifestRel)
+				root = idx.cargoRootDirForManifest(manifestRel, cache)
 			} else {
 				continue // a lock with no indexed manifest proves nothing
 			}
 			roots[root] = struct{}{}
 			lockTouched[root] = struct{}{}
 		case "Cargo.toml":
-			root := idx.cargoRootDirForManifest(rel)
+			root := idx.cargoRootDirForManifest(rel, cache)
 			roots[root] = struct{}{}
 			if path.Dir(rel) == root {
 				rootTouched[root] = struct{}{}
@@ -84,8 +86,8 @@ func (idx *Indexer) refreshCargoLinksForTouched(files []string) {
 		// Former members are found from the lock entries' own
 		// in-edges, still scoped to this workspace's lock.
 		for root := range rootTouched {
-			for _, rel := range idx.previousCargoLinkManifests(root) {
-				roots[idx.cargoRootDirForManifest(rel)] = struct{}{}
+			for _, rel := range idx.previousCargoLinkManifests(root, cache) {
+				roots[idx.cargoRootDirForManifest(rel, cache)] = struct{}{}
 			}
 		}
 	}
@@ -107,10 +109,28 @@ func (idx *Indexer) refreshCargoLinksForTouched(files []string) {
 		} else if _, locked := lockTouched[root]; locked {
 			rootGroup = group
 		} else {
-			previous = idx.previousCargoLinkManifests(root)
+			previous = idx.previousCargoLinkManifests(root, cache)
 		}
-		idx.refreshCargoLinksForRoot(root, rootGroup, touchedManifests, previous)
+		idx.refreshCargoLinksForRoot(root, rootGroup, touchedManifests, previous, cache)
 	}
+}
+
+// refreshCargoLinksForGraphPaths runs the touched refresh for graph
+// paths a committing batch just wrote, marking the batch so the
+// batch-end fallback does not repeat the work.
+func (idx *Indexer) refreshCargoLinksForGraphPaths(paths []string) {
+	var files []string
+	for _, p := range paths {
+		switch path.Base(filepath.ToSlash(p)) {
+		case "Cargo.toml", "Cargo.lock":
+			files = append(files, p)
+		}
+	}
+	if len(files) == 0 {
+		return
+	}
+	idx.cargoLinksRefreshed = true
+	idx.refreshCargoLinksForTouched(files)
 }
 
 func cargoFileTouched(files []string) bool {
@@ -155,28 +175,24 @@ func (idx *Indexer) cargoTouchedRels(files []string) []string {
 // lookups (`<dir>/Cargo.toml` nodes) plus reads of just those
 // manifests. A manifest rooting its own workspace, or claimed by
 // none, is its own root.
-func (idx *Indexer) cargoRootDirForManifest(rel string) string {
-	dir := path.Dir(rel)
-	src, err := idx.readModuleManifest(rel)
-	if err != nil || src == nil {
-		return dir
+func (idx *Indexer) cargoRootDirForManifest(rel string, cache *cargoRefreshCache) string {
+	src := cache.read(idx, rel)
+	if src == nil {
+		return path.Dir(rel)
 	}
-	return idx.cargoRootDirForManifestSrc(rel, src)
+	return idx.cargoRootDirForManifestSrc(rel, src, cache)
 }
 
-func (idx *Indexer) cargoRootDirForManifestSrc(rel string, src []byte) string {
+func (idx *Indexer) cargoRootDirForManifestSrc(rel string, src []byte, cache *cargoRefreshCache) string {
 	dir := path.Dir(rel)
-	if modules.ParseCargoWorkspaceInfo(src).HasWorkspace {
+	if cache.parsed(idx, rel, src).Info.HasWorkspace {
 		return dir
 	}
 	for anc := path.Dir(dir); ; anc = path.Dir(anc) {
-		ancRel := "Cargo.toml"
-		if anc != "." {
-			ancRel = anc + "/Cargo.toml"
-		}
+		ancRel := cargoJoin(anc, "Cargo.toml")
 		if idx.graph.GetNode(idx.prefixPath(ancRel)) != nil {
-			if asrc, err := idx.readModuleManifest(ancRel); err == nil && asrc != nil {
-				info := modules.ParseCargoWorkspaceInfo(asrc)
+			if asrc := cache.read(idx, ancRel); asrc != nil {
+				info := cache.parsed(idx, ancRel, asrc).Info
 				if info.HasWorkspace && modules.CargoWorkspaceClaims(info, cargoRelDir(anc, dir)) {
 					return anc
 				}
@@ -192,17 +208,13 @@ func (idx *Indexer) cargoRootDirForManifestSrc(rel string, src []byte) string {
 // nodes currently reference this workspace lock's entries — the
 // previous members, found from the lock entries' own in-edges
 // without enumerating the repository.
-func (idx *Indexer) previousCargoLinkManifests(rootDir string) []string {
+func (idx *Indexer) previousCargoLinkManifests(rootDir string, cache *cargoRefreshCache) []string {
 	lockRel := cargoJoin(rootDir, "Cargo.lock")
 	lockGraphPath := idx.prefixPath(lockRel)
 	if idx.graph.GetNode(lockGraphPath) == nil {
 		return nil
 	}
-	src, err := idx.readModuleManifest(lockRel)
-	if err != nil || src == nil {
-		return nil
-	}
-	pkgs := modules.ParseCargoLock(src)
+	pkgs := cache.lockPackages(idx, lockRel)
 	if len(pkgs) == 0 {
 		return nil
 	}
@@ -241,11 +253,11 @@ func (idx *Indexer) previousCargoLinkManifests(rootDir string) []string {
 // previous-link manifests). Membership is each candidate's own
 // workspace root (ancestor claims, nearest first), so a candidate
 // from another workspace in the same batch is never claimed here.
-func (idx *Indexer) refreshCargoLinksForRoot(rootDir string, group *cargoFileGroup, touched, previous []string) {
+func (idx *Indexer) refreshCargoLinksForRoot(rootDir string, group *cargoFileGroup, touched, previous []string, cache *cargoRefreshCache) {
 	rootRel := cargoJoin(rootDir, "Cargo.toml")
 	// Orphan guard: a lock beside a manifest another workspace
 	// claims is not authoritative for that manifest.
-	if idx.graph.GetNode(idx.prefixPath(rootRel)) != nil && idx.cargoRootDirForManifest(rootRel) != rootDir {
+	if idx.graph.GetNode(idx.prefixPath(rootRel)) != nil && idx.cargoRootDirForManifest(rootRel, cache) != rootDir {
 		return
 	}
 
@@ -256,34 +268,29 @@ func (idx *Indexer) refreshCargoLinksForRoot(rootDir string, group *cargoFileGro
 	var lockIndex *modules.CargoLockIndex
 	var entryIDs []string
 	if idx.graph.GetNode(lockGraphPath) != nil {
-		if src, err := idx.readModuleManifest(lockRel); err == nil && src != nil {
-			if pkgs := modules.ParseCargoLock(src); len(pkgs) > 0 {
-				lockIndex = modules.NewCargoLockIndex(pkgs)
-				entryIDs = modules.CargoLockEntryIDs(lockGraphPath, pkgs)
-			}
+		if pkgs := cache.lockPackages(idx, lockRel); len(pkgs) > 0 {
+			lockIndex = modules.NewCargoLockIndex(pkgs)
+			entryIDs = modules.CargoLockEntryIDs(lockGraphPath, pkgs)
 		}
 	}
 
-	var rootSrc []byte
-	if src, err := idx.readModuleManifest(rootRel); err == nil {
-		rootSrc = src
-	}
+	rootParsed := cache.parsed(idx, rootRel, cache.read(idx, rootRel))
 
 	for _, cand := range idx.cargoCandidates(rootDir, group, touched, previous) {
-		src, err := idx.readModuleManifest(cand.rel)
-		if err != nil || src == nil {
+		src := cache.read(idx, cand.rel)
+		if src == nil {
 			continue
 		}
-		member := cargoMemberInfo{rel: cand.rel, src: src}
+		member := cargoMemberInfo{rel: cand.rel, src: src, parsed: cache.parsed(idx, cand.rel, src)}
 		switch {
-		case idx.cargoRootDirForManifestSrc(cand.rel, src) == rootDir:
-			idx.relinkCargoManifest(member, rootSrc, lockIndex, entryIDs, entryPrefix, true)
+		case idx.cargoRootDirForManifestSrc(cand.rel, src, cache) == rootDir:
+			idx.relinkCargoManifest(member, rootParsed, lockIndex, entryIDs, entryPrefix, true)
 		case cand.previous || cand.grouped:
 			// Departed member (or a grouped candidate this root
 			// does not claim): reconcile stale links to this lock
 			// away. Removal-only is prefix-scoped to this lock, so
 			// a nested workspace's own links are a no-op here.
-			idx.relinkCargoManifest(member, rootSrc, nil, nil, entryPrefix, false)
+			idx.relinkCargoManifest(member, rootParsed, nil, nil, entryPrefix, false)
 		default:
 			// A touched manifest of another workspace: not this
 			// refresh's candidate, whatever its patterns match.
@@ -338,10 +345,11 @@ func (idx *Indexer) cargoCandidates(rootDir string, group *cargoFileGroup, touch
 }
 
 // cargoMemberInfo is one candidate manifest of the workspace being
-// refreshed.
+// refreshed, with its source and cached parse.
 type cargoMemberInfo struct {
-	rel string // repo-relative slash path
-	src []byte
+	rel    string // repo-relative slash path
+	src    []byte
+	parsed *modules.CargoParsedManifest
 }
 
 // relinkCargoManifest removes this manifest's references edges into
@@ -351,19 +359,16 @@ type cargoMemberInfo struct {
 // lock's entry prefix (departed-member reconciliation). With no
 // lock index it is removal only: departed members, dissolved
 // locks, removed declarations.
-func (idx *Indexer) relinkCargoManifest(member cargoMemberInfo, rootSrc []byte, lockIndex *modules.CargoLockIndex, entryIDs []string, entryPrefix string, isMember bool) {
-	wsSrc := rootSrc
-	if wsSrc == nil {
-		wsSrc = member.src
-	}
-	rawDecls := modules.ParseCargoManifestDeps(member.src)
-	expanded := modules.ExpandCargoInheritedDeps(append([]modules.CargoDepDecl(nil), rawDecls...), modules.ParseCargoWorkspaceDeps(wsSrc))
+func (idx *Indexer) relinkCargoManifest(member cargoMemberInfo, rootParsed *modules.CargoParsedManifest, lockIndex *modules.CargoLockIndex, entryIDs []string, entryPrefix string, isMember bool) {
+	rawDecls := member.parsed.Decls
+	expanded := modules.ExpandCargoInheritedDeps(append([]modules.CargoDepDecl(nil), rawDecls...), cargoRootWorkspaceDeps(member.parsed, rootParsed))
 	removalDecls := append(append([]modules.CargoDepDecl(nil), rawDecls...), expanded...)
 
 	manifestGraphPath := idx.prefixPath(member.rel)
 	fileNodes := idx.graph.GetFileNodes(manifestGraphPath)
+	ranges := cargoDepTableRanges(member.src)
 
-	for _, nodeID := range cargoDepNodeIDsFor(fileNodes, removalDecls) {
+	for _, nodeID := range cargoDepNodeIDsFor(fileNodes, removalDecls, ranges) {
 		for _, e := range idx.graph.GetOutEdges(nodeID) {
 			if e == nil || e.Kind != graph.EdgeReferences {
 				continue
@@ -380,13 +385,13 @@ func (idx *Indexer) relinkCargoManifest(member cargoMemberInfo, rootSrc []byte, 
 	if lockIndex == nil {
 		return
 	}
-	resolved := modules.ResolveCargoDepsIndexed(member.src, rootSrc, lockIndex)
+	resolved := modules.ResolveCargoDepsParsed(member.parsed, rootParsed, lockIndex)
 	if len(resolved) == 0 {
 		return
 	}
 	var edges []*graph.Edge
 	for _, r := range resolved {
-		for _, from := range cargoDepNodesFor(fileNodes, r.Decl) {
+		for _, from := range cargoDepNodesFor(fileNodes, r.Decl, ranges) {
 			to := entryIDs[r.LockIndex]
 			if idx.graph.GetNode(to) == nil {
 				continue
@@ -405,9 +410,16 @@ func (idx *Indexer) relinkCargoManifest(member cargoMemberInfo, rootSrc []byte, 
 	idx.graph.AddBatch(nil, edges)
 }
 
+func cargoRootWorkspaceDeps(parsed, rootParsed *modules.CargoParsedManifest) map[string]modules.CargoDepDecl {
+	if rootParsed != nil {
+		return rootParsed.WorkspaceDeps
+	}
+	return parsed.WorkspaceDeps
+}
+
 // cargoDepNodeIDsFor returns every visible dependency node of the
 // manifest that a declaration could hang from (removal set).
-func cargoDepNodeIDsFor(fileNodes []*graph.Node, decls []modules.CargoDepDecl) []string {
+func cargoDepNodeIDsFor(fileNodes []*graph.Node, decls []modules.CargoDepDecl, ranges []cargoLineRange) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	add := func(id string) {
@@ -417,7 +429,7 @@ func cargoDepNodeIDsFor(fileNodes []*graph.Node, decls []modules.CargoDepDecl) [
 		}
 	}
 	for _, d := range decls {
-		for _, id := range cargoDepNodesFor(fileNodes, d) {
+		for _, id := range cargoDepNodesFor(fileNodes, d, ranges) {
 			add(id)
 		}
 	}
@@ -437,17 +449,21 @@ func cargoDepNodeIDsFor(fileNodes []*graph.Node, decls []modules.CargoDepDecl) [
 }
 
 // cargoDepNodesFor returns the visible dependency node IDs a
-// declaration hangs from: its pair node(s) when present, else its
-// dependency subtable node (`[dependencies.serde]`, target-specific
-// forms included), else the block table node.
-func cargoDepNodesFor(fileNodes []*graph.Node, d modules.CargoDepDecl) []string {
+// declaration hangs from: its pair node(s) inside a dependency
+// table when present, else its dependency subtable node
+// (`[dependencies.serde]`, target-specific forms included), else
+// the block table node. Pair IDs are file-wide (first key wins),
+// so a pair outside every dependency table ([features],
+// [workspace.dependencies]) never anchors.
+func cargoDepNodesFor(fileNodes []*graph.Node, d modules.CargoDepDecl, ranges []cargoLineRange) []string {
 	block := cargoDepTableName(d.Kind)
 	var pairs, subtables, tables []string
 	for _, n := range fileNodes {
 		if n == nil {
 			continue
 		}
-		if strings.HasSuffix(n.ID, "::"+d.Key) || strings.HasSuffix(n.ID, "::"+d.Key+".workspace") {
+		if (strings.HasSuffix(n.ID, "::"+d.Key) || strings.HasSuffix(n.ID, "::"+d.Key+".workspace") ||
+			strings.HasSuffix(n.ID, "::"+d.Key+".")) && cargoLineInRanges(n.StartLine, ranges) {
 			pairs = append(pairs, n.ID)
 			continue
 		}
@@ -483,6 +499,69 @@ func cargoDepTableName(kind string) string {
 	default:
 		return "dependencies"
 	}
+}
+
+// cargoLineRange is a 1-based inclusive span of table body lines
+// (header line excluded, next header excluded).
+type cargoLineRange struct{ lo, hi int }
+
+// cargoDepTableRanges returns the body spans of every dependency
+// table in src ([dependencies] and friends, their subtables, and
+// target-specific forms — never [workspace.dependencies]).
+func cargoDepTableRanges(src []byte) []cargoLineRange {
+	lines := strings.Split(string(src), "\n")
+	type header struct {
+		line int
+		dep  bool
+	}
+	var headers []header
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "[") {
+			continue
+		}
+		end := strings.Index(trimmed, "]")
+		if end < 0 {
+			continue
+		}
+		name := strings.TrimSpace(trimmed[1:end])
+		name = strings.TrimPrefix(name, "[")
+		headers = append(headers, header{line: i + 1, dep: cargoIsDepTableHeader(name)})
+	}
+	var ranges []cargoLineRange
+	for i, h := range headers {
+		if !h.dep {
+			continue
+		}
+		hi := len(lines)
+		if i+1 < len(headers) {
+			hi = headers[i+1].line - 1
+		}
+		ranges = append(ranges, cargoLineRange{lo: h.line, hi: hi})
+	}
+	return ranges
+}
+
+func cargoIsDepTableHeader(name string) bool {
+	if name == "workspace" || strings.HasPrefix(name, "workspace.") {
+		return false
+	}
+	for _, block := range []string{"dependencies", "dev-dependencies", "dev_dependencies", "build-dependencies"} {
+		if name == block || strings.HasPrefix(name, block+".") ||
+			strings.Contains(name, "."+block+".") || strings.HasSuffix(name, "."+block) {
+			return true
+		}
+	}
+	return false
+}
+
+func cargoLineInRanges(line int, ranges []cargoLineRange) bool {
+	for _, r := range ranges {
+		if line > r.lo && line <= r.hi {
+			return true
+		}
+	}
+	return false
 }
 
 // cargoFileGroup is the cold grouping of indexed Cargo files by
@@ -529,6 +608,58 @@ func (idx *Indexer) groupCargoFiles() *cargoFileGroup {
 	}
 	sort.Strings(group.lockDirs)
 	return group
+}
+
+// cargoRefreshCache memoizes manifest sources, their parses, and
+// lock parses for one refresh, so a workspace's root manifest and
+// lock are read and parsed once however many members consult them.
+type cargoRefreshCache struct {
+	srcs            map[string][]byte
+	srcOK           map[string]bool
+	parsedManifests map[string]*modules.CargoParsedManifest
+	locks           map[string][]modules.CargoLockPackage
+}
+
+func newCargoRefreshCache() *cargoRefreshCache {
+	return &cargoRefreshCache{
+		srcs:            make(map[string][]byte),
+		srcOK:           make(map[string]bool),
+		parsedManifests: make(map[string]*modules.CargoParsedManifest),
+		locks:           make(map[string][]modules.CargoLockPackage),
+	}
+}
+
+func (c *cargoRefreshCache) read(idx *Indexer, rel string) []byte {
+	if c.srcOK[rel] {
+		return c.srcs[rel]
+	}
+	src, err := idx.readModuleManifest(rel)
+	c.srcOK[rel] = true
+	if err == nil {
+		c.srcs[rel] = src
+	}
+	return c.srcs[rel]
+}
+
+func (c *cargoRefreshCache) parsed(idx *Indexer, rel string, src []byte) *modules.CargoParsedManifest {
+	if p, ok := c.parsedManifests[rel]; ok {
+		return p
+	}
+	p := modules.ParseCargoManifest(src)
+	c.parsedManifests[rel] = &p
+	return &p
+}
+
+func (c *cargoRefreshCache) lockPackages(idx *Indexer, lockRel string) []modules.CargoLockPackage {
+	if pkgs, ok := c.locks[lockRel]; ok {
+		return pkgs
+	}
+	var pkgs []modules.CargoLockPackage
+	if src := c.read(idx, lockRel); src != nil {
+		pkgs = modules.ParseCargoLock(src)
+	}
+	c.locks[lockRel] = pkgs
+	return pkgs
 }
 
 // relFromGraphPath strips this repo's prefix from a graph file path.

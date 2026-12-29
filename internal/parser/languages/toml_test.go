@@ -102,7 +102,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 	result, err := NewTOMLExtractor().Extract("app/Cargo.lock", src)
 	require.NoError(t, err)
 
-	entries := nodesOfKind(result.Nodes, graph.KindType)
+	entries := nodesOfKind(result.Nodes, graph.KindModule)
 	require.Len(t, entries, 4, "one file-owned entry node per resolved package, no table/key collapsing")
 	byID := make(map[string]*graph.Node, len(entries))
 	for _, n := range entries {
@@ -146,7 +146,7 @@ source = "git+https://github.com/example/serde@1.0.219#abc"
 `)
 	result, err := NewTOMLExtractor().Extract("app/Cargo.lock", src)
 	require.NoError(t, err)
-	entries := nodesOfKind(result.Nodes, graph.KindType)
+	entries := nodesOfKind(result.Nodes, graph.KindModule)
 	require.Len(t, entries, 2)
 	assert.NotEqual(t, entries[0].ID, entries[1].ID, "same name+version from two sources needs two entries")
 	for _, n := range entries {

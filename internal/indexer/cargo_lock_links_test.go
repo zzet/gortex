@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,12 +16,82 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
 )
 
 const cargoLockTestRegistry = "registry+https://github.com/rust-lang/crates.io-index"
+
+// BenchmarkCargoLockRefresh200Members exercises one end-to-end
+// lock-only refresh over a virtual workspace with 200 members, all
+// depending on the sole locked serde version. Setup (tree, store,
+// cold index) is outside the timer; each iteration bumps the locked
+// serde version lock-only and verifies the binding moved.
+func BenchmarkCargoLockRefresh200Members(b *testing.B) {
+	const members = 200
+	root := b.TempDir()
+	write := func(rel, content string) {
+		b.Helper()
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		require.NoError(b, os.MkdirAll(filepath.Dir(abs), 0o755))
+		require.NoError(b, os.WriteFile(abs, []byte(content), 0o644))
+	}
+	lockFor := func(serdeVersion string) string {
+		var sb strings.Builder
+		sb.WriteString("version = 4\n")
+		for i := range members {
+			fmt.Fprintf(&sb, "\n[[package]]\nname = \"member-%03d\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde %s (%s)\",\n]\n", i, serdeVersion, cargoLockTestRegistry)
+		}
+		fmt.Fprintf(&sb, "\n[[package]]\nname = \"serde\"\nversion = \"%s\"\nsource = \"%s\"\nchecksum = \"sha256:x\"\n", serdeVersion, cargoLockTestRegistry)
+		return sb.String()
+	}
+	write("ws/Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n")
+	for i := range members {
+		write(fmt.Sprintf("ws/crates/member-%03d/Cargo.toml", i),
+			fmt.Sprintf("[package]\nname = \"member-%03d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n", i))
+		write(fmt.Sprintf("ws/crates/member-%03d/src/lib.rs", i), "pub fn f() {}\n")
+	}
+	write("ws/Cargo.lock", lockFor("1.0.200"))
+
+	cm, err := config.NewConfigManager(filepath.Join(b.TempDir(), "config.yaml"))
+	require.NoError(b, err)
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: "repo"}})
+	store, err := store_sqlite.Open(filepath.Join(b.TempDir(), "store.sqlite"))
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = store.Close() })
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewRustExtractor())
+	reg.Register(languages.NewTOMLExtractor())
+	mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	_, err = mi.IndexAll()
+	require.NoError(b, err)
+	mi.ResetBatch()
+
+	checkBinding := func(serdeVersion string) {
+		b.Helper()
+		pair := mi.graph.GetNode("repo/ws/crates/member-042/Cargo.toml::serde")
+		require.NotNil(b, pair)
+		found := false
+		for _, e := range mi.graph.GetOutEdges(pair.ID) {
+			if e != nil && e.Kind == graph.EdgeReferences && strings.Contains(e.To, "::package:serde@"+serdeVersion) {
+				found = true
+			}
+		}
+		require.True(b, found, "member-042 must bind serde@%s", serdeVersion)
+	}
+	checkBinding("1.0.200")
+
+	b.ResetTimer()
+	for i := range b.N {
+		version := fmt.Sprintf("1.0.%d", 201+i)
+		write("ws/Cargo.lock", lockFor(version))
+		_, err := mi.IncrementalReindexRepo("repo", []string{filepath.Join(root, "ws", "Cargo.lock")})
+		require.NoError(b, err)
+		checkBinding(version)
+	}
+}
 
 func cargoLockTestLock(ownName, ownVersion, deps string, pkgs map[string]string) string {
 	var b strings.Builder
@@ -36,6 +107,40 @@ func cargoLockTestLock(ownName, ownVersion, deps string, pkgs map[string]string)
 		b.WriteString("\n[[package]]\nname = \"" + name + "\"\nversion = \"" + pkgs[name] + "\"\nsource = \"" + cargoLockTestRegistry + "\"\nchecksum = \"sha256:x\"\n")
 	}
 	return b.String()
+}
+
+// A lock-only change falls back from the chained builder. The direct
+// generation must also replace the unchanged manifest's dependency link.
+func TestDirtyChildCargoLockRebindsManifest(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "cargo-lock")
+	store := builderOpenStore(t, "cargo-lock")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	lock := func(version string) string {
+		return cargoLockTestLock("app", "0.1.0", ` "serde"`, map[string]string{"serde": version})
+	}
+	builderWriteTree(t, dir, map[string]string{
+		"Cargo.toml": "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\nserde = '1'\n",
+		"Cargo.lock": lock("1.0.200"),
+		"src/lib.rs": "pub fn f() {}\n",
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-q", "-m", "base")
+	builderIndex(t, store, dir)
+	chains := newDirtyChainBuilder(t, builderNewBuilder(store), store, dir, true)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "src", "lib.rs"), []byte("pub fn changed() {}\n"), 0o644))
+	chains.build()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Cargo.lock"), []byte(lock("1.0.201")), 0o644))
+	_, report, chain := chains.build()
+	require.Equal(t, dirtyChainFallbackDependencyManifestChanged, report.ChainFallbackReason)
+	view := dirtyChainComposed(t, store, chain)
+	var locked []string
+	for _, e := range view.GetOutEdges(builderRepoPrefix + "/Cargo.toml::serde") {
+		if e.Kind == graph.EdgeReferences {
+			locked = append(locked, e.To)
+		}
+	}
+	require.Equal(t, []string{builderRepoPrefix + "/Cargo.lock::package:serde@1.0.201"}, locked)
 }
 
 // app/ and other/ are independent nested workspaces locking the SAME
@@ -96,6 +201,22 @@ version = "1"
 		"b/Cargo.toml":     manifest("bapp", "serde = \"1\""),
 		"b/Cargo.lock":     cargoLockTestLock("bapp", "0.1.0", " \"serde 1.0.200 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.200"}),
 		"b/src/lib.rs":     "pub fn bapp() {}\n",
+		// [features] mentions serde before [dependencies] declares
+		// it: the file-wide ::serde pair node belongs to [features],
+		// so the anchor must be the [dependencies] table node.
+		"feat/Cargo.toml": `[package]
+name = "feat"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = "1.0"
+`,
+		"feat/Cargo.lock": cargoLockTestLock("feat", "0.1.0", " \"serde 1.0.219 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.219"}),
+		"feat/src/lib.rs": "pub fn feat() {}\n",
 	}
 
 	// LockEntryEdges are the manifest dependency-node -> lock-entry
@@ -173,6 +294,8 @@ version = "1"
 			assert.Contains(t, joined, "dependencies.tokio] -> sub/Cargo.lock::package:tokio@1.40.0", "target-specific subtable declaration hangs from its target subtable node")
 			assert.Contains(t, joined, "a/app/Cargo.toml::serde -> a/Cargo.lock::package:serde@1.0.219")
 			assert.Contains(t, joined, "b/Cargo.toml::serde -> b/Cargo.lock::package:serde@1.0.200")
+			assert.Contains(t, joined, "feat/Cargo.toml::[dependencies] -> feat/Cargo.lock::package:serde@1.0.219", "anchor is the dependency table, not the earlier [features] pair")
+			assert.NotContains(t, joined, "feat/Cargo.toml::serde -> feat/Cargo.lock::package:")
 			checkParity()
 
 			// Lockfile-only save: manifests unchanged, serde bumps
@@ -182,6 +305,18 @@ version = "1"
 			assert.Contains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:serde@1.0.220")
 			assert.NotContains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:serde@1.0.219")
 			assert.Contains(t, joined, "other/Cargo.toml::serde -> other/Cargo.lock::package:serde@1.0.219", "unrelated workspace untouched by app's lock change")
+			checkParity()
+
+			// Manifest-only saves through this entry point too: an
+			// incompatible requirement against the stale lock must
+			// drop the claim, and restoring it must rebind.
+			save("app/Cargo.toml", manifest("app", "serde = \"2.0\"\nmytokio = { package = \"tokio\", version = \"1\" }"))
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.NotContains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:", "stale lock version must not be claimed for an incompatible requirement")
+			checkParity()
+			save("app/Cargo.toml", manifest("app", "serde = \"1.0\"\nmytokio = { package = \"tokio\", version = \"1\" }"))
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:serde@1.0.220")
 			checkParity()
 
 			if entry != "batch" {

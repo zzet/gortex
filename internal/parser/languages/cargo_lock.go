@@ -8,7 +8,7 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 )
 
-// extractCargoLock turns a Cargo.lock into one KindType node per
+// extractCargoLock turns a Cargo.lock into one KindModule node per
 // resolved [[package]] entry, owned by this lockfile alone
 // (`<lock>::package:<name>@<version>`, source-fingerprinted on
 // collision — never a shared module:: identity, so two workspaces
@@ -45,7 +45,7 @@ func extractCargoLock(filePath string, src []byte) (*parser.ExtractionResult, er
 			endLine = line
 		}
 		result.Nodes = append(result.Nodes, &graph.Node{
-			ID: entryIDs[i], Kind: graph.KindType, Name: p.Name + "@" + p.Version,
+			ID: entryIDs[i], Kind: graph.KindModule, Name: p.Name + "@" + p.Version,
 			FilePath: filePath, StartLine: line, EndLine: endLine,
 			Language: "toml", Meta: meta,
 		})

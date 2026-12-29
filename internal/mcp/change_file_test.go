@@ -357,12 +357,13 @@ func TestChangeFileCargoLockIndexedImpact(t *testing.T) {
 	const dep = "app/Cargo.toml::serde"
 	s.graph.AddNode(&graph.Node{ID: lock, Kind: graph.KindFile, FilePath: lock})
 	s.graph.AddNode(&graph.Node{ID: manifest, Kind: graph.KindFile, FilePath: manifest})
-	s.graph.AddNode(&graph.Node{ID: entry, Kind: graph.KindType, Name: "serde@1.0.219", FilePath: lock, Language: "toml",
+	s.graph.AddNode(&graph.Node{ID: entry, Kind: graph.KindModule, Name: "serde@1.0.219", FilePath: lock, Language: "toml",
 		Meta: map[string]any{"ecosystem": "cargo", "path": "serde", "version": "1.0.219"}})
 	s.graph.AddNode(&graph.Node{ID: dep, Kind: graph.KindVariable, Name: "serde", FilePath: manifest, Language: "toml"})
 	s.graph.AddEdge(&graph.Edge{From: lock, To: entry, Kind: graph.EdgeDefines, FilePath: lock})
 	s.graph.AddEdge(&graph.Edge{From: manifest, To: dep, Kind: graph.EdgeDefines, FilePath: manifest})
-	s.graph.AddEdge(&graph.Edge{From: dep, To: entry, Kind: graph.EdgeReferences, FilePath: manifest})
+	s.graph.AddEdge(&graph.Edge{From: dep, To: entry, Kind: graph.EdgeReferences, FilePath: manifest,
+		Origin: graph.OriginASTResolved, Confidence: 1, ConfidenceLabel: "EXTRACTED"})
 
 	res := changeFileCall(t, s, "impact", lock, nil)
 	require.False(t, res.IsError, toolResultText(res))
@@ -373,18 +374,10 @@ func TestChangeFileCargoLockIndexedImpact(t *testing.T) {
 	// out, which only holds when both reference producers carry
 	// verified confidence (name-only edges are depth-filtered).
 	const core = "app/Cargo.lock::package:serde_core@1.0.219"
-	s.graph.AddNode(&graph.Node{ID: core, Kind: graph.KindType, Name: "serde_core@1.0.219", FilePath: lock, Language: "toml"})
+	s.graph.AddNode(&graph.Node{ID: core, Kind: graph.KindModule, Name: "serde_core@1.0.219", FilePath: lock, Language: "toml"})
 	s.graph.AddEdge(&graph.Edge{From: lock, To: core, Kind: graph.EdgeDefines, FilePath: lock})
 	s.graph.AddEdge(&graph.Edge{From: entry, To: core, Kind: graph.EdgeReferences, FilePath: lock,
 		Origin: graph.OriginASTResolved, Confidence: 1, ConfidenceLabel: "EXTRACTED"})
-	// The manifest producer's edge carries the same proven stamp.
-	for _, e := range s.graph.GetOutEdges(dep) {
-		if e != nil && e.Kind == graph.EdgeReferences {
-			e.Confidence = 1
-			e.ConfidenceLabel = "EXTRACTED"
-			e.Origin = graph.OriginASTResolved
-		}
-	}
 	res, err := s.handleFacade(t.Context(), "change", makeReq("change", map[string]any{
 		"operation": "impact",
 		"target":    map[string]any{"symbols": []any{core}},

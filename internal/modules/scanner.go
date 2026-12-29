@@ -38,16 +38,7 @@ type Spec struct {
 	// declared as an alias — `"shared": "npm:@acme/shared-lib@1.4.0"`
 	// makes Path="shared", Version the verbatim `npm:` string, and
 	// Alias="@acme/shared-lib". Empty for every non-aliased entry.
-	// For Cargo, a renamed dependency (`myserde = { package =
-	// "serde", ... }`) makes Path="serde" and Alias="myserde" — the
-	// name Rust code imports.
 	Alias string
-	// Source is the resolved or declared origin for ecosystems that
-	// carry one: Cargo lock entries (`registry+<index>`,
-	// `git+<url>#<sha>`, "" for workspace/path packages) and, for
-	// lock-less Cargo declarations, `git+<url>`, `path:<dir>`, or
-	// `registry:<name>`. Empty otherwise.
-	Source string
 }
 
 // ParseGoMod walks go.mod source and returns one Spec per
@@ -725,86 +716,42 @@ func ParseRequirementsTxt(source []byte) []Spec {
 }
 
 // ParseCargoToml walks a Rust Cargo.toml manifest's dependency
-// tables and returns one Spec per declared crate at its declared
-// requirement. [dependencies], [dev-dependencies] (and the
-// [dev_dependencies] spelling), [build-dependencies], and their
-// target-specific forms are recognised; the latter two stamp
-// Replace = "dev" / "build" and Indirect = true. A renamed
-// dependency (`myserde = { package = "serde", ... }`) reports the
-// real crate as Path and the manifest key as Alias. Workspace-
-// inherited entries (`serde.workspace = true`) resolve against
-// the manifest's own [workspace.dependencies] when it declares
-// one; unresolvable inherited entries are dropped. Exact locked
-// versions are the lock-linking pass's job (ResolveCargoDeps).
+// tables and returns one Spec per declared crate. Three blocks
+// are recognised: [dependencies] for production deps,
+// [dev-dependencies] (and [dev_dependencies]) for test-only
+// deps, and [build-dependencies] for build-script deps. The
+// latter two stamp Replace = "dev" / "build" and Indirect = true,
+// matching the npm/pyproject convention.
 //
-// Git/path declarations without a version are skipped: without a
-// lockfile they carry no versioned identity.
+// Each entry's value can be either a bare version string ("1.0",
+// "^1.0", "~1.0", "=1.0") or a table such as
+// `serde = { version = "1.0", features = [...] }`. Git/path/
+// registry-only deps without a version field are skipped — they
+// resolve to a workspace-internal source rather than a versioned
+// crates.io release, and the graph cares about external versioned
+// identity.
 func ParseCargoToml(source []byte) []Spec {
-	decls := ExpandCargoInheritedDeps(ParseCargoManifestDeps(source), ParseCargoWorkspaceDeps(source))
-	var specs []Spec
-	for _, d := range decls {
-		if d.Requirement == "" {
-			continue
-		}
-		specs = append(specs, Spec{
-			Ecosystem: "cargo",
-			Path:      d.Package,
-			Version:   d.Requirement,
-			Source:    cargoDeclSource(d),
-			Indirect:  d.Kind != "",
-			Replace:   d.Kind,
-			Alias:     cargoDeclAlias(d),
-		})
-	}
-	return dedupCargoSpecs(specs)
-}
-
-// cargoDeclSource renders a declaration's source hint for a Spec:
-// the git URL, the path, or `registry:<name>`.
-func cargoDeclSource(d CargoDepDecl) string {
-	switch {
-	case d.Git != "":
-		return "git+" + d.Git
-	case d.Path != "":
-		return "path:" + d.Path
-	case d.Registry != "":
-		return "registry:" + d.Registry
-	}
-	return ""
-}
-
-func cargoDeclAlias(d CargoDepDecl) string {
-	if d.Key != d.Package {
-		return d.Key
-	}
-	return ""
-}
-
-func dedupCargoSpecs(specs []Spec) []Spec {
-	seen := make(map[Spec]struct{}, len(specs))
-	out := specs[:0]
-	for _, s := range specs {
-		key := s
-		key.Line = 0
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, s)
-	}
-	if len(out) == 0 {
+	if len(source) == 0 {
 		return nil
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Path != out[j].Path {
-			return out[i].Path < out[j].Path
-		}
-		if out[i].Version != out[j].Version {
-			return out[i].Version < out[j].Version
-		}
-		return out[i].Replace < out[j].Replace
-	})
-	return out
+	var manifest struct {
+		Dependencies      map[string]any `toml:"dependencies"`
+		DevDependencies   map[string]any `toml:"dev-dependencies"`
+		DevDependenciesU  map[string]any `toml:"dev_dependencies"`
+		BuildDependencies map[string]any `toml:"build-dependencies"`
+	}
+	if err := toml.Unmarshal(source, &manifest); err != nil {
+		return nil
+	}
+	var specs []Spec
+	specs = append(specs, cargoBlock(manifest.Dependencies, "")...)
+	// Cargo's canonical key is `dev-dependencies`, but the
+	// underscore form is occasionally seen in older manifests.
+	// Both fold into a single Replace="dev" set.
+	specs = append(specs, cargoBlock(manifest.DevDependencies, "dev")...)
+	specs = append(specs, cargoBlock(manifest.DevDependenciesU, "dev")...)
+	specs = append(specs, cargoBlock(manifest.BuildDependencies, "build")...)
+	return specs
 }
 
 // ApplyCargoTargets records the importable library and non-default integration
@@ -866,6 +813,42 @@ func ApplyCargoTargets(node *graph.Node, source []byte) {
 	if len(paths) > 0 {
 		node.Meta["cargo_test_paths"] = strings.Join(paths, "\x00")
 	}
+}
+
+func cargoBlock(deps map[string]any, kind string) []Spec {
+	if len(deps) == 0 {
+		return nil
+	}
+	out := make([]Spec, 0, len(deps))
+	for name, raw := range deps {
+		var version string
+		switch v := raw.(type) {
+		case string:
+			version = v
+		case map[string]any:
+			if s, ok := v["version"].(string); ok {
+				version = s
+			}
+			// Git/path deps without a version field resolve to
+			// repo-local sources; skip them.
+			if version == "" {
+				continue
+			}
+		default:
+			continue
+		}
+		out = append(out, Spec{
+			Ecosystem: "cargo",
+			Path:      name,
+			Version:   version,
+			Indirect:  kind != "",
+			Replace:   kind,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Path < out[j].Path
+	})
+	return out
 }
 
 // ParsePomXML walks a Maven pom.xml manifest and returns one Spec
@@ -1003,12 +986,6 @@ func BuildGraphArtifacts(filePath string, specs []Spec) ([]*graph.Node, []*graph
 			}
 			if s.Replace != "" {
 				meta["replace"] = s.Replace
-			}
-			if s.Source != "" {
-				meta["source"] = s.Source
-			}
-			if s.Alias != "" {
-				meta["alias"] = s.Alias
 			}
 			nodes = append(nodes, &graph.Node{
 				ID:       id,

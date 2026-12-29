@@ -32,6 +32,7 @@ func TestShouldIndexForSearch_ExcludesKindLocal(t *testing.T) {
 		{"type passes", &graph.Node{ID: "t", Kind: graph.KindType, Name: "Baz"}, true},
 		{"param passes", &graph.Node{ID: "p", Kind: graph.KindParam, Name: "x"}, true},
 		{"closure passes", &graph.Node{ID: "c", Kind: graph.KindClosure, Name: "closure@4"}, true},
+		{"locked crate", &graph.Node{Kind: graph.KindModule, Language: "toml", FilePath: "app/Cargo.lock", Name: "serde@1.0.219"}, false},
 		{"file excluded", &graph.Node{ID: "fl", Kind: graph.KindFile, Name: "foo.go"}, false},
 		{"import excluded", &graph.Node{ID: "im", Kind: graph.KindImport, Name: "fmt"}, false},
 		{"local excluded — the regression", &graph.Node{ID: "l", Kind: graph.KindLocal, Name: "err"}, false},

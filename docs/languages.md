@@ -404,7 +404,7 @@ What is **not** covered:
 |----------|------------|------------------|
 | JSON | `.json`, `.json5`, `.jsonc` | Top-level keys |
 | YAML | `.yaml`, `.yml` | Top-level keys |
-| TOML | `.toml` | Tables, key-value pairs |
+| TOML | `.toml`, `Cargo.lock` | Tables, key-value pairs, locked Cargo packages and dependencies |
 | HCL / Terraform | `.tf`, `.tfvars`, `.hcl` | Resource / data / module / variable / output blocks |
 | SQL | `.sql` | Tables (with columns), views, functions, indexes, triggers |
 | Protobuf | `.proto` | Messages (with fields), services + RPCs, enums, imports |

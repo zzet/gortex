@@ -60,6 +60,13 @@ func ParseCargoLock(source []byte) []CargoLockPackage {
 	}
 	lines := cargoLockPackageLines(source)
 	allLines := strings.Split(string(source), "\n")
+	// Header lines pair with decoded packages by position. Extra
+	// spacing or a trailing comment is tolerated by the scan, but
+	// any count mismatch drops line info entirely rather than
+	// shifting every later span.
+	if len(lines) != len(lock.Package) {
+		lines = nil
+	}
 	out := make([]CargoLockPackage, 0, len(lock.Package))
 	for i, p := range lock.Package {
 		pkg := CargoLockPackage{
@@ -85,12 +92,15 @@ func ParseCargoLock(source []byte) []CargoLockPackage {
 }
 
 // cargoLockPackageLines returns the 1-based line of each [[package]]
-// header, in file order.
+// header, in file order. A trailing comment is tolerated.
 func cargoLockPackageLines(source []byte) []int {
 	var lines []int
 	for i, line := range strings.Split(string(source), "\n") {
-		if strings.TrimSpace(line) == "[[package]]" {
-			lines = append(lines, i+1)
+		trimmed := strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(trimmed, "[[package]]"); ok {
+			if rest = strings.TrimSpace(rest); rest == "" || strings.HasPrefix(rest, "#") {
+				lines = append(lines, i+1)
+			}
 		}
 	}
 	return lines
@@ -307,6 +317,10 @@ func ParseCargoManifestDeps(source []byte) []CargoDepDecl {
 	if !ok {
 		return nil
 	}
+	return cargoManifestDeclsFrom(m)
+}
+
+func cargoManifestDeclsFrom(m cargoManifestShape) []CargoDepDecl {
 	var decls []CargoDepDecl
 	decls = cargoDeclsFromBlock(decls, m.Dependencies, "")
 	decls = cargoDeclsFromBlock(decls, m.DevDependencies, "dev")
@@ -330,14 +344,10 @@ func ParseCargoManifestDeps(source []byte) []CargoDepDecl {
 // [workspace.dependencies] by declared key.
 func ParseCargoWorkspaceDeps(source []byte) map[string]CargoDepDecl {
 	m, ok := parseCargoManifest(source)
-	if !ok || len(m.Workspace.Dependencies) == 0 {
+	if !ok {
 		return nil
 	}
-	out := make(map[string]CargoDepDecl, len(m.Workspace.Dependencies))
-	for _, d := range cargoDeclsFromBlock(nil, m.Workspace.Dependencies, "") {
-		out[d.Key] = d
-	}
-	return out
+	return cargoWorkspaceDeclsFrom(m)
 }
 
 // ExpandCargoInheritedDeps replaces each `workspace = true`
@@ -403,27 +413,81 @@ func ResolveCargoDeps(manifestSrc, rootSrc []byte, lock []CargoLockPackage) []Ca
 // index, so a workspace refresh builds the index once per lock
 // instead of once per manifest.
 func ResolveCargoDepsIndexed(manifestSrc, rootSrc []byte, ix *CargoLockIndex) []CargoResolvedDep {
-	if ix == nil {
-		return nil
-	}
-	lock := ix.lock
-	m, ok := parseCargoManifest(manifestSrc)
-	if !ok {
-		return nil
-	}
-	ws := m
+	p := ParseCargoManifest(manifestSrc)
+	var root *CargoParsedManifest
 	if rootSrc != nil {
-		if w, ok := parseCargoManifest(rootSrc); ok {
-			ws = w
+		r := ParseCargoManifest(rootSrc)
+		root = &r
+	}
+	return ResolveCargoDepsParsed(&p, root, ix)
+}
+
+// CargoParsedManifest is one manifest parsed once: its
+// declarations, workspace facts, and package identity. A workspace
+// refresh parses each manifest and the root exactly once and
+// reuses these across candidates.
+type CargoParsedManifest struct {
+	Decls                   []CargoDepDecl
+	WorkspaceDeps           map[string]CargoDepDecl
+	Info                    CargoWorkspaceInfo
+	PackageName             string
+	PackageVersion          string
+	VersionInherited        bool
+	WorkspacePackageVersion string
+}
+
+// ParseCargoManifest parses one manifest into a CargoParsedManifest.
+// A malformed manifest yields the zero value (no declarations, no
+// package), which resolves nothing.
+func ParseCargoManifest(source []byte) CargoParsedManifest {
+	m, ok := parseCargoManifest(source)
+	if !ok {
+		return CargoParsedManifest{}
+	}
+	p := CargoParsedManifest{
+		Decls:                   cargoManifestDeclsFrom(m),
+		WorkspaceDeps:           cargoWorkspaceDeclsFrom(m),
+		Info:                    cargoWorkspaceInfoFrom(m, source),
+		PackageName:             m.Package.Name,
+		WorkspacePackageVersion: m.Workspace.Package.Version,
+	}
+	if v, isStr := m.Package.Version.(string); isStr {
+		p.PackageVersion = v
+	} else if tbl, isMap := m.Package.Version.(map[string]any); isMap {
+		if b, isBool := tbl["workspace"].(bool); isBool && b {
+			p.VersionInherited = true
 		}
 	}
-	wsDecls := cargoWorkspaceDeclsFrom(ws)
-	decls := ExpandCargoInheritedDeps(ParseCargoManifestDeps(manifestSrc), wsDecls)
-	ownIdx := ix.OwnPackageIndex(m.Package.Name, cargoManifestVersion(m, ws))
+	return p
+}
+
+// ResolveCargoDepsParsed resolves a parsed manifest's declarations
+// against a shared lock index. root may be nil (the manifest roots
+// its own workspace).
+func ResolveCargoDepsParsed(p, root *CargoParsedManifest, ix *CargoLockIndex) []CargoResolvedDep {
+	if ix == nil || p == nil {
+		return nil
+	}
+	wsDecls := p.WorkspaceDeps
+	if root != nil {
+		wsDecls = root.WorkspaceDeps
+	}
+	decls := ExpandCargoInheritedDeps(append([]CargoDepDecl(nil), p.Decls...), wsDecls)
+	version := p.PackageVersion
+	if p.VersionInherited {
+		// Only an explicit `version.workspace = true` inherits;
+		// an omitted version is Cargo's 0.0.0 default, matched by
+		// name alone below.
+		version = p.WorkspacePackageVersion
+		if root != nil {
+			version = root.WorkspacePackageVersion
+		}
+	}
+	ownIdx := ix.OwnPackageIndex(p.PackageName, version)
 	if ownIdx < 0 {
 		return nil
 	}
-	own := &lock[ownIdx]
+	own := &ix.lock[ownIdx]
 	var out []CargoResolvedDep
 	for _, d := range decls {
 		if idx, ok := resolveCargoDecl(d, own, ix); ok {
@@ -431,16 +495,6 @@ func ResolveCargoDepsIndexed(manifestSrc, rootSrc []byte, ix *CargoLockIndex) []
 		}
 	}
 	return out
-}
-
-// cargoManifestVersion returns the manifest package's declared
-// version, falling back to the workspace root's
-// workspace.package.version for inherited versions.
-func cargoManifestVersion(m, ws cargoManifestShape) string {
-	if v, ok := m.Package.Version.(string); ok {
-		return v
-	}
-	return ws.Workspace.Package.Version
 }
 
 func cargoWorkspaceDeclsFrom(m cargoManifestShape) map[string]CargoDepDecl {
@@ -460,7 +514,11 @@ func cargoWorkspaceDeclsFrom(m cargoManifestShape) map[string]CargoDepDecl {
 // declaration's source facts. Exactly one candidate resolves;
 // anything else fails closed.
 func resolveCargoDecl(d CargoDepDecl, own *CargoLockPackage, ix *CargoLockIndex) (int, bool) {
-	var candidates []int
+	type candidate struct {
+		index    int
+		explicit bool
+	}
+	var candidates []candidate
 	for _, dep := range own.Dependencies {
 		if dep.Name != d.Package {
 			continue
@@ -470,28 +528,52 @@ func resolveCargoDecl(d CargoDepDecl, own *CargoLockPackage, ix *CargoLockIndex)
 				continue
 			}
 			seen := false
-			for _, c := range candidates {
-				if c == i {
+			for j := range candidates {
+				if candidates[j].index == i {
+					candidates[j].explicit = candidates[j].explicit || dep.Version != ""
 					seen = true
 					break
 				}
 			}
 			if !seen {
-				candidates = append(candidates, i)
+				candidates = append(candidates, candidate{index: i, explicit: dep.Version != ""})
 			}
+		}
+	}
+	if len(candidates) > 1 && d.Requirement != "" {
+		// Renamed majors (rand 0.8 beside rand07): the lock itself
+		// explicitly names every candidate's version, so dropping
+		// candidates the requirement plainly excludes stays
+		// evidence-only. Bare owner entries never reach here as
+		// explicit, and the ambiguity guard below stays intact.
+		allExplicit := true
+		for _, c := range candidates {
+			if !c.explicit {
+				allExplicit = false
+				break
+			}
+		}
+		if allExplicit {
+			var kept []candidate
+			for _, c := range candidates {
+				if !cargoReqProvablyIncompatible(ix.lock[c.index].Version, d.Requirement) {
+					kept = append(kept, c)
+				}
+			}
+			candidates = kept
 		}
 	}
 	if len(candidates) != 1 {
 		return 0, false
 	}
-	// The requirement never disambiguates between candidates
+	// The requirement never disambiguates bare candidates
 	// (ambiguity above already failed closed); it only vetoes the
 	// sole candidate when the locked version plainly cannot
 	// satisfy it — a stale lock after an incompatible manifest edit.
-	if d.Requirement != "" && cargoReqProvablyIncompatible(ix.lock[candidates[0]].Version, d.Requirement) {
+	if d.Requirement != "" && cargoReqProvablyIncompatible(ix.lock[candidates[0].index].Version, d.Requirement) {
 		return 0, false
 	}
-	return candidates[0], true
+	return candidates[0].index, true
 }
 
 // cargoReqProvablyIncompatible reports whether locked version
@@ -682,7 +764,7 @@ func cargoSourceMatches(d CargoDepDecl, p CargoLockPackage) bool {
 		}
 		return src == d.Git
 	case d.Registry != "":
-		return strings.HasPrefix(p.Source, "registry+")
+		return strings.HasPrefix(p.Source, "registry+") || strings.HasPrefix(p.Source, "sparse+")
 	}
 	return true
 }
@@ -703,6 +785,10 @@ func ParseCargoWorkspaceInfo(source []byte) CargoWorkspaceInfo {
 	if !ok {
 		return CargoWorkspaceInfo{}
 	}
+	return cargoWorkspaceInfoFrom(m, source)
+}
+
+func cargoWorkspaceInfoFrom(m cargoManifestShape, source []byte) CargoWorkspaceInfo {
 	info := CargoWorkspaceInfo{
 		Members:    m.Workspace.Members,
 		Exclude:    m.Workspace.Exclude,
@@ -758,9 +844,27 @@ func cargoDirPatternMatches(pattern, relDir string) bool {
 	if !strings.ContainsAny(pattern, "*?[") {
 		return false
 	}
-	// path.Match's per-segment semantics over the whole relative
-	// path: `crates/*` claims exactly one level below crates.
-	pattern = strings.ReplaceAll(pattern, "**", "*")
-	ok, err := path.Match(pattern, relDir)
-	return err == nil && ok
+	return cargoSegmentsMatch(strings.Split(pattern, "/"), strings.Split(relDir, "/"))
+}
+
+// cargoSegmentsMatch matches glob segments over a relative dir:
+// `*` stays within one segment, `**` spans zero or more segments
+// (`crates/**` claims arbitrarily nested members).
+func cargoSegmentsMatch(pats, segs []string) bool {
+	if len(pats) == 0 {
+		return len(segs) == 0
+	}
+	if pats[0] == "**" {
+		for i := range len(segs) + 1 {
+			if cargoSegmentsMatch(pats[1:], segs[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(segs) == 0 {
+		return false
+	}
+	ok, err := path.Match(pats[0], segs[0])
+	return err == nil && ok && cargoSegmentsMatch(pats[1:], segs[1:])
 }
