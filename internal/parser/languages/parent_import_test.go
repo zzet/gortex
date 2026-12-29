@@ -28,6 +28,8 @@ func TestParentImportEvidence(t *testing.T) {
 		{"nested import", NewPythonExtractor(), "sub.py", "from b2 import Base\ndef f():\n    from other import Base\nclass Sub(Base): pass\n", graph.EdgeExtends, "b2"},
 		{"later rebinding", NewPythonExtractor(), "sub.py", "from b2 import Base\nclass Sub(Base): pass\nfrom other import Base\n", graph.EdgeExtends, "b2"},
 		{"qualified Python", NewPythonExtractor(), "sub.py", "import b2 as b\nclass Sub(b.Base): pass\n", graph.EdgeExtends, "b2"},
+		{"module of a relative import", NewPythonExtractor(), "app/sub.py", "from . import b2\nclass Sub(b2.Base): pass\n", graph.EdgeExtends, "./app/b2"},
+		{"module of a relative import under another name", NewPythonExtractor(), "app/deep/sub.py", "from ..lib import b2 as b\nclass Sub(b.Base): pass\n", graph.EdgeExtends, "./app/lib/b2"},
 		{"relative Python import", NewPythonExtractor(), "app/sub.py", "from .b2 import Base\nclass Sub(Base): pass\n", graph.EdgeExtends, "./app/b2"},
 		{"relative import of the package above", NewPythonExtractor(), "app/deep/sub.py", "from .. import Base\nclass Sub(Base): pass\n", graph.EdgeExtends, "./app"},
 		{"relative import under another name", NewPythonExtractor(), "app/sub.py", "from .b2 import Other as Base\nclass Sub(Base): pass\n", graph.EdgeExtends, ""},

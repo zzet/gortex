@@ -7574,7 +7574,7 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	// a tiebreak — so a same-directory test/stub no longer steals the
 	// edge from a cross-directory canonical def (the bug that made
 	// widely-imported and builder-pattern types look unused).
-	if best := bestTypeCandidate(candidates, callerDir); best != nil {
+	if best := r.possibleParent(e, name, callerRepo, bestTypeCandidate(candidates, callerDir)); best != nil {
 		e.To = best.ID
 		stats.Resolved++
 		return

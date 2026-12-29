@@ -40,6 +40,38 @@ func (r *Resolver) sameFileParent(e *graph.Edge, name string, candidates []*grap
 	return best
 }
 
+// possibleParent returns the type that the usual ranking chose if a hierarchy edge can mean it.
+//
+// No type is its own parent, and a name behind an imported Python module isn't a class of the
+// file. The package can say where it has the name from. Otherwise the parent stays open: the next
+// type in the ranking would only be one of that name.
+func (r *Resolver) possibleParent(e *graph.Edge, name, repo string, best *graph.Node) *graph.Node {
+	if best == nil || e.Kind != graph.EdgeExtends && e.Kind != graph.EdgeImplements && e.Kind != graph.EdgeComposes {
+		return best
+	}
+	var module string
+	if isPythonSourcePath(e.FilePath) {
+		module, _ = e.Meta[graph.ParentImportMeta].(string)
+	}
+	behindModule := module != "" && e.Meta["base_path"] != nil
+	if best.ID != e.From && (!behindModule || best.FilePath != e.FilePath) {
+		return best
+	}
+	var inits []*graph.Node
+	if stem, relative := strings.CutPrefix(module, graph.PyRelativeReexportSource); !relative {
+		inits = r.pythonPackageInits(module, repo)
+	} else if repo != "" {
+		inits = r.pythonInitsAtStem(repo + "/" + stem)
+	} else {
+		inits = r.pythonInitsAtStem(stem)
+	}
+	parent := r.pythonReexportedNode(e, inits, name, repo)
+	if parent == nil || parent.Kind != graph.KindType || parent.ID == e.From {
+		return nil
+	}
+	return parent
+}
+
 // edgeShowsParentQualifier reports whether the extractor of the type's language leaves a trace of
 // what stands before the name of a parent, or nothing can stand there.
 //

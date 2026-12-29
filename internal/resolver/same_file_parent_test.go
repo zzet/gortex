@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"path"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -132,4 +133,51 @@ func TestNearerAbove(t *testing.T) {
 	require.True(t, nearerAbove(one, three, 20))
 	require.True(t, nearerAbove(two, three, 5))
 	require.False(t, nearerAbove(three, two, 20))
+}
+
+// A class whose parent has its own name extends another class, and what stands behind an imported
+// Python module isn't a class of the file. A package says where the name comes from; without that
+// the parent stays open instead of going to any class of the name.
+func TestParentIsNotTheClassItself(t *testing.T) {
+	type meta = map[string]any
+	imported := func(module string) meta { return meta{"base_path": "m.Base", graph.ParentImportMeta: module} }
+	for _, tc := range []struct {
+		name, file, from, want string
+		kind                   graph.EdgeKind
+		meta                   meta
+	}{
+		{"java", "Top.java", "Base", "", graph.EdgeExtends, nil},
+		{"typescript, implements", "top.ts", "Base", "", graph.EdgeImplements, meta{"base_path": "m.Base"}},
+		{"ruby", "top.rb", "Base", "", graph.EdgeExtends, nil},
+		{"c++", "top.cpp", "Base", "", graph.EdgeExtends, nil},
+		{"go", "top.go", "Base", "", graph.EdgeComposes, nil},
+		{"python", "top.py", "Base", "", graph.EdgeExtends, meta{"base_path": "m.Base"}},
+		{"python, module of the parent", "top.py", "Base", "lib/impl.py", graph.EdgeExtends, imported("lib.impl")},
+		{"python, package that hands it on", "top.py", "Base", "lib/impl.py", graph.EdgeExtends, imported("lib")},
+		{"python, relative package", "top.py", "Base", "lib/impl.py", graph.EdgeExtends, imported("./lib")},
+		{"python, module that isn't there", "top.py", "Base", "", graph.EdgeExtends, imported("unittest")},
+		{"python, another class of the file", "top.py", "Top", "", graph.EdgeExtends, imported("unittest")},
+		{"python, package for another class of the file", "top.py", "Top", "lib/impl.py", graph.EdgeExtends, imported("lib")},
+		{"python, class for a failed import", "top.py", "Top", "top.py", graph.EdgeExtends, meta{graph.ParentImportMeta: "unittest"}},
+		{"python, a value before the name", "top.py", "Top", "top.py", graph.EdgeExtends, meta{"base_path": "self.Base"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: "repo/lib/__init__.py", Kind: graph.KindFile, Name: "__init__.py", FilePath: "repo/lib/__init__.py", RepoPrefix: "repo", Language: "python",
+				Meta: meta{graph.PyReexportsMeta: meta{"Base": "./lib/impl#Base"}}})
+			language := strings.SplitN(tc.name, ",", 2)[0]
+			for _, file := range []string{tc.file, "lib/impl.py", "lib/other.py"} {
+				g.AddNode(&graph.Node{ID: "repo/" + file + "::Base", Kind: graph.KindType, Name: "Base", FilePath: "repo/" + file, StartLine: 1, EndLine: 3, Language: language, RepoPrefix: "repo"})
+			}
+			g.AddNode(&graph.Node{ID: "repo/" + tc.file + "::Top", Kind: graph.KindType, Name: "Top", FilePath: "repo/" + tc.file, StartLine: 5, EndLine: 7, Language: language, RepoPrefix: "repo"})
+			e := &graph.Edge{From: "repo/" + tc.file + "::" + tc.from, To: graph.UnresolvedMarker + "Base", Kind: tc.kind, FilePath: "repo/" + tc.file, Line: 5, Meta: tc.meta}
+			g.AddEdge(e)
+			New(g).ResolveAll()
+			want := graph.UnresolvedMarker + "Base"
+			if tc.want != "" {
+				want = "repo/" + tc.want + "::Base"
+			}
+			require.Equal(t, want, g.GetOutEdges(e.From)[0].To)
+		})
+	}
 }

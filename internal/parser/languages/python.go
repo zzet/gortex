@@ -778,6 +778,12 @@ func stampPythonParentImports(edges []*graph.Edge, scope *pyScope) {
 			if strings.Contains(prefix, ".") && module != prefix {
 				continue
 			}
+			if n := scope.lookup(prefix); n != nil && n.relative != nil {
+				// from . import b2; class Sub(b2.Base)
+				if module = n.relative.source(edge.FilePath); module != "" {
+					module += "/" + n.relative.name
+				}
+			}
 		} else if n := scope.lookup(name); n != nil {
 			switch path, imported := scope.lookupImport(name); {
 			case n.isClassOfFile():
@@ -789,7 +795,9 @@ func stampPythonParentImports(edges []*graph.Edge, scope *pyScope) {
 			case n.classAfterImport:
 			case n.relative != nil:
 				// from .b2 import Base; class Sub(Base)
-				module = n.relative.parentModule(edge.FilePath, name)
+				if n.relative.name == name {
+					module = n.relative.source(edge.FilePath)
+				}
 			case imported:
 				// from b2 import Base; class Sub(Base)
 				module, _ = strings.CutSuffix(path, "."+name)
@@ -807,12 +815,12 @@ func stampPythonParentImports(edges []*graph.Edge, scope *pyScope) {
 	}
 }
 
-// parentModule is the module of a relative import that binds a base class under
-// its own name, in the form graph.PyRelativeReexportSource describes.
-func (b *pyRelativeBinding) parentModule(filePath, name string) string {
+// source is the module of a relative import, in the form
+// graph.PyRelativeReexportSource describes.
+func (b *pyRelativeBinding) source(filePath string) string {
 	module := strings.TrimLeft(b.module, ".")
 	stem := pyResolveRelativeStem(filePath, len(b.module)-len(module), module)
-	if b.name != name || stem == "" {
+	if stem == "" {
 		return ""
 	}
 	return graph.PyRelativeReexportSource + stem
