@@ -177,6 +177,21 @@ func TestRefinementPrefersConcreteAnchorOwnerOverForwarder(t *testing.T) {
 	))
 }
 
+func indexSyntacticAnchorFixture(t *testing.T, root string) (*store_sqlite.Store, *indexer.Indexer, *query.Engine) {
+	t.Helper()
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	registry := parser.NewRegistry()
+	languages.RegisterAll(registry)
+	idx := indexer.New(store, registry, config.IndexConfig{}, zap.NewNop())
+	_, err = idx.IndexCtx(context.Background(), root)
+	require.NoError(t, err)
+	engine := query.NewEngine(store)
+	engine.SetSearchProvider(idx.Search)
+	return store, idx, engine
+}
+
 // An anchor that names no indexed symbol falls back to a case-sensitive scan
 // of the source, so the scan has to use the spelling the task used.
 func TestSyntacticAnchorSourceFallbackKeepsTaskSpelling(t *testing.T) {
@@ -200,17 +215,7 @@ func observeWire(on func(string)) {
 }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(root, "hooks.go"), []byte(source), 0o644))
-
-	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	registry := parser.NewRegistry()
-	languages.RegisterAll(registry)
-	idx := indexer.New(store, registry, config.IndexConfig{}, zap.NewNop())
-	_, err = idx.IndexCtx(context.Background(), root)
-	require.NoError(t, err)
-	engine := query.NewEngine(store)
-	engine.SetSearchProvider(idx.Search)
+	store, idx, engine := indexSyntacticAnchorFixture(t, root)
 
 	for _, tc := range []struct {
 		name, task, owner string
@@ -240,6 +245,52 @@ func observeWire(on func(string)) {
 			require.Positive(t, candidates[0].Signals[exploreSourceLiteralSignal])
 		})
 	}
+}
+
+// The scan takes the longest name first, so its hits arrive in another order
+// than the task's names. Each name still has to get its own hits: here the
+// second one needs its owner outside the file the first one already uses.
+func TestSyntacticAnchorSourceFallbackCreditsEachName(t *testing.T) {
+	root := t.TempDir()
+	for name, source := range map[string]string{
+		"a.go": `package hooks
+
+func readTable(on func(string)) {
+	on("csvDialect")
+}
+
+func wireHooks(on func(string)) {
+	on("buildMutationBriefing")
+}
+`,
+		"b.go": `package hooks
+
+func replayHooks(on func(string)) {
+	on("buildMutationBriefing")
+}
+`,
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(source), 0o644))
+	}
+	store, idx, engine := indexSyntacticAnchorFixture(t, root)
+	core, logs := observer.New(zap.DebugLevel)
+	server := pinExploreSourceLiteralRecallBudget(
+		&Server{graph: store, engine: engine, indexer: idx, logger: zap.New(core)},
+	)
+
+	_, protected := server.gatherExploreSyntacticAnchorCandidatesCollecting(
+		context.Background(), "why do csvDialect and buildMutationBriefing disagree", nil, engine,
+		query.QueryOptions{}, nil, nil,
+	)
+
+	scans := logs.FilterMessageSnippet("explore source literal recall").All()
+	require.Len(t, scans, 1)
+	require.EqualValues(t, 2, scans[0].ContextMap()["attempted_terms"], "symbol search must miss both names")
+	names := make(map[int]string, len(protected))
+	for index, id := range protected {
+		names[index] = store.GetNode(id).Name
+	}
+	require.Equal(t, map[int]string{0: "readTable", 1: "replayHooks"}, names)
 }
 
 func TestSyntacticAnchorPathMatchIgnoresCase(t *testing.T) {
