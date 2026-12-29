@@ -21,6 +21,10 @@ var elixirKeywords = map[string]bool{
 	"defstruct": true, "defprotocol": true, "defimpl": true,
 	"defdelegate": true, "defexception": true, "defoverridable": true,
 	"test": true, "describe": true, "setup": true,
+	// Control flow and quoting forms take a do block or clauses and call nothing.
+	"if": true, "unless": true, "case": true, "cond": true, "with": true,
+	"for": true, "try": true, "receive": true, "quote": true,
+	"unquote": true, "unquote_splicing": true, "raise": true, "reraise": true,
 }
 
 // ElixirExtractor extracts Elixir source files. Elixir's grammar

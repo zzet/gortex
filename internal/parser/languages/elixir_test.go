@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -212,4 +213,42 @@ end
 		children = append(children, e.Meta["child_name"].(string))
 	}
 	require.Equal(t, []string{".alpha", ".button", "MyApp.UI.Card", "MyApp.UI.Zed"}, children)
+}
+
+func TestExExtractor_ControlFlowFormsAreNoCalls(t *testing.T) {
+	src := []byte("defmodule M do\n" +
+		"  def run(x) do\n" +
+		"    if x, do: first(x)\n" +
+		"    unless ready?(x) do\n" +
+		"      raise ArgumentError, message: build(x)\n" +
+		"    end\n" +
+		"    case lookup(x) do\n" +
+		"      {:ok, v} -> with {:ok, w} <- fetch(v), do: for(i <- w, do: step(i))\n" +
+		"      _ -> cond do\n" +
+		"        x > 1 -> try do: risky(x), rescue: (_ -> :bad)\n" +
+		"        true -> receive do: (m -> handle(m))\n" +
+		"      end\n" +
+		"    end\n" +
+		"  end\n" +
+		"\n" +
+		"  def wrap(a) do\n" +
+		"    quote do: unquote(a) + unquote_splicing([inner(a)])\n" +
+		"  end\n" +
+		"\n" +
+		"  def text do\n" +
+		"    \"if nothing() then case\" # if commented()\n" +
+		"    format_if(1); Kernel.if(true, do: 2); iffy(3)\n" +
+		"  end\n" +
+		"end\n")
+	res, err := NewElixirExtractor().Extract("m.ex", src)
+	require.NoError(t, err)
+
+	var got []string
+	for _, ed := range edgesOfKind(res.Edges, graph.EdgeCalls) {
+		got = append(got, strings.TrimPrefix(ed.To, "unresolved::"))
+	}
+	assert.ElementsMatch(t, []string{
+		"first", "ready?", "build", "lookup", "fetch", "step", "risky", "handle",
+		"inner", "format_if", "*.if", "iffy",
+	}, got)
 }
