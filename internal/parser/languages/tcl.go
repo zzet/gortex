@@ -19,7 +19,7 @@ var (
 	tclProcRe      = regexp.MustCompile(`(?m)^[ \t]*proc\s+((?:::)?\w+(?:::\w+)*)`)
 	tclNamespaceRe = regexp.MustCompile(`(?m)^[ \t]*namespace\s+eval\s+((?:::)?\w+(?:::\w+)*)`)
 	tclPackageRe   = regexp.MustCompile(`(?m)^[ \t]*package\s+require\s+([\w:.-]+)`)
-	tclSourceRe    = regexp.MustCompile(`(?m)^[ \t]*source\s+(\S+)`)
+	tclSourceRe    = regexp.MustCompile(`(?m)^[ \t]*source[ \t]+([^\n]*)`)
 )
 
 // TclExtractor extracts Tcl source using regex.
@@ -82,7 +82,10 @@ func (e *TclExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		})
 	}
 	for _, m := range tclSourceRe.FindAllSubmatchIndex(src, -1) {
-		path := string(src[m[2]:m[3]])
+		path := tclSourceTarget(string(src[m[2]:m[3]]))
+		if path == "" {
+			continue
+		}
 		line := lineAt(src, m[0])
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: fileNode.ID, To: "unresolved::import::" + path,
@@ -91,6 +94,50 @@ func (e *TclExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	}
 
 	return result, nil
+}
+
+// tclSourceTarget returns the file a `source` command names, or "" when the
+// name is only known at run time: `source [file join $dir x.tcl]` and
+// `source $path` have no path to link. Options and a trailing `;` or comment
+// are not part of the path.
+func tclSourceTarget(rest string) string {
+	word, rest := tclWord(rest)
+	if word == "-encoding" {
+		_, rest = tclWord(rest)
+		word, _ = tclWord(rest)
+	}
+	if strings.HasPrefix(word, "-") || strings.ContainsAny(word, "$[\\{") {
+		return ""
+	}
+	return word
+}
+
+// tclWord splits the first word off a Tcl command line: a "quoted" or {braced}
+// word without its delimiters, or a bare word ending at a blank or ';'.
+func tclWord(s string) (word, rest string) {
+	s = strings.TrimLeft(s, " \t")
+	if s == "" {
+		return "", ""
+	}
+	closer := ""
+	switch s[0] {
+	case '"':
+		closer = "\""
+	case '{':
+		closer = "}"
+	}
+	if closer != "" {
+		end := strings.Index(s[1:], closer)
+		if end < 0 {
+			return "", ""
+		}
+		return s[1 : 1+end], s[end+2:]
+	}
+	end := strings.IndexAny(s, " \t;")
+	if end < 0 {
+		return s, ""
+	}
+	return s[:end], s[end:]
 }
 
 var _ parser.Extractor = (*TclExtractor)(nil)

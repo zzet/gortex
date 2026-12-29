@@ -778,7 +778,11 @@ func TestTclAndTactExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		if got := ExtractorLangForFile(path); got != lang {
 			t.Fatalf("language of %s: got %q, want %q", path, got, lang)
 		}
-		if got := merkleSaltFor(path); !strings.Contains(got, "|"+lang+"@2") {
+		want := "|" + lang + "@2"
+		if lang == "tcl" {
+			want = "|tcl@3"
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, want) {
 			t.Fatalf("salt of %s: got %q", path, got)
 		}
 		if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, lang)); !reflect.DeepEqual(got, []string{lang}) {
