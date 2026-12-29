@@ -3407,14 +3407,38 @@ func (b *SparseGenerationBuilder) writeMasks(
 	}
 	// Count the final payload from the same rows the masks describe. On
 	// the direct path the indexer's counts still include withdrawn context.
-	edges := handle.AllEdges()
-	report.NodeCount, report.EdgeCount = len(nodes), len(edges)
+	var edges []*graph.Edge
+	unclaimed := make(map[string]struct{})
+	noteSource := func(id string) {
+		if id != "" {
+			if _, claimed := covered[builderMaskKey(id)]; !claimed {
+				unclaimed[id] = struct{}{}
+			}
+		}
+	}
+	report.NodeCount = len(nodes)
+	if req.initialCopyWitness != nil {
+		// The initial copy has an empty lower graph. No orphan can be
+		// inherited, so only the count and distinct source IDs are needed.
+		report.EdgeCount, err = handle.VisitVisibleEdgeSources(noteSource)
+		if err != nil {
+			return fmt.Errorf("indexer: read copied generation edge sources: %w", err)
+		}
+	} else {
+		edges = handle.AllEdges()
+		report.EdgeCount = len(edges)
+		for _, edge := range edges {
+			if edge != nil {
+				noteSource(edge.From)
+			}
+		}
+	}
 
 	// A pathless stub (a builtin sentinel, a stdlib or dependency symbol)
 	// whose last references the layer below held in the files this
 	// generation replaces or deletes is withdrawn with them: a whole index of
 	// the tree has no such stub, and no file mask can reach it.
-	if req.Base != nil {
+	if req.Base != nil && req.initialCopyWitness == nil {
 		claimed := make(map[string]struct{}, len(covered)+len(plan.deleted))
 		for graphPath := range covered {
 			claimed[graphPath] = struct{}{}
@@ -3437,7 +3461,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 	}
 	report.NodeIdentityClaims = len(identityClaims)
 
-	markers, contested := b.unclaimedEdgeSources(req, edges, covered)
+	markers, contested := b.unclaimedEdgeSources(req, unclaimed, covered)
 	markers = withoutSettledContextSources(handle, markers, withdrawn, covered)
 	for _, marker := range markers {
 		// A marker over a context path would claim an outgoing set the layer
@@ -3494,19 +3518,8 @@ func (b *SparseGenerationBuilder) writeMasks(
 // than one that names what it dropped.
 func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 	req BuildRequest,
-	edges []*graph.Edge,
-	covered map[string]struct{},
+	unclaimed, covered map[string]struct{},
 ) ([]store_sqlite.EdgeSourceMask, map[string]struct{}) {
-	unclaimed := make(map[string]struct{})
-	for _, edge := range edges {
-		if edge == nil || edge.From == "" {
-			continue
-		}
-		if _, claimed := covered[builderMaskKey(edge.From)]; claimed {
-			continue
-		}
-		unclaimed[edge.From] = struct{}{}
-	}
 	if len(unclaimed) == 0 {
 		return nil, nil
 	}

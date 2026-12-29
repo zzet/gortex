@@ -25,9 +25,10 @@ var initialSidecarTables = slices.DeleteFunc(payloadSweepTables(), func(table st
 // The cursor owns no live statement. A step may share its immutable SQL with
 // the previous cursor, but never writes into that cursor's key slice.
 type initialSidecarCursor struct {
-	table int
-	page  *initialSidecarPage
-	after []any
+	table  int
+	page   *initialSidecarPage
+	after  []any
+	docids []int64
 }
 
 func (c initialSidecarCursor) operation() string {
@@ -56,14 +57,14 @@ func (c initialSidecarCursor) step(ctx context.Context, tx *sql.Tx, to int64, re
 		moved.Rows, next.after, err = next.page.copy(ctx, tx, to, repo, c.after, limit)
 	case c.table < len(initialSidecarTables)+len(generationFTSDocidMaps):
 		m := generationFTSDocidMaps[c.table-len(initialSidecarTables)]
-		moved.Rows, next.after, err = copyInitialFTSPage(ctx, tx, m, to, repo, c.after, limit)
+		moved.Rows, err = next.copyFTSPage(ctx, tx, m, to, repo, limit)
 	default:
 		return c, moved, true, nil
 	}
 	if err != nil {
 		return c, GenerationCopyCounts{}, false, fmt.Errorf("store_sqlite: copy initial %s page: %w", c.operation(), err)
 	}
-	if next.after == nil {
+	if next.after == nil && len(next.docids) == 0 {
 		next = initialSidecarCursor{table: c.table + 1}
 	}
 	return next, moved, next.table == len(initialSidecarTables)+len(generationFTSDocidMaps), nil
@@ -167,45 +168,70 @@ func (p *initialSidecarPage) copy(ctx context.Context, tx *sql.Tx, to int64, rep
 	return moved, last, nil
 }
 
-// Page the maps, not the virtual tables. A file can have many content docids
-// and the repository index orders them by file first, not by docid alone.
-func copyInitialFTSPage(ctx context.Context, tx *sql.Tx, m ftsDocidMap, to int64, repo string, after []any, limit int) (int64, []any, error) {
-	index, key := "symbol_fts_rowid_by_repo", "fts_rowid"
-	if m.ids == "content_fts_rowid" {
-		index, key = "content_fts_rowid_by_repo_file", "file_path, fts_rowid"
-	}
-	query := "SELECT fts_rowid FROM " + m.ids + " INDEXED BY " + index + " WHERE view_gen = 0 AND repo_prefix = ?"
+// Read up to 64K docids at a time. The source index orders documents by
+// docid but the destination ownership map is keyed by node ID. Visiting a
+// window in owner order avoids dirtying the same map pages at every commit.
+const initialSymbolWindow = 64 << 10
+
+func (c initialSidecarCursor) needsSymbolWindow() bool {
+	return len(c.docids) == 0 && c.operation() == "symbol_fts"
+}
+
+// Read and sort only a bounded range of this repository, off the writer.
+// A source mutation before the write invalidates the page's normal witness.
+// The window is immutable: rollback must not consume any of its docids.
+func (c *initialSidecarCursor) loadSymbolWindow(ctx context.Context, db *sql.DB, repo string, limit int) error {
+	query := `SELECT fts_rowid FROM (
+ SELECT node_id,fts_rowid FROM symbol_fts_rowid INDEXED BY symbol_fts_rowid_by_repo
+ WHERE view_gen=0 AND repo_prefix=?`
 	args := []any{repo}
-	if after != nil {
-		query += " AND (" + key + ") > (" + inPlaceholders(len(after)) + ")"
-		args = append(args, after...)
+	if c.after != nil {
+		query += " AND fts_rowid>?"
+		args = append(args, c.after[0])
 	}
-	docids, err := readDocidsTx(ctx, tx, query+" ORDER BY "+key+" LIMIT ?", append(args, limit)...)
+	ids, err := readDocids(ctx, db, query+" ORDER BY fts_rowid LIMIT ?) ORDER BY node_id", append(args, limit)...)
 	if err != nil {
-		return 0, nil, err
+		return fmt.Errorf("store_sqlite: read initial symbol window: %w", err)
 	}
-	// Advance past every map entry, even one whose document is missing.
-	var last []any
+	c.docids, c.after = ids, nil
+	if len(ids) == limit {
+		// The final owner in the sorted window need not have the largest docid.
+		c.after = []any{slices.Max(ids)}
+	}
+	return nil
+}
+
+func (c *initialSidecarCursor) copyFTSPage(ctx context.Context, tx *sql.Tx, m ftsDocidMap, to int64, repo string, limit int) (int64, error) {
+	if m.fts == "symbol_fts" {
+		n := min(limit, len(c.docids))
+		moved, err := copyFTSDocidsTx(ctx, tx, m, to, c.docids[:n])
+		c.docids = c.docids[n:]
+		return moved, err
+	}
+	// Content can have many docids per file. Save the map key even if a
+	// corresponding document is missing, before restoring source docid order.
+	query := `SELECT fts_rowid FROM content_fts_rowid INDEXED BY content_fts_rowid_by_repo_file
+ WHERE view_gen=0 AND repo_prefix=?`
+	args := []any{repo}
+	if c.after != nil {
+		query += " AND (file_path,fts_rowid)>(?,?)"
+		args = append(args, c.after...)
+	}
+	docids, err := readDocids(ctx, tx, query+" ORDER BY file_path,fts_rowid LIMIT ?", append(args, limit)...)
+	if err != nil {
+		return 0, err
+	}
+	c.after = nil
 	if len(docids) == limit {
 		id := docids[len(docids)-1]
-		if m.ids == "content_fts_rowid" {
-			var path string
-			if err := tx.QueryRowContext(ctx, "SELECT file_path FROM content_fts_rowid WHERE fts_rowid = ?", id).Scan(&path); err != nil {
-				return 0, nil, err
-			}
-			last = []any{path, id}
-		} else {
-			last = []any{id}
+		var path string
+		if err := tx.QueryRowContext(ctx, "SELECT file_path FROM content_fts_rowid WHERE fts_rowid = ?", id).Scan(&path); err != nil {
+			return 0, err
 		}
+		c.after = []any{path, id}
 	}
-	// The prior map join returned each batch in source docid order even
-	// though a content cursor walks by file. Keep that order after saving
-	// the continuation key above.
-	if m.ids == "content_fts_rowid" {
-		for ids := range slices.Chunk(docids, generationCopyFTSChunk) {
-			slices.Sort(ids)
-		}
+	for ids := range slices.Chunk(docids, generationCopyFTSChunk) {
+		slices.Sort(ids)
 	}
-	moved, err := copyFTSDocidsTx(ctx, tx, m, to, docids)
-	return moved, last, err
+	return copyFTSDocidsTx(ctx, tx, m, to, docids)
 }

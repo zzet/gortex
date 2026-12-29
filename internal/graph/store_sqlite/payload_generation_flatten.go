@@ -759,7 +759,7 @@ func flattenFTSTx(ctx context.Context, tx *sql.Tx, member, to int64, exclude *fl
 // copyFTSRowsFilteredTx is the FTS copy with an extra predicate over the
 // source map's rows.
 func copyFTSRowsFilteredTx(ctx context.Context, tx *sql.Tx, docidMap ftsDocidMap, from, to int64, filter string, filterArgs ...any) (int64, error) {
-	docids, err := readDocidsTx(ctx, tx,
+	docids, err := readDocids(ctx, tx,
 		`SELECT fts_rowid FROM `+docidMap.ids+` WHERE `+viewGenColumnName+` = ?`+filter+` ORDER BY fts_rowid`,
 		append([]any{from}, filterArgs...)...)
 	if err != nil {
@@ -768,16 +768,16 @@ func copyFTSRowsFilteredTx(ctx context.Context, tx *sql.Tx, docidMap ftsDocidMap
 	return copyFTSDocidsTx(ctx, tx, docidMap, to, docids)
 }
 
-// readDocidsTx reads one column of FTS docids, whole, before any write.
-func readDocidsTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, query, args...)
+// readDocids reads one column of FTS docids, whole, before any write.
+func readDocids(ctx context.Context, q symbolFTSQueryer, query string, args ...any) ([]int64, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var docids []int64
+	var docid int64
 	for rows.Next() {
-		var docid int64
 		if err := rows.Scan(&docid); err != nil {
 			return nil, err
 		}

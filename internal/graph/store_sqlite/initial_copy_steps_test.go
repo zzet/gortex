@@ -22,6 +22,14 @@ func TestInitialCopyKeepsPagesAcrossHeartbeatsAndForeignEdits(t *testing.T) {
 	want, err := s.CopyPayloadGeneration(t.Context(), 0, baseline, copyFixtureRepo)
 	require.NoError(t, err)
 	to := reservedGeneration(t, s, "stepped")
+	// Keep an older snapshot across every page, the competing writes,
+	// and publication. It must not be needed to make copy progress.
+	reader, err := s.db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer reader.Rollback()
+	var visible int
+	require.NoError(t, reader.QueryRow("SELECT count(*) FROM nodes WHERE view_gen=?", to).Scan(&visible))
+	require.Zero(t, visible)
 	w := captureInitialWitness(t, s, copyFixtureRepo)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -63,6 +71,9 @@ func TestInitialCopyKeepsPagesAcrossHeartbeatsAndForeignEdits(t *testing.T) {
 	require.Nil(t, s.AtGeneration(to).GetNode("other/file.go::Added"))
 	require.ErrorIs(t, s.PublishPayloadGeneration(ctx, to, 123), ErrPayloadGenerationIncomplete)
 	require.NoError(t, s.PublishPayloadGenerationWithInputWitness(ctx, to, 124, w))
+	require.NoError(t, reader.QueryRow("SELECT count(*) FROM nodes WHERE view_gen=?", to).Scan(&visible))
+	require.Zero(t, visible)
+	require.NoError(t, reader.Rollback())
 	for _, table := range append(payloadSweepTables(), "nodes", "edges") {
 		require.Equal(t, generationRows(t, s, table, baseline, copyFixtureRepo), generationRows(t, s, table, to, copyFixtureRepo), table)
 	}

@@ -663,7 +663,7 @@ DELETE FROM generation_node_tombstones
 		docids := f.docids
 		if docids == nil {
 			filter, args := flattenFTSFilter(docidMap, member, f.to, f.exclude)
-			read, err := readDocidsTx(ctx, tx,
+			read, err := readDocids(ctx, tx,
 				`SELECT fts_rowid FROM `+docidMap.ids+` WHERE `+viewGenColumnName+` = ?`+filter+` ORDER BY fts_rowid`,
 				append([]any{member}, args...)...)
 			if err != nil {

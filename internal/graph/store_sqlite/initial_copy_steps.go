@@ -98,9 +98,37 @@ func (c *initialCopyCursor) advance(ctx context.Context, tx *sql.Tx, to int64, r
 		} else if page.Rows == 0 {
 			return counts, nil
 		}
-		if c.done || counts.Rows >= int64(budget) || time.Since(started) >= chainFoldStepTarget {
+		if c.done || counts.Rows >= int64(budget) || c.sidecars.needsSymbolWindow() || time.Since(started) >= chainFoldStepTarget {
 			return counts, nil
 		}
+	}
+}
+
+// Size an edge transaction by the committed WAL cost of the preceding
+// one, not elapsed time alone. Only consecutive, uncontended writer turns
+// can share a second page; the first two turns establish the rate. The
+// estimate bounds growth, not SQLite's actual frame count.
+type initialEdgeRun struct {
+	nextTurn int64
+	through  WALWriteMark
+	rows     int
+}
+
+func (r *initialEdgeRun) begin(s *Store, budget int) int {
+	turn := s.WriterTurns()
+	if turn != r.nextTurn || s.CompetingWriteWanted() {
+		*r = initialEdgeRun{}
+	}
+	r.nextTurn = turn + 1
+	return max(0, min(budget, r.rows-budget))
+}
+
+func (r *initialEdgeRun) record(mark WALWriteMark, rows int64) {
+	const targetBytes = 3 << 20
+	delta := WALWrittenBetween(r.through, mark)
+	r.through, r.rows = mark, 0
+	if delta.Valid && !delta.Reset && delta.Bytes > 0 && rows > 0 {
+		r.rows = min(chainFoldMaxRows, int(rows*targetBytes/delta.Bytes))
 	}
 }
 
@@ -122,19 +150,30 @@ func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, to int64
 	}
 	repo := witness.initialCopyRepo()
 	var cursor initialCopyCursor
+	var run initialEdgeRun
 	var steps, stalls int
 	budget := chainFoldFirstRows
 	for !cursor.done {
+		if cursor.sidecars.needsSymbolWindow() {
+			if err := cursor.sidecars.loadSymbolWindow(ctx, s.db, repo, initialSymbolWindow); err != nil {
+				return counts, err
+			}
+		}
 		// No connection, bulk lease, reader or transaction is held across
 		// admission. The reclaim can reset the log between any two pages.
 		if err := s.AwaitWarmupWAL(ctx); err != nil {
 			return counts, err
 		}
+		edges := cursor.graph.phase == initialOwnedEdges
 		next := cursor
 		var moved GenerationCopyCounts
 		var started time.Time
 		err := s.withInitialCopyTx(ctx, destination, func(step context.Context, tx *sql.Tx) error {
 			started = time.Now()
+			extra := 0
+			if edges {
+				extra = run.begin(s, budget)
+			}
 			if err := witness.validateInitialCopyTx(step, tx); err != nil {
 				return err
 			}
@@ -155,6 +194,19 @@ func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, to int64
 			}
 			var err error
 			moved, err = next.advance(step, tx, to, repo, budget)
+			// Only extend a full, fast edge page. A late waiter can still
+			// interrupt both pages until the transaction commits.
+			if err != nil || extra < chainFoldMinRows || next.graph.phase != initialOwnedEdges ||
+				moved.Rows < int64(budget) || time.Since(started) >= chainFoldStepTarget || s.CompetingWriteWanted() {
+				return err
+			}
+			if err := witness.validateInitialCopyTx(step, tx); err != nil {
+				return err
+			}
+			more, err := next.advance(step, tx, to, repo, extra)
+			moved.Rows += more.Rows
+			moved.Edges += more.Edges
+			moved.Nodes += more.Nodes
 			return err
 		})
 		if err != nil {
@@ -171,6 +223,7 @@ func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, to int64
 				// empty reservation or reconsider a newly dirty source.
 				return counts, yield
 			}
+			run = initialEdgeRun{}
 			stalls++
 			if stalls >= 16 {
 				return counts, fmt.Errorf("%w: no progress in %s after %d yields", ErrInitialCopyAbandoned, yield.Operation, stalls)
@@ -178,6 +231,9 @@ func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, to int64
 			budget = max(chainFoldMinRows, budget/2)
 			yieldToEditWritersWhile(ctx, s.CompetingWriteWanted, chainFoldStepTarget)
 			continue
+		}
+		if edges {
+			run.record(s.WALWriteMark(), moved.Rows)
 		}
 		steps++
 		stalls = 0

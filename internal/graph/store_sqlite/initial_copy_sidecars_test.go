@@ -92,7 +92,15 @@ func TestInitialSidecarPagesMatchOneShot(t *testing.T) {
 		if n > int(counts.Rows)+len(payloadSweepTables()) {
 			t.Fatalf("copy did not finish at %s", cursor.operation())
 		}
-		if cursor.after != nil {
+		if cursor.needsSymbolWindow() {
+			// Split an owner-ordered window across multiple transactions.
+			// f10 sorts before f9, so the last visited owner isn't the
+			// high docid that starts the next window.
+			if err := cursor.loadSymbolWindow(ctx, s.db, repo, 12); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cursor.after != nil || len(cursor.docids) > 0 {
 			step(cursor, false) // retry this page with the original committed key
 		}
 		next, moved, done := step(cursor, true)
