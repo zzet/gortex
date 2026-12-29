@@ -1831,6 +1831,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			changedDeltas = append(changedDeltas, delta)
 		}
 		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
+		bindingCallers = append(bindingCallers, idx.filesOverridingAdded(stage.graphPath, stage.priorNodes, stage.result.Nodes)...)
 	}
 	// A forwarding module reparsed in this mutation has lost its bound
 	// forwarding edges until the catch-up re-resolves it. Keep the evicted
@@ -2806,6 +2807,20 @@ func planIncomingRestub(
 						} else {
 							carried = append(carried, valueFlowToName(edge, node))
 						}
+					}
+					continue
+				}
+				if rustOverride(edge) {
+					if !callerSurvives(edge) {
+						continue
+					}
+					if _, survives := frontier.survivingIDs[node.ID]; survives {
+						if _, duplicate := carriedSeen[edge]; !duplicate {
+							carriedSeen[edge] = struct{}{}
+							carried = append(carried, edge)
+						}
+					} else if move := openRustOverride(g, edge, node); move != nil {
+						reindexes = append(reindexes, *move)
 					}
 					continue
 				}
