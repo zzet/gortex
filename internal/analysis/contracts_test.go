@@ -840,6 +840,32 @@ func TestVerifyChanges_RustUnresolvedOverride(t *testing.T) {
 	require.Contains(t, r.Errors[0], "unresolved Rust trait override Handler.handle")
 }
 
+func TestVerifyChanges_RustFallbackOverride(t *testing.T) {
+	const handler = "trait Handler { fn handle(&self); }"
+	g := rustTraitGraph(t, map[string]string{
+		"one.rs": handler, "two.rs": handler,
+		"impls.rs": "struct X; impl Handler for X { fn handle(&self) {} }",
+	})
+	const id = "impls.rs::X.handle"
+	for _, e := range g.GetOutEdges(id) {
+		if e.Kind != graph.EdgeOverrides {
+			continue
+		}
+		old := e.To
+		e.To = "one.rs::Handler.handle"
+		e.Origin = graph.OriginASTInferred
+		e.Meta = map[string]any{"rust_override_fallback": old}
+		g.ReindexEdges([]graph.EdgeReindex{{Edge: e, OldTo: old}})
+	}
+	r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: "fn handle(&self, n: u8)"}})
+	require.False(t, r.Clean)
+	require.Zero(t, r.CheckedImpls)
+	require.Empty(t, r.Violations)
+	require.Len(t, r.Errors, 1)
+	require.Contains(t, r.Errors[0], id)
+	require.Contains(t, r.Errors[0], "unresolved Rust trait override Handler.handle")
+}
+
 func TestVerifyChanges_RustInherentAndTraitSameOwner(t *testing.T) {
 	g := rustTraitGraph(t, map[string]string{"lib.rs": `trait Handler { fn handle(&self, n: u8); }
 struct X;

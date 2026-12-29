@@ -243,10 +243,7 @@ func rustScopeSeedNodes(d *frameworkDeclaredSeed) []*graph.Node {
 			}
 			seed.addPath(raw)
 		case graph.EdgeOverrides:
-			if !graph.IsUnresolvedTarget(e.To) {
-				continue
-			}
-			if trait, method, ok := parseRustOverrideTarget(e.To); ok {
+			if trait, method, ok := parseRustOverrideTarget(graph.RustOverrideOpenTarget(e)); ok {
 				seed.addPath(trait)
 				seed.add(method)
 			}

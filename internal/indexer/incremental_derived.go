@@ -448,29 +448,25 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		)
 		report.FrameworkMs += time.Since(phase).Milliseconds()
 		notePassFaults("framework")
-		if merged.rustMount {
-			// Prior mount evidence on a changed file: its framework-owned
-			// mount rows were evicted with the reparse and no derived
-			// family moved (a body/comment edit), so no pass above
-			// re-derives them. Run the scoped pass over the changed Rust
-			// files only — census-gated, and the resolver's scoped
-			// loader follows the manifest frontier and annotations from
-			// there. Ordinary files keep the limited rebinding above.
-			var rustFiles []string
-			for _, file := range merged.structuralFiles {
-				if strings.HasSuffix(file, ".rs") || strings.HasSuffix(file, "Cargo.toml") {
-					rustFiles = append(rustFiles, file)
-				}
+		// The Rust scope pass binds overrides, enum variants, calls through
+		// fields and mounts. Its rows of a reparsed file went with the
+		// eviction, also when a comment is all that changed. The resolver's
+		// scoped loader follows the manifest frontier and annotations. The
+		// other passes already did their part above.
+		var rustFiles []string
+		for _, file := range merged.structuralFiles {
+			if strings.HasSuffix(file, ".rs") || merged.rustMount && strings.HasSuffix(file, "Cargo.toml") {
+				rustFiles = append(rustFiles, file)
 			}
-			if len(rustFiles) > 0 {
-				phase = time.Now()
-				framework := resolver.RunFrameworkSynthesizersScopedForFilesWithSelection(
-					g, scopedPrefixes, rustFiles, false, selection,
-				)
-				report.Framework += framework.Total
-				report.FrameworkMs += time.Since(phase).Milliseconds()
-				notePassFaults("framework")
-			}
+		}
+		if len(rustFiles) > 0 {
+			phase = time.Now()
+			framework := resolver.RunFrameworkSynthesizersScopedForFilesWithSelection(
+				g, scopedPrefixes, rustFiles, false, selection.Only(resolver.SynthRustScope),
+			)
+			report.Framework += framework.Total
+			report.FrameworkMs += time.Since(phase).Milliseconds()
+			notePassFaults("framework")
 		}
 		phase = time.Now()
 		externalFiles = merged.structuralFiles

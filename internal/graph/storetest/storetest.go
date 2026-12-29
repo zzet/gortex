@@ -3523,6 +3523,9 @@ func testStructuralParentEdges(t *testing.T, factory Factory) {
 		if r.FromKind != graph.KindType {
 			t.Fatalf("unexpected FromKind %q in row %v", r.FromKind, r)
 		}
+		if r.FromLanguage != "go" {
+			t.Fatalf("unexpected FromLanguage %q in row %v", r.FromLanguage, r)
+		}
 		if r.Origin == graph.OriginASTResolved {
 			sawResolved = true
 		}
