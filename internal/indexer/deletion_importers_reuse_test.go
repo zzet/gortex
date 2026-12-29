@@ -1399,11 +1399,23 @@ class Runner {
 		builderRepoPrefix + "/App/Log/Logger.php::Logger.note ast_resolved log",
 		builderRepoPrefix + "/App/Log/NullLogger.php::NullLogger.note ast_inferred log",
 	}, callEdgesOnLineWithPath(store, runID, line))
+	// Which of the implementations carries the other call's path depends on
+	// the order in which a fresh index sees the files, so only the targets and
+	// their origins are pinned, and that the other call is still there.
+	fresh := callEdgesOnLineWithPath(clean, runID, line)
+	keepsOther := false
+	targets := make([]string, 0, len(fresh))
+	for _, row := range fresh {
+		cut := strings.LastIndex(row, " ")
+		targets = append(targets, row[:cut])
+		keepsOther = keepsOther || row[cut+1:] == "other"
+	}
 	require.Equal(t, []string{
-		builderRepoPrefix + "/App/Log/FileLogger.php::FileLogger.note ast_inferred ",
-		builderRepoPrefix + "/App/Log/Logger.php::Logger.note ast_resolved ",
-		builderRepoPrefix + "/App/Log/NullLogger.php::NullLogger.note ast_inferred other",
-	}, callEdgesOnLineWithPath(clean, runID, line))
+		builderRepoPrefix + "/App/Log/FileLogger.php::FileLogger.note ast_inferred",
+		builderRepoPrefix + "/App/Log/Logger.php::Logger.note ast_resolved",
+		builderRepoPrefix + "/App/Log/NullLogger.php::NullLogger.note ast_inferred",
+	}, targets)
+	require.True(t, keepsOther, "a fresh index still records the other call: %v", fresh)
 }
 
 func callEdgesOnLineWithPath(store graph.Store, from string, line int) []string {
