@@ -158,7 +158,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	}
 	fnValueResolved.Add(int64(len(candidates)))
 
-	sameFileTarget := newFnValueSameFileTargetLookup(g, candidates)
+	sameFileTargets := newFnValueSameFileTargetLookup(g, candidates)
 	// Resolve global names lazily. Most candidates bind within their file, so a
 	// pass-wide FindNodesByNames prefetch decodes and retains a much larger node
 	// set than the gate uses. The memo still collapses repeated positive and
@@ -192,7 +192,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 			if targets = resolveFnValueSelfMembersMemo(g, edge.From, name, nameMemo); len(targets) > 0 {
 				conf, origin = 0.85, graph.OriginASTResolved
 			} else {
-				targets = appendTarget(nil, sameFileTarget(edge.FilePath, name, false))
+				targets = sameFileTargets(edge, name, false)
 			}
 		case recvHint != "":
 			if targets = resolveMembersByTypeMemo(g, recvHint, name, nameMemo); len(targets) > 0 {
@@ -202,7 +202,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				conf = 0.45
 			}
 		default:
-			targets = appendTarget(nil, sameFileTarget(edge.FilePath, name, form == fnRefFormBare))
+			targets = sameFileTargets(edge, name, form == fnRefFormBare)
 			if len(targets) == 0 && ungated {
 				if isGoFnValue(edge) {
 					targets = appendTarget(nil, goPackages.resolve(edge, name, nameMemo))
@@ -305,22 +305,22 @@ type fnValueFileName struct {
 
 // newFnValueSameFileTargetLookup indexes only the (file,name) pairs requested
 // by this pass through the existing metadata-free callable projection. A pair
-// with more than one callable falls back to the legacy GetFileNodes order, so
-// overloads and malformed duplicate declarations remain byte-identical.
-func newFnValueSameFileTargetLookup(g graph.Store, candidates []*graph.Edge) func(string, string, bool) string {
-	fileNodes := map[string][]*graph.Node{}
-	legacy := func(filePath, name string, functionOnly bool) string {
-		nodes, ok := fileNodes[filePath]
-		if !ok {
-			nodes = g.GetFileNodes(filePath)
-			fileNodes[filePath] = nodes
+// with more than one callable is decided at the place of the reference
+// (fnValueFile.targets), from the nodes of the file.
+func newFnValueSameFileTargetLookup(g graph.Store, candidates []*graph.Edge) func(*graph.Edge, string, bool) []string {
+	files := map[string]*fnValueFile{}
+	atPlace := func(edge *graph.Edge, name string, functionOnly bool) []string {
+		file := files[edge.FilePath]
+		if file == nil {
+			file = newFnValueFile(g.GetFileNodes(edge.FilePath))
+			files[edge.FilePath] = file
 		}
-		return resolveFnValueName(nodes, name, functionOnly)
+		return file.targets(edge.Line, name, functionOnly)
 	}
 
 	sequencer, ok := g.(graph.CallableBindingNodeSequencer)
 	if !ok {
-		return legacy
+		return atPlace
 	}
 	wanted := make(map[fnValueFileName]struct{}, len(candidates))
 	for _, edge := range candidates {
@@ -352,37 +352,158 @@ func newFnValueSameFileTargetLookup(g graph.Store, candidates []*graph.Edge) fun
 			}
 		}
 	}
-	return func(filePath, name string, functionOnly bool) string {
-		key := fnValueFileName{filePath, name, functionOnly}
-		if _, needsLegacyOrder := ambiguous[key]; needsLegacyOrder {
-			return legacy(filePath, name, functionOnly)
+	return func(edge *graph.Edge, name string, functionOnly bool) []string {
+		key := fnValueFileName{edge.FilePath, name, functionOnly}
+		if _, several := ambiguous[key]; several {
+			return atPlace(edge, name, functionOnly)
 		}
-		return targets[key]
+		return appendTarget(nil, targets[key])
 	}
 }
 
-// resolveFnValueName returns the ID of a function or method named name (with
-// functionOnly, of a function) among
-// fileNodes (the caller's already-fetched same-file node list), or "" when
-// none exists. Same-file scope is the conservative default; per-language
-// capture extends the gate with imported-symbol and C-family file-scope
-// rules on top of this skeleton.
-func resolveFnValueName(fileNodes []*graph.Node, name string, functionOnly bool) string {
-	if name == "" {
-		return ""
+// fnValueMaxSameLevel is how many functions of one name and level a value may
+// lead to. In a file with more of them (a bundle on one line, say) it stays open.
+const fnValueMaxSameLevel = 8
+
+// fnValueOwnMethodByName are the languages in which the name of a method alone
+// means the method of the type around.
+var fnValueOwnMethodByName = map[string]bool{
+	"cpp": true, "csharp": true, "dart": true, "java": true, "kotlin": true, "scala": true, "swift": true,
+}
+
+// fnValueFile is the functions and methods of a file, with the function or
+// method around each one that a value was looked up for.
+type fnValueFile struct {
+	callables []*graph.Node
+	byName    map[string][]*graph.Node
+	around    map[*graph.Node]*graph.Node
+}
+
+func newFnValueFile(nodes []*graph.Node) *fnValueFile {
+	f := &fnValueFile{byName: map[string][]*graph.Node{}, around: map[*graph.Node]*graph.Node{}}
+	for _, n := range nodes {
+		if n != nil && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
+			f.callables = append(f.callables, n)
+			f.byName[n.Name] = append(f.byName[n.Name], n)
+		}
 	}
-	for _, n := range fileNodes {
-		if n == nil {
+	return f
+}
+
+// targets returns the IDs of the functions or methods (with functionOnly, only
+// functions) that name means on the line. A function declared in another one is
+// known only there, and the innermost one hides the others. Next come the methods
+// of the type around, in the languages that name them so, then the functions
+// outside of any other. Several on one level are all returned.
+//
+// The candidate doesn't tell `cb` from `x.cb`, whose type is unknown here. So if
+// no function is known on the line, the first method of the name is returned.
+func (f *fnValueFile) targets(line int, name string, functionOnly bool) []string {
+	var inner *graph.Node // the function around those in local
+	var local, top, methods []*graph.Node
+	for _, n := range f.byName[name] {
+		if n.Kind == graph.KindMethod {
+			methods = append(methods, n)
 			continue
 		}
-		if n.Name != name {
-			continue
-		}
-		if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod && !functionOnly {
-			return n.ID
+		around := f.functionAround(n)
+		switch {
+		case around == nil:
+			top = append(top, n)
+		case !fnValueLinesHold(around, line, line):
+			// Declared in a function that the line is not in.
+		case around == inner:
+			local = append(local, n)
+		case inner == nil || fnValueLinesHold(inner, around.StartLine, around.EndLine):
+			inner, local = around, []*graph.Node{n}
 		}
 	}
-	return ""
+	if len(local) > 0 {
+		return fnValueLevelIDs(local)
+	}
+	if functionOnly {
+		methods = nil
+	}
+	if len(methods) > 0 && fnValueOwnMethodByName[methods[0].Language] {
+		if own := f.methodsOfTypeAround(line, methods); len(own) > 0 {
+			return fnValueLevelIDs(own)
+		}
+	}
+	if len(top) > 0 || len(methods) == 0 {
+		return fnValueLevelIDs(top)
+	}
+	first := methods[0]
+	for _, n := range methods[1:] {
+		if n.StartLine < first.StartLine || n.StartLine == first.StartLine && n.ID < first.ID {
+			first = n
+		}
+	}
+	return []string{first.ID}
+}
+
+// functionAround returns the innermost function or method that n is declared in,
+// or nil.
+func (f *fnValueFile) functionAround(n *graph.Node) *graph.Node {
+	around, known := f.around[n]
+	if known {
+		return around
+	}
+	for _, c := range f.callables {
+		if !fnValueLinesHold(c, n.StartLine, n.EndLine) || c.StartLine == n.StartLine && c.EndLine == n.EndLine {
+			continue
+		}
+		if around == nil || fnValueLinesHold(around, c.StartLine, c.EndLine) {
+			around = c
+		}
+	}
+	f.around[n] = around
+	return around
+}
+
+// methodsOfTypeAround returns those of methods that belong to the type of the
+// innermost method around the line.
+func (f *fnValueFile) methodsOfTypeAround(line int, methods []*graph.Node) (own []*graph.Node) {
+	var around *graph.Node
+	for _, c := range f.callables {
+		if c.Kind == graph.KindMethod && fnValueLinesHold(c, line, line) &&
+			(around == nil || fnValueLinesHold(around, c.StartLine, c.EndLine)) {
+			around = c
+		}
+	}
+	if around == nil || nodeReceiverType(around) == "" {
+		return nil
+	}
+	for _, n := range methods {
+		if nodeReceiverType(n) == nodeReceiverType(around) {
+			own = append(own, n)
+		}
+	}
+	return own
+}
+
+// fnValueLinesHold reports whether the lines of n include start to end.
+func fnValueLinesHold(n *graph.Node, start, end int) bool {
+	return n.StartLine > 0 && n.StartLine <= start && end <= n.EndLine
+}
+
+// fnValueLevelIDs returns the IDs of the functions of one level, or none if there
+// are more than fnValueMaxSameLevel. Definitions win over prototypes.
+func fnValueLevelIDs(level []*graph.Node) []string {
+	var ids, prototypes []string
+	for _, n := range level {
+		if isPrototypeDecl(n) {
+			prototypes = append(prototypes, n.ID)
+		} else {
+			ids = append(ids, n.ID)
+		}
+	}
+	if len(ids) == 0 {
+		ids = prototypes
+	}
+	if len(ids) > fnValueMaxSameLevel {
+		return nil
+	}
+	return ids
 }
 
 // resolveUniqueFnValue returns the ID of the sole function/method named name in

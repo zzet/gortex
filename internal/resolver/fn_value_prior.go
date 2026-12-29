@@ -348,9 +348,12 @@ func fnValueCandidateInputs(edge *graph.Edge) string {
 
 // changedNames is every name whose function/method identities in the prior's
 // files differ between the prior and g now, with the ones that differ: the
-// names whose resolution the save can have moved. now is what the files define.
-func (p *FnValuePrior) changedNames(g graph.Store) (changed map[string][]string, now map[string]map[string]struct{}) {
+// names whose resolution the save can have moved. now is what the files define,
+// and count how many functions and methods of a name (or only functions) each
+// file has.
+func (p *FnValuePrior) changedNames(g graph.Store) (changed map[string][]string, now map[string]map[string]struct{}, count map[fnValueFileName]int) {
 	now = make(map[string]map[string]struct{})
+	count = make(map[fnValueFileName]int)
 	files := make([]string, 0, len(p.Files))
 	for f := range p.Files {
 		files = append(files, f)
@@ -360,6 +363,10 @@ func (p *FnValuePrior) changedNames(g graph.Store) (changed map[string][]string,
 		for _, node := range g.GetFileNodes(f) {
 			if node == nil || (node.Kind != graph.KindFunction && node.Kind != graph.KindMethod) {
 				continue
+			}
+			count[fnValueFileName{f, node.Name, false}]++
+			if node.Kind == graph.KindFunction {
+				count[fnValueFileName{f, node.Name, true}]++
 			}
 			ids := now[node.Name]
 			if ids == nil {
@@ -381,7 +388,7 @@ func (p *FnValuePrior) changedNames(g graph.Store) (changed map[string][]string,
 	}
 	note(p.callables, now)
 	note(now, p.callables)
-	return changed, now
+	return changed, now, count
 }
 
 // decidedInFile reports whether a candidate is linked to a function of its own
@@ -399,8 +406,9 @@ func (p *FnValuePrior) decidedInFile(edge *graph.Edge, name string, changed []st
 // reusable returns the registrations a candidate landed before the save, and
 // whether they still stand: the candidate is in a file the prior covers, it
 // existed there with the same resolution inputs, and no changed file moved
-// the identities of the name it captures.
-func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[string][]string) ([]*graph.Edge, bool) {
+// the identities of the name it captures. If the file has several functions of
+// that name, the place of the value decides, which a save can move.
+func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[string][]string, count map[fnValueFileName]int) ([]*graph.Edge, bool) {
 	if p == nil {
 		return nil, false
 	}
@@ -408,6 +416,9 @@ func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[strin
 		return nil, false
 	}
 	if ids := changed[name]; len(ids) > 0 && !p.decidedInFile(edge, name, ids) {
+		return nil, false
+	}
+	if count[fnValueFileName{edge.FilePath, name, true}] > 1 {
 		return nil, false
 	}
 	key := fnValuePriorKey(edge.From, name, edge)
@@ -421,10 +432,12 @@ func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[strin
 	// The registering function is new (a rename of it, say): the value
 	// resolves as the file's other captures of the same name and form did,
 	// unless the capture is a self-member one (resolved against the
-	// registrar's own type) or a registrar carries the captured name (the
-	// gate's self-exclusion then depends on who registers it).
+	// registrar's own type), a registrar carries the captured name (the
+	// gate's self-exclusion then depends on who registers it) or the file has
+	// several methods of the name (the type of the registrar can decide).
 	g := p.groups[fnValueGroupKey(edge.FilePath, name, edge)]
-	if g == nil || g.selfRisk || g.inputs != fnValueCandidateInputs(edge) || fnValueRegistrarNamed(edge.From, name) {
+	if g == nil || g.selfRisk || g.inputs != fnValueCandidateInputs(edge) || fnValueRegistrarNamed(edge.From, name) ||
+		count[fnValueFileName{edge.FilePath, name, false}] > 1 {
 		return nil, false
 	}
 	if recvHint, _ := edge.Meta["fn_ref_recv_hint"].(string); recvHint == "<self>" {
@@ -447,7 +460,7 @@ func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[strin
 // its registration stands: the file was not re-parsed, only its references were
 // bound again.
 func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.Edge, goPackages *fnValueGoPackages) map[int][]*graph.Edge {
-	changed, now := p.changedNames(g)
+	changed, now, count := p.changedNames(g)
 	reusable := make(map[int][]*graph.Edge, len(candidates))
 	for i := range p.standing(g, candidates, changed) {
 		reusable[i] = nil
@@ -456,7 +469,7 @@ func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.
 	elsewhere := make(map[string][]int) // functions of other files, with the candidates
 	for i, edge := range candidates {
 		name, _ := edge.Meta[metaFnValueName].(string)
-		regs, ok := p.reusable(edge, name, changed)
+		regs, ok := p.reusable(edge, name, changed, count)
 		if !ok {
 			continue
 		}
