@@ -43,7 +43,9 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 			if e.Meta[graph.JSPendingBindingMeta] != nil || e.Meta[graph.JSBindingModuleMeta] != nil || jsCallHasScopeEvidence(e) {
 				continue
 			}
-			skip[r.edgeShape(e)] = struct{}{}
+			for _, shape := range r.receiverShapes(e) {
+				skip[shape] = struct{}{}
+			}
 			if !terminalOverflow && edgeTerminalFlag(e) && e.FilePath != "" && e.Line > 0 {
 				if r.incrementalTerminals == nil {
 					r.incrementalTerminals = make(map[graph.EdgeIdentity]*graph.Edge)
@@ -118,6 +120,11 @@ func (r *Resolver) incrementalSkipped(e *graph.Edge) bool {
 	if r.incrementalSkip == nil || e == nil || jsCallHasScopeEvidence(e) {
 		return false
 	}
-	_, ok := r.incrementalSkip[r.edgeShape(e)]
-	return ok
+	// A merged call is a carry-over only if every receiver on it was open.
+	for _, shape := range r.receiverShapes(e) {
+		if _, ok := r.incrementalSkip[shape]; !ok {
+			return false
+		}
+	}
+	return true
 }

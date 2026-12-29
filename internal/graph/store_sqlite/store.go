@@ -3078,6 +3078,7 @@ func (s *Store) ReindexEdge(e *graph.Edge, oldTo string) {
 	if e == nil || oldTo == e.To {
 		return
 	}
+	graph.DropCoReceiversOnBind([]graph.EdgeReindex{{Edge: e, OldTo: oldTo}})
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if !s.invalidateAnalysisBeforeMutationLocked() {

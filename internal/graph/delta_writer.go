@@ -766,6 +766,7 @@ func (dw *DeltaWriter) ReindexEdges(batch []EdgeReindex) {
 	if len(batch) == 0 {
 		return
 	}
+	DropCoReceiversOnBind(batch)
 	dw.writeMu.Lock()
 	defer dw.writeMu.Unlock()
 	defer dw.claimingFor("ReindexEdges")()

@@ -59,6 +59,21 @@ func TestMergeOpenMemberCallsKeepsEveryReceiver(t *testing.T) {
 		require.Len(t, out, 1)
 		assert.Nil(t, graph.CoReceivers(out[0]))
 	})
+	t.Run("the list is capped", func(t *testing.T) {
+		in := make([]*graph.Edge, 0, 300)
+		for i := range 300 {
+			in = append(in, call(open, 3, graph.EdgeCalls, map[string]any{"receiver_type": fmt.Sprintf("T%d", i)}))
+		}
+		out := mergeOpenMemberCalls(in)
+		require.Len(t, out, 1)
+		require.Len(t, graph.CoReceivers(out[0]), maxCoReceivers)
+		assert.Equal(t, "T1", graph.CoReceivers(out[0])[0]["receiver_type"])
+	})
+	t.Run("numbers compare by value", func(t *testing.T) {
+		out := mergeOpenMemberCalls([]*graph.Edge{call(open, 3, graph.EdgeCalls, map[string]any{"receiver_type": "A", "n": 1}), call(open, 3, graph.EdgeCalls, map[string]any{"receiver_type": "A", "n": 1.0})})
+		require.Len(t, out, 1)
+		assert.Nil(t, graph.CoReceivers(out[0]))
+	})
 	t.Run("left alone", func(t *testing.T) {
 		for name, in := range map[string][]*graph.Edge{
 			"other lines":   {call(open, 3, graph.EdgeCalls, typedA), call(open, 4, graph.EdgeCalls, typedB)},
@@ -147,6 +162,11 @@ func TestOpenMemberCallsStayConfirmedOverASave(t *testing.T) {
 		{name: "one", want: []string{"repo/p.go::A.Size"},
 			src: "package p\n\ntype A struct{}\n\nfunc (A) Size() int { return 1 }\n\n" +
 				"func use(a A, b Ext) int { return a.Size() + b.Size() }\n"},
+		// An open call first on the line was open before the save too: it
+		// takes no row from the typed calls after it.
+		{name: "after an open call", want: []string{"repo/p.go::A.Size", "repo/p.go::B.Size"},
+			src: "package p\n\ntype A struct{}\n\nfunc (A) Size() int { return 1 }\n\ntype B struct{}\n\nfunc (B) Size() int { return 2 }\n\n" +
+				"func use(m map[string]A, a A, b B) int { return m[\"k\"].Size() + a.Size() + b.Size() }\n"},
 	}
 	for _, tc := range cases {
 		src := tc.src
@@ -158,7 +178,7 @@ func TestOpenMemberCallsStayConfirmedOverASave(t *testing.T) {
 					store, idx := indexOpenMemberRepo(t, storeKind, dir)
 					var calls []*graph.Edge
 					for _, e := range store.GetOutEdges("repo/p.go::use") {
-						if e.Kind == graph.EdgeCalls {
+						if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
 							semantic.ConfirmEdge(e, "go-types")
 							calls = append(calls, e)
 						}
@@ -249,6 +269,7 @@ func indexOpenMemberRepo(t *testing.T, storeKind, dir string) (graph.Store, *Ind
 	registry := newTestRegistry()
 	registry.Register(languages.NewPythonExtractor())
 	registry.Register(languages.NewTypeScriptExtractor())
+	registry.Register(languages.NewJavaExtractor())
 	idx := New(store, registry, config.Default().Index, zap.NewNop())
 	idx.SetRepoPrefix("repo")
 	_, err := idx.Index(dir)
@@ -459,4 +480,152 @@ func TestOpenMemberCallsBindAfterAnEditLikeAFreshIndex(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A survivor that cannot bind (its type is not in the index) does not hide
+// the receivers in its list: `a` binds although `s` comes first, in a fresh
+// index and after a save. Two declared `size` methods keep the name fallback
+// from choosing. Java records no receiver type on these calls, so both stay
+// on one open row, as on main; the save still matches a fresh index.
+func TestOpenMemberCallsBindPastAnOpenSurvivor(t *testing.T) {
+	cases := map[string]struct{ file, src, comment, want string }{
+		"python": {"p.py", "class A:\n    def size(self): return 1\n\nclass B:\n    def size(self): return 2\n\ndef use(s: Lib, a: A):\n    return s.size() + a.size()\n", "# saved\n", "A.size line="},
+		"go":     {"p.go", "package p\n\ntype A struct{}\n\nfunc (A) Size() int { return 1 }\n\ntype B struct{}\n\nfunc (B) Size() int { return 2 }\n\nfunc use(s Lib, a A) int { return s.Size() + a.Size() }\n", "// saved\n", "A.Size line="},
+		// The untyped call comes first: after a save, the open row still
+		// belongs to s, as in a fresh index.
+		"python, untyped first": {"p.py", "class A:\n    def size(self): return 1\n\nclass B:\n    def size(self): return 2\n\ndef use(x, s: Lib, a: A):\n    return x.size() + s.size() + a.size()\n", "# saved\n", "A.size line="},
+		"java":                  {"P.java", "class A { int size() { return 1; } }\nclass B { int size() { return 2; } }\nclass P {\n  int use(Lib s, A a) { return s.size() + a.size(); }\n}\n", "// saved\n", ""},
+	}
+	for _, name := range slices.Sorted(maps.Keys(cases)) {
+		c := cases[name]
+		for _, storeKind := range []string{"memory", "sqlite"} {
+			for _, batch := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/batch=%v", name, storeKind, batch), func(t *testing.T) {
+					dir := t.TempDir()
+					writeFileMk(t, filepath.Join(dir, c.file), c.src)
+					store, idx := indexOpenMemberRepo(t, storeKind, dir)
+					linked := func(state []string) bool {
+						return slices.ContainsFunc(state, func(s string) bool { return strings.Contains(s, c.want) })
+					}
+					if c.want != "" {
+						assert.True(t, linked(openMemberEdgeState(store, graph.EdgeCalls)), "a fresh index links %s", c.want)
+					}
+					writeFileMk(t, filepath.Join(dir, c.file), c.src+c.comment)
+					saveOpenMemberFile(t, idx, dir, c.file, batch)
+					fresh, _ := indexOpenMemberRepo(t, storeKind, dir)
+					want := openMemberEdgeState(fresh, graph.EdgeCalls)
+					assert.Equal(t, want, openMemberEdgeState(store, graph.EdgeCalls))
+					if c.want != "" {
+						assert.True(t, linked(want), "a fresh index of the saved file links %s: %v", c.want, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A generated line with hundreds of calls of one name keeps a bounded list,
+// and a save still matches a fresh index.
+func TestOpenMemberCallsOfALongLineAreCapped(t *testing.T) {
+	var types, params, calls strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&types, "type T%d struct{}\n\n", i)
+		if i > 0 {
+			params.WriteString(", ")
+			calls.WriteString(" + ")
+		}
+		fmt.Fprintf(&params, "p%d T%d", i, i)
+		fmt.Fprintf(&calls, "p%d.Size()", i)
+	}
+	src := "package p\n\n" + types.String() + "func use(" + params.String() + ") int { return " + calls.String() + " }\n"
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", storeKind, batch), func(t *testing.T) {
+				dir := t.TempDir()
+				writeFileMk(t, filepath.Join(dir, "p.go"), src)
+				store, idx := indexOpenMemberRepo(t, storeKind, dir)
+				var open []*graph.Edge
+				for _, e := range store.GetOutEdges("repo/p.go::use") {
+					if e.Kind == graph.EdgeCalls && graph.IsUnresolvedTarget(e.To) {
+						open = append(open, e)
+					}
+				}
+				require.Len(t, open, 1)
+				assert.Len(t, graph.CoReceivers(open[0]), maxCoReceivers)
+				writeFileMk(t, filepath.Join(dir, "p.go"), src+"// saved\n")
+				saveOpenMemberFile(t, idx, dir, "p.go", batch)
+				fresh, _ := indexOpenMemberRepo(t, storeKind, dir)
+				assert.Equal(t, openMemberEdgeState(fresh, graph.EdgeCalls), openMemberEdgeState(store, graph.EdgeCalls))
+			})
+		}
+	}
+}
+
+// When the resolver leaves a merged row open and the Go type check binds both
+// calls, the check adds a link for each next to the open row, as it does for
+// main's one open row. A later resolve pass keeps the three rows: the links,
+// and the open row with the other receiver in its list.
+func TestOpenMemberCallsKeepTheTypeCheckLinksBesideAnOpenRow(t *testing.T) {
+	src := "package p\n\ntype X struct{}\n\nfunc (X) Size() int { return 1 }\n\ntype Y struct{}\n\nfunc (Y) Size() int { return 2 }\n\n" +
+		"func use(a Ext, b Ext2) int { return a.Size() + b.Size() }\n"
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileMk(t, filepath.Join(dir, "p.go"), src)
+			store, idx := indexOpenMemberRepo(t, storeKind, dir)
+			var open *graph.Edge
+			for _, e := range store.GetOutEdges("repo/p.go::use") {
+				if e.Kind == graph.EdgeCalls && graph.IsUnresolvedTarget(e.To) {
+					require.Nil(t, open, "one open row")
+					open = e
+				}
+			}
+			require.NotNil(t, open)
+			require.Len(t, graph.CoReceivers(open), 1)
+			store.AddBatch(nil, []*graph.Edge{
+				semantic.NewSemanticEdge("repo/p.go::use", "repo/p.go::X.Size", graph.EdgeCalls, "repo/p.go", open.Line, "go-types"),
+				semantic.NewSemanticEdge("repo/p.go::use", "repo/p.go::Y.Size", graph.EdgeCalls, "repo/p.go", open.Line, "go-types"),
+			})
+			idx.ResolveAll()
+			var links []string
+			opens := 0
+			for _, e := range store.GetOutEdges("repo/p.go::use") {
+				if e.Kind != graph.EdgeCalls {
+					continue
+				}
+				if graph.IsUnresolvedTarget(e.To) {
+					opens++
+					assert.Len(t, graph.CoReceivers(e), 1)
+					continue
+				}
+				links = append(links, e.To)
+			}
+			sort.Strings(links)
+			assert.Equal(t, 1, opens)
+			assert.Equal(t, []string{"repo/p.go::X.Size", "repo/p.go::Y.Size"}, links)
+		})
+	}
+}
+
+// The trial reuse and the real one read node existence from the store once.
+func TestExistenceMemoReadsTheStoreOnce(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "f.go::A", Kind: graph.KindFunction, Name: "A", FilePath: "f.go"})
+	counted := &countingExistence{Store: g}
+	memo := newExistenceMemo(counted)
+	for range 2 {
+		got := graph.LookupExistingNodeIDs(memo, []string{"f.go::A", "f.go::B"})
+		assert.Equal(t, map[string]struct{}{"f.go::A": {}}, got)
+	}
+	assert.Equal(t, 1, counted.reads)
+}
+
+type countingExistence struct {
+	graph.Store
+	reads int
+}
+
+func (c *countingExistence) ExistingNodeIDs(ids []string) map[string]struct{} {
+	c.reads++
+	return graph.LookupExistingNodeIDs(c.Store, ids)
 }

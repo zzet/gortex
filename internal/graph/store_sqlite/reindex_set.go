@@ -102,6 +102,7 @@ func (s *Store) reindexEdgesSetOriented(batch []graph.EdgeReindex) (sqliteReinde
 }
 
 func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, maxWait time.Duration) (sqliteReindexSetStats, error) {
+	graph.DropCoReceiversOnBind(batch)
 	var stats sqliteReindexSetStats
 	txStart := 0
 	for _, txEnd := range reindexChunkEnds(batch, reindexChunkSize, reindexChunkMaxSize) {

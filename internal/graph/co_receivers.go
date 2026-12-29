@@ -27,3 +27,29 @@ func CoReceivers(e *Edge) []map[string]any {
 	}
 	return nil
 }
+
+// DropCoReceiversOnBind drops CoReceiversMeta from every edge in batch that
+// leaves the open form. The resolver splits a merged call as it binds; any
+// other pass that binds the row (a type engine, a framework pass, an
+// override fan-out) keeps the one receiver it bound, as on a line with one
+// call, and the list must not come back with a later restub. Every store
+// calls it before a reindex, so no pass has to. The Meta map is replaced,
+// not mutated.
+func DropCoReceiversOnBind(batch []EdgeReindex) {
+	for _, r := range batch {
+		e := r.Edge
+		if e == nil || !IsUnresolvedTarget(r.OldTo) || IsUnresolvedTarget(e.To) {
+			continue
+		}
+		if _, ok := e.Meta[CoReceiversMeta]; !ok {
+			continue
+		}
+		meta := make(map[string]any, len(e.Meta)-1)
+		for k, v := range e.Meta {
+			if k != CoReceiversMeta {
+				meta[k] = v
+			}
+		}
+		e.Meta = meta
+	}
+}

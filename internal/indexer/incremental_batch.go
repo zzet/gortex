@@ -1302,7 +1302,7 @@ func (idx *Indexer) commitIncrementalStages(
 		existing[id] = struct{}{}
 	}
 	for _, stage := range structural {
-		stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage))
+		stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage), stage.priorPending)
 		keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 		if !idx.deferGlobalPasses.Load() {
 			stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1315,7 +1315,7 @@ func (idx *Indexer) commitIncrementalStages(
 			// only happen if an in-memory adapter mutated the snapshot concurrently.
 			stage.metadataOnly = false
 			structural = append(structural, stage)
-			stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage))
+			stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage), stage.priorPending)
 			keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 			if !idx.deferGlobalPasses.Load() {
 				stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1601,8 +1601,8 @@ func captureIncrementalStateFromView(
 
 // reuseAndMergeFromView is applyResolvedOutEdgesFromView, then the merge of
 // what is still open (reuseThenMergeOpenMemberCalls).
-func reuseAndMergeFromView(edges []*graph.Edge, reuse map[reuseKey]*reuseVal, existing map[string]struct{}, lines map[lineReuseKey]*reuseVal) []*graph.Edge {
-	edges, _ = reuseThenMergeOpenMemberCalls(edges, func(edges []*graph.Edge) int {
+func reuseAndMergeFromView(edges []*graph.Edge, reuse map[reuseKey]*reuseVal, existing map[string]struct{}, lines map[lineReuseKey]*reuseVal, priorOpen []*graph.Edge) []*graph.Edge {
+	edges, _ = reuseThenMergeOpenMemberCalls(edges, priorOpen, func(edges []*graph.Edge) int {
 		return applyResolvedOutEdgesFromView(edges, reuse, existing, lines)
 	})
 	return edges
@@ -1684,7 +1684,7 @@ func prepareMetadataRefreshFromView(
 		stage.edgeRefreshes = nil
 		return true
 	}
-	stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, nil)
+	stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, nil, stage.priorPending)
 	for _, edge := range stage.result.Edges {
 		if edge != nil && priorByID[edge.From] == nil {
 			return false

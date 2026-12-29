@@ -24,10 +24,12 @@ func mergeOpenMemberCalls(edges []*graph.Edge) []*graph.Edge {
 }
 
 // mergeOpenMemberCallsAfter is mergeOpenMemberCalls where the groups in
-// split already had their survivor bind: there the first call in source
-// order keeps the row, as the resolver's split hands the open slot to the
-// next receiver in the list, not to the next typed one.
-func mergeOpenMemberCallsAfter(edges []*graph.Edge, split map[openMemberKey]struct{}) []*graph.Edge {
+// split already had some calls bind. There the row goes to the call a fresh
+// index leaves open: the group's survivor if it is still open (split holds
+// it), otherwise the first call in source order, as the resolver's split
+// hands the open slot to the next receiver in the list, not to the next
+// typed one.
+func mergeOpenMemberCallsAfter(edges []*graph.Edge, split map[openMemberKey]*graph.Edge) []*graph.Edge {
 	var drop map[int]struct{}
 	for key, members := range openMemberCallGroups(edges) {
 		if len(members) < 2 {
@@ -37,9 +39,14 @@ func mergeOpenMemberCallsAfter(edges []*graph.Edge, split map[openMemberKey]stru
 		for j, i := range members {
 			group[j] = edges[i]
 		}
-		survivor := members[0]
-		if _, done := split[key]; !done {
-			survivor = members[openMemberSurvivor(group)]
+		survivor := members[openMemberSurvivor(group)]
+		if keep, done := split[key]; done {
+			survivor = members[0]
+			for _, i := range members {
+				if edges[i] == keep {
+					survivor = i
+				}
+			}
 		}
 		keep := edges[survivor]
 		if meta, merged := mergedOpenMemberMeta(keep, group); merged {
@@ -78,9 +85,10 @@ func mergeOpenMemberCallsAfter(edges []*graph.Edge, split map[openMemberKey]stru
 // and merged, as is a row that already carries the others' metadata. In a
 // group that got some links back, the first call still open in source order
 // keeps the row, as after the resolver's split.
-func reuseThenMergeOpenMemberCalls(edges []*graph.Edge, apply func([]*graph.Edge) int) ([]*graph.Edge, int) {
+func reuseThenMergeOpenMemberCalls(edges []*graph.Edge, priorOpen []*graph.Edge, apply func([]*graph.Edge) int) ([]*graph.Edge, int) {
 	var held map[int]struct{}
 	groups := openMemberCallGroups(edges)
+	openBefore := openBeforeSave(priorOpen)
 	if len(groups) > 0 {
 		var trial []*graph.Edge
 		var trialGroups [][]int // indexes into edges, in trial order
@@ -104,7 +112,7 @@ func reuseThenMergeOpenMemberCalls(edges []*graph.Edge, apply func([]*graph.Edge
 				}
 				after := trial[at : at+len(members)]
 				at += len(members)
-				if reusedInBindOrder(before, after) {
+				if reusedInBindOrder(before, after, openBefore) {
 					continue
 				}
 				if held == nil {
@@ -136,10 +144,19 @@ func reuseThenMergeOpenMemberCalls(edges []*graph.Edge, apply func([]*graph.Edge
 			}
 		}
 	}
+	// The survivor of each group, picked before apply binds any call.
+	survivors := make(map[openMemberKey]*graph.Edge, len(groups))
+	for key, members := range groups {
+		group := make([]*graph.Edge, len(members))
+		for j, i := range members {
+			group[j] = edges[i]
+		}
+		survivors[key] = edges[members[openMemberSurvivor(group)]]
+	}
 	reused := apply(in)
-	// A group whose survivor got its link back and has calls still open
-	// stands where a fresh index stands once the survivor's row split.
-	var split map[openMemberKey]struct{}
+	// A group with some calls bound and some open stands where a fresh index
+	// stands once the bound ones split off.
+	var split map[openMemberKey]*graph.Edge
 	for key, members := range groups {
 		if len(members) < 2 {
 			continue
@@ -158,9 +175,13 @@ func reuseThenMergeOpenMemberCalls(edges []*graph.Edge, apply func([]*graph.Edge
 		}
 		if bound && open {
 			if split == nil {
-				split = make(map[openMemberKey]struct{})
+				split = make(map[openMemberKey]*graph.Edge)
 			}
-			split[key] = struct{}{}
+			var keep *graph.Edge
+			if s := survivors[key]; graph.IsUnresolvedTarget(s.To) {
+				keep = s
+			}
+			split[key] = keep
 		}
 	}
 	edges = withoutDuplicateReusedCalls(edges, groups, held)
@@ -171,8 +192,11 @@ func reuseThenMergeOpenMemberCalls(edges []*graph.Edge, apply func([]*graph.Edge
 // links back in a trial apply (after, in the order of before) come before
 // every call that did not, in the order a fresh index binds them: the merge's
 // survivor (picked from before), then the others in source order. Each method
-// then keeps the payload a fresh index gives it.
-func reusedInBindOrder(before, after []*graph.Edge) bool {
+// then keeps the payload a fresh index gives it. A call that was open before
+// the save too (openBefore) does not count: the resolver tried it and it
+// stayed open, and the save's skip keeps it open, so it takes no row a
+// later call holds.
+func reusedInBindOrder(before, after []*graph.Edge, openBefore func(*graph.Edge) bool) bool {
 	survivor := openMemberSurvivor(before)
 	order := make([]*graph.Edge, 0, len(after))
 	order = append(order, after[survivor])
@@ -184,12 +208,40 @@ func reusedInBindOrder(before, after []*graph.Edge) bool {
 	open := false
 	for _, e := range order {
 		if graph.IsUnresolvedTarget(e.To) {
-			open = true
+			if !openBefore(e) {
+				open = true
+			}
 		} else if open {
 			return false
 		}
 	}
 	return true
+}
+
+// openBeforeSave reports, from the open rows of a file before a save,
+// whether an open member call was among them: as a row's own receiver or in
+// its list. Lines are not compared, since a comment at the top moves them.
+func openBeforeSave(prior []*graph.Edge) func(*graph.Edge) bool {
+	type site struct {
+		from, to string
+		kind     graph.EdgeKind
+	}
+	var metas map[site][]map[string]any
+	for _, e := range prior {
+		if e == nil || e.Kind != graph.EdgeCalls || !strings.HasPrefix(e.To, "unresolved::*.") {
+			continue
+		}
+		if metas == nil {
+			metas = make(map[site][]map[string]any)
+		}
+		k := site{e.From, e.To, e.Kind}
+		metas[k] = append(metas[k], withoutCoReceivers(e.Meta))
+		metas[k] = append(metas[k], graph.CoReceivers(e)...)
+	}
+	return func(e *graph.Edge) bool {
+		list := metas[site{e.From, e.To, e.Kind}]
+		return len(list) > 0 && containsMeta(list, withoutCoReceivers(e.Meta))
+	}
 }
 
 // withoutDuplicateReusedCalls drops, from each group whose calls all got
@@ -319,7 +371,7 @@ func mergedOpenMemberMeta(keep *graph.Edge, group []*graph.Edge) (map[string]any
 	own := withoutCoReceivers(keep.Meta)
 	var co []map[string]any
 	add := func(meta map[string]any) {
-		if !reflect.DeepEqual(meta, own) && !containsMeta(co, meta) {
+		if len(co) < maxCoReceivers && !sameOpenMemberMeta(meta, own) && !containsMeta(co, meta) {
 			co = append(co, meta)
 		}
 	}
@@ -357,9 +409,93 @@ func withoutCoReceivers(meta map[string]any) map[string]any {
 
 func containsMeta(list []map[string]any, meta map[string]any) bool {
 	for _, m := range list {
-		if reflect.DeepEqual(m, meta) {
+		if sameOpenMemberMeta(m, meta) {
 			return true
 		}
 	}
 	return false
+}
+
+// maxCoReceivers caps graph.CoReceiversMeta. A generated line with hundreds
+// of calls of one name (a builder chain) would otherwise store every call's
+// metadata on one row and split it one receiver per resolver round; calls
+// past the cap collapse into the row as before the merge.
+const maxCoReceivers = 16
+
+// sameOpenMemberMeta is reflect.DeepEqual, except that numbers compare by
+// value: metadata read back from SQLite can carry 1.0 where the extractor
+// wrote 1.
+func sameOpenMemberMeta(a, b map[string]any) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok {
+			return false
+		}
+		if af, aok := metaNumber(av); aok {
+			if bf, bok := metaNumber(bv); bok && af == bf {
+				continue
+			}
+			return false
+		}
+		if !reflect.DeepEqual(av, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+func metaNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case float32:
+		return float64(n), true
+	case float64:
+		return n, true
+	}
+	return 0, false
+}
+
+// existenceMemo is a graph.Store whose node-existence lookups are
+// remembered, so the trial reuse in reuseThenMergeOpenMemberCalls and the
+// real one read the store once. Nothing adds or removes nodes between the
+// two.
+type existenceMemo struct {
+	graph.Store
+	known map[string]bool
+}
+
+func newExistenceMemo(store graph.Store) *existenceMemo {
+	return &existenceMemo{Store: store, known: make(map[string]bool)}
+}
+
+// ExistingNodeIDs implements graph.ExistingNodeIDFinder.
+func (m *existenceMemo) ExistingNodeIDs(ids []string) map[string]struct{} {
+	var missing []string
+	for _, id := range ids {
+		if _, seen := m.known[id]; !seen {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		found := graph.LookupExistingNodeIDs(m.Store, missing)
+		for _, id := range missing {
+			_, ok := found[id]
+			m.known[id] = ok
+		}
+	}
+	out := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if m.known[id] {
+			out[id] = struct{}{}
+		}
+	}
+	return out
 }

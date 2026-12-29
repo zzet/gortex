@@ -6420,8 +6420,9 @@ func (idx *Indexer) indexFile(
 		added.dropLineReuse(lineReuse)
 	}
 	var reused int
-	result.Edges, reused = reuseThenMergeOpenMemberCalls(result.Edges, func(edges []*graph.Edge) int {
-		return applyResolvedOutEdgesRestoring(idx.graph, edges, reuseIdx, newNodeIDs, lineReuse)
+	memo := newExistenceMemo(idx.graph)
+	result.Edges, reused = reuseThenMergeOpenMemberCalls(result.Edges, priorUnresolved, func(edges []*graph.Edge) int {
+		return applyResolvedOutEdgesRestoring(memo, edges, reuseIdx, newNodeIDs, lineReuse)
 	})
 	if reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",

@@ -41,6 +41,49 @@ func splitCoReceivers(pre, bound *graph.Edge) (coReceiverCall, bool) {
 	return coReceiverCall{parent: graph.EdgeIdentityFor(bound), call: &next}, true
 }
 
+// resolveMergedEdge is resolveEdge for a call that may carry the other
+// receivers of its line (graph.CoReceiversMeta). When the call stays open,
+// the listed receivers are tried in order: the first that binds takes the
+// row, and the call it stood in for goes to the head of the list, so the
+// split hands the open slot back to it with the others. A survivor that
+// cannot bind (a library type, say) then hides no receiver that can. pre is
+// the edge as it was before the call that bound, for splitCoReceivers.
+func (r *Resolver) resolveMergedEdge(e *graph.Edge, stats *ResolveStats) (pre graph.Edge, oldTo string, changed bool) {
+	pre = *e
+	oldTo, changed = r.resolveEdge(e, stats)
+	entries := graph.CoReceivers(&pre)
+	if len(entries) == 0 || !graph.IsUnresolvedTarget(e.To) {
+		return pre, oldTo, changed
+	}
+	own := maps.Clone(pre.Meta)
+	delete(own, graph.CoReceiversMeta)
+	for k, entry := range entries {
+		rest := make([]map[string]any, 0, len(entries))
+		rest = append(rest, own)
+		rest = append(rest, entries[:k]...)
+		rest = append(rest, entries[k+1:]...)
+		try := pre
+		try.Meta = maps.Clone(entry)
+		if try.Meta == nil {
+			try.Meta = make(map[string]any, 1)
+		}
+		try.Meta[graph.CoReceiversMeta] = rest
+		tried := try
+		var unresolved int
+		if stats != nil {
+			unresolved = stats.Unresolved
+		}
+		if _, bound := r.resolveEdge(&try, stats); bound && !graph.IsUnresolvedTarget(try.To) {
+			*e = try
+			return tried, oldTo, true
+		}
+		if stats != nil {
+			stats.Unresolved = unresolved
+		}
+	}
+	return pre, oldTo, changed
+}
+
 // resolveCoReceiverCallsLocked adds each next receiver's open call and
 // resolves it like any other reference, so the reindex and the cross-package
 // guard treat it as they would in an index without the merge. A call is added
@@ -64,9 +107,8 @@ func (r *Resolver) resolveCoReceiverCallsLocked(calls []coReceiverCall, stats *R
 		var jobs []reindexJob
 		var next []coReceiverCall
 		for _, edge := range added {
-			pre := *edge
 			oldKind := edge.Kind
-			oldTo, changed := r.resolveEdge(edge, stats)
+			pre, oldTo, changed := r.resolveMergedEdge(edge, stats)
 			if !changed {
 				continue
 			}
@@ -122,4 +164,17 @@ func dropCoReceiversOnceBound(e *graph.Edge) {
 		delete(meta, graph.CoReceiversMeta)
 		e.Meta = meta
 	}
+}
+
+// receiverShapes returns e's incremental shape and one per merged receiver,
+// so an open row carrying graph.CoReceiversMeta counts as one shape per
+// receiver (#3018).
+func (r *Resolver) receiverShapes(e *graph.Edge) []string {
+	shapes := []string{r.edgeShape(e)}
+	for _, entry := range graph.CoReceivers(e) {
+		c := *e
+		c.Meta = entry
+		shapes = append(shapes, r.edgeShape(&c))
+	}
+	return shapes
 }

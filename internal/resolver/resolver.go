@@ -2525,11 +2525,11 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 						lspTarget, lspElig := r.lspDeferTarget(e)
 						oldKind := e.Kind
 						clone := cloneEdgeForResolve(e)
-						oldTo, changed := r.resolveEdge(clone, ws)
+						pre, oldTo, changed := r.resolveMergedEdge(clone, ws)
 						processed.Add(1)
 						if changed {
 							// e is untouched: resolveEdge mutated only clone.
-							if c, ok := splitCoReceivers(e, clone); ok {
+							if c, ok := splitCoReceivers(&pre, clone); ok {
 								coCalls = append(coCalls, c)
 							}
 							// A now-resolved edge sheds any durable terminal-skip
@@ -5162,8 +5162,7 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 		oldKind := edge.Kind
 		attempted++
 		stashed, former := graph.HasRestubProvenance(edge), len(graph.FormerTargets(edge)) > 0
-		pre := *edge
-		oldTo, changed := r.resolveEdge(edge, stats)
+		pre, oldTo, changed := r.resolveMergedEdge(edge, stats)
 		if !changed {
 			return
 		}
@@ -5797,8 +5796,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			attempted++
 			stashed, prevTo := restubStash(edge)
 			former := len(graph.FormerTargets(edge)) > 0
-			pre := *edge
-			oldTo, changed := r.resolveEdge(edge, stats)
+			pre, oldTo, changed := r.resolveMergedEdge(edge, stats)
 			followed := linkedByMemory(edge, stashed, former)
 			// Restore the provenance the restub stashed when the stub rebound
 			// to the same target it had before the re-parse.

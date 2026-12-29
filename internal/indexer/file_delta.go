@@ -1046,7 +1046,7 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 		newIDs[n.ID] = struct{}{}
 	}
 
-	reuse, _, priorVis := captureIncrementalStateSrc(g, graphPath, priorCallSource(fileLinesUnchanged(priorNodes, freshNodes), src))
+	reuse, priorOpen, priorVis := captureIncrementalStateSrc(g, graphPath, priorCallSource(fileLinesUnchanged(priorNodes, freshNodes), src))
 	if priorVis != csharpVisibilityStampForNodes(freshNodes) {
 		// A using-stamp change re-prices visibility-narrowed resolutions —
 		// a metadata-only refresh could keep verdicts the new usings
@@ -1054,8 +1054,9 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 		return nil, false
 	}
 	pruneJSReuseForStage(graphPath, reuse, priorNodes, freshNodes, freshEdges, hasNuxtBinding)
-	freshEdges, _ = reuseThenMergeOpenMemberCalls(freshEdges, func(edges []*graph.Edge) int {
-		return applyResolvedOutEdges(g, edges, reuse, newIDs)
+	memo := newExistenceMemo(g)
+	freshEdges, _ = reuseThenMergeOpenMemberCalls(freshEdges, priorOpen, func(edges []*graph.Edge) int {
+		return applyResolvedOutEdges(memo, edges, reuse, newIDs)
 	})
 
 	for _, edge := range freshEdges {
