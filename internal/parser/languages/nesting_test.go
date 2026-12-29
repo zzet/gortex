@@ -51,7 +51,7 @@ func TestNestingLimit(t *testing.T) {
 		{"chain.go", "package p\n\nvar x = " + chain + "\n\nfunc Keep() {}\n", NewGoExtractor()},
 		{"chain.js", "const x = " + chain + ";\nfunction Keep() {}\n", NewJavaScriptExtractor()},
 		{"chain.kt", "val x = " + chain + "\nfun Keep() {}\n", NewKotlinExtractor()},
-		{"chain.rb", "x = " + chain + "\ndef Keep\nend\n", NewRubyExtractor()},
+		{"chain.rb", "x = " + chain + "\nclass Keep\nend\n", NewRubyExtractor()},
 	} {
 		res, err := tc.ex.Extract(tc.file, []byte(tc.src))
 		require.NoError(t, err, tc.file)
