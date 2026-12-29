@@ -778,11 +778,32 @@ func stampPythonParentImports(edges []*graph.Edge, scope *pyScope) {
 			if strings.Contains(prefix, ".") && module != prefix {
 				continue
 			}
-		} else if path, ok := scope.lookupImport(name); ok {
-			// from b2 import Base; class Sub(Base)
-			module, ok = strings.CutSuffix(path, "."+name)
-			if !ok {
-				continue
+			if n := scope.lookup(prefix); n != nil && n.relative != nil {
+				// from . import b2; class Sub(b2.Base)
+				if module = n.relative.source(edge.FilePath); module != "" {
+					module += "/" + n.relative.name
+				}
+			}
+		} else if n := scope.lookup(name); n != nil {
+			switch path, imported := scope.lookupImport(name); {
+			case n.isClassOfFile():
+				// class Base: ...; class Sub(Base), but all classes of the
+				// file with one name share a node, which is not its own parent.
+				if edge.From != edge.FilePath+"::"+name {
+					module = graph.ParentInOwnFile
+				}
+			case n.classAfterImport:
+			case n.relative != nil:
+				// from .b2 import Base; class Sub(Base)
+				if n.relative.name == name {
+					module = n.relative.source(edge.FilePath)
+				}
+			case imported:
+				// from b2 import Base; class Sub(Base)
+				module, _ = strings.CutSuffix(path, "."+name)
+				if module == path {
+					continue
+				}
 			}
 		}
 		if module != "" {
@@ -792,6 +813,17 @@ func stampPythonParentImports(edges []*graph.Edge, scope *pyScope) {
 			edge.Meta[graph.ParentImportMeta] = module
 		}
 	}
+}
+
+// source is the module of a relative import, in the form
+// graph.PyRelativeReexportSource describes.
+func (b *pyRelativeBinding) source(filePath string) string {
+	module := strings.TrimLeft(b.module, ".")
+	stem := pyResolveRelativeStem(filePath, len(b.module)-len(module), module)
+	if stem == "" {
+		return ""
+	}
+	return graph.PyRelativeReexportSource + stem
 }
 
 // pyEmitBaseClassEdges emits one EdgeExtends per declared base class.

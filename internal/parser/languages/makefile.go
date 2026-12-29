@@ -353,7 +353,8 @@ func firstMakeGoal(args []string) string {
 			strings.Count(arg, `"`)%2 != 0,
 			strings.Count(arg, "'")%2 != 0,
 			strings.Count(arg, "(") != strings.Count(arg, ")"),
-			strings.Count(arg, "{") != strings.Count(arg, "}"):
+			strings.Count(arg, "{") != strings.Count(arg, "}"),
+			strings.ContainsAny(arg, ";|&"): // the make call ends here
 			return ""
 		case strings.HasPrefix(arg, "-"), strings.Contains(arg, "="):
 			continue

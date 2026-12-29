@@ -192,3 +192,46 @@ def main():
 	caller := nodeByNameKind(t, g, "main", graph.KindFunction)
 	assertUntouched(t, g, caller.ID, "run", "python-types")
 }
+
+// A name behind an imported module never means the class of that name in the
+// file itself.
+func TestPython_QualifiedBaseIsNotTheClassOfTheFile(t *testing.T) {
+	const own = "\n\nclass Model:\n    pass\n\n\n"
+	files := map[string]string{
+		"pkg/__init__.py":        "",
+		"pkg/models/__init__.py": "from .base import Model\n",
+		"pkg/models/base.py":     "class Model:\n    pass\n",
+		"pkg/forms.py":           "class Model:\n    pass\n",
+		"other/base.py":          "class Model:\n    pass\n",
+	}
+	cases := map[string]struct{ source, want string }{
+		"from":            {"from pkg import models" + own + "class Child(models.Model):\n    pass\n", "pkg/models/base.py"},
+		"from_as":         {"from pkg import forms as m" + own + "class Child(m.Model):\n    pass\n", "pkg/forms.py"},
+		"import_as":       {"import pkg.forms as m" + own + "class Child(m.Model):\n    pass\n", "pkg/forms.py"},
+		"import_dotted":   {"import pkg.forms" + own + "class Child(pkg.forms.Model):\n    pass\n", "pkg/forms.py"},
+		"relative":        {"from . import models" + own + "class Child(models.Model):\n    pass\n", "pkg/models/base.py"},
+		"relative_parent": {"from ..pkg import forms" + own + "class Child(forms.Model):\n    pass\n", "pkg/forms.py"},
+		"not_indexed":     {"import peewee" + own + "class Child(peewee.Model):\n    pass\n", ""},
+		"two_in_package":  {"import pkg" + own + "class Child(pkg.Model):\n    pass\n", ""},
+		"nested":          {"import pkg\n\n\nclass Outer:\n    class Model:\n        pass\n\n\nclass Child(Outer.Model):\n    pass\n", "pkg/nested.py"},
+		"not_a_module":    {"import pkg" + own + "def make(self):\n    class Child(self.Model):\n        pass\n", "pkg/not_a_module.py"},
+	}
+	for name, c := range cases {
+		files["pkg/"+name+".py"] = c.source
+	}
+	g, dir := buildFixture(t, files)
+	if _, err := NewProvider(PythonSpec(), zap.NewNop()).Enrich(g, dir); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range cases {
+		var got []string
+		for _, e := range g.GetOutEdges("pkg/" + name + ".py::Child") {
+			if e.Kind == graph.EdgeExtends && !graph.IsUnresolvedTarget(e.To) {
+				got = append(got, e.To)
+			}
+		}
+		if want := c.want + "::Model"; c.want == "" && got != nil || c.want != "" && (len(got) != 1 || got[0] != want) {
+			t.Errorf("%s: extends %v, want %q", name, got, c.want)
+		}
+	}
+}

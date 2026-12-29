@@ -176,8 +176,12 @@ import (
 // A save binds the callers waiting on a name that more references wait on than one
 // admission takes; a layer built before that has them unresolved.
 // Every import edge is resolved before any other edge, so the links of a
-// project no longer depend on how many processors index it.
-const ResolutionSemanticsVersion = 45
+// project depend far less on how many processors index it.
+// A class extends the parent of that name in its own file, before one of another file, and never
+// itself.
+// A call left linked by name alone is decided again when a save adds a class or
+// method that it now means.
+const ResolutionSemanticsVersion = 47
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
