@@ -134,11 +134,11 @@ func rustTypePathThroughModule(written, module string) bool {
 	return true
 }
 
-// parkRustMountTypeLinks parks the qualified calls in
+// parkRustMountTypeLinks parks the qualified type links and calls in
 // other files bound through a changed mount's old or new target files,
 // and returns the files to re-resolve (the caller's rebindParkedCalls):
 // bound links by those targets' in-edges, and still-open links a mount
-// change just made resolvable by the stub keys their function
+// change just made resolvable by the stub keys their type and function
 // names own. Links in the changed file itself are fresh from its
 // re-parse and resolve with it, never parked.
 func (idx *Indexer) parkRustMountTypeLinks(graphPath string, prior, fresh []*graph.Node, batch *reparsePendingEnrichmentBatch) []string {
@@ -165,7 +165,7 @@ func (idx *Indexer) parkRustMountTypeLinks(graphPath string, prior, fresh []*gra
 				if n == nil || byID[n.ID] != nil {
 					continue
 				}
-				if n.Kind != graph.KindFunction {
+				if n.Kind != graph.KindType && n.Kind != graph.KindInterface && n.Kind != graph.KindFunction {
 					continue
 				}
 				byID[n.ID] = n
@@ -173,15 +173,32 @@ func (idx *Indexer) parkRustMountTypeLinks(graphPath string, prior, fresh []*gra
 				for _, sid := range graph.UnresolvedNameCandidateIDs(n) {
 					addStub(sid)
 				}
+				if n.Kind == graph.KindFunction {
+					continue
+				}
+				// Same-line references to namesakes park under their full path.
+				prefix := n.RepoPrefix
+				if prefix == "" {
+					prefix = graph.RepoPrefixOfID(n.ID)
+				}
+				for _, form := range []string{"crate::" + change.module + "::" + n.Name, change.module + "::" + n.Name} {
+					addStub(graph.UnresolvedMarker + form)
+					if prefix != "" {
+						addStub(prefix + "::" + graph.UnresolvedMarker + form)
+					}
+				}
 			}
 		}
 	}
 	if len(ids) == 0 {
 		return nil
 	}
-	kinds := []graph.EdgeKind{graph.EdgeCalls}
+	kinds := []graph.EdgeKind{graph.EdgeTypedAs, graph.EdgeReturns, graph.EdgeReferences, graph.EdgeInstantiates, graph.EdgeCalls}
 	through := func(e *graph.Edge) bool {
-		written, _ := e.Meta["rust_path"].(string)
+		written, _ := e.Meta["rust_type_path"].(string)
+		if written == "" {
+			written, _ = e.Meta["rust_path"].(string)
+		}
 		if written == "" {
 			return false
 		}
@@ -220,7 +237,7 @@ func (idx *Indexer) parkRustMountTypeLinks(graphPath string, prior, fresh []*gra
 	// Open links a mount change just made resolvable: no declaration in
 	// the target files changed (competing mounts became one, a module was
 	// added, a path now names an existing file), so revisit their files
-	// by the stub keys their function names own.
+	// by the stub keys their type and function names own.
 	for _, edges := range graph.InEdgesByNodeIDsOfKinds(idx.graph, stubIDs, kinds) {
 		for _, e := range edges {
 			if e == nil || e.FilePath == graphPath || !graph.IsUnresolvedTarget(e.To) {

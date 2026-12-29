@@ -68,12 +68,13 @@ func rustValueLibrary(pkg *graph.Node) string {
 // Only the nearest package is common to a directory. For example,
 // src/main.rs can import its own library but src/lib.rs cannot.
 type rustCargoProviders struct {
-	packages sync.Map // rustCargoDirectory -> func() *graph.Node
-	files    sync.Map // rustValueProviderKey -> func() string
-	items    sync.Map // file -> func() map[rustItemKey]*graph.Node
-	uses     sync.Map // file -> func() map[string][]rustUseItem
-	roots    sync.Map // rustValuePlace -> rustValueRoot
-	answers  sync.Map // rustValuePlace -> rustValueAnswer
+	packages      sync.Map // rustCargoDirectory -> func() *graph.Node
+	files         sync.Map // rustValueProviderKey -> func() string
+	items         sync.Map // file -> func() map[rustItemKey]*graph.Node
+	uses          sync.Map // file -> func() map[string][]rustUseItem
+	roots         sync.Map // rustValuePlace -> rustValueRoot
+	answers       sync.Map // rustValuePlace -> rustValueAnswer
+	mountEvidence sync.Map // rustAliasKey{repo, file} -> func() *rustMountEvidence
 }
 
 type rustCargoDirectory struct {

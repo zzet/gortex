@@ -23,10 +23,10 @@ func TestCanonicalizeRustTypeRef_RejectsNonTypeNames(t *testing.T) {
 
 // A tuple names one type per slot, so each slot gets its own edge.
 func TestRustCanonicalTypeRefs_ExpandsTuples(t *testing.T) {
-	assert.Equal(t, []string{"Item", "Cfg"}, rustCanonicalTypeRefs("(Item, Cfg)"))
-	assert.Equal(t, []string{"Cfg"}, rustCanonicalTypeRefs("(u8, Cfg)"),
+	assert.Equal(t, []rustTypeRef{{name: "Item"}, {name: "Cfg"}}, rustCanonicalTypeRefs("(Item, Cfg)"))
+	assert.Equal(t, []rustTypeRef{{name: "Cfg"}}, rustCanonicalTypeRefs("(u8, Cfg)"),
 		"primitives are skipped, named types are kept")
-	assert.Equal(t, []string{"Item"}, rustCanonicalTypeRefs("Vec<Item>"))
+	assert.Equal(t, []rustTypeRef{{"Item", "crate::Item"}}, rustCanonicalTypeRefs("Vec<crate::Item>"))
 }
 
 func TestRsExtractor_TupleReturnEmitsOneEdgePerSlot(t *testing.T) {

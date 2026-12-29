@@ -31,6 +31,12 @@ type rustCallChild struct {
 type rustModuleCalls struct {
 	g        graph.Reader
 	children map[rustAliasKey]rustCallChild
+	// Parallel type lookup reads immutable per-file evidence rather than
+	// sharing the mutable caches used by a single-threaded call walk.
+	evidence func(file string) *rustMountEvidence
+	// typeProviders consults Cargo dependency entries for type paths
+	// whose head names a workspace crate, not a declared module.
+	typeProviders *rustCargoProviders
 	// decls indexes one file's module declarations by scope and name; a nil
 	// node marks a name declared more than once in that scope.
 	decls     map[rustAliasKey]map[rustModuleUseKey]*graph.Node
@@ -264,7 +270,12 @@ type rustModuleFileUses struct {
 }
 
 func (c *rustModuleCalls) use(at rustCallModule, name string) (rustModuleUse, bool) {
-	u, ok := c.fileUses(at.file).named[rustModuleUseKey{scope: at.scope, name: name}]
+	key := rustModuleUseKey{scope: at.scope, name: name}
+	if c.evidence != nil {
+		u, ok := c.evidence(at.file).uses[key]
+		return u, ok
+	}
+	u, ok := c.fileUses(at.file).named[key]
 	return u, ok
 }
 
@@ -453,6 +464,9 @@ func (c *rustModuleCalls) declModule(repo string, at rustCallModule, name string
 }
 
 func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rustCallChild {
+	if c.evidence != nil {
+		return c.evidence(at.file).children[rustModuleUseKey{scope: at.scope, name: name}]
+	}
 	key := at.key(repo, name)
 	if child, ok := c.children[key]; ok {
 		return child
@@ -479,16 +493,27 @@ func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rus
 }
 
 func (c *rustModuleCalls) parent(repo string, at rustCallModule) rustCallModule {
+	parent, _ := c.parentStatus(repo, at)
+	return parent
+}
+
+// parentStatus additionally reports whether placement failed because
+// competing parents claim at (settled) rather than because no parent
+// is known (unplaced). A candidate parent proves placement either by
+// its conventionally named child or — for #[path] mounts whose file
+// name differs from the module name — by any declaration in it whose
+// resolved module is at.
+func (c *rustModuleCalls) parentStatus(repo string, at rustCallModule) (rustCallModule, bool) {
 	if at.scope != "" {
 		if i := strings.LastIndex(at.scope, "::"); i >= 0 {
 			at.scope = at.scope[:i]
 		} else {
 			at.scope = ""
 		}
-		return at
+		return at, false
 	}
 	if at.root() {
-		return rustCallModule{}
+		return rustCallModule{}, false
 	}
 	dir, name := path.Split(at.dir())
 	dir = path.Clean(dir)
@@ -499,15 +524,24 @@ func (c *rustModuleCalls) parent(repo string, at rustCallModule) rustCallModule 
 	var parent rustCallModule
 	for _, file := range parents {
 		candidate := rustCallModule{file: file}
-		if c.child(repo, candidate, name).module != at {
+		placed := c.child(repo, candidate, name).module == at
+		if !placed && c.evidence != nil {
+			for _, child := range c.evidence(file).children {
+				if child.module == at {
+					placed = true
+					break
+				}
+			}
+		}
+		if !placed {
 			continue
 		}
 		if parent.file != "" {
-			return rustCallModule{}
+			return rustCallModule{}, true
 		}
 		parent = candidate
 	}
-	return parent
+	return parent, false
 }
 
 func rustModuleVisibility(meta map[string]any) string {

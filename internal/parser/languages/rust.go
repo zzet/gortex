@@ -528,7 +528,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		if ownerID == "" {
 			ownerID = fileID
 		}
-		emitRustTypeUseEdges(ownerID, l.typeRaw, filePath, l.typeLine, result)
+		emitRustTypeUseEdges(ownerID, l.typeRaw, filePath, l.typeLine, result, rustEnclosingModulePath(l.decl, src))
 	}
 
 	sharedCallNames := rustSharedCallNames(calls)
@@ -699,6 +699,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	root.WithScratch(func() { captureValueRefCandidates(result, root, filePath, src) })
 	root.WithScratch(func() { captureFnValueCandidates(result, root, filePath, src) })
+	disambiguateRustQualifiedTypeTargets(result.Edges)
 	return result, nil
 }
 
@@ -1708,11 +1709,14 @@ func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []b
 		"receiver":   ownerName,
 		"visibility": rustVisibility(def.Node, src),
 	}
+	applyRustScopeMod(meta, def.Node, src)
 	if ownerNode.Type() == "struct_item" && rustAtFileRoot(ownerNode) {
 		meta["rust_file_root"] = true
 	}
+	fieldType := ""
 	if t := def.Node.ChildByFieldName("type"); t != nil {
-		meta["field_type"] = strings.TrimSpace(t.Content(src))
+		fieldType = strings.TrimSpace(t.Content(src))
+		meta["field_type"] = fieldType
 	}
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
@@ -1726,6 +1730,14 @@ func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []b
 		From: fieldID, To: structID, Kind: graph.EdgeMemberOf,
 		FilePath: filePath, Line: def.StartLine + 1,
 	})
+	// A named field's declared type is a type use like any other: emit
+	// the EdgeTypedAs the tuple-field pass already emits for positional
+	// fields, so find_usages on the carried type reaches struct, union
+	// and enum-variant payloads alike. The field node (not the file)
+	// owns the edge, and rust_type_path preserves any qualifier.
+	if fieldType != "" {
+		emitRustTypeUseEdges(fieldID, fieldType, filePath, def.StartLine+1, result, rustEnclosingModulePath(def.Node, src))
+	}
 }
 
 // emitNamed handles const_item / static_item — they share the same
