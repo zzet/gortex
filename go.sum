@@ -120,8 +120,6 @@ github.com/alexaandru/go-sitter-forest/gitcommit v1.9.4 h1:h4C8PRGxa2OfauFJZ7Ou4
 github.com/alexaandru/go-sitter-forest/gitcommit v1.9.4/go.mod h1:dzywHlkljvhbO6STRGNnn1OGNkku9AehNCkEGPtYIL0=
 github.com/alexaandru/go-sitter-forest/gitignore v1.9.0 h1:rLlUgfuV3DGJ7ut32GI3qAU8rh6375d6GA2dEvVdMGU=
 github.com/alexaandru/go-sitter-forest/gitignore v1.9.0/go.mod h1:CyIeJ4Z8IM0ZFaddgumQRKP7/XHW4lKX/5bHEMy5hLM=
-github.com/alexaandru/go-sitter-forest/gleam v1.9.9 h1:6104gWAx0Obl9tvbzzcDq3ntyj7slB2FjoiD9AzwHHI=
-github.com/alexaandru/go-sitter-forest/gleam v1.9.9/go.mod h1:JPvlemzwt8XlnKRoQ9X8H3JvVjzYfxf7LfuzXv4Y8Pw=
 github.com/alexaandru/go-sitter-forest/glimmer v1.9.0 h1:UNhnncX491BkRQjYgTqB+PN++4FUdZqU2IkYpOFbVMU=
 github.com/alexaandru/go-sitter-forest/glimmer v1.9.0/go.mod h1:y8/aDZDJdDr7giOh7IPizVNm5TeRgTbHDTDwjniYHLI=
 github.com/alexaandru/go-sitter-forest/glsl v1.9.1 h1:mab4vGtVxJUcJYbpC/d0xY7KF9wFxkml1m0UONDfipQ=
@@ -480,6 +478,8 @@ github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59 h1:Ak0dQNc
 github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59/go.mod h1:VDp2dbLmXdPwjWnz7xVmjLKP6U2ZJyaQrGNxbEflMPc=
 github.com/gdamore/tree-sitter-d v0.9.1 h1:3JWwd+wY2deoxLqDKumn4TDvVvul3cXpZGMLlBodrD4=
 github.com/gdamore/tree-sitter-d v0.9.1/go.mod h1:wCxKkOxf/HWM0uCbULl5PiHvQ0yWghXCG9FnUjiwXMA=
+github.com/gleam-lang/tree-sitter-gleam v1.1.1-0.20260918091344-fa6d0d94804f h1:OQAZ/btPClGzqhcvWo5LecsVz1iuA4EF7Rxg52V+NYE=
+github.com/gleam-lang/tree-sitter-gleam v1.1.1-0.20260918091344-fa6d0d94804f/go.mod h1:WyhN6RCjNNi1oTmrxdcz8UHzHPxIEviz9gUuak9crLI=
 github.com/go-logr/logr v1.4.4 h1:tG4xh9yMsRCAiodLVTxyrkzSZ9+o0L1Kg/+cPVcbP/8=
 github.com/go-logr/logr v1.4.4/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=
 github.com/go-viper/mapstructure/v2 v2.6.0 h1:UMNJPL8AWYJALWOsrdHf90VZIHi0WB1ICFrIlbUrtWs=

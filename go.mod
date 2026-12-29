@@ -59,7 +59,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/gitattributes v1.9.1
 	github.com/alexaandru/go-sitter-forest/gitcommit v1.9.4
 	github.com/alexaandru/go-sitter-forest/gitignore v1.9.0
-	github.com/alexaandru/go-sitter-forest/gleam v1.9.9
 	github.com/alexaandru/go-sitter-forest/glimmer v1.9.0
 	github.com/alexaandru/go-sitter-forest/glsl v1.9.1
 	github.com/alexaandru/go-sitter-forest/gn v1.9.0
@@ -221,6 +220,7 @@ require (
 	github.com/elixir-lang/tree-sitter-elixir v0.3.6-0.20260702090814-c4f9f5a15dda
 	github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59
 	github.com/gdamore/tree-sitter-d v0.9.1
+	github.com/gleam-lang/tree-sitter-gleam v1.1.1-0.20260918091344-fa6d0d94804f
 	github.com/go-viper/mapstructure/v2 v2.6.0
 	github.com/gofrs/flock v0.13.2
 	github.com/gomlx/go-huggingface v0.4.53

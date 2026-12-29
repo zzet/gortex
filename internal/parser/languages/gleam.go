@@ -1,31 +1,43 @@
 package languages
 
 import (
+	_ "embed"
 	"regexp"
 
-	gleamforest "github.com/alexaandru/go-sitter-forest/gleam"
+	gleam "github.com/gleam-lang/tree-sitter-gleam/bindings/go"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/forest"
 )
 
-// Gleam migration: forest's tags.scm captures `pub fn` / `fn`
+// The grammar's tags.scm captures `pub fn` / `fn`
 // functions and `pub type` / `type` definitions. Imports use
 // idiom-specific syntax (`import x/y.{A, B} as alias`) that
 // tree-sitter parses but tags.scm doesn't tag — we layer a regex
 // pass on top to emit EdgeImports for them.
 var gleamImportRe = regexp.MustCompile(`(?m)^\s*import\s+([\w/]+)`)
 
-// GleamExtractor parses Gleam source via forest + regex idiom layer.
+// GleamExtractor parses Gleam source with the forest walker + regex idiom layer.
 type GleamExtractor struct {
 	forest *forest.Extractor
 }
 
 func NewGleamExtractor() *GleamExtractor {
 	return &GleamExtractor{
-		forest: forest.New("gleam", []string{".gleam"}, gleamforest.GetLanguage, gleamforest.GetQuery),
+		forest: forest.New("gleam", []string{".gleam"}, gleam.Language, gleamQuery),
 	}
+}
+
+//go:embed gleam_tags.scm
+var gleamTagsQuery []byte
+
+// gleamQuery hands the grammar's only query to the forest walker.
+func gleamQuery(kind string, _ ...byte) []byte {
+	if kind != "tags" {
+		return nil
+	}
+	return gleamTagsQuery
 }
 
 func (e *GleamExtractor) Language() string     { return "gleam" }

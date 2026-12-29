@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	dgrammar "github.com/gdamore/tree-sitter-d/bindings/go"
+	gleam "github.com/gleam-lang/tree-sitter-gleam/bindings/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -40,6 +41,7 @@ func TestTagsQueryCopies(t *testing.T) {
 		lang   *sitter.Language
 	}{
 		{"github.com/gdamore/tree-sitter-d", dTagsQuery, sitter.NewLanguage(dgrammar.Language())},
+		{"github.com/gleam-lang/tree-sitter-gleam", gleamTagsQuery, sitter.NewLanguage(gleam.Language())},
 	} {
 		t.Run(c.module, func(t *testing.T) {
 			out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", c.module).Output()

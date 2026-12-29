@@ -383,6 +383,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			"app.json5":    policySalt + "|json@3",
 			"app.d":        policySalt + "|d@2",
 			"app.di":       policySalt + "|d@2",
+			"app.gleam":    policySalt + "|gleam@2",
 			"app.res":      policySalt + "|rescript@2",
 			"app.resi":     policySalt + "|rescript@2",
 			"app.erl":      policySalt + "|erlang@2",

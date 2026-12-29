@@ -87,7 +87,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/gitattributes` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/gitcommit` @ v1.9.4
 - `github.com/alexaandru/go-sitter-forest/gitignore` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/gleam` @ v1.9.9
 - `github.com/alexaandru/go-sitter-forest/glimmer` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/glsl` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/gn` @ v1.9.0
@@ -276,6 +275,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/fsnotify/fsnotify` @ v1.10.1
 - `github.com/fwcd/tree-sitter-kotlin` @ v0.0.0-20260411204054-55622a49bd59
 - `github.com/gdamore/tree-sitter-d` @ v0.9.1
+- `github.com/gleam-lang/tree-sitter-gleam` @ v1.1.1-0.20260918091344-fa6d0d94804f
 - `github.com/go-errors/errors` @ v1.5.1
 - `github.com/go-logr/logr` @ v1.4.4
 - `github.com/go-viper/mapstructure/v2` @ v2.5.0
