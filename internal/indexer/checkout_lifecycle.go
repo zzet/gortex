@@ -214,6 +214,7 @@ type CheckoutLifecycle struct {
 	// repositoryCleanupMu.
 	repositoryCleanupHeld          map[string]string
 	repositoryCleanupReleased      bool
+	pausedAbandonedRepoRestores    atomic.Int32
 	repositoryCleanupRetryInterval time.Duration
 	abandonedRepoRestoreMaxBackoff time.Duration
 	repositoryCleanupClock         func() time.Time
@@ -2220,6 +2221,9 @@ func (l *CheckoutLifecycle) scheduleFamilyRetry(report reconcile.FamilyReport) {
 	if unknown > 0 && (deadline == 0 || unknown < deadline) {
 		deadline = unknown
 	}
+	if deadline == 0 && l.hasPausedAbandonedRepoRestoreForFamily(report.FamilyID) {
+		deadline = l.clock().Add(l.abandonedRepoRestoreMaxInterval()).Unix()
+	}
 	l.scheduleFamilyRetryAt(report.FamilyID, deadline)
 }
 
@@ -2486,6 +2490,9 @@ func (l *CheckoutLifecycle) applyCoordinators(ctx context.Context, report reconc
 			entry.State = store_sqlite.CheckoutStateReady
 			report.Checkouts[i].State = entry.State
 		}
+		if entry.State == store_sqlite.CheckoutStateReady {
+			l.resumePausedAbandonedRepoRestoreForCheckout(ctx, entry.CheckoutID)
+		}
 		if report.PrimaryGraphID == "" || entry.State != store_sqlite.CheckoutStateReady {
 			l.stopCoordinator(entry.CheckoutID, "", false)
 			l.withdrawStaleRoute(ctx, entry.CheckoutID)
@@ -2506,11 +2513,6 @@ func (l *CheckoutLifecycle) applyCoordinators(ctx context.Context, report reconc
 		if checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic {
 			l.stopCoordinator(entry.CheckoutID, checkout.Incarnation, false)
 			l.withdrawStaleRoute(ctx, entry.CheckoutID)
-			if checkout.EffectiveMode == store_sqlite.CheckoutModeDedicated {
-				if prefix := l.prefixForCheckout(ctx, entry.CheckoutID); prefix != "" {
-					l.resumePausedAbandonedRepoRestore(prefix)
-				}
-			}
 			continue
 		}
 		if l.coordinatorAdmitted(checkout, entry.Action) {
