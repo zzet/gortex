@@ -111,6 +111,7 @@ var extractorVersions = map[string]int{
 
 	"shader":       2, // calls are recorded with their function, a declaration has its own start and end, HLSL resources and interface blocks are indexed, and comments give nothing (was: unversioned, the implicit baseline 1)
 	"coffeescript": 2, // a function whose default value has parentheses, such as `f = (a, b = (1)) -> a`, is a function, and `f = (g (x) -> x)` is not (was: unversioned, the implicit baseline 1)
+	"nim":          2, // every module of a comma list, a `std/[os, strutils]` group or a list that goes on at the next line has its own import (was: unversioned, the implicit baseline 1)
 
 	// Config files: node metadata (signatures, search signatures) now has
 	// credential values redacted at extraction, so stores re-extract them
@@ -295,6 +296,9 @@ var extractorSaltExtLang = map[string]string{
 	".r":      "r",
 	".rmd":    "r",
 	".coffee": "coffeescript",
+	".nim":    "nim",
+	".nims":   "nim",
+	".nimble": "nim",
 	".f":      "fortran",
 	".for":    "fortran",
 	".ftn":    "fortran",
