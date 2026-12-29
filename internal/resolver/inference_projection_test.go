@@ -169,3 +169,33 @@ func TestFullInferencePreservesOpaqueAdapterFallback(t *testing.T) {
 		t.Fatal("fallback missing inferred override edge")
 	}
 }
+
+func TestRustOverrideInferenceRequiresExplicitMethodEdge(t *testing.T) {
+	for _, mode := range []string{"projection", "opaque", "scoped", "frontier"} {
+		t.Run(mode, func(t *testing.T) {
+			g, typ, iface := declaredImplementsGraph("rust")
+			inherent := "repo/other::Worker<Vec<T>>.Run"
+			g.AddNode(&graph.Node{ID: inherent, Name: "Run", Kind: graph.KindMethod, Language: "rust", FilePath: "other.rs", RepoPrefix: "repo"})
+			g.AddBatch(nil, []*graph.Edge{
+				{From: inherent, To: typ, Kind: graph.EdgeMemberOf},
+				{From: typ, To: iface, Kind: graph.EdgeImplements},
+				{From: typ + ".Run", To: iface + ".Run", Kind: graph.EdgeOverrides, Origin: graph.OriginASTResolved},
+			})
+			scope := map[string]bool{typ: true, iface: true}
+			var added int
+			switch mode {
+			case "opaque":
+				added = New(&inferenceProjectionOpaqueStore{Store: g}).InferOverrides()
+			case "scoped":
+				added = New(g).InferOverridesScoped(scope)
+			case "frontier":
+				added = New(g).InferOverridesForFrontier(scope)
+			default:
+				added = New(g).InferOverrides()
+			}
+			if added != 0 || hasOverrides(g, inherent) || !hasEdgeKind(g, typ+".Run", iface+".Run", graph.EdgeOverrides) {
+				t.Fatalf("generic inference added %d edges or changed explicit Rust override", added)
+			}
+		})
+	}
+}

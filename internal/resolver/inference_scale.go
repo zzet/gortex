@@ -483,11 +483,13 @@ func isOverrideParentKind(kind graph.EdgeKind) bool {
 	return kind == graph.EdgeExtends || kind == graph.EdgeImplements || kind == graph.EdgeComposes
 }
 
+// Rust trait methods already carry explicit EdgeOverrides from the extractor.
+// Type-level trait relations do not prove which generic impl owns a method.
 func relevantOverrideParent(row graph.ScopedEdgeRow, scope map[string]bool) bool {
 	if row.Edge == nil || row.Source == nil || row.Target == nil || row.Edge.From == row.Edge.To {
 		return false
 	}
-	if !isOverrideParentKind(row.Edge.Kind) {
+	if !isOverrideParentKind(row.Edge.Kind) || row.Source.Language == "rust" {
 		return false
 	}
 	if row.Source.Kind != graph.KindType && row.Source.Kind != graph.KindInterface {
@@ -717,7 +719,8 @@ func (r *Resolver) inferOverridesByRepo(scope map[string]bool) int {
 	if scope == nil {
 		if projector, ok := r.graph.(graph.StructuralParentEdges); ok {
 			for _, row := range projector.StructuralParentEdges() {
-				if (row.FromKind != graph.KindType && row.FromKind != graph.KindInterface) ||
+				if row.FromLanguage == "rust" ||
+					(row.FromKind != graph.KindType && row.FromKind != graph.KindInterface) ||
 					(row.ToKind != graph.KindType && row.ToKind != graph.KindInterface) {
 					continue
 				}
