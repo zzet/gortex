@@ -91,48 +91,10 @@ func (idx *rustMountIndex) source(site rustMountSite) *rustMountSource {
 	return src
 }
 
-// A chain of globs needs a first prefix that can be entered without a
-// glob. Otherwise trying every ordering of N unknown imports would still
-// visit N! paths before all the cycles closed. Check all globs, even private
-// ones: a public glob's own prefix is looked up inside this module.
-func (idx *rustMountIndex) hasGlobAnchor(m *rustTestModule, src *rustMountSource) bool {
-	for _, glob := range src.globs {
-		head, _, _ := strings.Cut(strings.Trim(strings.TrimSpace(glob), ":"), "::")
-		if rustCrateKeyword(head) || head == m.root.libName {
-			return true
-		}
-		if _, ok := idx.decls[m.rustMountSite][head]; ok {
-			return true
-		}
-		if _, ok := src.items[head]; ok {
-			return true
-		}
-		if _, ok := src.imports[head]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// Glob expansion prepends to the path. Tracking whole paths would never
-// see a cycle such as a::b::a::b::missing. Keep this chain local to one
-// lookup: another branch may still supply a competing definition.
-type rustMountGlob struct {
-	parent    *rustMountGlob
-	caller, m *rustTestModule
-	head      string
-	qualified bool
-	path      string
-}
-
-func (idx *rustMountIndex) lookup(m *rustTestModule, p string) (*graph.Node, bool) {
-	return idx.lookupPath(m, m, p, 0, nil)
-}
-
 // The bool is "proven": this context was fully understood, so absence
 // can refuse other edges. False is "unknown here" (unattributed use,
 // competing decl, unexpandable wildcard, depth limit), never "absent".
-func (idx *rustMountIndex) lookupPath(caller, m *rustTestModule, p string, depth int, open *rustMountGlob) (*graph.Node, bool) {
+func (idx *rustMountIndex) lookup(caller, m *rustTestModule, p string, depth int) (*graph.Node, bool) {
 	if m == nil || depth >= rustAliasDepthLimit {
 		return nil, false
 	}
@@ -141,7 +103,7 @@ func (idx *rustMountIndex) lookupPath(caller, m *rustTestModule, p string, depth
 	}
 	head, tail, qualified := strings.Cut(p, "::")
 	if unit, ok := strings.CutSuffix(head, "#unit"); ok {
-		decl, known := idx.lookupPath(caller, m, unit, depth+1, open)
+		decl, known := idx.lookup(caller, m, unit, depth+1)
 		if decl == nil || decl.Meta["rust_unit_struct"] != true {
 			return nil, known
 		}
@@ -149,11 +111,11 @@ func (idx *rustMountIndex) lookupPath(caller, m *rustTestModule, p string, depth
 	}
 	switch head {
 	case "crate":
-		return idx.lookupPath(caller, m.root, tail, depth+1, open)
+		return idx.lookup(caller, m.root, tail, depth+1)
 	case "self":
-		return idx.lookupPath(caller, m, tail, depth+1, open)
+		return idx.lookup(caller, m, tail, depth+1)
 	case "super":
-		return idx.lookupPath(caller, m.parent, tail, depth+1, open)
+		return idx.lookup(caller, m.parent, tail, depth+1)
 	}
 	if m.lazyDir != "" {
 		idx.expand(m, m.lazyDir, true)
@@ -175,7 +137,7 @@ func (idx *rustMountIndex) lookupPath(caller, m *rustTestModule, p string, depth
 		if child == nil {
 			return nil, false // file missing/cyclic in this mount: undecidable
 		}
-		return idx.lookupPath(caller, child, tail, depth+1, open)
+		return idx.lookup(caller, child, tail, depth+1)
 	}
 	src := idx.source(m.rustMountSite)
 	if item, found := src.items[head]; found {
@@ -218,27 +180,16 @@ func (idx *rustMountIndex) lookupPath(caller, m *rustTestModule, p string, depth
 			return nil, true
 		}
 		// A re-export can name a public item inside a private module.
-		item, anchored := idx.lookupPath(m, m, joinRustUsePath(binding.source, tail), depth+1, open)
+		item, anchored := idx.lookup(m, m, joinRustUsePath(binding.source, tail), depth+1)
 		if item != nil && caller.root != m.root && item.Meta["visibility"] != "public" {
 			return nil, true
 		}
 		return item, anchored
 	}
 	if head != "" && head == m.root.libName {
-		return idx.lookupPath(caller, m.root.library, tail, depth+1, open)
+		return idx.lookup(caller, m.root.library, tail, depth+1)
 	}
-	if len(src.globs) != 0 && idx.hasGlobAnchor(m, src) {
-		for prior := open; prior != nil; prior = prior.parent {
-			if prior.m != m || prior.caller != caller || prior.head != head || prior.qualified != qualified {
-				continue
-			}
-			// A shorter path can legitimately revisit this module. Only
-			// cut a branch that still owes the entire earlier lookup.
-			if prefix, ok := strings.CutSuffix(p, prior.path); ok && (prefix == "" || strings.HasSuffix(prefix, "::")) {
-				return nil, false
-			}
-		}
-		current := rustMountGlob{open, caller, m, head, qualified, p}
+	if len(src.globs) != 0 || src.globBlocked {
 		var found *graph.Node
 		ambiguous, allKnown, eligible := false, !src.globBlocked, false
 		for _, glob := range src.globs {
@@ -250,7 +201,7 @@ func (idx *rustMountIndex) lookupPath(caller, m *rustTestModule, p string, depth
 			// the glob's module may be private while its pub use
 			// re-exports the item. The item itself must be public
 			// when viewed from another crate.
-			item, known := idx.lookupPath(m, m, joinRustUsePath(glob, p), depth+1, &current)
+			item, known := idx.lookup(m, m, joinRustUsePath(glob, p), depth+1)
 			if item != nil && caller.root != m.root && item.Meta["visibility"] != "public" {
 				item, known = nil, true
 			}
@@ -269,6 +220,9 @@ func (idx *rustMountIndex) lookupPath(caller, m *rustTestModule, p string, depth
 		}
 		if eligible {
 			return nil, allKnown
+		}
+		if src.globBlocked && caller.root == m.root {
+			return nil, false
 		}
 	}
 	return nil, false
@@ -362,7 +316,7 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 				}
 				from = modules[0]
 			}
-			resolved, known := idx.lookup(from, binding.source)
+			resolved, known := idx.lookup(from, from, binding.source, 0)
 			if !known {
 				plausible = true
 			} else if resolved != nil && resolved.ID == owner.ID {
@@ -431,12 +385,12 @@ func (idx *rustMountIndex) traitImplsFor(root *rustTestModule, id string) map[st
 			traitPath, _ := e.Meta["rust_impl_trait"].(string)
 			modules := idx.libraryModules(root, rustMountSite{file: e.FilePath})
 			for _, m := range modules {
-				decl, known := idx.lookup(m, traitPath)
+				decl, known := idx.lookup(m, m, traitPath, 0)
 				if known && (decl == nil || decl.ID != id) {
 					continue
 				}
 				for path := range strings.SplitSeq(paths, "\n") {
-					owner, resolved := idx.lookup(m, path)
+					owner, resolved := idx.lookup(m, m, path, 0)
 					if !known || !resolved || len(modules) != 1 {
 						owners[rustUseBindingName(path)] = true
 					} else if owner != nil && owner.Kind == graph.KindType {

@@ -374,8 +374,7 @@ func (f relationFreshness) requireFreshError() *mcp.CallToolResult {
 	message := fmt.Sprintf("require_fresh: %s after waiting %d ms", f.line(), f.waited.Milliseconds())
 	if len(f.files) != 0 {
 		message += ": " + strings.Join(f.files[:min(maxLabelledPendingFiles, len(f.files))], ", ")
-	}
-	if f.workspacePending {
+	} else if f.workspacePending {
 		message += "; workspace relations are waiting for startup or repository recovery to finish"
 	}
 	if f.state == "failed" {

@@ -124,7 +124,7 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 		var unknownRoots []string
 		mods := idx.modules[site]
 		for _, m := range mods {
-			item, known := idx.lookup(m, k.expr)
+			item, known := idx.lookup(m, m, k.expr, 0)
 			if item != nil && (k.kind != graph.EdgeReferences || item.Kind == graph.KindType || item.Kind == graph.KindInterface) &&
 				(k.kind != graph.EdgeCalls || item.Kind == graph.KindFunction || item.Kind == graph.KindMethod) {
 				wanted[item.ID] = append(wanted[item.ID], m.root.file)

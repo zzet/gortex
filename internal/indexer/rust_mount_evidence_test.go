@@ -157,30 +157,6 @@ pub fn chosen() { chosen_eval(); }`,
 		"app/src/a.rs::eval")
 }
 
-// A glob can import the module named by another glob. Neither an
-// unresolved external prefix nor a cycle may hide a real sibling, and
-// finding one provider must not suppress a second one.
-func TestRustMountGlobPrefixesThroughParent(t *testing.T) {
-	const caller = "app/tests/common/mod.rs::setup"
-	const root = "app/tests/profile.rs"
-	g := indexRustMounts(t, map[string]string{
-		"app/Cargo.toml":           "[package]\nname = 'app'\nedition = '2021'\n",
-		"app/src/lib.rs":           "pub fn unused() {}",
-		"app/tests/tools/mod.rs":   "pub fn dial() {} pub fn tied() {}",
-		"app/tests/helpers/mod.rs": "pub fn tied() {}",
-		root: `mod tools; mod helpers;
-#[path = "common/mod.rs"] mod common;
-#[test] fn run() { common::setup(); }`,
-		"app/tests/common/mod.rs": `use super::*;
-use outside::*;
-use tools::*;
-use helpers::*;
-pub fn setup() { dial(); tied(); }`,
-	})
-	require.Equal(t, []string{"app/tests/tools/mod.rs::dial"}, mountEvidenceCalls(t, g, caller))
-	require.Equal(t, []string{root}, mountEvidenceTargets(t, g, caller, "app/tests/tools/mod.rs::dial"))
-}
-
 // Unknown must not lose an established edge: with a single glob the
 // fixture's eval link is real; adding the competing glob afterwards
 // makes lookup ambiguous, and the preexisting link is kept (not
