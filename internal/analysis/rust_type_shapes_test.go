@@ -391,6 +391,26 @@ fn make() -> Buf { Buf { data: [0; 2] } }`, "Buf")
 	require.Contains(t, r.Errors[0], "field data type needs review")
 }
 
+// Doc comments on fields (and comments inside their types) are not
+// part of the declaration's shape: editing only them is a no-op.
+func TestVerifyChanges_RustShapeDocCommentOnlyChange(t *testing.T) {
+	verify := rustShapeFixture(t, `pub struct Packet {
+    /// the tag
+    pub tag: u8,
+    /** the data */
+    pub data: Vec<u8>,
+}
+fn make() -> Packet { Packet { tag: 1, data: vec![] } }`, "Packet")
+	r := verify(`pub struct Packet {
+    /// renamed tag docs
+    pub tag: u8,
+    /** completely different data docs */
+    pub data: Vec</* element type */ u8>,
+}`)
+	require.True(t, r.Clean, "%+v", r.Errors)
+	require.Empty(t, r.Violations)
+}
+
 // An item-level visibility-only change is classified by
 // direction, and is never reported clean/safe — widening included.
 // Only the item modifier moves in these cases; field modifiers stay.
@@ -462,7 +482,7 @@ fn make() -> Packet { Packet { tag: 1 } }`, "Packet")
 	r = verify("struct Packet { pub tag: u8 }")
 	require.Empty(t, rustShapeViolations(t, r))
 	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
-	require.Contains(t, r.Errors[0], "other declaration text changed (generics, bounds or attributes)")
+	require.Contains(t, r.Errors[0], "other declaration text changed")
 	require.NotContains(t, r.Errors[0], "visibility-only")
 
 	tuple := rustShapeFixture(t, `#[repr(C)]
@@ -473,7 +493,7 @@ fn make(v: u8) -> Packet { Packet(v) }`, "Packet")
 	r = tuple("struct Packet(pub u8);")
 	require.Empty(t, rustShapeViolations(t, r))
 	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
-	require.Contains(t, r.Errors[0], "other declaration text changed (generics, bounds or attributes)")
+	require.Contains(t, r.Errors[0], "other declaration text changed")
 	require.NotContains(t, r.Errors[0], "visibility-only")
 }
 
@@ -503,6 +523,6 @@ fn make() -> Packet<u8> { Packet { tag: 1 } }`, "Packet")
 	r = bounds("struct Packet<T: Clone> { pub tag: u8 }")
 	require.Empty(t, rustShapeViolations(t, r))
 	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
-	require.Contains(t, r.Errors[0], "other declaration text changed (generics, bounds or attributes)")
+	require.Contains(t, r.Errors[0], "other declaration text changed")
 	require.NotContains(t, r.Errors[0], "visibility-only")
 }

@@ -274,11 +274,10 @@ func (r *VerifyResult) checkRustShape(g graph.Reader, n *graph.Node, proposal st
 		check.notes = append(check.notes, visNote)
 		if onlyNote && !visibilityOnly && noVis != "" && noVis != decl.NoVisDigest {
 			// The stripped forms differ, so something beyond the
-			// modifier moved (generics, bounds, attributes, …)
-			// even though no field change was proven; say so
-			// instead of letting the visibility line read as the
-			// whole change.
-			check.notes = append(check.notes, "other declaration text changed (generics, bounds or attributes)")
+			// modifier also changed even though no field change
+			// was proven; say so instead of letting the
+			// visibility line read as the whole change.
+			check.notes = append(check.notes, "other declaration text changed")
 		}
 	}
 	if len(check.notes) == 0 {

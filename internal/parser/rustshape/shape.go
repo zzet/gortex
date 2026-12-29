@@ -116,9 +116,14 @@ func isVisWordByte(b byte) bool {
 	return b == '_' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9'
 }
 
+// leafSep separates leaf tokens in the canonical stream. It is shared:
+// hash.Hash.Write does not retain the slice, so concurrent stamps can
+// read it safely without a per-leaf allocation.
+var leafSep = []byte{0}
+
 func writeLeaf(h hash.Hash, text []byte) {
 	h.Write(text)
-	h.Write([]byte{0})
+	h.Write(leafSep)
 }
 
 func hexDigest(h hash.Hash) string {
