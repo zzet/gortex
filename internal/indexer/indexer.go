@@ -6452,7 +6452,7 @@ func (idx *Indexer) indexFile(
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
 	bindingCallers = append(bindingCallers, idx.parkReturnedImports(graphPath, priorNodes, result.Nodes, markerBatch)...)
-	bindingCallers = append(bindingCallers, idx.parkRustMountTypeLinks(graphPath, priorNodes, result.Nodes, markerBatch)...)
+	bindingCallers = append(bindingCallers, idx.parkRustMountLinks(graphPath, priorNodes, result.Nodes, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	// No subsequent stage reads source bytes or the parse tree. Release both
 	// here instead of retaining them through resolver/enrichment work; the

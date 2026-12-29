@@ -70,6 +70,11 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 		meta["declaration_only"] = true
 		if rustUsesDefaultModuleFile(def, src) {
 			meta["rust_default_module_file"] = true
+		} else if parent := def.Parent(); parent != nil && parent.Type() == "source_file" && !rustModuleMayMove(def, src) {
+			// Another branch redirects the name, not this declaration. Keep
+			// the per-branch evidence separate from the all-branches flag
+			// used by parent glob imports.
+			meta["rust_branch_default_file"] = true
 		}
 	}
 	recordRustModulePath(meta, def, src)
@@ -78,8 +83,18 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 	}
 	// A module in a function body is local to that body: scope_mod alone
 	// cannot tell it from a module-scope declaration of the same name.
+	// Stamp the enclosing function's start line (its name row, matching
+	// the function node's StartLine) so the resolver can key the
+	// declaration to that body alone.
 	if findEnclosingRustContainer(def, "block") != nil {
 		meta["rust_block_local"] = true
+		if fn := findEnclosingRustContainer(def, "function_item"); fn != nil {
+			start := int(fn.StartPoint().Row) + 1
+			if nameNode := fn.ChildByFieldName("name"); nameNode != nil {
+				start = int(nameNode.StartPoint().Row) + 1
+			}
+			meta["rust_block_fn_start"] = start
+		}
 	}
 	if doc := ExtractDocAbove(src, int(def.StartPoint().Row), DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc

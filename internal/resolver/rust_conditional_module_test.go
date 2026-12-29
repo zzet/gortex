@@ -84,7 +84,7 @@ mod imp;
 mod imp;
 fn call() { imp::f(); }
 `, unix: "pub fn f() {}", windows: "pub fn f() {}"},
-		{name: "identical path, differing visibility", source: `
+		{name: "identical path, differing visibility binds", source: `
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod imp;
@@ -92,7 +92,7 @@ mod imp;
 #[path = "unix.rs"]
 pub mod imp;
 fn call() { imp::f(); }
-`, unix: "pub fn f() {}", windows: "pub fn f() {}"},
+`, unix: "pub fn f() {}", windows: "pub fn f() {}", want: unixF},
 		{name: "single cfg_if branch", source: `
 cfg_if! {
     if #[cfg(unix)] {
@@ -198,4 +198,80 @@ fn call() { imp::f(); }
 			})
 		}
 	}
+}
+
+// Declarations naming one file under different visibilities keep the
+// narrower one: a caller inside the declaring module binds, a caller
+// outside it does not, even though one branch spells pub(super).
+func TestRustConditionalModuleRetainsNarrowerVisibility(t *testing.T) {
+	const lib = "crates/app/src/lib.rs"
+
+	t.Run("default file pair binds at the declaring file", func(t *testing.T) {
+		const internal = "crates/app/src/internal.rs"
+		g, _, _ := extractRustFixture(t, map[string]string{
+			lib:      "#[cfg(feature = \"x\")]\npub mod internal;\n#[cfg(not(feature = \"x\"))]\nmod internal;\nfn call() { internal::f(); }\n",
+			internal: "pub fn f() {}\n",
+		})
+		New(g).ResolveAll()
+		ResolveRustScopeCalls(g)
+		require.Equal(t, []string{internal + "::f"}, callTargetsFromRust(g, lib+"::call"))
+	})
+
+	t.Run("path pair retains narrower visibility", func(t *testing.T) {
+		const internal = "crates/app/src/outer/internal.rs"
+		decls := "#[cfg(feature = \"x\")]\n#[path = \"internal.rs\"]\npub(super) mod internal;\n#[cfg(not(feature = \"x\"))]\n#[path = \"internal.rs\"]\nmod internal;\n"
+		g, _, _ := extractRustFixture(t, map[string]string{
+			lib:      "mod outer {\n" + decls + "pub fn inside() { internal::f(); }\n}\nfn call() { outer::internal::f(); }\n",
+			internal: "pub fn f() {}\n",
+		})
+		New(g).ResolveAll()
+		ResolveRustScopeCalls(g)
+		require.Equal(t, []string{internal + "::f"}, callTargetsFromRust(g, lib+"::inside"),
+			"a caller inside the declaring module binds")
+		targets := callTargetsFromRust(g, lib+"::call")
+		require.Len(t, targets, 1)
+		require.True(t, graph.IsUnresolvedTarget(targets[0]),
+			"narrower (private) visibility retained, bound to %s", targets[0])
+	})
+}
+
+// Inside a file mounted by only one of two competing declarations,
+// crate:: still climbs to the crate root: the parent is the file that
+// mounts this file, even though the name stays competing outward.
+func TestRustConditionalModuleBranchParentPreserved(t *testing.T) {
+	const lib = "crates/app/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib:                           "#[cfg(unix)]\nmod imp;\n#[cfg(windows)]\n#[path = \"windows.rs\"]\nmod imp;\nmod other;\nfn call() { imp::f(); }\n",
+		"crates/app/src/imp.rs":       "pub mod child;\npub fn f() { crate::other::g(); }\npub fn sibling() { super::other::g(); }\n",
+		"crates/app/src/imp/child.rs": "pub fn run() { crate::other::g(); }\n",
+		"crates/app/src/windows.rs":   "pub fn f() {}\npub fn g() {}\n",
+		"crates/app/src/other.rs":     "pub fn g() {}\n",
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+
+	const gTarget = "crates/app/src/other.rs::g"
+	require.Equal(t, []string{gTarget}, callTargetsFromRust(g, "crates/app/src/imp.rs::f"))
+	require.Equal(t, []string{gTarget}, callTargetsFromRust(g, "crates/app/src/imp.rs::sibling"))
+	require.Equal(t, []string{gTarget}, callTargetsFromRust(g, "crates/app/src/imp/child.rs::run"))
+	outward := callTargetsFromRust(g, lib+"::call")
+	require.Len(t, outward, 1)
+	require.True(t, graph.IsUnresolvedTarget(outward[0]),
+		"the competing name itself stays open outward, bound to %s", outward[0])
+}
+
+// A module declared in a function body binds calls from that same body,
+// and no others.
+func TestRustBlockLocalModuleBindsInsideOwnBody(t *testing.T) {
+	const lib = "crates/app/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: "fn run() {\n    mod h {\n        pub fn f() {}\n    }\n    h::f();\n}\nfn other() { h::f(); }\n",
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+
+	require.Equal(t, []string{lib + "::f"}, callTargetsFromRust(g, lib+"::run"))
+	outside := callTargetsFromRust(g, lib+"::other")
+	require.Len(t, outside, 1)
+	require.True(t, graph.IsUnresolvedTarget(outside[0]), "bound to %s", outside[0])
 }
