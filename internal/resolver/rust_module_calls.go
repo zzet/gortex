@@ -31,9 +31,6 @@ type rustCallChild struct {
 type rustModuleCalls struct {
 	g        graph.Reader
 	children map[rustAliasKey]rustCallChild
-	// Parallel type lookup reads immutable per-file evidence rather than
-	// sharing the mutable caches used by a single-threaded call walk.
-	evidence func(file string) *rustMountEvidence
 	// decls indexes one file's module declarations by scope and name; a nil
 	// node marks a name declared more than once in that scope.
 	decls     map[rustAliasKey]map[rustModuleUseKey]*graph.Node
@@ -267,12 +264,7 @@ type rustModuleFileUses struct {
 }
 
 func (c *rustModuleCalls) use(at rustCallModule, name string) (rustModuleUse, bool) {
-	key := rustModuleUseKey{scope: at.scope, name: name}
-	if c.evidence != nil {
-		u, ok := c.evidence(at.file).uses[key]
-		return u, ok
-	}
-	u, ok := c.fileUses(at.file).named[key]
+	u, ok := c.fileUses(at.file).named[rustModuleUseKey{scope: at.scope, name: name}]
 	return u, ok
 }
 
@@ -461,9 +453,6 @@ func (c *rustModuleCalls) declModule(repo string, at rustCallModule, name string
 }
 
 func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rustCallChild {
-	if c.evidence != nil {
-		return c.evidence(at.file).children[rustModuleUseKey{scope: at.scope, name: name}]
-	}
 	key := at.key(repo, name)
 	if child, ok := c.children[key]; ok {
 		return child

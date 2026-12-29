@@ -149,7 +149,7 @@ func DeclarationSurfaceOf(nodes []*graph.Node) DeclarationSurface {
 			continue
 		}
 		digest := declarationDigest(node)
-		for _, key := range declarationStubKeys(node) {
+		for _, key := range graph.UnresolvedNameCandidateIDs(node) {
 			perKey[key] = append(perKey[key], digest)
 		}
 	}

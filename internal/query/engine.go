@@ -1761,7 +1761,7 @@ func (e *Engine) bfs(nodeID string, opts QueryOptions, forward bool, edgeKinds [
 		// boundary first, so the reachable set is honestly flagged as a floor.
 		if graph.IsUnresolvedTarget(neighborID) || strings.HasPrefix(neighborID, "external::") {
 			if recordBoundaries && edge != nil {
-				if reason, ok := graph.ClassifyDroppedEdge(edge); ok {
+				if reason, ok := graph.ClassifyDroppedTarget(neighborID, edge.Kind); ok {
 					key := edge.From + "\x00" + neighborID
 					if !boundarySeen[key] && len(boundaries) < 50 {
 						boundarySeen[key] = true
@@ -2195,7 +2195,7 @@ func calleeBoundariesFromAdjacency(
 			if !graph.IsUnresolvedTarget(edge.To) && !strings.HasPrefix(edge.To, "external::") {
 				continue
 			}
-			reason, ok := graph.ClassifyDroppedEdge(edge)
+			reason, ok := graph.ClassifyDroppedTarget(edge.To, edge.Kind)
 			if !ok {
 				continue
 			}

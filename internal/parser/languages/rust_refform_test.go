@@ -196,33 +196,6 @@ struct Payload {
 	}
 }
 
-// A qualified derive keeps its full written path in the reference edge so
-// the resolver cannot bind `thiserror::Error` to an unrelated same-named
-// type, and two same-base derives on one line stay distinct. The
-// unqualified entry on the same line is not dropped.
-func TestRustRefForm_DeriveQualifiedPath(t *testing.T) {
-	src := `#[derive(thiserror::Error, crate::calendar::Error, Debug)]
-struct Failure {
-    id: u32,
-}
-`
-	_, edges := runRustExtract(t, "src/lib.rs", src)
-	if !hasRef(t, edges, "thiserror::Error", "static_access") {
-		t.Errorf("qualified derive must emit static_access → unresolved::thiserror::Error; got %v", edgeTargets(edgesByKind(edges, graph.EdgeReferences)))
-	}
-	if !hasRef(t, edges, "crate::calendar::Error", "static_access") {
-		t.Errorf("second same-base qualified derive must survive on the same line")
-	}
-	if !hasRef(t, edges, "Debug", "static_access") {
-		t.Errorf("unqualified derive on the same line must not be dropped")
-	}
-	for _, e := range edges {
-		if e.Kind == graph.EdgeReferences && e.To == "unresolved::Error" {
-			t.Errorf("bare-namesake derive reference emitted: %+v", e)
-		}
-	}
-}
-
 // TestRustRefForm_Negatives checks the false-positive guards: lowercase
 // function calls, primitive let annotations, all-lowercase module paths,
 // and `self::`/`crate::` paths emit no reference-form edges.

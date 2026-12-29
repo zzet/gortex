@@ -29,39 +29,8 @@ pub struct Dto { x: i32 }
 `)
 	require.Contains(t, impls, "probe.rs::Dto -> unresolved::Debug")
 	assert.Equal(t, "derive", impls["probe.rs::Dto -> unresolved::Debug"].Meta["via"])
-	assert.Equal(t, "Debug", impls["probe.rs::Dto -> unresolved::Debug"].Meta["rust_type_path"])
-	require.Contains(t, impls, "probe.rs::Dto -> unresolved::Serialize")
-	assert.Equal(t, "serde::Serialize", impls["probe.rs::Dto -> unresolved::Serialize"].Meta["rust_type_path"])
-}
-
-// Two qualified derives with the same base name on one line are distinct
-// traits; neither may be dropped or collapsed onto the bare base.
-func TestRsExtractor_DeriveQualifiedSameBaseDistinct(t *testing.T) {
-	impls := rustImplementsEdges(t, `#[derive(thiserror::Error, crate::calendar::Error)]
-pub struct Failure { x: i32 }
-`)
-	require.Contains(t, impls, "probe.rs::Failure -> unresolved::thiserror::Error")
-	require.Contains(t, impls, "probe.rs::Failure -> unresolved::crate::calendar::Error")
-	assert.NotContains(t, impls, "probe.rs::Failure -> unresolved::Error")
-
-	_, edges := rustNodesByID(t, `#[derive(thiserror::Error)]
-pub struct Failure { x: i32 }
-`)
-	var annotated bool
-	for _, e := range edges {
-		if e.Kind == graph.EdgeAnnotated && e.To == "annotation::rust::thiserror::Error" {
-			annotated = true
-		}
-	}
-	assert.True(t, annotated, "the annotation edge keeps the written derive path")
-
-	// A leading `::` marks an external absolute path; it is preserved so
-	// the resolver can never exact-bind it to a local trait.
-	absolute := rustImplementsEdges(t, `#[derive(::thiserror::Error)]
-pub struct Failure { x: i32 }
-`)
-	require.Contains(t, absolute, "probe.rs::Failure -> unresolved::Error")
-	assert.Equal(t, "::thiserror::Error", absolute["probe.rs::Failure -> unresolved::Error"].Meta["rust_type_path"])
+	require.Contains(t, impls, "probe.rs::Dto -> unresolved::Serialize",
+		"a path-qualified derive resolves to its base trait name")
 }
 
 // A marker impl carries no methods, so the method-level EdgeOverrides

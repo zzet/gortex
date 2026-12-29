@@ -74,64 +74,40 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		return fileID
 	}
 
-	// curScope is the inline module enclosing the node currently being
-	// visited. File-owned edges (no enclosing function) carry it as
-	// rust_scope_mod so the resolver does not read their written paths
-	// against the file root instead of the nested module they sit in.
-	curScope := ""
-
 	// emitInstantiate appends an EdgeInstantiates from the enclosing owner
 	// to the constructed type. typeName is the raw spelling; it is
 	// canonicalized and primitive-gated before the edge is created.
 	emitInstantiate := func(ownerID, typeName string, line int) {
-		canon, qual := canonicalizeRustTypeRefPath(typeName)
+		canon := canonicalizeRustTypeRef(typeName)
 		if canon == "" || isRustPrimitive(canon) || !isRustCapitalized(canon) {
 			return
 		}
-		key := ownerID + "\x00" + rustTypeUseKeyName(canon, qual) + "\x00" + strconv.Itoa(line) + "\x00inst"
+		key := ownerID + "\x00" + canon + "\x00" + strconv.Itoa(line) + "\x00inst"
 		if seen[key] {
 			return
 		}
 		seen[key] = true
-		edge := &graph.Edge{
+		result.Edges = append(result.Edges, &graph.Edge{
 			From:     ownerID,
 			To:       "unresolved::" + canon,
 			Kind:     graph.EdgeInstantiates,
 			FilePath: filePath,
 			Line:     line,
 			Origin:   graph.OriginASTResolved,
-		}
-		if qual != "" || curScope != "" {
-			meta := map[string]any{}
-			if qual != "" {
-				meta["rust_type_path"] = qual
-			}
-			if curScope != "" {
-				meta["rust_scope_mod"] = curScope
-			}
-			edge.Meta = meta
-		}
-		result.Edges = append(result.Edges, edge)
+		})
 	}
 
 	// emitRef appends an EdgeReferences carrying a ref_context role.
 	emitRef := func(ownerID, typeName, useKind string, line int) {
-		canon, qual := canonicalizeRustTypeRefPath(typeName)
+		canon := canonicalizeRustTypeRef(typeName)
 		if canon == "" || isRustPrimitive(canon) || !isRustCapitalized(canon) {
 			return
 		}
-		key := ownerID + "\x00" + rustTypeUseKeyName(canon, qual) + "\x00" + strconv.Itoa(line) + "\x00" + useKind
+		key := ownerID + "\x00" + canon + "\x00" + strconv.Itoa(line) + "\x00" + useKind
 		if seen[key] {
 			return
 		}
 		seen[key] = true
-		meta := map[string]any{"ref_context": useKind}
-		if qual != "" {
-			meta["rust_type_path"] = qual
-		}
-		if curScope != "" {
-			meta["rust_scope_mod"] = curScope
-		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     ownerID,
 			To:       "unresolved::" + canon,
@@ -139,46 +115,12 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			FilePath: filePath,
 			Line:     line,
 			Origin:   graph.OriginASTResolved,
-			Meta:     meta,
-		})
-	}
-
-	// emitDeriveRef is emitRef specialised for #[derive(...)] entries: the
-	// written path is preserved (`thiserror::Error` stays qualified) so the
-	// resolver cannot bind it to an unrelated same-named type. Unqualified
-	// entries reduce to their bare name, exactly as emitRef did.
-	emitDeriveRef := func(ownerID, typeName string, line int) {
-		path := rustDerivePath(typeName)
-		if path == "" {
-			return
-		}
-		base := rustTraitPathBaseName(path)
-		if base == "" || isRustPrimitive(base) || !isRustCapitalized(base) {
-			return
-		}
-		key := ownerID + "\x00" + path + "\x00" + strconv.Itoa(line) + "\x00derive"
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		meta := map[string]any{"ref_context": "static_access", "via": "derive", "rust_type_path": path}
-		if curScope != "" {
-			meta["rust_scope_mod"] = curScope
-		}
-		result.Edges = append(result.Edges, &graph.Edge{
-			From:     ownerID,
-			To:       graph.UnresolvedMarker + base,
-			Kind:     graph.EdgeReferences,
-			FilePath: filePath,
-			Line:     line,
-			Origin:   graph.OriginASTResolved,
-			Meta:     meta,
+			Meta:     map[string]any{"ref_context": useKind},
 		})
 	}
 
 	walkRustNodes(root, func(n *sitter.Node) bool {
 		line := int(n.StartPoint().Row) + 1
-		curScope = rustEnclosingModulePath(n, src)
 		switch n.Type() {
 
 		case "use_declaration":
@@ -290,16 +232,8 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			if p := n.Parent(); isRustCalleePath(n) || p != nil && p.Type() == "impl_item" {
 				break
 			}
-			if rustInDeriveTokenTree(n, src) {
-				break // the attribute_item arm owns derive entries, path intact
-			}
 			if p := n.Parent(); p != nil && p.Type() == "struct_expression" {
 				break // the literal's values edge carries its exact parent type
-			}
-			if p := n.Parent(); p != nil && p.Type() == "type_arguments" {
-				break // the generic_arg case owns this type path; a second
-				// static_access row here would collapse onto it in the
-				// graph edge key and overwrite its role metadata
 			}
 			// A value operand owns both the member and the type. Tuples,
 			// patterns and local heads still need the variant pass below.
@@ -318,7 +252,7 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		case "attribute_item":
 			// `#[derive(Foo, Bar)]` — each derive macro name is a static
 			// reference to a trait/derive. Other attributes are ignored.
-			emitRustDeriveRefs(n, owner(line), src, emitDeriveRef, line)
+			emitRustDeriveRefs(n, owner(line), src, emitRef, line)
 
 		case "type_arguments":
 			// Generic argument list `<Foo>`, `<K, Bar>`, `<Foo, MyError>`,
@@ -338,15 +272,10 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			// lowercase names exactly as the other Rust reference forms do.
 			emitArg := func(spelling string) {
 				canon := canonicalizeRustTypeRef(spelling)
-				// A qualified spelling can never name a type
-				// parameter, whatever bare names the file declares.
-				if canon == "" || typeParams[canon] && !strings.Contains(spelling, "::") {
+				if canon == "" || typeParams[canon] {
 					return
 				}
-				// Pass the original spelling so emitRef preserves any
-				// qualifier as rust_type_path evidence; it re-canonicalizes
-				// for the edge target exactly as before.
-				emitRef(owner(line), spelling, graph.RefContextGenericArg, line)
+				emitRef(owner(line), canon, graph.RefContextGenericArg, line)
 			}
 			for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
 				c := n.NamedChild(i)
@@ -458,9 +387,8 @@ func rustDeclaredTypeParams(root *sitter.Node, src []byte) map[string]bool {
 
 // emitRustDeriveRefs pulls the derive-macro names out of a
 // `#[derive(A, B)]` attribute_item and emits a static_access reference for
-// each Capitalized name, preserving any module path the entry writes.
-// Non-derive attributes contribute nothing.
-func emitRustDeriveRefs(attrItem *sitter.Node, ownerID string, src []byte, emitRef func(ownerID, typeName string, line int), line int) {
+// each Capitalized name. Non-derive attributes contribute nothing.
+func emitRustDeriveRefs(attrItem *sitter.Node, ownerID string, src []byte, emitRef func(ownerID, typeName, useKind string, line int), line int) {
 	for i, _nc := 0, int(attrItem.NamedChildCount()); i < _nc; i++ {
 		attr := attrItem.NamedChild(i)
 		if attr == nil || attr.Type() != "attribute" {
@@ -476,37 +404,18 @@ func emitRustDeriveRefs(attrItem *sitter.Node, ownerID string, src []byte, emitR
 			if c == nil || c.Type() != "token_tree" {
 				continue
 			}
-			// Read the entries from the token text, not the token-tree
-			// children: a qualified path (`thiserror::Error`) may tokenize
-			// as separate identifiers, which would lose the qualifier this
-			// pass exists to preserve.
-			args := c.Content(src)
-			if len(args) >= 2 && args[0] == '(' && args[len(args)-1] == ')' {
-				args = args[1 : len(args)-1]
-			}
-			for _, entry := range rustSplitTopLevel(args, ',') {
-				if entry = strings.TrimSpace(entry); entry != "" {
-					emitRef(ownerID, entry, line)
+			for k, _nc := 0, int(c.NamedChildCount()); k < _nc; k++ {
+				id := c.NamedChild(k)
+				if id == nil {
+					continue
+				}
+				switch id.Type() {
+				case "identifier", "scoped_identifier", "type_identifier", "scoped_type_identifier":
+					emitRef(ownerID, id.Content(src), "static_access", line)
 				}
 			}
 		}
 	}
-}
-
-// rustInDeriveTokenTree reports whether n sits inside the token tree of a
-// `#[derive(...)]` attribute. Derive entries are emitted by the
-// attribute_item arm with their full written path; the generic scoped
-// path-access fallback would additionally reduce them to a bare base name.
-func rustInDeriveTokenTree(n *sitter.Node, src []byte) bool {
-	if n == nil || n.Parent() == nil || n.Parent().Type() != "token_tree" {
-		return false
-	}
-	attr := n.Parent().Parent()
-	if attr == nil || attr.Type() != "attribute" {
-		return false
-	}
-	head := attr.NamedChild(0)
-	return head != nil && head.Content(src) == "derive"
 }
 
 // rustScopedReceiverType recovers the type a scoped call's path names —
@@ -583,20 +492,6 @@ func rustScopedHead(n *sitter.Node, src []byte) string {
 //
 // Returns "" when no Capitalized type can be recovered.
 func rustPathAccessType(n *sitter.Node, src []byte) string {
-	if n.Type() == "scoped_type_identifier" {
-		// A pure type path names its type at the last segment; keep
-		// the whole qualifier so same-named types in different
-		// modules stay distinct evidence for the resolver.
-		full := strings.TrimSpace(n.Content(src))
-		if idx := strings.IndexByte(full, '<'); idx > 0 {
-			full = strings.TrimSpace(full[:idx])
-		}
-		segs := strings.Split(full, "::")
-		if isRustCapitalized(strings.TrimSpace(segs[len(segs)-1])) {
-			return full
-		}
-		return ""
-	}
 	head := rustScopedHead(n, src)
 	if head != "" && isRustCapitalized(head) {
 		return head

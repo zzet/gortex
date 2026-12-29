@@ -21,7 +21,7 @@ func emitRustFunctionShape(ownerID string, funcNode *sitter.Node, src []byte, fi
 		emitRustParamNodes(ownerID, params, src, filePath, declLine, result)
 	}
 	if rt := rustReturnTypeRaw(funcNode, src); rt != "" {
-		emitRustReturnEdges(ownerID, rt, filePath, declLine, result, rustEnclosingModulePath(funcNode, src))
+		emitRustReturnEdges(ownerID, rt, filePath, declLine, result)
 	}
 	emitRustGenericParamNodes(ownerID, funcNode, src, filePath, result)
 	if body := funcNode.ChildByFieldName("body"); body != nil {
@@ -156,7 +156,6 @@ func emitRustParamNodes(ownerID string, params *sitter.Node, src []byte, filePat
 		typeRaw := typ.Content(src)
 		paramID := ownerID + "#param:" + name + "@" + strconv.Itoa(pos)
 		meta := map[string]any{"position": pos}
-		applyRustScopeMod(meta, decl, src)
 		if typeRaw != "" {
 			meta["type"] = typeRaw
 		}
@@ -178,7 +177,16 @@ func emitRustParamNodes(ownerID string, params *sitter.Node, src []byte, filePat
 			Line:     startLine,
 			Origin:   graph.OriginASTResolved,
 		})
-		emitRustTypeUseEdges(paramID, typeRaw, filePath, startLine, result, rustEnclosingModulePath(decl, src))
+		for _, canon := range rustCanonicalTypeRefs(typeRaw) {
+			result.Edges = append(result.Edges, &graph.Edge{
+				From:     paramID,
+				To:       "unresolved::" + canon,
+				Kind:     graph.EdgeTypedAs,
+				FilePath: filePath,
+				Line:     startLine,
+				Origin:   graph.OriginASTInferred,
+			})
+		}
 		pos++
 	}
 }
@@ -207,28 +215,23 @@ func rustReturnTypeRaw(funcNode *sitter.Node, src []byte) string {
 	return ""
 }
 
-func emitRustReturnEdges(ownerID, returnText, filePath string, line int, result *parser.ExtractionResult, scope string) {
+func emitRustReturnEdges(ownerID, returnText, filePath string, line int, result *parser.ExtractionResult) {
 	if returnText == "" {
 		return
 	}
 	// A tuple return names one type per slot, so each gets its own edge
 	// at its own position.
-	for i, ref := range rustCanonicalTypeRefs(returnText) {
-		meta := map[string]any{"position": i}
-		if ref.path != "" {
-			meta["rust_type_path"] = ref.path
-		}
-		if scope != "" {
-			meta["rust_scope_mod"] = scope
-		}
+	for i, t := range rustCanonicalTypeRefs(returnText) {
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     ownerID,
-			To:       "unresolved::" + ref.name,
+			To:       "unresolved::" + t,
 			Kind:     graph.EdgeReturns,
 			FilePath: filePath,
 			Line:     line,
 			Origin:   graph.OriginASTInferred,
-			Meta:     meta,
+			Meta: map[string]any{
+				"position": i,
+			},
 		})
 	}
 }
@@ -242,30 +245,19 @@ func emitRustReturnEdges(ownerID, returnText, filePath string, line int, result 
 // edge only fires for workspace-resolvable types. Mirrors the param /
 // return function-shape emission so a type used only in a local binding
 // is still visible to find_usages without a language server.
-func emitRustTypeUseEdges(ownerID, typeText, filePath string, line int, result *parser.ExtractionResult, scope string) {
+func emitRustTypeUseEdges(ownerID, typeText, filePath string, line int, result *parser.ExtractionResult) {
 	if ownerID == "" || typeText == "" {
 		return
 	}
-	for _, ref := range rustCanonicalTypeRefs(typeText) {
-		edge := &graph.Edge{
+	for _, canon := range rustCanonicalTypeRefs(typeText) {
+		result.Edges = append(result.Edges, &graph.Edge{
 			From:     ownerID,
-			To:       "unresolved::" + ref.name,
+			To:       "unresolved::" + canon,
 			Kind:     graph.EdgeTypedAs,
 			FilePath: filePath,
 			Line:     line,
 			Origin:   graph.OriginASTInferred,
-		}
-		if ref.path != "" || scope != "" {
-			meta := make(map[string]any, 2)
-			if ref.path != "" {
-				meta["rust_type_path"] = ref.path
-			}
-			if scope != "" {
-				meta["rust_scope_mod"] = scope
-			}
-			edge.Meta = meta
-		}
-		result.Edges = append(result.Edges, edge)
+		})
 	}
 }
 
@@ -305,23 +297,9 @@ func emitRustGenericParamNodes(ownerID string, funcNode *sitter.Node, src []byte
 // Result<X, _> → X, Option<X> → X, Box<X> → X, Vec<X> → X, &X → X,
 // &mut X → X.
 func canonicalizeRustTypeRef(t string) string {
-	name, _ := canonicalizeRustTypeRefPath(t)
-	return name
-}
-
-// canonicalizeRustTypeRefPath is canonicalizeRustTypeRef's single
-// pass: it returns the basename the resolver's generic cascade keys
-// on together with the qualifier-preserving spelling (`crate::a::Row`,
-// `super::Plan`) the resolver's proven-scope pass needs. Wrappers and
-// references unwrap exactly as the basename-only form always did; a
-// qualified wrapper head keeps its path (`std::vec::Vec<Row>` →
-// name Vec, path std::vec::Vec). The path is "" when any segment is
-// not a plain identifier — the basename still resolves as before,
-// just without qualifier evidence.
-func canonicalizeRustTypeRefPath(t string) (string, string) {
 	t = strings.TrimSpace(t)
 	if t == "" {
-		return "", ""
+		return ""
 	}
 	// Strip leading & / &mut / &'a / &'static.
 	for {
@@ -347,7 +325,7 @@ func canonicalizeRustTypeRefPath(t string) (string, string) {
 		prefix := wrapper + "<"
 		if strings.HasPrefix(t, prefix) && strings.HasSuffix(t, ">") {
 			inner := t[len(prefix) : len(t)-1]
-			return canonicalizeRustTypeRefPath(inner)
+			return canonicalizeRustTypeRef(inner)
 		}
 	}
 	// Result<X, _> — pick the success type only.
@@ -364,11 +342,11 @@ func canonicalizeRustTypeRefPath(t string) (string, string) {
 				depth--
 			case ',':
 				if depth == 0 {
-					return canonicalizeRustTypeRefPath(strings.TrimSpace(inner[:i]))
+					return canonicalizeRustTypeRef(strings.TrimSpace(inner[:i]))
 				}
 			}
 		}
-		return canonicalizeRustTypeRefPath(inner)
+		return canonicalizeRustTypeRef(inner)
 	}
 	// impl Trait — pick the trait name.
 	if strings.HasPrefix(t, "impl ") {
@@ -376,19 +354,19 @@ func canonicalizeRustTypeRefPath(t string) (string, string) {
 		if idx := strings.Index(t, "+"); idx > 0 {
 			t = strings.TrimSpace(t[:idx])
 		}
-		return canonicalizeRustTypeRefPath(t)
+		return canonicalizeRustTypeRef(t)
 	}
 	// dyn Trait
 	if strings.HasPrefix(t, "dyn ") {
 		t = strings.TrimSpace(t[4:])
-		return canonicalizeRustTypeRefPath(t)
+		return canonicalizeRustTypeRef(t)
 	}
 	// Raw pointers: *const T / *mut T.
 	if strings.HasPrefix(t, "*") {
 		t = strings.TrimSpace(t[1:])
 		t = strings.TrimPrefix(t, "const ")
 		t = strings.TrimPrefix(t, "mut ")
-		return canonicalizeRustTypeRefPath(strings.TrimSpace(t))
+		return canonicalizeRustTypeRef(strings.TrimSpace(t))
 	}
 	// Slices and arrays: [T] and [T; N] both carry T.
 	if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
@@ -396,7 +374,7 @@ func canonicalizeRustTypeRefPath(t string) (string, string) {
 		if parts := rustSplitTopLevel(inner, ';'); len(parts) > 0 {
 			inner = parts[0]
 		}
-		return canonicalizeRustTypeRefPath(inner)
+		return canonicalizeRustTypeRef(inner)
 	}
 	// Strip generic <...> tail.
 	if idx := strings.Index(t, "<"); idx > 0 {
@@ -411,110 +389,44 @@ func canonicalizeRustTypeRefPath(t string) (string, string) {
 	if idx := strings.Index(t, "+"); idx > 0 {
 		t = strings.TrimSpace(t[:idx])
 	}
-	// The basename is the final path segment: crate::foo::Bar → Bar.
-	t = strings.TrimSpace(t)
-	name := t
+	// Strip module path: crate::foo::Bar → Bar.
 	if idx := strings.LastIndex(t, "::"); idx >= 0 {
-		name = t[idx+2:]
+		t = t[idx+2:]
 	}
-	name = strings.TrimSpace(name)
+	t = strings.TrimSpace(t)
 	// Anything still carrying punctuation is not a type name. Emitting
 	// it anyway produced targets like "unresolved::u8, u16" and
 	// "unresolved::[Item]" — edges that can never resolve and that
 	// pollute every unresolved-reference report.
-	if !rustSimpleIdentifier(name) {
-		return "", ""
+	if !rustSimpleIdentifier(t) {
+		return ""
 	}
-	if t == name {
-		return name, name
-	}
-	if strings.ContainsAny(t, " \t\r\n") {
-		t = strings.Join(strings.Fields(t), "")
-	}
-	for seg := range strings.SplitSeq(strings.TrimPrefix(t, "::"), "::") {
-		if !rustSimpleIdentifier(seg) {
-			return name, ""
-		}
-	}
-	return name, t
+	return t
 }
 
-type rustTypeRef struct {
-	name string
-	path string
-}
-
-// A tuple names one type per element. Keep each element's module path.
-func rustCanonicalTypeRefs(t string) []rustTypeRef {
+// rustCanonicalTypeRefs expands a type expression into every named type
+// it mentions at the top level. A tuple names one type per element, so
+// `(Config, Sender)` must not be collapsed to a single garbage target
+// the way stripping its parens used to.
+func rustCanonicalTypeRefs(t string) []string {
 	t = strings.TrimSpace(t)
 	// Only a genuine tuple — parens wrapping a top-level comma list.
 	if strings.HasPrefix(t, "(") && strings.HasSuffix(t, ")") {
 		inner := strings.TrimSpace(t[1 : len(t)-1])
 		if parts := rustSplitTopLevel(inner, ','); len(parts) > 1 {
-			out := make([]rustTypeRef, 0, len(parts))
+			out := make([]string, 0, len(parts))
 			for _, p := range parts {
-				if ref := rustTypeRefOf(p); ref.name != "" {
-					out = append(out, ref)
+				if canon := canonicalizeRustTypeRef(p); canon != "" && !isRustPrimitive(canon) {
+					out = append(out, canon)
 				}
 			}
 			return out
 		}
 	}
-	if ref := rustTypeRefOf(t); ref.name != "" {
-		return []rustTypeRef{ref}
+	if canon := canonicalizeRustTypeRef(t); canon != "" && !isRustPrimitive(canon) {
+		return []string{canon}
 	}
 	return nil
-}
-
-// rustTypeUseKeyName is the dedup identity of a type-use edge inside
-// one extraction pass: the qualifier-preserving spelling when there
-// is one, so two same-basename types from different modules on one
-// line stay distinct rows instead of collapsing to the basename.
-func rustTypeUseKeyName(canon, qual string) string {
-	if qual != "" {
-		return qual
-	}
-	return canon
-}
-
-// Keep bare targets for name-based incremental lookup unless different
-// paths would otherwise share an edge key (e.g. a tuple of two Row types).
-func disambiguateRustQualifiedTypeTargets(edges []*graph.Edge) {
-	type key struct {
-		from, to string
-		kind     graph.EdgeKind
-		line     int
-	}
-	paths := make(map[key]string)
-	collisions := false
-	for _, e := range edges {
-		p, _ := e.Meta["rust_type_path"].(string)
-		if p == "" {
-			continue
-		}
-		k := key{e.From, e.To, e.Kind, e.Line}
-		if prev, ok := paths[k]; ok && prev != p {
-			p = ""
-			collisions = true
-		}
-		paths[k] = p
-	}
-	if !collisions {
-		return
-	}
-	for _, e := range edges {
-		if p, _ := e.Meta["rust_type_path"].(string); strings.Contains(p, "::") && paths[key{e.From, e.To, e.Kind, e.Line}] == "" {
-			e.To = "unresolved::" + p
-		}
-	}
-}
-
-func rustTypeRefOf(t string) rustTypeRef {
-	name, path := canonicalizeRustTypeRefPath(t)
-	if name == "" || isRustPrimitive(name) {
-		return rustTypeRef{}
-	}
-	return rustTypeRef{name: name, path: path}
 }
 
 func isRustPrimitive(t string) bool {

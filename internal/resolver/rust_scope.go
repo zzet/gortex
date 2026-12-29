@@ -805,9 +805,6 @@ func rustMethodOwnerDerivesDefault(g graph.Reader, method *graph.Node) bool {
 			if graph.UnresolvedName(impl.To) == "Default" {
 				return true
 			}
-			if path, _ := impl.Meta["rust_type_path"].(string); path == "Default" || strings.HasSuffix(path, "::Default") {
-				return true
-			}
 			if trait := g.GetNode(impl.To); trait != nil && trait.Language == "rust" && trait.Name == "Default" &&
 				(trait.Kind == graph.KindInterface || trait.Meta["kind"] == "annotation") {
 				return true

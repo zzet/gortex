@@ -528,7 +528,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		if ownerID == "" {
 			ownerID = fileID
 		}
-		emitRustTypeUseEdges(ownerID, l.typeRaw, filePath, l.typeLine, result, rustEnclosingModulePath(l.decl, src))
+		emitRustTypeUseEdges(ownerID, l.typeRaw, filePath, l.typeLine, result)
 	}
 
 	sharedCallNames := rustSharedCallNames(calls)
@@ -699,7 +699,6 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	root.WithScratch(func() { captureValueRefCandidates(result, root, filePath, src) })
 	root.WithScratch(func() { captureFnValueCandidates(result, root, filePath, src) })
-	disambiguateRustQualifiedTypeTargets(result.Edges)
 	return result, nil
 }
 
@@ -1402,21 +1401,19 @@ func emitRustAnnotationEdges(attrs []*sitter.Node, fromID, filePath string, src 
 					continue
 				}
 				emit(traitName, "")
-				// Park under the terminal name so a declaration-only save
-				// finds this use even through a renamed module mount.
-				path := rustDerivePath(traitName)
-				if path == "" {
+				// A derive really does implement the trait — it is how
+				// most Rust types acquire Debug, Clone, Serialize. The
+				// annotation edge alone left find_implementations and
+				// get_class_hierarchy blind to all of them.
+				base := rustTraitPathBaseName(traitName)
+				if base == "" {
 					continue
 				}
-				meta := map[string]any{"via": "derive", "rust_type_path": path}
-				if scope := rustEnclosingModulePath(attr, src); scope != "" {
-					meta["rust_scope_mod"] = scope
-				}
 				result.Edges = append(result.Edges, &graph.Edge{
-					From: fromID, To: graph.UnresolvedMarker + rustTraitPathBaseName(path),
+					From: fromID, To: "unresolved::" + base,
 					Kind: graph.EdgeImplements, FilePath: filePath, Line: line,
 					Origin: graph.OriginASTInferred,
-					Meta:   meta,
+					Meta:   map[string]any{"via": "derive"},
 				})
 			}
 			continue
@@ -1711,14 +1708,11 @@ func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []b
 		"receiver":   ownerName,
 		"visibility": rustVisibility(def.Node, src),
 	}
-	applyRustScopeMod(meta, def.Node, src)
 	if ownerNode.Type() == "struct_item" && rustAtFileRoot(ownerNode) {
 		meta["rust_file_root"] = true
 	}
-	fieldType := ""
 	if t := def.Node.ChildByFieldName("type"); t != nil {
-		fieldType = strings.TrimSpace(t.Content(src))
-		meta["field_type"] = fieldType
+		meta["field_type"] = strings.TrimSpace(t.Content(src))
 	}
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
@@ -1732,14 +1726,6 @@ func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []b
 		From: fieldID, To: structID, Kind: graph.EdgeMemberOf,
 		FilePath: filePath, Line: def.StartLine + 1,
 	})
-	// A named field's declared type is a type use like any other: emit
-	// the EdgeTypedAs the tuple-field pass already emits for positional
-	// fields, so find_usages on the carried type reaches struct, union
-	// and enum-variant payloads alike. The field node (not the file)
-	// owns the edge, and rust_type_path preserves any qualifier.
-	if fieldType != "" {
-		emitRustTypeUseEdges(fieldID, fieldType, filePath, def.StartLine+1, result, rustEnclosingModulePath(def.Node, src))
-	}
 }
 
 // emitNamed handles const_item / static_item — they share the same
@@ -2003,40 +1989,6 @@ func rustImplTraitName(fn *sitter.Node, src []byte) string {
 		return ""
 	}
 	return rustTraitPathBaseName(tr.Content(src))
-}
-
-// rustDerivePath normalizes one #[derive(...)] entry to the trait path it
-// writes: whitespace removed, any generic tail dropped, a leading `::`
-// (external absolute path) preserved, and raw identifiers (`r#Error`)
-// unescaped. Returns "" when any
-// segment is not a simple identifier, so a malformed entry emits no
-// implements/reference edge (its annotation edge still records the text).
-func rustDerivePath(entry string) string {
-	entry = strings.TrimSpace(entry)
-	if i := strings.Index(entry, "<"); i >= 0 {
-		entry = entry[:i]
-	}
-	entry = strings.Join(strings.Fields(entry), "")
-	// A leading `::` is an absolute (external-crate) path. Keep the marker:
-	// stripping it would make `::thiserror::Error` indistinguishable from a
-	// crate-relative path the resolver could exact-bind to a local trait.
-	absolute := strings.HasPrefix(entry, "::")
-	entry = strings.TrimPrefix(entry, "::")
-	if entry == "" {
-		return ""
-	}
-	parts := strings.Split(entry, "::")
-	for i, part := range parts {
-		part = strings.TrimPrefix(part, "r#")
-		if !rustSimpleIdentifier(part) {
-			return ""
-		}
-		parts[i] = part
-	}
-	if absolute {
-		return "::" + strings.Join(parts, "::")
-	}
-	return strings.Join(parts, "::")
 }
 
 // rustTraitPathBaseName reduces a trait reference (possibly scoped and/or

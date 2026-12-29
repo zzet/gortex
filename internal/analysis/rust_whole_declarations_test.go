@@ -350,52 +350,6 @@ func TestVerifyChanges_RustDeriveRemoval(t *testing.T) {
 	require.NotEmpty(t, r.Errors)
 }
 
-// A qualified derive (`thiserror::Error`) is indexed under its written
-// path: it never binds to the unrelated same-named local `Error` struct,
-// and derive-removal verification still recognizes it by its base name.
-func TestVerifyChanges_RustQualifiedDeriveRemoval(t *testing.T) {
-	src := `#[derive(thiserror::Error)]
-pub struct Failure { msg: String }
-pub struct Error { day: u32 }
-pub fn describe(f: &Failure) -> String { f.msg.clone() }
-`
-	g := graph.New()
-	extracted, err := languages.NewRustExtractor().Extract("src/lib.rs", []byte(src))
-	require.NoError(t, err)
-	if extracted.Tree != nil {
-		defer extracted.Tree.Close()
-	}
-	g.AddBatch(extracted.Nodes, extracted.Edges)
-	resolver.New(g).ResolveAll()
-	resolver.ResolveRustScopeCalls(g)
-
-	const failureID = "src/lib.rs::Failure"
-	var deriveTo string
-	for _, e := range g.GetOutEdges(failureID) {
-		if e.Kind == graph.EdgeImplements && e.Meta["via"] == "derive" {
-			require.Equal(t, "thiserror::Error", e.Meta["rust_type_path"])
-			deriveTo = e.To
-		}
-	}
-	require.True(t, graph.IsUnresolvedTarget(deriveTo),
-		"qualified derive must not bind the unrelated local Error struct")
-
-	verify := func(proposal string) *VerifyResult {
-		return VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: failureID, NewSignature: proposal}})
-	}
-
-	// Retaining the qualified derive records no removal verdict.
-	r := verify("#[derive(thiserror::Error)]\npub struct Failure { msg: String }")
-	require.Empty(t, rustWholeViolations(r, "derive_removal"), "%+v", r.Violations)
-	require.Empty(t, deriveErrors(r), "%v", r.Errors)
-
-	// Removing it is still recognized as a derive removal (incomplete
-	// evidence here: no proven use of the Error trait).
-	r = verify("pub struct Failure { msg: String }")
-	require.Contains(t, deriveErrors(r), "#[derive(Error)]", "%v", r.Errors)
-	require.False(t, r.Clean)
-}
-
 // A struct with no derives keeps the pre-existing unsupported behaviour
 // standalone; this pass must not claim it (the shape check owns it).
 func TestVerifyChanges_RustWholeDeclarationPreservesUnsupported(t *testing.T) {
