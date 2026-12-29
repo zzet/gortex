@@ -638,7 +638,7 @@ func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
 		t.Fatalf("language of a .sol file: got %q", got)
 	}
-	if got := merkleSaltFor("src/Vault.sol"); !strings.Contains(got, "|solidity@3") {
+	if got := merkleSaltFor("src/Vault.sol"); !strings.Contains(got, "|solidity@4") {
 		t.Fatalf("salt of a .sol file: got %q", got)
 	}
 	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "solidity"))
@@ -833,7 +833,7 @@ func TestVimExtractorVersionReachesUnchangedFiles(t *testing.T) {
 
 func TestContractLanguageVersionsReachUnchangedFiles(t *testing.T) {
 	for path, want := range map[string]string{
-		"dir/file.sol":   "solidity@3",
+		"dir/file.sol":   "solidity@4",
 		"dir/file.move":  "move@2",
 		"dir/file.cairo": "cairo@2",
 		"dir/file.nr":    "noir@3",
