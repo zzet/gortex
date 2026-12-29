@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -50,6 +51,23 @@ func TestFrameworkSynthesizerSelectionRunsOnlySelectedSynthesizer(t *testing.T) 
 
 	require.Len(t, report.Per, 1)
 	assert.Equal(t, name, report.Per[0].Name)
+}
+
+func TestFrameworkSelectionStopBetweenPasses(t *testing.T) {
+	passes := defaultFrameworkSynthesizers()
+	selection, err := NewFrameworkSynthesizerSelection([]string{passes[0].Name(), passes[1].Name()})
+	require.NoError(t, err)
+	started := false
+	report, err := RunFrameworkSynthesizersWithSelectionContext(t.Context(), graph.New(), selection.WithStop(func() bool {
+		if started {
+			return true
+		}
+		started = true
+		return false
+	}))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, report.Per, 1)
+	require.Equal(t, passes[0].Name(), report.Per[0].Name)
 }
 
 func TestFrameworkSynthesizerSelectionRunsOnlySelectedClaimingResolver(t *testing.T) {

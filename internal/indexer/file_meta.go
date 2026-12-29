@@ -337,6 +337,9 @@ type reparsePendingEnrichmentBatch struct {
 	// csharpDependentsResolved is set once reresolveCSharpGlobalUsingDependents
 	// ran a pass over the changed files too, before their catch-up.
 	csharpDependentsResolved bool
+	// stopCatchup is installed only for the current lane hold. A true result
+	// means the restart record is durable and this step will be replayed.
+	stopCatchup func() bool
 	// endBookkeeping ends the open bookkeeping lap (openBookkeepingLap).
 	endBookkeeping func()
 

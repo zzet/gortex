@@ -206,6 +206,14 @@ type FrameworkSynthesizerSelection struct {
 	// (WithFactoryChainPrior).
 	factoryChainPrior *FactoryChainPrior
 	sqlPriorNames     []string
+	stop              func() bool
+}
+
+// WithStop lets a scoped catch-up yield between complete synthesizers.
+// The caller owns the recovery record and must replay an interrupted run.
+func (s FrameworkSynthesizerSelection) WithStop(stop func() bool) FrameworkSynthesizerSelection {
+	s.stop = stop
+	return s
 }
 
 // WithSQLCallsitePrior retains the names of SQL declarations that may have
@@ -1535,6 +1543,9 @@ func runFrameworkSynthesizersScoped(
 	for _, s := range defaultFrameworkSynthesizers() {
 		if err := ctx.Err(); err != nil {
 			return rep, err
+		}
+		if selection.stop != nil && selection.stop() {
+			return rep, context.Canceled
 		}
 		if !selection.allows(s.Name()) {
 			candidates.streams.releasePass(s.Name(), nil)

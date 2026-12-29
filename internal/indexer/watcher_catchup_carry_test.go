@@ -17,11 +17,13 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/analysis"
@@ -44,6 +46,7 @@ type catchupCarryFixture struct {
 	mi      *MultiIndexer
 	idx     *Indexer
 	watcher *Watcher
+	stop    func() error
 	logs    *observer.ObservedLogs
 }
 
@@ -74,7 +77,8 @@ func newCatchupCarryFixtureFor(t *testing.T, registry *parser.Registry, files ma
 	require.NoError(t, err)
 	f.idx, f.watcher = f.mi.GetIndexer("repo"), mw.watchers["repo"]
 	require.NoError(t, f.watcher.Start([]string{t.TempDir()}))
-	t.Cleanup(func() { require.NoError(t, f.watcher.Stop()) })
+	f.stop = sync.OnceValue(f.watcher.Stop)
+	t.Cleanup(func() { require.NoError(t, f.stop()) })
 	return f
 }
 
@@ -602,6 +606,93 @@ func TestContinuousEditsStillCatchUp(t *testing.T) {
 		edges := f.store.GetOutEdges("repo/main.go::" + caller)
 		require.Len(t, edges, 1)
 		require.Equal(t, "repo/main.go::Target", edges[0].To)
+	}
+}
+
+// Stop in the real multi-file watcher lane. Neither the committed mtimes nor
+// an already published relations tier means the derived pass finished.
+func TestWatcherStopParksActiveCatchupForRestart(t *testing.T) {
+	for _, phase := range []string{"resolve_incoming", "derived"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newCatchupCarryFixture(t, map[string]string{
+				"main.go":  "package sample\nfunc Target() {}\n",
+				"other.go": "package sample\nfunc Use() { Added() }\n",
+				"types.go": "package sample\ntype Runner interface { Run() }\n",
+			})
+			main := filepath.Join(f.root, "main.go")
+			types := filepath.Join(f.root, "types.go")
+			writeFileMk(t, main, "package sample\nfunc Target() {}\nfunc Added() { Target() }\n")
+			writeFileMk(t, types, "package sample\ntype Runner interface { Run() }\ntype Task struct{}\nfunc (Task) Run() {}\n")
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			defer resume()
+			pause := sync.OnceFunc(func() {
+				close(entered)
+				<-release
+			})
+			f.logs.TakeAll()
+			f.mi.logger = f.mi.logger.WithOptions(zap.Hooks(func(e zapcore.Entry) error {
+				if phase == "resolve_incoming" && e.Message == "resolver: incremental phase starting" &&
+					f.logs.FilterField(zap.String("phase", phase)).Len() > 0 {
+					pause()
+				}
+				return nil
+			}))
+			var stages []string
+			f.idx.incrementalCatchupHook = func(kind string, _ []string) {
+				stages = append(stages, kind)
+				if kind == phase {
+					pause()
+				}
+			}
+			tickets, err := f.watcher.EnqueueFileMutations(t.Context(), []string{main, types})
+			require.NoError(t, err)
+			require.Len(t, tickets, 2)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("watcher did not reach " + phase)
+			}
+			stopped := make(chan error, 1)
+			go func() { stopped <- f.stop() }()
+			<-f.watcher.done
+			for _, ticket := range tickets {
+				require.ErrorIs(t, (<-ticket.Done).Err, errWatcherStopped)
+				state := ticket.TierState()
+				require.True(t, state.DerivedAt.IsZero())
+				require.Equal(t, phase == "resolve_incoming", state.RelationsAt.IsZero())
+			}
+			started := time.Now()
+			resume()
+			require.NoError(t, <-stopped)
+			t.Logf("stop after releasing %s: %v", phase, time.Since(started))
+			if phase == "resolve_incoming" {
+				require.NotContains(t, stages, "dataflow")
+				require.NotContains(t, stages, "derived")
+			}
+			require.Zero(t, f.logs.FilterMessage("incremental derived passes complete").Len())
+			require.True(t, f.idx.catchup.parked())
+
+			store := f.crashImage(t)
+			restarted := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), f.cm, zap.NewNop())
+			restarted.BeginParallelBatch()
+			result, err := restarted.ReconcileRepoCtx(t.Context(), f.entry, store.LoadFileMtimes("repo"))
+			require.NoError(t, err)
+			require.Contains(t, result.RearmedDeferredPasses, graph.DeferredPassResolve)
+			require.NoError(t, restarted.RunPreEnrichResolve(t.Context(), nil, nil))
+			restarted.RunDeferredPassesAllResult(t.Context())
+			require.NoError(t, restarted.EndBatchContext(t.Context()))
+			_, owed := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+			require.False(t, owed)
+
+			fresh := openTestSqlite(t)
+			_, err = NewMultiIndexer(fresh, newTestRegistry(), search.NewNull(), f.cm, zap.NewNop()).IndexAll()
+			require.NoError(t, err)
+			require.Equal(t, allEdges(fresh), allEdges(store))
+			require.Contains(t, strings.Join(catchupEdges(store), "\n"), "repo/other.go::Use -calls-> repo/main.go::Added")
+		})
 	}
 }
 

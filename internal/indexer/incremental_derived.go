@@ -100,7 +100,7 @@ type IncrementalDerivedReport struct {
 // contains only this repository; real shared-graph callers must use their owning
 // MultiIndexer so contract and cross-repository passes see every sibling.
 func (idx *Indexer) runStandaloneIncrementalDerivedPasses(plan DerivedInvalidationPlan) IncrementalDerivedReport {
-	return idx.runStandaloneIncrementalDerivedPassesWithPrior(plan, nil)
+	return idx.runStandaloneIncrementalDerivedPassesWithPrior(plan, nil, nil)
 }
 
 // runStandaloneIncrementalDerivedPassesWithPrior is the form an incremental
@@ -109,6 +109,7 @@ func (idx *Indexer) runStandaloneIncrementalDerivedPasses(plan DerivedInvalidati
 func (idx *Indexer) runStandaloneIncrementalDerivedPassesWithPrior(
 	plan DerivedInvalidationPlan,
 	prior *capabilityPrior,
+	stop func() bool,
 ) IncrementalDerivedReport {
 	if idx == nil || idx.graph == nil || idx.deferGlobalPasses.Load() || plan.Empty() {
 		return IncrementalDerivedReport{}
@@ -127,9 +128,9 @@ func (idx *Indexer) runStandaloneIncrementalDerivedPassesWithPrior(
 		RepoPrefix: prefix,
 		RootPath:   idx.RootPath(),
 	}
-	return mi.runIncrementalDerivedPassesWithPriorTopologyHeld(context.Background(), map[string]DerivedInvalidationPlan{
+	return mi.runIncrementalDerivedPassesOn(context.Background(), mi.graph, map[string]DerivedInvalidationPlan{
 		prefix: plan,
-	}, prior)
+	}, prior, stop)
 }
 
 // drainRetargetedTestCallFiles collects, from each named repo's resolver,
@@ -219,7 +220,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPasses(ctx context.Context, g graph
 	}
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
-	return mi.runIncrementalDerivedPassesOn(ctx, g, plans, nil)
+	return mi.runIncrementalDerivedPassesOn(ctx, g, plans, nil, nil)
 }
 
 // RunStartupDerivedPasses is RunIncrementalDerivedPasses for a startup: if the
@@ -257,7 +258,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	if mi == nil {
 		return IncrementalDerivedReport{}
 	}
-	return mi.runIncrementalDerivedPassesOn(ctx, mi.graph, plans, prior)
+	return mi.runIncrementalDerivedPassesOn(ctx, mi.graph, plans, prior, nil)
 }
 
 func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
@@ -265,6 +266,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 	g graph.Store,
 	plans map[string]DerivedInvalidationPlan,
 	prior *capabilityPrior,
+	stop func() bool,
 ) IncrementalDerivedReport {
 	started := time.Now()
 	report := IncrementalDerivedReport{}
@@ -284,6 +286,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		prefixScope[prefix] = true
 	}
 	if len(prefixSet) == 0 {
+		return report
+	}
+	if stop != nil && stop() {
 		return report
 	}
 	merged = merged.rederiveUncovered(g, prior)
@@ -385,6 +390,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 	}
 	notePassFaults("hierarchy")
 
+	if stop != nil && stop() {
+		return report
+	}
 	notePassFaults("prelude")
 	var phase time.Time
 	if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 {
@@ -395,6 +403,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		report.EntryPointHierarchy = entrypoints.PropagateEntryPointsDownHierarchyScoped(g, merged.TypeIDs)
 		report.HierarchyMs += time.Since(phase).Milliseconds()
 		notePassFaults("hierarchy")
+	}
+	if stop != nil && stop() {
+		return report
 	}
 	capabilityAt := capabilityReuseCounts()
 	if merged.Flags.Has(DerivedInvalidatesRuntime) {
@@ -420,6 +431,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		report.CapabilityMs = time.Since(phase).Milliseconds()
 		notePassFaults("capability")
 	}
+	if stop != nil && stop() {
+		return report
+	}
 	frameworkRuns := merged.Flags.Has(DerivedInvalidatesDeclarations) ||
 		merged.Flags.Has(DerivedInvalidatesImports) ||
 		merged.Flags.Has(DerivedInvalidatesRuntime)
@@ -431,17 +445,23 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		report.FrameworkMs = time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 	}
+	if stop != nil && stop() {
+		return report
+	}
 	var externalFiles []string
 	phase = time.Now()
 	if !frameworkRuns && len(merged.structuralFiles) > 0 {
 		// Unchanged framework inputs do not imply that their output rows
 		// survived a structural reparse. Rebind the fresh file-local reads and
 		// external terminals evicted with these files, without a registry run.
-		selection := mi.frameworkSynthesizerSelection(scopedPrefixes)
+		selection := mi.frameworkSynthesizerSelection(scopedPrefixes).WithStop(stop)
 		report.Framework += resolver.ResolveValueRefsForFilesWithSelection(
 			g, scopedPrefixes, merged.structuralFiles,
 			selection,
 		)
+		if stop != nil && stop() {
+			return report
+		}
 		report.Framework += resolver.ResolveStoreFactoryCallsForFilesWithSelection(
 			g, scopedPrefixes, merged.structuralFiles,
 			selection,
@@ -475,7 +495,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		phase = time.Now()
 		externalFiles = merged.structuralFiles
 	} else if frameworkRuns {
-		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes).WithSQLCallsitePrior(merged.sqlPriorNames)
+		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes).WithStop(stop).WithSQLCallsitePrior(merged.sqlPriorNames)
 		fnValues := prior.fnValues(g, merged)
 		if fnValues != nil {
 			// The fn-value gate republishes what the save cannot have moved
@@ -518,6 +538,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		externalFiles = merged.Files
 	}
 
+	if stop != nil && stop() {
+		return report
+	}
 	// The resolution step of this same apply may have bound pending calls
 	// whose TEST callers live outside merged.Files (the definition-side
 	// plan never names the caller file, and its flags may be declaration-
@@ -544,6 +567,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 	report.TestsMs = time.Since(phase).Milliseconds()
 	notePassFaults("tests")
 
+	if stop != nil && stop() {
+		return report
+	}
 	// External placeholders are not coverage targets. Only materialize them
 	// once test edges have been projected from the resolved calls.
 	if len(externalFiles) > 0 {
@@ -554,17 +580,26 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		report.ExternalCallsMs = time.Since(phase).Milliseconds()
 		notePassFaults("external_calls")
 	}
+	if stop != nil && stop() {
+		return report
+	}
 	if frameworkRuns {
 		phase = time.Now()
 		report.CrossRepo = resolver.DetectCrossRepoEdgesForFiles(g, merged.Files)
 		report.CrossRepoMs = time.Since(phase).Milliseconds()
 		notePassFaults("cross_repo")
 	}
+	if stop != nil && stop() {
+		return report
+	}
 	if prior != nil && len(prior.values) > 0 {
 		phase = time.Now()
 		report.Framework += resolver.ResolveFnValuesAgain(g, prior.values)
 		report.FrameworkMs += time.Since(phase).Milliseconds()
 		notePassFaults("framework")
+	}
+	if stop != nil && stop() {
+		return report
 	}
 	if merged.Flags.Has(DerivedInvalidatesContracts) {
 		phase = time.Now()

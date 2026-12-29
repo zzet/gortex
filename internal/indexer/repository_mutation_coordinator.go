@@ -2358,11 +2358,16 @@ func (idx *Indexer) withOutputGenerationSource(
 		}
 	}
 	if !bodyDone && err != nil {
-		// A body that failed after it began receipts may have stopped
-		// between an evict and its add: their windows stay open, marked
-		// orphaned, since nothing of this mutation will close them.
 		if journal := current.contractCoreInputs; journal != nil {
-			journal.orphan()
+			if errors.Is(err, errReindexStopped) {
+				// A cooperative stop is between complete writes. As for a
+				// parked point edit, close the windows without accepting.
+				journal.settle()
+				journal.written()
+			} else {
+				// A failed body may have stopped between an evict and its add.
+				journal.orphan()
+			}
 		}
 	}
 	if err != nil {

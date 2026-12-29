@@ -2216,10 +2216,10 @@ func (mi *MultiIndexer) runMasterResolveFilesObserved(files []string, useLSP boo
 }
 
 func (mi *MultiIndexer) runMasterResolveFilesForRepoObserved(repoPrefix string, files []string, useLSP bool, evidence *resolver.Resolver, observe func(time.Time, time.Time)) *resolver.ResolveStats {
-	return mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, files, useLSP, evidence, observe, 0)
+	return mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, files, useLSP, evidence, observe, 0, nil)
 }
 
-func (mi *MultiIndexer) runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix string, files []string, useLSP bool, evidence *resolver.Resolver, observe func(time.Time, time.Time), maxWait time.Duration) *resolver.ResolveStats {
+func (mi *MultiIndexer) runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix string, files []string, useLSP bool, evidence *resolver.Resolver, observe func(time.Time, time.Time), maxWait time.Duration, stop func() bool) *resolver.ResolveStats {
 	if len(files) == 0 {
 		return nil
 	}
@@ -2232,7 +2232,7 @@ func (mi *MultiIndexer) runMasterResolveFilesForRepoObservedWithTimeout(repoPref
 	}
 	master.InheritIncrementalEvidence(evidence)
 	return mi.runMasterFilePass(master, files, useLSP, maxWait, func() *resolver.ResolveStats {
-		return master.ResolveFilesAndIncomingObservedWithTimeout(files, observe, maxWait)
+		return master.ResolveFilesAndIncomingUntil(files, observe, maxWait, stop)
 	})
 }
 
@@ -4258,10 +4258,13 @@ func (mi *MultiIndexer) startRepoCatchup(repoPrefix string, idx *Indexer, work *
 		work.publishRelations()
 		idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
 		result.derivedWAL = mode.runDerivedPatchLap(mi.graph, func() {
-			mi.runIncrementalDerivedPassesWithPriorTopologyHeld(context.Background(), map[string]DerivedInvalidationPlan{
+			mi.runIncrementalDerivedPassesOn(context.Background(), mi.graph, map[string]DerivedInvalidationPlan{
 				repoPrefix: result.DerivedInvalidation,
-			}, result.capabilityPrior)
+			}, result.capabilityPrior, work.batch.stopCatchup)
 		})
+		if work.batch.stopCatchup != nil && work.batch.stopCatchup() {
+			return
+		}
 		if mode.onRepairedFiles != nil && result.resolutionErr == nil && (tail.repairedAll || len(tail.repairedFiles) > 0) {
 			mode.onRepairedFiles(idx.absPathsForGraphPaths(tail.repairedFiles), tail.repairedAll)
 		}

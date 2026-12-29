@@ -204,7 +204,7 @@ func incomingPageLog(logger *zap.Logger, leg string, pages, references, resolved
 // A pass with a maxWait serves an unrelated backlog on the side of a save. It
 // resolves no pages and only notes what it owes. After a refused write the
 // caller owes the whole pass again, as after one in the leg itself.
-func (r *Resolver) finishIncomingLeg(stats *ResolveStats, files []string, takeOpts func() RetryTakeOpts, observe func(started, acquired time.Time), maxWait time.Duration) {
+func (r *Resolver) finishIncomingLeg(stats *ResolveStats, files []string, takeOpts func() RetryTakeOpts, observe func(started, acquired time.Time), maxWait time.Duration, stop func() bool) {
 	overflow := stats.incomingOverflow
 	stats.incomingOverflow = nil
 	leg := incomingLeg{repo: r.retryRepoPrefix}
@@ -253,6 +253,9 @@ func (r *Resolver) finishIncomingLeg(stats *ResolveStats, files []string, takeOp
 
 	var ownBound []string // files of the frontier with a reference that a page bound
 	page := func(read func() ([]string, map[string][]*graph.Edge, error)) (attempted int, ok bool) {
+		if stop != nil && stop() {
+			return 0, false
+		}
 		before := slices.Clone(pages.owed)
 		edges, ok := r.resolveIncomingPage(pages, read, stats, takeOpts, observe)
 		if !ok {

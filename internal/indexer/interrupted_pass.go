@@ -13,7 +13,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer/merkle"
 )
 
-var errReindexStopped = fmt.Errorf("reindex stopped with changed files unread: %w", context.Canceled)
+var errReindexStopped = fmt.Errorf("reindex stopped with work outstanding: %w", context.Canceled)
 
 func stoppedByAllWaiters(waiters []*repositoryMutationWaiter) func() bool {
 	if len(waiters) == 0 {

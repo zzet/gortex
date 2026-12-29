@@ -1123,8 +1123,13 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 	loopLaunched := false
 	defer func() {
 		if retErr == nil {
-			if idx := w.currentMutationIndexer(); idx != nil && idx.unreadAfterStop.Load() {
-				w.triggerFullTreeReconcile("unread-after-stop", true)
+			if idx := w.currentMutationIndexer(); idx != nil {
+				if idx.unreadAfterStop.Load() {
+					w.triggerFullTreeReconcile("unread-after-stop", true)
+				}
+				if idx.catchup.parked() {
+					w.armCatchupDrain()
+				}
 			}
 			return
 		}
@@ -3979,7 +3984,7 @@ func (w *Watcher) drainStormObserved(timer *mutationSetTimerObservation) (finish
 		deleted = result.DeletedFileCount
 		failed = len(result.FailedFiles)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errReindexStopped) {
 		w.logger.Warn("watcher: storm drain failed",
 			zap.Int("paths", len(paths)), zap.Error(err))
 	}
