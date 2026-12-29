@@ -334,6 +334,9 @@ type reparsePendingEnrichmentBatch struct {
 	overtaken     func() bool
 	bodyOvertaken bool
 	bodyRead      fileReadVersion // of the last single-file apply
+	// csharpDependentsResolved is set once reresolveCSharpGlobalUsingDependents
+	// ran a pass over the changed files too, before their catch-up.
+	csharpDependentsResolved bool
 	// endBookkeeping ends the open bookkeeping lap (openBookkeepingLap).
 	endBookkeeping func()
 

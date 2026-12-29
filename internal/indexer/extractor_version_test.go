@@ -381,6 +381,13 @@ func TestStaleLangsDetection(t *testing.T) {
 			"model.ml":     policySalt + "|ocaml@3",
 			"model.mli":    policySalt + "|ocaml@3",
 			"app.json5":    policySalt + "|json@3",
+			"app.res":      policySalt + "|rescript@2",
+			"app.resi":     policySalt + "|rescript@2",
+			"app.erl":      policySalt + "|erlang@2",
+			"app.hrl":      policySalt + "|erlang@2",
+			"app.fs":       policySalt + "|fsharp@2",
+			"app.fsi":      policySalt + "|fsharp@2",
+			"app.fsx":      policySalt + "|fsharp@2",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
@@ -465,6 +472,21 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("ExtractorLangForFile(unknown) = %q, want \"\"", got)
 		}
 	})
+}
+
+func TestShaderExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewShaderExtractor().Extensions() {
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "shader" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|shader@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "shader")); !reflect.DeepEqual(got, []string{"shader"}) {
+		t.Fatalf("an index without a shader version must restage shader only: got %v", got)
+	}
 }
 
 func TestDelphiFormExtractorVersionReachesUnchangedFiles(t *testing.T) {

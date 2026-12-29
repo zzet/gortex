@@ -18,7 +18,6 @@ import (
 	crystalforest "github.com/alexaandru/go-sitter-forest/crystal"
 	dforest "github.com/alexaandru/go-sitter-forest/d"
 	elispforest "github.com/alexaandru/go-sitter-forest/elisp"
-	erlangforest "github.com/alexaandru/go-sitter-forest/erlang"
 	fortranforest "github.com/alexaandru/go-sitter-forest/fortran"
 	fsharpforest "github.com/alexaandru/go-sitter-forest/fsharp"
 	gdscriptforest "github.com/alexaandru/go-sitter-forest/gdscript"
@@ -39,7 +38,6 @@ import (
 	powershellforest "github.com/alexaandru/go-sitter-forest/powershell"
 	pugforest "github.com/alexaandru/go-sitter-forest/pug"
 	racketforest "github.com/alexaandru/go-sitter-forest/racket"
-	rescriptforest "github.com/alexaandru/go-sitter-forest/rescript"
 	solidityforest "github.com/alexaandru/go-sitter-forest/solidity"
 	tactforest "github.com/alexaandru/go-sitter-forest/tact"
 	tclforest "github.com/alexaandru/go-sitter-forest/tcl"
@@ -47,6 +45,8 @@ import (
 	valaforest "github.com/alexaandru/go-sitter-forest/vala"
 	vimforest "github.com/alexaandru/go-sitter-forest/vim"
 	zigforest "github.com/alexaandru/go-sitter-forest/zig"
+	erlanggrammar "github.com/gortexhq/tree-sitter-erlang/bindings/go"
+	rescriptgrammar "github.com/gortexhq/tree-sitter-rescript/bindings/go"
 
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -62,7 +62,7 @@ func TestDumpGrammarKinds(t *testing.T) {
 		get  func() unsafe.Pointer
 		src  string
 	}{
-		{"erlang", erlangforest.GetLanguage, `-module(m).
+		{"erlang", erlanggrammar.Language, `-module(m).
 -export([add/2]).
 add(A, B) -> A + B.
 multiply(A, B) -> A * B.
@@ -293,7 +293,7 @@ block content
   <p>Hi {{ $name }}</p>
 @endsection
 `},
-		{"rescript", rescriptforest.GetLanguage, `module M = {
+		{"rescript", rescriptgrammar.Language, `module M = {
   type point = { x: int, y: int }
   let hello = () => Js.log("hi")
   let add = (a, b) => a + b

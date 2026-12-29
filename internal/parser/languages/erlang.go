@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	erlangforest "github.com/alexaandru/go-sitter-forest/erlang"
+	erlang "github.com/gortexhq/tree-sitter-erlang/bindings/go"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -33,7 +33,7 @@ type ErlangExtractor struct {
 
 func NewErlangExtractor() *ErlangExtractor {
 	return &ErlangExtractor{
-		forest: forest.New("erlang", []string{".erl", ".hrl"}, erlangforest.GetLanguage, erlangforest.GetQuery),
+		forest: forest.New("erlang", []string{".erl", ".hrl"}, erlang.Language, nil),
 	}
 }
 

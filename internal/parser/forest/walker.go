@@ -30,7 +30,7 @@ func (e *Extractor) extractByWalker(
 			return
 		}
 		if kind := classifyKind(e.language, n.Type()); kind != "" {
-			if name := nodeName(n, src); name != "" {
+			if name := walkerName(e.language, n, src); name != "" {
 				e.emitWalkerNode(filePath, fileNode, kind, name, n, seen, result)
 			}
 		}
@@ -260,6 +260,66 @@ func hasAnySuffix(s string, suffixes ...string) bool {
 		if s == suf || strings.HasSuffix(s, suf) {
 			return true
 		}
+	}
+	return false
+}
+
+// walkerName is nodeName for the declarations that do not lead with their name.
+func walkerName(language string, n *sitter.Node, src []byte) string {
+	if language == "fsharp" && (n.Type() == "type_definition" || n.Type() == "record_type_defn") {
+		return fsharpTypeName(n, src)
+	}
+	return nodeName(n, src)
+}
+
+// fsharpTypeName returns the name of an F# type definition. Attributes stand
+// before the name, on the line of `type` or above it, so the first identifier
+// below the node is often one of them: `[<Struct>] type Shape` is not a type
+// called Struct. The name is the first type_name outside attributes and
+// comments, or the first identifier where error recovery left no usable one.
+func fsharpTypeName(n *sitter.Node, src []byte) string {
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		child := n.NamedChild(i)
+		if child == nil || fsharpBeforeName(child.Type()) {
+			continue
+		}
+		var name *sitter.Node
+		switch child.Type() {
+		case "identifier":
+			name = child
+		case "type_name":
+			name = child.ChildByFieldName("type_name")
+		}
+		if name != nil {
+			if s := strings.TrimSpace(name.Content(src)); !fsharpStartsDeclaration(s) {
+				return s
+			}
+		}
+		if s := fsharpTypeName(child, src); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// fsharpBeforeName reports whether a node of an F# type definition stands
+// before the name without being part of it.
+func fsharpBeforeName(nodeType string) bool {
+	switch nodeType {
+	case "attributes", "line_comment", "block_comment", "xml_doc", "access_modifier",
+		"type_argument", "type_arguments", "preproc_if", "preproc_else", "preproc_line":
+		return true
+	}
+	return false
+}
+
+// fsharpStartsDeclaration reports whether s is a keyword that opens a
+// declaration. Error recovery can read the next declaration's keyword as a
+// name, which it cannot be.
+func fsharpStartsDeclaration(s string) bool {
+	switch s {
+	case "type", "and", "member", "let", "module", "namespace", "open":
+		return true
 	}
 	return false
 }

@@ -76,7 +76,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/elisp` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/elm` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/elvish` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/erlang` @ v1.9.7
 - `github.com/alexaandru/go-sitter-forest/fennel` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/firrtl` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/fish` @ v1.9.2
@@ -188,7 +187,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/rbs` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/rego` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/requirements` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/rescript` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/robot` @ v1.9.4
 - `github.com/alexaandru/go-sitter-forest/roc` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/ron` @ v1.9.0
@@ -305,9 +303,11 @@ For an automated license-aware report, run a tool such as
 - `github.com/gortexhq/go-tree-sitter` @ v0.25.1 (fork of `github.com/tree-sitter/go-tree-sitter` v0.25.0)
 - `github.com/gortexhq/tree-sitter-dart` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-dockerfile` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-erlang` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-markdown` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-org-mode` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-protobuf` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-rescript` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-sql` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-swift` @ v0.1.1-0.20261227224825-d70100e1adf9
 - `github.com/hashicorp/golang-lru/v2` @ v2.0.7
