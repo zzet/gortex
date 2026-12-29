@@ -2224,20 +2224,19 @@ func (p *Provider) EnrichFile(g graph.Store, repoRoot, filePath string) (*semant
 // also covers the initial-connect path; here we only clear what the
 // reconnect-specific recovery needs.
 func (p *Provider) resetForReconnect() {
-	// Drop the dead client so the next ensureClient branch builds a
-	// fresh transport. Close it best-effort first to free any
-	// pending pending-map entries; the dead read loop already closed
-	// `done` so Shutdown() is a no-op past that point.
+	// A search-path restart can race a new client start. Invalidate the
+	// old client's documents before a replacement can be published, but
+	// never hold lifetimeMu while shutting down the transport.
 	p.lifetimeMu.Lock()
 	client := p.client
 	if !p.closed {
 		p.client = nil
 	}
+	p.clearDocuments()
 	p.lifetimeMu.Unlock()
 	if client != nil {
 		_ = p.closeClient(client)
 	}
-	p.clearDocuments()
 }
 
 func (p *Provider) clearDocuments() {
@@ -2250,8 +2249,7 @@ func (p *Provider) clearDocuments() {
 	// A preview may be held until its caller finishes collecting diagnostics.
 	// Release its waiters now; a late restore cannot touch the next client.
 	for _, flight := range p.docFlights {
-		flight.err = errDocumentChangedWhileSending
-		close(flight.done)
+		flight.releaseLocked(errDocumentChangedWhileSending)
 	}
 	p.docFlights = nil
 	p.docLastUsed = nil
@@ -2686,7 +2684,7 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 			if p.servesCSharp() && csharpDiagFilterEnabled() {
 				diags = filterCSharpAdvisoryDiags(diags)
 			}
-			p.fanoutDiagnostics(abs, pd.Version, diags)
+			p.fanoutDiagnostics(client, abs, pd.Version, diags)
 		})
 	// Some servers (rust-analyzer, jdtls) emit progress / log messages
 	// — silently swallow them; they're not actionable for the indexer.
@@ -3002,8 +3000,17 @@ func csharpProbeQuery(repoRoot string) (string, bool) {
 // `SendNotificationToAllClients` which is non-blocking by design (the
 // SDK drops to an error hook when a session's notification channel is
 // full).
-func (p *Provider) fanoutDiagnostics(absPath string, version *int, diags []Diagnostic) {
+func (p *Provider) fanoutDiagnostics(client *Client, absPath string, version *int, diags []Diagnostic) {
+	// The retiring reader can still deliver notifications during shutdown.
+	// Admit warmup publishes, but never let an old session reuse a version
+	// number on the replacement or wake its waiters.
+	p.lifetimeMu.Lock()
+	if p.closed || (client != p.client && (p.starting == nil || p.starting.client != client)) {
+		p.lifetimeMu.Unlock()
+		return
+	}
 	p.docMu.Lock()
+	p.lifetimeMu.Unlock()
 	expected := p.docVersions[absPath]
 	if flight := p.docFlights[absPath]; flight != nil && flight.pending != 0 {
 		expected = flight.pending
@@ -3084,17 +3091,31 @@ const (
 // result is published by closing done; waiters never hold docMu or the
 // transport writer while waiting. Only open and close results are shared.
 type documentFlight struct {
-	client  *Client
-	op      documentOperation
-	pending int // version being written, visible only to diagnostics under docMu
-	done    chan struct{}
-	err     error
-	joined  int // total callers admitted to wait for this flight, guarded by docMu
+	client   *Client
+	op       documentOperation
+	released bool
+	pending  int // version being written, visible only to diagnostics under docMu
+	done     chan struct{}
+	err      error
+	joined   int // total callers admitted to wait for this flight, guarded by docMu
+}
+
+// Replacing a client can release waiters before the old owner finishes.
+// Publish exactly one result: waiters read err without docMu after done.
+func (f *documentFlight) releaseLocked(err error) {
+	if f.released {
+		return
+	}
+	f.err = err
+	f.released = true
+	close(f.done)
 }
 
 func (p *Provider) startDocumentFlightLocked(path string, client *Client, op documentOperation) *documentFlight {
 	if p.docFlights == nil {
 		p.docFlights = make(map[string]*documentFlight)
+	} else if previous := p.docFlights[path]; previous != nil {
+		previous.releaseLocked(errDocumentChangedWhileSending)
 	}
 	flight := &documentFlight{client: client, op: op, done: make(chan struct{})}
 	p.docFlights[path] = flight
@@ -3104,19 +3125,17 @@ func (p *Provider) startDocumentFlightLocked(path string, client *Client, op doc
 func (p *Provider) finishDocumentFlight(path string, flight *documentFlight, err error) {
 	p.docMu.Lock()
 	defer p.docMu.Unlock()
-	if p.docFlights[path] != flight {
-		return // clearDocuments already released this flight
+	if p.docFlights[path] == flight {
+		delete(p.docFlights, path)
+		if flight.pending != 0 {
+			delete(p.lastDiag, path) // a failed write cannot publish diagnostics
+		}
+		if flight.op == documentOpen && err != nil && p.docVersions[path] == 0 {
+			delete(p.openDocs, path)
+			delete(p.sourceCache, path)
+		}
 	}
-	delete(p.docFlights, path)
-	if flight.pending != 0 {
-		delete(p.lastDiag, path) // a failed write cannot publish diagnostics
-	}
-	if flight.op == documentOpen && err != nil && p.docVersions[path] == 0 {
-		delete(p.openDocs, path)
-		delete(p.sourceCache, path)
-	}
-	flight.err = err
-	close(flight.done)
+	flight.releaseLocked(err)
 }
 
 const documentIdleTimeout = 5 * time.Minute
@@ -3202,7 +3221,12 @@ func (p *Provider) openDocumentOnce(absPath string, refresh bool) (err error) {
 			p.docMu.Unlock()
 			p.lifetimeMu.Unlock()
 			err := waitDocumentFlight(ctx, flight)
-			if flight.op == documentOpen || err != nil {
+			if errors.Is(err, errProviderClosed) || errors.Is(err, errDocumentChangedWhileSending) {
+				return err
+			}
+			// Share a failed open, but a successful one may have read the
+			// file before this caller's save. A refresh must compare again.
+			if flight.op == documentOpen && (err != nil || !refresh) {
 				return err
 			}
 			continue
@@ -3296,7 +3320,10 @@ func (p *Provider) beginChange(path string) (*documentFlight, []byte, error) {
 			flight.joined++
 			p.docMu.Unlock()
 			p.lifetimeMu.Unlock()
-			if err := waitDocumentFlight(ctx, flight); err != nil {
+			// A failed change or preview restore belongs to its owner.
+			// Recheck the document unless the provider or session ended.
+			err := waitDocumentFlight(ctx, flight)
+			if errors.Is(err, errProviderClosed) || errors.Is(err, errDocumentChangedWhileSending) {
 				return nil, nil, err
 			}
 			continue
@@ -3476,8 +3503,10 @@ func (p *Provider) closeDocumentIfIdle(absPath string, cutoff time.Time) (err er
 	}
 }
 
-// PushSimulatedContent holds the document flight until restore, keeping
-// disk refreshes off this buffer while the caller collects diagnostics.
+// PushSimulatedContent replaces the buffer while the caller collects
+// diagnostics. On success the caller must call restore exactly once, normally
+// with defer. Until then, every open, refresh and change of this path waits
+// without a caller context to cancel the wait.
 func (p *Provider) PushSimulatedContent(absPath, newText string) (restore func(), err error) {
 	flight, original, err := p.beginChange(absPath)
 	if err != nil {

@@ -47,12 +47,12 @@ func TestEnsureFileOpen_RefreshDiagnosticsBeforeFrameCommit(t *testing.T) {
 		require.Equal(t, 1, sent)
 		require.Equal(t, "package old\n", string(p.Source(root, "main.go")))
 
-		p.fanoutDiagnostics(path, &sent, []Diagnostic{{Message: "stale"}})
+		p.fanoutDiagnostics(c, path, &sent, []Diagnostic{{Message: "stale"}})
 		_, ok = p.LastDiagnostics(path)
 		require.False(t, ok, "accepted diagnostics for the previous text")
 		next := sent + 1
 		fresh := []Diagnostic{{Message: "fresh"}}
-		p.fanoutDiagnostics(path, &next, fresh)
+		p.fanoutDiagnostics(c, path, &next, fresh)
 		require.Equal(t, fresh, p.DiagnosticsSnapshot()[path])
 
 		body, ok := readFramed(serverIn)
@@ -72,6 +72,64 @@ func TestEnsureFileOpen_RefreshDiagnosticsBeforeFrameCommit(t *testing.T) {
 		require.Equal(t, next, sent)
 		require.Equal(t, "package new\n", string(p.Source(root, "main.go")))
 		require.Equal(t, fresh, p.DiagnosticsSnapshot()[path], "commit lost the early publish")
+	})
+}
+
+func TestEnsureFileOpen_RefreshAfterJoiningOpenOrChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "main.go")
+		c, serverIn, _, cleanup := newPipedClient(t)
+		defer cleanup()
+		p := NewProvider("fake", nil, []string{"go"}, false, 0, zap.NewNop())
+		p.client = c
+		save := func(text string) <-chan error {
+			t.Helper()
+			require.NoError(t, os.WriteFile(path, []byte(text), 0o600))
+			done := make(chan error, 1)
+			go func() { done <- p.EnsureFileOpen(root, "main.go") }()
+			synctest.Wait()
+			return done
+		}
+
+		texts := []string{"package one\n", "package two\n", "package end\n"}
+		done := save(texts[0])
+		for i, text := range texts {
+			require.Empty(t, done, "refresh returned without sending version %d", i+1)
+			var next <-chan error
+			if i+1 < len(texts) {
+				// The header proves the previous save was read. Hold its body
+				// on the pipe until the next save's caller has joined.
+				_, err := serverIn.Peek(1)
+				require.NoError(t, err)
+				next = save(texts[i+1])
+				require.Empty(t, next, "refresh returned during the previous write")
+			}
+			body, ok := readFramed(serverIn)
+			require.True(t, ok)
+			var frame struct {
+				Method string
+				Params struct {
+					TextDocument   TextDocumentItem
+					ContentChanges []TextDocumentContentChangeEvent
+				}
+			}
+			require.NoError(t, json.Unmarshal(body, &frame))
+			require.Equal(t, i+1, frame.Params.TextDocument.Version)
+			if i == 0 {
+				require.Equal(t, "textDocument/didOpen", frame.Method)
+				require.Equal(t, text, frame.Params.TextDocument.Text)
+			} else {
+				require.Equal(t, "textDocument/didChange", frame.Method)
+				require.Equal(t, []TextDocumentContentChangeEvent{{Text: text}}, frame.Params.ContentChanges)
+			}
+			synctest.Wait()
+			require.Len(t, done, 1, "version %d did not complete after one frame", i+1)
+			require.NoError(t, <-done)
+			done = next
+		}
+		require.Equal(t, "package end\n", string(p.Source(root, "main.go")))
+		require.Equal(t, 3, p.sentVersions()[path])
 	})
 }
 
@@ -107,7 +165,40 @@ func TestEnsureFileOpen_SimulationPinsOnlyItsOwnPath(t *testing.T) {
 	})
 }
 
+func TestChangeDocument_RechecksAfterFailedPreviewRestore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "main.go")
+		require.NoError(t, os.WriteFile(path, []byte("package old\n"), 0o600))
+		p, cleanup := providerWithFakeServer(t, newFakeLSPServer(), []string{"go"})
+		defer cleanup()
+		require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+		restore, err := p.PushSimulatedContent(path, "package preview\n")
+		require.NoError(t, err)
+		defer restore()
+
+		changed := make(chan error, 1)
+		go func() { changed <- p.changeDocument(path, "package saved\n") }()
+		synctest.Wait()
+		require.Empty(t, changed)
+		p.Client().markClosed()
+		restore()
+		// The failed restore evicted the preview. The queued writer must
+		// see that the document is gone, not the restore's transport error.
+		require.ErrorContains(t, receiveWithin(t, changed), "document not open")
+		require.Nil(t, p.Source(root, "main.go"))
+	})
+}
+
 func TestEnsureFileOpen_ReconnectReleasesPreview(t *testing.T) {
+	testPreviewReconnect(t, false)
+}
+
+func TestEnsureFileOpen_RetriesAfterFailedPreviewRestore(t *testing.T) {
+	testPreviewReconnect(t, true)
+}
+
+func testPreviewReconnect(t *testing.T, restoreBeforeReconnect bool) {
 	root := t.TempDir()
 	path := filepath.Join(root, "main.go")
 	require.NoError(t, os.WriteFile(path, []byte("package old\n"), 0o600))
@@ -132,7 +223,13 @@ func TestEnsureFileOpen_ReconnectReleasesPreview(t *testing.T) {
 	case <-time.After(codeActionWaitTimeout):
 		t.Fatal("client did not observe EOF")
 	}
-	require.NoError(t, p.EnsureClient(root))
+	if restoreBeforeReconnect {
+		// The dead client refuses the restore. The waiting refresh must
+		// reconnect and open the saved bytes, not inherit that error.
+		restore()
+	} else {
+		require.NoError(t, p.EnsureClient(root))
+	}
 	select {
 	case err := <-opened:
 		require.NoError(t, err)

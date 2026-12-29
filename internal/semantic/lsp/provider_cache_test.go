@@ -166,8 +166,8 @@ func TestOpenDocument_KeepsDiagnosticWaiterUntilPublish(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, "package changed\n", string(p.Source(root, "main.go")))
 		oldVersion := 1
-		p.fanoutDiagnostics(path, &oldVersion, []Diagnostic{{Message: "stale"}})
-		p.fanoutDiagnostics(path, nil, []Diagnostic{{Message: "fresh"}})
+		p.fanoutDiagnostics(p.Client(), path, &oldVersion, []Diagnostic{{Message: "stale"}})
+		p.fanoutDiagnostics(p.Client(), path, nil, []Diagnostic{{Message: "fresh"}})
 		require.Equal(t, []Diagnostic{{Message: "fresh"}}, <-result)
 		time.Sleep(documentIdleTimeout)
 		synctest.Wait()
@@ -177,9 +177,9 @@ func TestOpenDocument_KeepsDiagnosticWaiterUntilPublish(t *testing.T) {
 
 		// Workspace diagnostics still reach new subscribers after a
 		// close, but a subsequent clear must not resurrect a cache key.
-		p.fanoutDiagnostics(path, nil, []Diagnostic{{Message: "workspace"}})
+		p.fanoutDiagnostics(p.Client(), path, nil, []Diagnostic{{Message: "workspace"}})
 		require.Equal(t, []Diagnostic{{Message: "workspace"}}, p.DiagnosticsSnapshot()[path])
-		p.fanoutDiagnostics(path, nil, nil)
+		p.fanoutDiagnostics(p.Client(), path, nil, nil)
 		require.NotContains(t, p.DiagnosticsSnapshot(), path)
 	})
 }
@@ -279,8 +279,8 @@ func TestOpenDocument_FailedOpenLeavesNoClaim(t *testing.T) {
 	missing := filepath.Join(repoRoot, "gone.go")
 	require.Error(t, p.EnsureFileOpen(repoRoot, "gone.go"))
 
-	_, openClaimed := p.openDocs[missing]
 	p.docMu.RLock()
+	_, openClaimed := p.openDocs[missing]
 	cacheLen := len(p.sourceCache)
 	p.docMu.RUnlock()
 	assert.False(t, openClaimed, "a failed open must not leave the path claimed open")
