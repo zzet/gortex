@@ -3,7 +3,7 @@ package languages
 import (
 	"regexp"
 
-	haskellforest "github.com/alexaandru/go-sitter-forest/haskell"
+	haskellgrammar "github.com/gortexhq/tree-sitter-haskell/bindings/go"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -28,7 +28,7 @@ type HaskellExtractor struct {
 
 func NewHaskellExtractor() *HaskellExtractor {
 	return &HaskellExtractor{
-		forest: forest.New("haskell", []string{".hs", ".lhs"}, haskellforest.GetLanguage, haskellforest.GetQuery),
+		forest: forest.New("haskell", []string{".hs", ".lhs"}, haskellgrammar.Language, nil),
 	}
 }
 

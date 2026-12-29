@@ -6,7 +6,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	jinjagrammar "github.com/gortexhq/tree-sitter-jinja/bindings/go"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
+	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
 func TestJinjaExtractor_Basics(t *testing.T) {
@@ -68,4 +71,13 @@ func TestJinjaExtractor_EmptyInput(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
+}
+
+// A `#` line holding an expression is ordinary text, not a broken line
+// statement: the edit parse check must accept it.
+func TestJinjaGrammar_HashBeforeExpression(t *testing.T) {
+	tree, err := parser.ParseFile([]byte("# {{ ansible_managed }}\n"), sitter.NewLanguage(jinjagrammar.Language()))
+	require.NoError(t, err)
+	defer tree.Close()
+	assert.False(t, tree.RootNode().HasError())
 }

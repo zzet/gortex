@@ -51,22 +51,36 @@ func newAddedDeclarations(g graph.Store, repoPrefix string, ownModules func() ma
 	}
 }
 
+// declarationKey is a declaration's kind, receiver, name and language: one
+// entry addFile returns.
+type declarationKey struct {
+	kind                     graph.NodeKind
+	receiver, name, language string
+}
+
 // addFile notes every name that fresh declares more often than prior does for
-// one kind, receiver and place. It ignores IDs, because some contain a line and
-// change when the declaration only moves. Of several declarations with one ID,
-// such as a field and a method of the same name in Rust, the store has only the
-// last one, so only that one counts in fresh. graphPath is the file's path in
-// the store; the fresh nodes and edges may still lack the repository prefix.
-func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node, freshEdges []*graph.Edge) {
+// one kind, receiver, place and language, and returns those declarations
+// without their place, for rebindIntroducedNames. It ignores IDs, because some
+// contain a line and change when the declaration only moves. Of several
+// declarations with one ID, such as a field and a method of the same name in
+// Rust, the store has only the last one, so only that one counts in fresh.
+// graphPath is the file's path in the store; the fresh nodes and edges may
+// still lack the repository prefix.
+//
+// A declaration whose language changes counts as added, such as one in a header
+// detected as C before an edit and as C++ after it, or in a script block or code
+// fence whose language changes. That save reads its references again once,
+// which costs time but loses nothing: they may bind differently now.
+func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node, freshEdges []*graph.Edge) []declarationKey {
 	type declaration struct {
-		kind                  graph.NodeKind
-		receiver, name, place string
+		kind                            graph.NodeKind
+		receiver, name, place, language string
 	}
 	counts := make(map[declaration]int)
 	count := func(nodes []*graph.Node, step int) {
 		for _, n := range nodes {
 			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name, typePlace(n)}] += step
+				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name, typePlace(n), n.Language}] += step
 			}
 		}
 	}
@@ -74,9 +88,17 @@ func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node
 	stored, _ := storedExtractionIdentities(fresh, nil)
 	count(stored, 1)
 	isGo := strings.HasSuffix(graphPath, ".go")
+	var added []declarationKey
+	seen := make(map[declarationKey]struct{})
 	for d, n := range counts {
 		if n <= 0 {
 			continue
+		}
+		// Two places give one key only for Rust and Swift types.
+		key := declarationKey{d.kind, d.receiver, d.name, d.language}
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
+			added = append(added, key)
 		}
 		owners := a.owners[d.name]
 		if owner := goTypeKeyOf(graphPath, d.receiver); isGo && !slices.Contains(owners, owner) {
@@ -102,6 +124,7 @@ func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node
 	if isGo {
 		a.embeds.addFile(graphPath, fresh, freshEdges)
 	}
+	return added
 }
 
 // addStored notes the names that added files, which are in the store already,

@@ -80,7 +80,7 @@ var extractorVersions = map[string]int{
 	"vim":        2,  // calls of user functions are recorded, and local variables are no file-level variables (was: unversioned, the implicit baseline 1)
 	"ballerina":  2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"raku":       2,  // a declaration after a blank line starts at its own line; calls are recorded, a `unit` declaration reaches to the end of the file, and POD is no code (was: unversioned, the implicit baseline 1)
-	"makefile":   3,  // a make call with options or NAME=value settings before the target is a call to it; every target of a rule such as `clean distclean:` and `export` or `override` variables are indexed (was: the same recipe call eight lines apart keeps both call edges)
+	"makefile":   4,  // a word after the shell operator that ends a make call, as `test` in `$(MAKE) -s; test -f out`, is no call (was: a make call with options or NAME=value settings before the target is a call to it; every target of a rule such as `clean distclean:` and `export` or `override` variables are indexed (was: the same recipe call eight lines apart keeps both call edges))
 	"batch":      2,  // a jump behind `if`, `else`, `do`, `&` or `|` is linked, and labels match without regard to case (was: unversioned, the implicit baseline 1)
 	"autohotkey": 2,  // functions of every form have a node and the right end, hotkeys and labels keep their calls, and comments and strings give neither nodes nor calls (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
@@ -105,7 +105,9 @@ var extractorVersions = map[string]int{
 	"orgmode":    2,  // an explicit relative file: link is marked so the resolver binds it to the linked file (was: unversioned, the implicit baseline 1)
 	"erlang":     2,  // the current grammar reads native records and other OTP 29 syntax, so the functions after them are indexed (was: unversioned, the implicit baseline 1)
 	"rescript":   2,  // the current grammar reads dict, spread and other newer syntax and a last line without a newline (was: unversioned, the implicit baseline 1)
-	"fsharp":     2,  // a type with attributes is named after itself, not after one of them (was: unversioned, the implicit baseline 1)
+	"fsharp":     3,  // the current grammar reads far more F#, among it types and functions the old one lost to parse errors (was: 2, a type with attributes is named after itself)
+	"gleam":      2,  // the current grammar (was: unversioned, the implicit baseline 1)
+	"d":          2,  // the current grammar, whose query also indexes aliases and mixin templates (was: unversioned, the implicit baseline 1)
 
 	"shader":       2, // calls are recorded with their function, a declaration has its own start and end, HLSL resources and interface blocks are indexed, and comments give nothing (was: unversioned, the implicit baseline 1)
 	"coffeescript": 2, // a function whose default value has parentheses, such as `f = (a, b = (1)) -> a`, is a function, and `f = (g (x) -> x)` is not (was: unversioned, the implicit baseline 1)
@@ -303,6 +305,9 @@ var extractorSaltExtLang = map[string]string{
 	".ml":     "ocaml",
 	".mli":    "ocaml",
 	".sql":    "sql",
+	".gleam":  "gleam",
+	".d":      "d",
+	".di":     "d",
 	".ipynb":  "jupyter",
 	".dbc":    "jupyter",
 	".md":     "markdown",
@@ -335,13 +340,13 @@ var extractorSaltExtLang = map[string]string{
 	".mk":         "makefile",
 	".make":       "makefile",
 	".proto":      "protobuf",
+	".fs":         "fsharp",
+	".fsi":        "fsharp",
+	".fsx":        "fsharp",
 	".res":        "rescript",
 	".resi":       "rescript",
 	".erl":        "erlang",
 	".hrl":        "erlang",
-	".fs":         "fsharp",
-	".fsi":        "fsharp",
-	".fsx":        "fsharp",
 	".graphql":    "graphql",
 	".gql":        "graphql",
 	".tscn":       "godot_resource",
