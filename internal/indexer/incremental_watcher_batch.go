@@ -1605,11 +1605,12 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	if needed && !fallbackWholeRepo && receipt != nil && receipt.Complete && len(receipt.EvictedNames) > 0 {
 		vanished = vanishedReceiptNames(mi.graph, receipt)
 	}
-	// Restoring a go.mod with only a module directive can add just a file
-	// node. The receipt then needs no master resolve, but unchanged callers
-	// in other repos can bind to this module again.
+	// Evicting an existing file can already require resolution. Restoring
+	// go.mod can add just a file node with no master work, yet rebind
+	// unchanged callers. Module paths and replacements advance the snapshot
+	// generation, but comments and require versions do not.
 	crossRuns := needed || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0)) ||
-		touchesGoModule(ownCrossRepoFiles)
+		(touchesGoModule(ownCrossRepoFiles) && mi.goModuleRetry.NeedsPass(mi.goModuleSnapshotView().generation))
 	fenceFailed := false
 	if idx != nil {
 		frontier := files
