@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
@@ -437,5 +438,38 @@ func TestSearchExploreSourceLiteralAppliesScopeAndCancellation(t *testing.T) {
 	result := server.searchExploreSourceLiteral(cancelled, "needle", "repo", query.QueryOptions{}, 24)
 	if result.err == nil {
 		t.Fatal("cancelled search did not return an error")
+	}
+}
+
+// Repeated lookups earn the repository a text index. The log says which route
+// each one took, and an index never brings in another repository's lines.
+func TestExploreSourceLiteralRecallMovesToTheTextIndex(t *testing.T) {
+	server, _ := newExploreSourceLiteralMultiRepoTestServer(t)
+	pinExploreSourceLiteralRecallBudget(server)
+	core, logs := observer.New(zap.DebugLevel)
+	server.logger = zap.New(core)
+
+	route := func() any {
+		logs.TakeAll()
+		server.gatherExploreSourceLiteralRecall(t.Context(), []string{"needle"}, "target", query.QueryOptions{})
+		for _, entry := range logs.TakeAll() {
+			if strings.HasPrefix(entry.Message, "mcp: explore source literal recall") {
+				fields := entry.ContextMap()
+				if fields["first_match_path"] != "target/disk.go" || fields["raw_matches"] != int64(1) {
+					t.Fatalf("lookup left its repository: %v", fields)
+				}
+				return fields["search_routes"]
+			}
+		}
+		t.Fatal("the lookup was not logged")
+		return nil
+	}
+	if got := route(); got != "scan_no_index" {
+		t.Fatalf("first lookup took route %v, want scan_no_index", got)
+	}
+	for deadline := time.Now().Add(30 * time.Second); route() != "index"; {
+		if time.Now().After(deadline) {
+			t.Fatal("repeated lookups never got a text index")
+		}
 	}
 }

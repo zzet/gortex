@@ -389,6 +389,9 @@ type Indexer struct {
 	// the whole corpus, which is what an index-generation bump used to
 	// force after a single edit.
 	trigramDirty map[string]struct{}
+	// trigramRefreshing is set while a background refresh of the searcher
+	// runs, so bounded searches start one at a time (grep_bounded.go).
+	trigramRefreshing atomic.Bool
 	// toolWrites are the paths tools wrote that the text index has not read
 	// yet (grep.go). It has its own lock: noting a write must not wait out a
 	// trigram build, which holds trigramMu for a whole corpus read.

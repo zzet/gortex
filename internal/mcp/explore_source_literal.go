@@ -74,7 +74,10 @@ type exploreSourceLiteralSearch struct {
 	backend          string
 	owned            bool
 	lookupRepoPrefix string
-	err              error
+	// route says whether the text index or a file scan served the durable
+	// search, and why a scan did. Empty for lanes that do not report one.
+	route string
+	err   error
 }
 
 // explorePreferredSourceLiteral picks one deterministic source-search key.
@@ -448,6 +451,12 @@ func (s *Server) gatherExploreSourceLiteralRecall(
 		lookupRepoPrefix := ""
 		firstMatchPath := ""
 		contextError := ""
+		routes := make([]string, 0, len(results))
+		for _, result := range results {
+			if result.search.route != "" {
+				routes = append(routes, result.search.route)
+			}
+		}
 		if len(results) > 0 {
 			termRunes = utf8.RuneCountInString(results[0].term)
 			backend = results[0].search.backend
@@ -475,6 +484,7 @@ func (s *Server) gatherExploreSourceLiteralRecall(
 			zap.String("lookup_repo_prefix", lookupRepoPrefix),
 			zap.String("first_match_path", firstMatchPath),
 			zap.String("backend", backend),
+			zap.String("search_routes", strings.Join(routes, ",")),
 			zap.Bool("owned", owned),
 			zap.Int("raw_matches", rawHits),
 			zap.Int("mapped_symbols", mappedOwners),
@@ -1069,6 +1079,7 @@ func (s *Server) searchExploreSourceLiteralDurable(
 				backend:          "multi",
 				owned:            true,
 				lookupRepoPrefix: durable.RepoPrefix,
+				route:            durable.Route,
 			}
 		}
 		if durable.Configured {

@@ -71,11 +71,18 @@ func (idx *Indexer) prepareTrigramSearcher(allowBuild bool) *trigram.Searcher {
 	}
 	if idx.trigramSearcher == nil || idx.trigramGen != gen {
 		if root := idx.rootPath; root != "" {
-			idx.trigramSearcher = trigram.Build(root, idx.knownFilePaths())
+			idx.trigramSearcher = trigram.BuildUnless(root, idx.knownFilePaths(), idx.extractionLifecycle.closing)
 			idx.trigramGen = gen
 			clear(idx.trigramDirty)
 		}
 	}
+	return idx.useTrigramSearcherAndUnlock()
+}
+
+// useTrigramSearcherAndUnlock applies tool writes to the current searcher,
+// refreshes its cache lease and returns it. The caller holds trigramMu, which
+// this releases, and has brought the searcher to the index generation.
+func (idx *Indexer) useTrigramSearcherAndUnlock() *trigram.Searcher {
 	searcher := idx.trigramSearcher
 	var release func()
 	var bytes int64
