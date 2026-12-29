@@ -12,9 +12,18 @@ var (
 )
 
 func callAncestorsQuery(generation int64, candidates []string, filter graph.OutlineEdgeFilter) outlineQuery {
+	return callAncestorsQueryWithdrawn(generation, candidates, filter, nil)
+}
+
+func callAncestorsQueryWithdrawn(generation int64, candidates []string, filter graph.OutlineEdgeFilter, w *withdrawnRepoSet) outlineQuery {
 	data, _ := projectionJSON(candidates)
 	predicate, filterArgs := outlineEdgePredicate(filter, "source", "target")
 	via, viaArgs := outlineViaPredicate(filter.ExcludeVia)
+	if w != nil {
+		edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("e.from_key", "e.to_key")
+		predicate += " AND " + edgePred
+		filterArgs = append(filterArgs, wArgs...)
+	}
 	edges := ` CROSS JOIN edges e INDEXED BY edges_by_to ON e.view_gen = ? AND e.to_key = a.key AND e.kind IN ('calls', 'references')`
 	const (
 		sourceID = `(SELECT text FROM symbol_ids WHERE key = e.from_key)`
@@ -62,7 +71,7 @@ func (s *Store) CallAncestorsFilteredContext(ctx context.Context, candidates []s
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	query := callAncestorsQuery(s.viewGen, candidates, filter)
+	query := callAncestorsQueryWithdrawn(s.viewGen, candidates, filter, s.effectiveWithdrawn())
 	rows, err := outlineRows(ctx, s.db, query)
 	if err != nil {
 		return nil, err

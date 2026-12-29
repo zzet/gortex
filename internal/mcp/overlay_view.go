@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -158,6 +159,62 @@ func OverlayViewFromContext(ctx context.Context) *graph.OverlaidView {
 // state). Callers that hot-loop on this should hoist the lookup —
 // the helper is cheap but the indirection still matters at million-
 // edge scales.
+// requestAllowedWithdrawnPrefixes returns the subset of currently withdrawn
+// repository prefixes that this request was already admitted to read before
+// withdrawal began (via its serving repository read lease or base pin).
+//
+// Fast path: when no repository is currently withdrawn, returns nil without
+// allocating so ordinary requests keep s.graph and s.engine untouched.
+func (s *Server) requestAllowedWithdrawnPrefixes(ctx context.Context) []string {
+	if s == nil || ctx == nil {
+		return nil
+	}
+	withdrawn := graph.WithdrawnRepoPrefixes(s.graph)
+	if len(withdrawn) == 0 {
+		return nil
+	}
+	var allowed []string
+	appendIfWithdrawn := func(prefix string) {
+		if prefix == "" || !slices.Contains(withdrawn, prefix) || slices.Contains(allowed, prefix) {
+			return
+		}
+		allowed = append(allowed, prefix)
+	}
+	if scope := requestRepositoryScopeFromContext(ctx); scope != nil {
+		for _, prefix := range scope.RepoPrefixes() {
+			appendIfWithdrawn(prefix)
+		}
+	}
+	if view := requestViewFromContext(ctx); view != nil && view.basePin != nil {
+		appendIfWithdrawn(view.basePin.PinnedRepoPrefix())
+	}
+	return allowed
+}
+
+// isRepoWithdrawnForCtx reports whether prefix is withdrawn for the request in
+// ctx. Requests admitted before withdrawal began continue to see the repository
+// until they finish; requests admitted afterward do not.
+func (s *Server) isRepoWithdrawnForCtx(ctx context.Context, prefix string) bool {
+	if s == nil || prefix == "" || !graph.IsRepoWithdrawn(s.graph, prefix) {
+		return false
+	}
+	return !slices.Contains(s.requestAllowedWithdrawnPrefixes(ctx), prefix)
+}
+
+// requestBaseStore returns s.graph with any per-request withdrawn-repo
+// allowances applied (for serving requests admitted before withdrawal began).
+// Fast path: when no repository is currently withdrawn, returns s.graph
+// unchanged without allocating.
+func (s *Server) requestBaseStore(ctx context.Context) graph.Store {
+	if s == nil || s.graph == nil {
+		return nil
+	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		return graph.AllowingWithdrawnStore(s.graph, allowed...)
+	}
+	return s.graph
+}
+
 func (s *Server) readerFor(ctx context.Context) graph.Reader {
 	reader := s.unboundReaderFor(ctx)
 	if graph.CancellableScansRequested(ctx) {
@@ -169,6 +226,9 @@ func (s *Server) readerFor(ctx context.Context) graph.Reader {
 func (s *Server) unboundReaderFor(ctx context.Context) graph.Reader {
 	if status := contractConsumerStatusFromContext(ctx); status != nil && status.navigate {
 		if reader, err := contractAnalysisFromContext(ctx).composedReader(ctx, s.requestBaseReader(ctx)); err == nil {
+			if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+				reader = graph.AllowingWithdrawnReader(reader, allowed...)
+			}
 			return reader
 		}
 		return graph.NewOverlaidViewWithLayer(nil, nil) // The sticky checked error is refused by middleware.
@@ -176,6 +236,9 @@ func (s *Server) unboundReaderFor(ctx context.Context) graph.Reader {
 	reader := s.requestBaseReader(ctx)
 	if overlay := OverlayViewFromContext(ctx); overlay != nil {
 		reader = overlay
+		if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+			reader = graph.AllowingWithdrawnReader(reader, allowed...)
+		}
 	}
 	if s.contractAnalysisRuntime != nil {
 		// Legacy derived rows are not current source/caller facts. The local
@@ -200,6 +263,9 @@ func (s *Server) requestBaseReader(ctx context.Context) graph.Reader {
 	layers := requestProjectionLayers(ctx)
 	if prepared, _ := ctx.Value(preparedSymbolReaderKey{}).(*preparedSymbolReader); prepared != nil && prepared.matches(s, ctx, reader, layers) {
 		return prepared.reader
+	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		reader = graph.AllowingWithdrawnReader(reader, allowed...)
 	}
 	if len(layers) > 1 {
 		composed := graph.NewOverlaidViewWithLayers(reader, layers)
@@ -242,6 +308,13 @@ func (s *Server) engineFor(ctx context.Context) *query.Engine {
 	if s == nil || s.engine == nil {
 		return nil
 	}
+	allowed := s.requestAllowedWithdrawnPrefixes(ctx)
+	finish := func(eng *query.Engine) *query.Engine {
+		if len(allowed) == 0 {
+			return eng
+		}
+		return eng.WithAllowedWithdrawnRepos(allowed...)
+	}
 	if status := contractConsumerStatusFromContext(ctx); status != nil && status.navigate {
 		binding := contractAnalysisFromContext(ctx)
 		reader := s.readerFor(ctx)
@@ -254,11 +327,11 @@ func (s *Server) engineFor(ctx context.Context) *query.Engine {
 		if binding.composedLayer != nil {
 			ownership = append(ownership, binding.composedLayer)
 		}
-		return s.engine.WithComposedView(reader, layers, ctx, view.excludesBaseCorpus()).WithLayers(ownership)
+		return finish(s.engine.WithComposedView(reader, layers, ctx, view.excludesBaseCorpus()).WithLayers(ownership))
 	}
 	if s.contractAnalysisRuntime != nil {
 		view := requestViewFromContext(ctx)
-		return s.engine.WithComposedView(s.readerFor(ctx), requestSearchCandidates(ctx), ctx, view.excludesBaseCorpus()).WithLayers(s.requestLayers(ctx))
+		return finish(s.engine.WithComposedView(s.readerFor(ctx), requestSearchCandidates(ctx), ctx, view.excludesBaseCorpus()).WithLayers(s.requestLayers(ctx)))
 	}
 	// A routed or overlaid request engine is already a per-request clone, and
 	// it carries the request's lifetime so its long graph walks stop when the
@@ -267,13 +340,27 @@ func (s *Server) engineFor(ctx context.Context) *query.Engine {
 	// context through QueryOptions.Context instead.
 	view := requestViewFromContext(ctx)
 	if len(requestProjectionLayers(ctx)) != 0 {
-		return s.engine.WithComposedView(s.readerFor(ctx), requestSearchCandidates(ctx), ctx, view.excludesBaseCorpus()).WithLayers(s.requestLayers(ctx))
+		return finish(s.engine.WithComposedView(s.readerFor(ctx), requestSearchCandidates(ctx), ctx, view.excludesBaseCorpus()).WithLayers(s.requestLayers(ctx)))
 	}
 	if v := OverlayViewFromContext(ctx); v != nil {
-		return s.engine.WithViewLayersContext(v, requestSearchCandidates(ctx), ctx).WithLayers(s.requestLayers(ctx))
+		return finish(s.engine.WithViewLayersContext(v, requestSearchCandidates(ctx), ctx).WithLayers(s.requestLayers(ctx)))
 	}
 	if view.routed() {
-		return s.engine.WithComposedView(view.reader, requestSearchCandidates(ctx), ctx, view.excludesBaseCorpus()).WithLayers(s.requestLayers(ctx))
+		return finish(s.engine.WithComposedView(view.reader, requestSearchCandidates(ctx), ctx, view.excludesBaseCorpus()).WithLayers(s.requestLayers(ctx)))
+	}
+	return finish(s.engine)
+}
+
+// baseEngineFor returns s.engine with any per-request withdrawn-repo
+// allowances applied, without swapping in session overlays or routed views.
+// Used by cross-project reads that intentionally read the base corpus while
+// honoring pre-withdrawal repository admission.
+func (s *Server) baseEngineFor(ctx context.Context) *query.Engine {
+	if s == nil || s.engine == nil {
+		return nil
+	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		return s.engine.WithAllowedWithdrawnRepos(allowed...)
 	}
 	return s.engine
 }
@@ -346,14 +433,14 @@ func requestOverlayViewCacheKey(ctx context.Context) string {
 func (s *Server) overlayBaseReaderFor(ctx context.Context) graph.Reader {
 	reader := s.requestBaseReader(ctx)
 	if reader == nil {
-		return s.graph
+		return s.requestBaseStore(ctx)
 	}
 	_, boundedFile := reader.(graph.BoundedFileNodeReader)
 	_, boundedName := reader.(graph.BoundedExactNameReader)
 	if boundedFile && boundedName {
 		return reader
 	}
-	return s.graph
+	return s.requestBaseStore(ctx)
 }
 
 func (s *Server) snapshotOverlayRequestForCtx(ctx context.Context) (*overlayRequestSnapshot, error) {
@@ -486,7 +573,7 @@ func (s *Server) canonicalizeOverlayRequestSnapshot(ctx context.Context, snapsho
 		// that checkout, which is deliberately not a registered indexer root.
 		// Ownership, workspace admission and the graph spelling are still the
 		// owning repository's to state, so ask it through the canonical root.
-		owner := s.pickIndexerForPath(s.overlayOwnerAbsPath(ctx, absPath))
+		owner := s.pickIndexerForPathForCtx(ctx, s.overlayOwnerAbsPath(ctx, absPath))
 		if absPath == "" || owner == nil {
 			return fmt.Errorf("overlay path %q is outside the registered workspace", rawPath)
 		}
@@ -645,7 +732,7 @@ func (s *Server) overlayOwnerAbsPath(ctx context.Context, abs string) string {
 	if view.root == "" || abs == "" || !view.contains(abs) {
 		return abs
 	}
-	owner := s.indexerForRepoPrefix(view.repoPrefix)
+	owner := s.indexerForRepoPrefixForCtx(ctx, view.repoPrefix)
 	if owner == nil {
 		return abs
 	}
@@ -660,10 +747,11 @@ func (s *Server) overlayOwnerAbsPath(ctx context.Context, abs string) string {
 	return filepath.Clean(filepath.Join(root, rel))
 }
 
-// indexerForRepoPrefix returns the registered indexer for a repo prefix, or the
-// sole single-repo indexer when the view names no prefix.
-func (s *Server) indexerForRepoPrefix(repoPrefix string) *indexer.Indexer {
+func (s *Server) indexerForRepoPrefixForCtx(ctx context.Context, repoPrefix string) *indexer.Indexer {
 	if s == nil {
+		return nil
+	}
+	if s.isRepoWithdrawnForCtx(ctx, repoPrefix) {
 		return nil
 	}
 	if s.multiIndexer != nil && repoPrefix != "" {
@@ -712,17 +800,23 @@ func (s *Server) resolveOverlayGraphPathForRequest(ctx context.Context, p, absPa
 	return s.resolveOverlayGraphPath(p, absPath)
 }
 
-// pickIndexerForPath chooses the per-repo Indexer (multi-repo) or
-// the single Indexer (single-repo) that owns absPath. Returns nil
-// when no Indexer owns the path (the overlay is silently skipped
-// upstream).
-func (s *Server) pickIndexerForPath(absPath string) *indexer.Indexer {
+// pickIndexerForPathForCtx chooses the per-repo Indexer (multi-repo) or
+// the single Indexer (single-repo) that owns absPath, honoring ctx's
+// pre-withdrawal repository allowance. Returns nil when no Indexer owns the
+// path or its repository is withdrawn for ctx.
+func (s *Server) pickIndexerForPathForCtx(ctx context.Context, absPath string) *indexer.Indexer {
 	if s.multiIndexer != nil {
-		if idx, _ := s.multiIndexer.IndexerForFile(absPath); idx != nil {
+		if idx, prefix := s.multiIndexer.IndexerForFile(absPath); idx != nil {
+			if s.isRepoWithdrawnForCtx(ctx, prefix) {
+				return nil
+			}
 			return idx
 		}
 	}
 	if s.indexer != nil {
+		if s.isRepoWithdrawnForCtx(ctx, s.indexer.RepoPrefix()) {
+			return nil
+		}
 		if root := s.indexer.RootPath(); root != "" {
 			if _, ok := relativeWithinRoot(root, absPath); ok {
 				return s.indexer
@@ -820,7 +914,7 @@ func (s *Server) constructOverlayLayerWithInventory(ctx context.Context, files [
 			continue
 		}
 
-		idx := s.pickIndexerForPath(ownerAbs)
+		idx := s.pickIndexerForPathForCtx(ctx, ownerAbs)
 		if idx == nil {
 			continue
 		}

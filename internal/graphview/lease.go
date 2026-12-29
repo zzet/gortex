@@ -433,6 +433,15 @@ func (p *BasePin) OwnerPinned() bool {
 	return p != nil && p.owner != nil
 }
 
+// PinnedRepoPrefix returns the repository prefix held by this pin's owner
+// lease, or "" when no registered repository owner is pinned.
+func (p *BasePin) PinnedRepoPrefix() string {
+	if p == nil || p.owner == nil || p.state == nil {
+		return ""
+	}
+	return p.state.prefix()
+}
+
 // Generations lists what this pin keeps pinned in the generation manager.
 func (p *BasePin) Generations() []int64 {
 	if p == nil {

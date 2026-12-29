@@ -60,11 +60,27 @@ func (s *Store) FindIncomingSourcesBounded(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	w := s.effectiveWithdrawn()
+	querySQL := findIncomingSourcesBoundedSQL
+	var wArgs []any
+	if w != nil {
+		var edgePred string
+		edgePred, wArgs = w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+		querySQL = `SELECT ` + edgeFromText + ` FROM (SELECT DISTINCT from_key
+	FROM edges INDEXED BY edges_by_to
+	WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND from_key <> 0 AND view_gen = ? AND ` + edgePred + `
+	LIMIT ?)`
+	}
 	for _, targetID := range ids {
 		if err := ctx.Err(); err != nil {
 			return graph.BoundedIncomingSourceProjection{}, err
 		}
-		rows, queryErr := tx.QueryContext(ctx, findIncomingSourcesBoundedSQL, targetID, kind, s.viewGen, limit+1)
+		args := []any{targetID, kind, s.viewGen}
+		if w != nil {
+			args = append(args, wArgs...)
+		}
+		args = append(args, limit+1)
+		rows, queryErr := tx.QueryContext(ctx, querySQL, args...)
 		if queryErr != nil {
 			return graph.BoundedIncomingSourceProjection{}, queryErr
 		}

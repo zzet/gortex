@@ -74,7 +74,14 @@ const (
 const jsModuleExpr = `CASE WHEN substr(meta,1,1)=x'7b' AND json_valid(CAST(meta AS TEXT)) THEN json_extract(CAST(meta AS TEXT), '$.` + graph.JSBindingModuleMeta + `') END`
 
 func (s *Store) JSModuleDependents(stem string) []*graph.Edge {
-	return s.queryEdgesSQL(`SELECT `+lookupEdgeCols+` FROM edges WHERE view_gen=? AND `+jsModuleExpr+`=?`, s.viewGen, stem)
+	q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE view_gen=? AND ` + jsModuleExpr + `=?`
+	args := []any{s.viewGen, stem}
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+		q += ` AND ` + edgePred
+		args = append(args, wArgs...)
+	}
+	return s.queryEdgesSQL(q, args...)
 }
 
 // Compile-time assertion: *Store satisfies graph.NodeNameClassCounter.
@@ -88,11 +95,18 @@ var _ graph.CheckedEdgeCandidateLookup = (*Store)(nil)
 func (s *Store) ExistingNodeIDs(ids []string) map[string]struct{} {
 	uniq := dedupeNonEmpty(ids)
 	out := make(map[string]struct{}, len(uniq))
+	w := s.effectiveWithdrawn()
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
 		q := `SELECT id FROM nodes WHERE id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?`
-		rows, err := s.db.Query(q, append(toAnyArgs(chunk), s.viewGen)...)
+		args := append(toAnyArgs(chunk), s.viewGen)
+		if w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			q += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
+		rows, err := s.db.Query(q, args...)
 		if err != nil {
 			panicOnFatal(err)
 			return out
@@ -133,19 +147,26 @@ func (s *Store) CountNodesByNameClass(names []string, definitionKinds []graph.No
 	}
 	out := make(map[string]graph.NodeNameClassCount, len(uniq))
 	kindPlaceholders := inPlaceholders(len(kindArgs))
+	w := s.effectiveWithdrawn()
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
-		q := `SELECT name,
-		             SUM(CASE WHEN is_stub = 0 AND kind IN (` + kindPlaceholders + `) THEN 1 ELSE 0 END),
-		             SUM(CASE WHEN is_stub = 1 THEN 1 ELSE 0 END)
-		        FROM nodes
-		       WHERE name IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?
-		       GROUP BY name`
+		where := `name IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?`
 		args := make([]any, 0, len(kindArgs)+len(chunk)+1)
 		args = append(args, kindArgs...)
 		args = append(args, toAnyArgs(chunk)...)
 		args = append(args, s.viewGen)
+		if w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			where += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
+		q := `SELECT name,
+		             SUM(CASE WHEN is_stub = 0 AND kind IN (` + kindPlaceholders + `) THEN 1 ELSE 0 END),
+		             SUM(CASE WHEN is_stub = 1 THEN 1 ELSE 0 END)
+		        FROM nodes
+		       WHERE ` + where + `
+		       GROUP BY name`
 		rows, err := s.db.Query(q, args...)
 		if err != nil {
 			panicOnFatal(err)
@@ -206,12 +227,19 @@ func (s *Store) VisitNodesByNameContainingFolded(substr string, yield func(*grap
 		}
 	}
 
-	q := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND length(name) != length(CAST(name AS BLOB)) ORDER BY id`
+	w := s.effectiveWithdrawn()
+	q := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND length(name) != length(CAST(name AS BLOB))`
 	args := []any{s.viewGen}
 	if !nonASCII {
-		q = `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND (name LIKE ? ESCAPE '\' OR length(name) != length(CAST(name AS BLOB))) ORDER BY id`
+		q = `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND (name LIKE ? ESCAPE '\' OR length(name) != length(CAST(name AS BLOB)))`
 		args = append(args, "%"+escapeLikePattern(needle)+"%")
 	}
+	if w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY id`
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		panicOnFatal(err)
@@ -246,7 +274,24 @@ func (s *Store) GetNodesByQualNames(qualNames []string) map[string][]*graph.Node
 	}
 
 	out := make(map[string][]*graph.Node, len(uniq))
-	for _, n := range s.queryNodesSQL(nodesByQualNameLookupSQL, qualNameLookupPayload(uniq), s.viewGen) {
+	q := nodesByQualNameLookupSQL
+	args := []any{qualNameLookupPayload(uniq), s.viewGen}
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q = `SELECT ` + lookupNodeCols + `
+FROM nodes INDEXED BY nodes_by_qual
+WHERE qual_name <> ''
+  AND qual_name IN (
+    SELECT CAST(value AS TEXT)
+    FROM json_each(?)
+    WHERE CAST(value AS TEXT) <> ''
+  )
+  AND view_gen = ?
+  AND ` + notIn + `
+ORDER BY qual_name, id`
+		args = append(args, wArgs...)
+	}
+	for _, n := range s.queryNodesSQL(q, args...) {
 		if n != nil {
 			out[n.QualName] = append(out[n.QualName], n)
 		}
@@ -276,6 +321,9 @@ func (s *Store) GetNodeContext(ctx context.Context, id string) (*graph.Node, err
 	if err != nil {
 		return nil, fmt.Errorf("get node %q: %w", id, err)
 	}
+	if w := s.effectiveWithdrawn(); w != nil && w.nodeExcluded(n) {
+		return nil, nil
+	}
 	return n, nil
 }
 
@@ -291,6 +339,7 @@ func (s *Store) getNodesByIDsContext(ctx context.Context, ids []string) (map[str
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	w := s.effectiveWithdrawn()
 	uniq := dedupeNonEmpty(ids)
 	out := make(map[string]*graph.Node, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
@@ -310,7 +359,7 @@ func (s *Store) getNodesByIDsContext(ctx context.Context, ids []string) (map[str
 				_ = rows.Close()
 				return out, fmt.Errorf("scan node by id: %w", scanErr)
 			}
-			if n != nil {
+			if n != nil && (w == nil || !w.nodeExcluded(n)) {
 				out[n.ID] = n
 			}
 		}
@@ -348,6 +397,7 @@ func (s *Store) GetOutEdgesByNodeIDsContext(ctx context.Context, ids []string, l
 		return nil, true, nil
 	}
 
+	w := s.effectiveWithdrawn()
 	out := make(map[string][]*graph.Edge, len(uniq))
 	total := 0
 	for i := 0; i < len(uniq); i += lookupChunkSize {
@@ -359,7 +409,15 @@ func (s *Store) GetOutEdgesByNodeIDsContext(ctx context.Context, ids []string, l
 		remaining := limit - total
 		queryLimit := remaining + 1
 		read := s.newEdgeReader()
-		rows, err := queryEdgesOf(ctx, s.db, read, edgeColsLight, edgesOfSource, chunk, ` LIMIT ?`, s.viewGen, queryLimit)
+		more := ` LIMIT ?`
+		args := []any{s.viewGen}
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			more = ` AND ` + edgePred + more
+			args = append(args, wArgs...)
+		}
+		args = append(args, queryLimit)
+		rows, err := queryEdgesOf(ctx, s.db, read, edgeColsLight, edgesOfSource, chunk, more, args...)
 		if err != nil {
 			return out, true, err
 		}
@@ -414,6 +472,7 @@ func (s *Store) boundedInEdgesByNodeIDs(ctx context.Context, ids []string, limit
 		return nil, true, nil
 	}
 
+	w := s.effectiveWithdrawn()
 	out := make(map[string][]*graph.Edge, len(uniq))
 	total := 0
 	for i := 0; i < len(uniq); i += lookupChunkSize {
@@ -426,7 +485,15 @@ func (s *Store) boundedInEdgesByNodeIDs(ctx context.Context, ids []string, limit
 		// remaining may be zero: fetch one proof row from later chunks so
 		// exactly-limit and greater-than-limit are distinguishable.
 		queryLimit := remaining + 1
-		rows, err := queryEdgesOf(ctx, s.db, read, cols, edgesOfTarget, chunk, ` LIMIT ?`, s.viewGen, queryLimit)
+		more := ` LIMIT ?`
+		args := []any{s.viewGen}
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			more = ` AND ` + edgePred + more
+			args = append(args, wArgs...)
+		}
+		args = append(args, queryLimit)
+		rows, err := queryEdgesOf(ctx, s.db, read, cols, edgesOfTarget, chunk, more, args...)
 		if err != nil {
 			return out, true, err
 		}
@@ -554,6 +621,7 @@ func (s *Store) getEdgeCandidates(ctx context.Context, endpoints []graph.EdgeEnd
 		}
 		return endpointKeys[i].To < endpointKeys[j].To
 	})
+	w := s.effectiveWithdrawn()
 	for i := 0; i < len(endpointKeys); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(endpointKeys))
 		chunk := endpointKeys[i:end]
@@ -562,7 +630,13 @@ func (s *Store) getEdgeCandidates(ctx context.Context, endpoints []graph.EdgeEnd
 			args = append(args, key.From, key.To)
 		}
 		args = append(args, s.viewGen)
-		if err := collect("endpoint", edgeCandidatesEndpointQuery(len(chunk)), args, addEndpoint); err != nil {
+		q := edgeCandidatesEndpointQuery(len(chunk))
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("e.from_key", "e.to_key")
+			q = spliceWithdrawnSQL(q, "ORDER BY ", "AND "+edgePred+"\n\t       ORDER BY ")
+			args = append(args, wArgs...)
+		}
+		if err := collect("endpoint", q, args, addEndpoint); err != nil {
 			return out, err
 		}
 	}
@@ -606,7 +680,13 @@ func (s *Store) getEdgeCandidates(ctx context.Context, endpoints []graph.EdgeEnd
 			args = append(args, key.From, key.Line, string(key.Kind))
 		}
 		args = append(args, s.viewGen)
-		if err := collect("exact-site", edgeCandidatesExactSiteQuery(len(chunk)), args, addSite); err != nil {
+		q := edgeCandidatesExactSiteQuery(len(chunk))
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("e.from_key", "e.to_key")
+			q = spliceWithdrawnSQL(q, "ORDER BY ", "AND "+edgePred+"\n\t       ORDER BY ")
+			args = append(args, wArgs...)
+		}
+		if err := collect("exact-site", q, args, addSite); err != nil {
 			return out, err
 		}
 	}
@@ -618,7 +698,13 @@ func (s *Store) getEdgeCandidates(ctx context.Context, endpoints []graph.EdgeEnd
 			args = append(args, key.From, key.Line)
 		}
 		args = append(args, s.viewGen)
-		if err := collect("any-kind site", edgeCandidatesAnySiteQuery(len(chunk)), args, addSite); err != nil {
+		q := edgeCandidatesAnySiteQuery(len(chunk))
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("e.from_key", "e.to_key")
+			q = spliceWithdrawnSQL(q, "ORDER BY ", "AND "+edgePred+"\n\t       ORDER BY ")
+			args = append(args, wArgs...)
+		}
+		if err := collect("any-kind site", q, args, addSite); err != nil {
 			return out, err
 		}
 	}
@@ -899,6 +985,11 @@ func (s *Store) queryEdgeLookupChunk(ctx context.Context, read *edgeReader, col 
 	end, stmts := edgesOfSource, &s.stmtOutEdgesOf
 	if col == "to_key" {
 		end, stmts = edgesOfTarget, &s.stmtInEdgesOf
+	}
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+		args := append([]any{s.viewGen}, wArgs...)
+		return queryEdgesOf(ctx, s.db, read, end.lookupCols(), end, ids, ` AND `+edgePred, args...)
 	}
 	for i, size := range edgeLookupSizes {
 		if len(ids) > size {

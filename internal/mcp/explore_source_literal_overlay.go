@@ -150,7 +150,7 @@ func (s *Server) snapshotExploreSourceLiteralOverlays(
 			incomplete = true
 			continue
 		}
-		owner := s.pickIndexerForPath(absPath)
+		owner := s.pickIndexerForPathForCtx(ctx, absPath)
 		if owner == nil {
 			incomplete = true
 			continue

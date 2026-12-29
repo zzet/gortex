@@ -168,6 +168,12 @@ func (s *Store) GetEmbeddings(ids []string) map[string][]float32 {
 			args = append(args, id)
 		}
 		stmt = append(stmt, ')')
+		if w := s.effectiveWithdrawn(); w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			stmt = append(stmt, " AND "...)
+			stmt = append(stmt, notIn...)
+			args = append(args, wArgs...)
+		}
 
 		rows, err := s.db.Query(string(stmt), args...)
 		if err != nil {
@@ -210,7 +216,14 @@ func (s *Store) SimilarTo(vec []float32, limit int) ([]graph.VectorHit, error) {
 		return nil, nil
 	}
 
-	rows, err := s.db.Query(`SELECT node_id, parent_id, vec FROM vectors WHERE view_gen = ? AND dims = ?`, s.viewGen, len(vec))
+	q := `SELECT node_id, parent_id, vec FROM vectors WHERE view_gen = ? AND dims = ?`
+	args := []any{s.viewGen, len(vec)}
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}

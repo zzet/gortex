@@ -250,3 +250,98 @@ func TestCatalogRepositoryCleanupPublicationReleaseRequiresExactClosedOwner(t *t
 		t.Fatalf("cleanup identity removed before saga completion: %+v %v %v", graph, found, err)
 	}
 }
+
+func TestCatalogReopenRepositoryCleanupClearsStalePublicationRow(t *testing.T) {
+	f := newRepositoryCleanupFixture(t)
+	ctx := context.Background()
+	f.graph.State = DedicatedGraphReady
+	if err := f.catalog.UpsertDedicatedGraph(ctx, f.graph); err != nil {
+		t.Fatal(err)
+	}
+	owner := DedicatedBaseOwner{CheckoutID: f.owner.CheckoutID, Incarnation: f.owner.Incarnation}
+	auth, err := f.catalog.AcquireDedicatedBaseAuthority(ctx, AcquireDedicatedBaseAuthorityRequest{
+		GraphID: f.graph.GraphID, Owner: owner, Token: "tok-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desire, err := f.catalog.RecordDedicatedBaseDesire(ctx, RecordDedicatedBaseDesireRequest{
+		Authority: auth,
+		Identity: DedicatedBaseIdentity{
+			TreeOID: "tree-1", ConfigHash: "cfg-1", ExtractorVersions: "ext-1", ResolverVersion: "res-1", DependencyRevision: "dep-1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := f.catalog.ClaimDedicatedBaseBuild(ctx, ClaimDedicatedBaseBuildRequest{
+		Desire: desire, AttemptToken: "att-1", ProvenanceCommitOID: "commit-1", CreatedAt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.catalog.PublishViewGeneration(ctx, claim.GenerationID, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.catalog.AdoptDedicatedBaseGeneration(ctx, AdoptDedicatedBaseGenerationRequest{Claim: claim}); err != nil {
+		t.Fatal(err)
+	}
+
+	// BeginRepositoryCleanup clears active_generation_id while leaving the
+	// publication row intact until releaseRepositoryGraph runs.
+	identity, found, err := f.catalog.BeginRepositoryCleanup(ctx, f.graph.GraphID)
+	if err != nil || !found {
+		t.Fatalf("BeginRepositoryCleanup: found=%v err=%v", found, err)
+	}
+	if _, pubFound, err := f.catalog.DedicatedBasePublication(ctx, f.graph.GraphID); err != nil || !pubFound {
+		t.Fatalf("expected publication row to exist before reopen: found=%v err=%v", pubFound, err)
+	}
+
+	// ReopenRepositoryCleanup restores DedicatedGraphReady AND clears the stale
+	// publication row so republishing with the same deterministic token succeeds.
+	reopened, err := f.catalog.ReopenRepositoryCleanup(ctx, identity)
+	if err != nil || !reopened {
+		t.Fatalf("ReopenRepositoryCleanup: reopened=%v err=%v", reopened, err)
+	}
+	if _, pubFound, err := f.catalog.DedicatedBasePublication(ctx, f.graph.GraphID); err != nil || pubFound {
+		t.Fatalf("ReopenRepositoryCleanup must clear stale publication row: found=%v err=%v", pubFound, err)
+	}
+
+	// Republishing with the exact same deterministic authority token and identity
+	// must now succeed instead of failing with "adopted active pointer was changed outside publication".
+	auth2, err := f.catalog.AcquireDedicatedBaseAuthority(ctx, AcquireDedicatedBaseAuthorityRequest{
+		GraphID: f.graph.GraphID, Owner: owner, Token: "tok-1",
+	})
+	if err != nil {
+		t.Fatalf("re-acquire authority after reopen: %v", err)
+	}
+	desire2, err := f.catalog.RecordDedicatedBaseDesire(ctx, RecordDedicatedBaseDesireRequest{
+		Authority: auth2, Identity: desire.Identity,
+	})
+	if err != nil {
+		t.Fatalf("re-record desire after reopen: %v", err)
+	}
+	claim2, err := f.catalog.ClaimDedicatedBaseBuild(ctx, ClaimDedicatedBaseBuildRequest{
+		Desire: desire2, AttemptToken: "att-2", ProvenanceCommitOID: "commit-1", CreatedAt: 2,
+	})
+	if err != nil {
+		t.Fatalf("re-claim build after reopen: %v", err)
+	}
+	if err := f.catalog.PublishViewGeneration(ctx, claim2.GenerationID, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.catalog.AdoptDedicatedBaseGeneration(ctx, AdoptDedicatedBaseGenerationRequest{Claim: claim2}); err != nil {
+		t.Fatalf("re-adopt generation after reopen: %v", err)
+	}
+
+	// Idempotent ReopenRepositoryCleanup when already DedicatedGraphReady MUST NOT
+	// delete the newly published live publication row.
+	reopenedAgain, err := f.catalog.ReopenRepositoryCleanup(ctx, identity)
+	if err != nil || !reopenedAgain {
+		t.Fatalf("idempotent ReopenRepositoryCleanup: reopened=%v err=%v", reopenedAgain, err)
+	}
+	pub, pubFound, err := f.catalog.DedicatedBasePublication(ctx, f.graph.GraphID)
+	if err != nil || !pubFound || pub.Claim.GenerationID != claim2.GenerationID || pub.AttemptState != "adopted" {
+		t.Fatalf("idempotent reopen disturbed live publication: pub=%+v found=%v err=%v", pub, pubFound, err)
+	}
+}

@@ -541,7 +541,7 @@ func (s *Store) countFromCounters(column string) (int, bool) {
 }
 
 func (s *Store) countFromCounterTable(ctx context.Context, table, column string) (int, bool) {
-	if !s.rowCountersReady.Load() {
+	if !s.rowCountersReady.Load() || s.effectiveWithdrawn() != nil {
 		return 0, false
 	}
 	var n int64

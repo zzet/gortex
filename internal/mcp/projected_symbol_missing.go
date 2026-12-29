@@ -89,7 +89,7 @@ func (s *Server) removedByPendingProjectionCached(ctx context.Context, id string
 		return false, nil
 	}
 	if !entry.tombstone {
-		owner, _ := s.indexerForRel(file)
+		owner, _ := s.indexerForRelCtx(ctx, file)
 		if owner == nil {
 			return storeEmpty()
 		}

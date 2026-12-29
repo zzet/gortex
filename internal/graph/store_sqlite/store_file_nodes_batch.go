@@ -35,5 +35,11 @@ func (s *Store) fileNodesLookupChunk(paths []string) []*graph.Node {
 	for _, path := range paths {
 		args = append(args, path)
 	}
-	return s.queryNodesSQL(query, append(args, s.viewGen)...)
+	args = append(args, s.viewGen)
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		query += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
+	return s.queryNodesSQL(query, args...)
 }

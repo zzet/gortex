@@ -179,8 +179,11 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 		ExcludeRepos: slices.Sorted(maps.Keys(excludes)),
 	}
 	// A cache key records resolved scope (rather than a potentially changed
-	// project configuration) and the request's view selector for the rider.
-	keyJSON, _ := json.Marshal([5]any{threeD, repos, kinds, excludes, requestViewCWD(r)})
+	// project configuration), the request's view selector for the rider, and
+	// the withdrawn-repository epoch so withdrawing a repository invalidates
+	// pre-withdrawal previews immediately.
+	withdrawnEpoch := graph.WithdrawnRepoEpoch(h.graph)
+	keyJSON, _ := json.Marshal([6]any{threeD, repos, kinds, excludes, requestViewCWD(r), withdrawnEpoch})
 	key := string(keyJSON)
 	var prefix string
 	if len(repos) == 1 {
@@ -190,7 +193,8 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	}
 	read := h.beginBaseRead(r, prefix, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 	defer read.release()
-	revision, hasRevision := h.graph.(interface{ MutationRevision() uint64 })
+	store, pinnedWithdrawn := h.storeFor(r, read)
+	revision, hasRevision := store.(interface{ MutationRevision() uint64 })
 	// Fresh means the store has not moved since the entry was built: it answers
 	// with its ETag for as long as that holds. Once the store moves the entry is
 	// stale, and keeps serving as such until it is graphPreviewRebuildInterval
@@ -200,14 +204,16 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 			read.pin.ValidateCurrent() != graphview.ErrBaseCorpusChanged
 	}
 	c := &h.graphPreview
-	if entry, ok := c.lookup(key); ok {
-		if current(entry) {
-			writeGraphPreview(w, r, entry, false, "")
-			return
-		}
-		if time.Since(entry.builtAt) < graphPreviewRebuildInterval {
-			writeGraphPreview(w, r, entry, true, "")
-			return
+	if !pinnedWithdrawn {
+		if entry, ok := c.lookup(key); ok {
+			if current(entry) {
+				writeGraphPreview(w, r, entry, false, "")
+				return
+			}
+			if time.Since(entry.builtAt) < graphPreviewRebuildInterval {
+				writeGraphPreview(w, r, entry, true, "")
+				return
+			}
 		}
 	}
 	c.once.Do(func() { c.build = make(chan struct{}, 1) })
@@ -217,20 +223,22 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	case <-r.Context().Done():
 		return
 	default:
-		if entry, ok := c.lookup(key); ok {
-			writeGraphPreview(w, r, entry, !current(entry), "")
-		} else {
-			w.Header().Add("Access-Control-Expose-Headers", "Retry-After")
-			w.Header().Set("Retry-After", previewRetryAfterSeconds)
-			WriteJSONError(w, http.StatusServiceUnavailable, "Graph preview is being prepared; retry shortly")
+		if !pinnedWithdrawn {
+			if entry, ok := c.lookup(key); ok {
+				writeGraphPreview(w, r, entry, !current(entry), "")
+				return
+			}
 		}
+		w.Header().Add("Access-Control-Expose-Headers", "Retry-After")
+		w.Header().Set("Retry-After", previewRetryAfterSeconds)
+		WriteJSONError(w, http.StatusServiceUnavailable, "Graph preview is being prepared; retry shortly")
 		return
 	}
 	var start uint64
 	if hasRevision {
 		start = revision.MutationRevision()
 	}
-	corpus, err := readGraphPreview(r.Context(), h.graph, scope, emptyRepoScope, threeD)
+	corpus, err := readGraphPreview(r.Context(), store, scope, emptyRepoScope, threeD)
 	var snapshot any
 	var view **BaseScopedRider
 	if err == nil {
@@ -253,9 +261,11 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	}
 	if err != nil {
 		if errors.Is(err, graph.ErrPreviewPreempted) || errors.Is(err, context.Canceled) {
-			if entry, ok := c.lookup(key); ok {
-				writeGraphPreview(w, r, entry, true, previewScopeRemedyHint)
-				return
+			if !pinnedWithdrawn {
+				if entry, ok := c.lookup(key); ok {
+					writeGraphPreview(w, r, entry, true, previewScopeRemedyHint)
+					return
+				}
 			}
 			w.Header().Add("Access-Control-Expose-Headers", "Retry-After")
 			w.Header().Set("Retry-After", previewRetryAfterSeconds)
@@ -267,7 +277,7 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 		return
 	}
 	*view = read.close()
-	changed := (hasRevision && revision.MutationRevision() != start) || (*view != nil && (*view).BaseChanged)
+	changed := (hasRevision && revision.MutationRevision() != start) || (*view != nil && (*view).BaseChanged) || graph.WithdrawnRepoEpoch(store) != withdrawnEpoch
 	body, err := json.Marshal(snapshot)
 	if err != nil {
 		WriteJSONError(w, http.StatusInternalServerError, "Graph preview encoding failed")
@@ -277,9 +287,10 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	// The ranked SQLite build reads in one transaction, so a build the store
 	// moved under is old but internally consistent and may serve as stale. A
 	// generic reader has no snapshot guarantee: its changed build is served
-	// once and never cached.
-	_, snapshotSafe := h.graph.(graphPreviewTopReader)
-	if hasRevision && (!changed || snapshotSafe) {
+	// once and never cached. Pinned pre-withdrawal reads never populate the
+	// shared cache.
+	_, snapshotSafe := store.(graphPreviewTopReader)
+	if !pinnedWithdrawn && hasRevision && (!changed || snapshotSafe) {
 		c.remember(entry)
 	}
 	writeGraphPreview(w, r, entry, changed, "")

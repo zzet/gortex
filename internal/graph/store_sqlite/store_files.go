@@ -196,6 +196,9 @@ func (s *Store) FileMetasByPathsContext(ctx context.Context, repoPrefix string, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return map[string]graph.FileMetaRow{}, nil
+	}
 	out := make(map[string]graph.FileMetaRow, len(filePaths))
 	for start := 0; start < len(filePaths); start += fileMetaChunk {
 		end := start + fileMetaChunk

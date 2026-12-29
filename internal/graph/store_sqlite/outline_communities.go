@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"database/sql"
+	"strconv"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -10,15 +11,32 @@ import (
 // The membership index probes one community at a time and EXISTS stops at its
 // first visible member. Node identity includes the selected payload generation.
 func outlineCommunitiesQuery(generationID, viewGen int64, scope graph.NodeScope, limit int, cursorID string) outlineQuery {
+	return outlineCommunitiesQueryWithdrawn(generationID, viewGen, scope, limit, cursorID, nil)
+}
+
+func outlineCommunitiesQueryWithdrawn(generationID, viewGen int64, scope graph.NodeScope, limit int, cursorID string, w *withdrawnRepoSet) outlineQuery {
 	predicate, scopeArgs := outlineScopePredicate(scope, "n")
-	query := `SELECT c.community_id, c.label, c.hub, c.parent_id, c.size, c.cohesion
+	hubExpr := `c.hub`
+	var hubArgs []any
+	if w != nil {
+		hubPred, hArgs := w.edgeEndpointNotWithdrawnSQL("c.hub", strconv.FormatInt(viewGen, 10))
+		hubExpr = `CASE WHEN c.hub = '' OR (` + hubPred + `) THEN c.hub ELSE '' END`
+		hubArgs = hArgs
+		notIn, wArgs := w.notInSQL("n.repo_prefix")
+		predicate = `(` + predicate + `) AND ` + notIn
+		scopeArgs = append(scopeArgs, wArgs...)
+	}
+	query := `SELECT c.community_id, c.label, ` + hubExpr + `, c.parent_id, c.size, c.cohesion
 		FROM analysis_communities AS c
 		WHERE c.generation_id = ? AND c.community_id > ? AND EXISTS (
 			SELECT 1 FROM analysis_nodes AS a INDEXED BY analysis_nodes_by_community
 			CROSS JOIN nodes AS n ON n.id = a.node_id AND n.view_gen = ?
 			WHERE a.generation_id = c.generation_id AND a.community_id = c.community_id AND ` + predicate + `)
 		ORDER BY c.community_id LIMIT ?`
-	args := append([]any{generationID, cursorID, viewGen}, scopeArgs...)
+	args := make([]any, 0, len(hubArgs)+3+len(scopeArgs)+1)
+	args = append(args, hubArgs...)
+	args = append(args, generationID, cursorID, viewGen)
+	args = append(args, scopeArgs...)
 	return outlineQuery{sql: query, args: append(args, limit+1)}
 }
 
@@ -46,7 +64,7 @@ func (s *Store) ScopedAnalysisCommunitySummaries(generationID int64, scope graph
 	if err != nil {
 		return nil, "", err
 	}
-	query := outlineCommunitiesQuery(generationID, s.viewGen, scope, limit, cursorID)
+	query := outlineCommunitiesQueryWithdrawn(generationID, s.viewGen, scope, limit, cursorID, s.effectiveWithdrawn())
 	rows, err := tx.QueryContext(ctx, query.sql, query.args...)
 	if err != nil {
 		return nil, "", err

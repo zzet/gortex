@@ -135,7 +135,7 @@ func (s *Server) handleAnalyzeConnectedComponents(
 // store implements graph.ComponentFinder, otherwise falls back to
 // the in-process analysis.ComputeWCC / ComputeSCC.
 func (s *Server) runComponents(ctx context.Context, directed bool, opts analysis.ComponentOptions) []analysis.ComponentResult {
-	if store := s.backendStore(); store != nil {
+	if store := s.backendStoreFor(ctx); store != nil {
 		if cf, ok := store.(graph.ComponentFinder); ok {
 			hits, err := callComponentFinder(cf, directed, graph.ComponentOpts{
 				NodeKinds: opts.NodeKinds,

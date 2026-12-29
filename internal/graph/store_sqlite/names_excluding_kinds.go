@@ -129,6 +129,9 @@ func (s *Store) FindNodesByNamesInRepoLanguagesExcludingKinds(names []string, re
 }
 
 func (s *Store) findNodesByNamesInRepoLanguagesExcludingKinds(ctx context.Context, names []string, repoPrefix string, languages []string, exclude []graph.NodeKind) (map[string][]*graph.Node, error) {
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return nil, nil
+	}
 	uniq := dedupeNonEmpty(names)
 	if len(uniq) == 0 {
 		return nil, nil

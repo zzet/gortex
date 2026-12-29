@@ -125,12 +125,24 @@ func (s *Store) WipeContentFile(filePath string) error {
 // special case, so it must survive unchanged even once every repo carries a
 // prefix.
 func (s *Store) ContentRepoHasRows(repoPrefix string) (bool, error) {
+	w := s.effectiveWithdrawn()
 	var exists bool
 	if repoPrefix == "" {
+		if w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			args := append([]any{s.viewGen}, wArgs...)
+			err := s.db.QueryRow(`SELECT EXISTS(
+		SELECT 1 FROM content_fts_rowid WHERE view_gen = ? AND `+notIn+` LIMIT 1
+	)`, args...).Scan(&exists)
+			return exists, err
+		}
 		err := s.db.QueryRow(`SELECT EXISTS(
 		SELECT 1 FROM content_fts_rowid WHERE view_gen = ? LIMIT 1
 	)`, s.viewGen).Scan(&exists)
 		return exists, err
+	}
+	if w != nil && w.has(repoPrefix) {
+		return false, nil
 	}
 	err := s.db.QueryRow(`SELECT EXISTS(
 		SELECT 1 FROM content_fts_rowid WHERE view_gen = ? AND repo_prefix = ? LIMIT 1
@@ -554,6 +566,10 @@ func (s *Store) SearchContent(query, repoPrefix string, limit int) ([]graph.Cont
 		return nil, nil
 	}
 
+	w := s.effectiveWithdrawn()
+	if repoPrefix != "" && w != nil && w.has(repoPrefix) {
+		return nil, nil
+	}
 	var sb strings.Builder
 	// snippet() over the body column (index 4): no highlight marks, an
 	// ellipsis for elision, ~16 tokens of context. CAST(ordinal AS INTEGER)
@@ -573,6 +589,11 @@ WHERE content_fts MATCH ?`)
 	if repoPrefix != "" {
 		sb.WriteString(` AND content_fts.repo_prefix = ?`)
 		args = append(args, repoPrefix)
+	} else if w != nil {
+		notIn, wArgs := w.notInSQL("content_fts_rowid.repo_prefix")
+		sb.WriteString(` AND `)
+		sb.WriteString(notIn)
+		args = append(args, wArgs...)
 	}
 	sb.WriteString(` ORDER BY bm25(content_fts) LIMIT ?`)
 	args = append(args, limit)
@@ -617,6 +638,10 @@ WHERE content_fts MATCH ?`)
 // consumer iterating hundreds of thousands of sections stays bounded. fn
 // returns false to stop the scan early.
 func (s *Store) ScanContent(repoPrefix string, fn func(nodeID, filePath, body string) bool) error {
+	w := s.effectiveWithdrawn()
+	if repoPrefix != "" && w != nil && w.has(repoPrefix) {
+		return nil
+	}
 	var rows *sql.Rows
 	var err error
 	// Same rowid-map join as SearchContent: the virtual table is shared, so the
@@ -626,7 +651,13 @@ FROM content_fts
 JOIN content_fts_rowid
   ON content_fts_rowid.fts_rowid = content_fts.rowid AND content_fts_rowid.view_gen = ?`
 	if repoPrefix == "" {
-		rows, err = s.db.Query(scan, s.viewGen)
+		if w != nil {
+			notIn, wArgs := w.notInSQL("content_fts_rowid.repo_prefix")
+			args := append([]any{s.viewGen}, wArgs...)
+			rows, err = s.db.Query(scan+` WHERE `+notIn, args...)
+		} else {
+			rows, err = s.db.Query(scan, s.viewGen)
+		}
 	} else {
 		rows, err = s.db.Query(scan+` WHERE content_fts.repo_prefix = ?`, s.viewGen, repoPrefix)
 	}

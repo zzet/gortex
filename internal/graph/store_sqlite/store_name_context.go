@@ -20,6 +20,7 @@ func (s *Store) findNodesByNameContext(ctx context.Context, name string) ([]*gra
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	w := s.effectiveWithdrawn()
 	rows, err := s.stmtFindByName.QueryContext(ctx, name, s.viewGen)
 	if err != nil {
 		return nil, err
@@ -30,6 +31,9 @@ func (s *Store) findNodesByNameContext(ctx context.Context, name string) ([]*gra
 		node, scanErr := scanNodeCursor(rows)
 		if scanErr != nil {
 			return out, scanErr
+		}
+		if w != nil && w.nodeExcluded(node) {
+			continue
 		}
 		out = append(out, node)
 	}
@@ -105,12 +109,19 @@ func (s *Store) visitNodesByNameContainingFoldedSQL(ctx context.Context, substr 
 		}
 	}
 
-	q := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND length(name) != length(CAST(name AS BLOB)) ORDER BY id`
+	w := s.effectiveWithdrawn()
+	q := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND length(name) != length(CAST(name AS BLOB))`
 	args := []any{s.viewGen}
 	if !nonASCII {
-		q = `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND (name LIKE ? ESCAPE '\' OR length(name) != length(CAST(name AS BLOB))) ORDER BY id`
+		q = `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND (name LIKE ? ESCAPE '\' OR length(name) != length(CAST(name AS BLOB)))`
 		args = append(args, "%"+escapeLikePattern(needle)+"%")
 	}
+	if w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY id`
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
@@ -147,6 +158,7 @@ func (s *Store) queryNodesSQLContext(ctx context.Context, q string, args ...any)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	w := s.effectiveWithdrawn()
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -158,7 +170,7 @@ func (s *Store) queryNodesSQLContext(ctx context.Context, q string, args ...any)
 		if scanErr != nil {
 			return out, scanErr
 		}
-		if node == nil {
+		if node == nil || (w != nil && w.nodeExcluded(node)) {
 			continue
 		}
 		out = append(out, node)

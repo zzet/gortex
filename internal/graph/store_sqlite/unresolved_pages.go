@@ -173,6 +173,11 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		extra += ` AND meta IS NOT NULL AND instr(CAST(meta AS BLOB), CAST(? AS BLOB)) > 0`
 		args = append(args, []byte(scan.MetaContains))
 	}
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+		extra += ` AND ` + edgePred
+		args = append(args, wArgs...)
+	}
 	args = append(args, maxRows)
 	query := unresolvedEdgePageSQL(extra)
 	indexed := s.edgeGenerationIndexPresent()

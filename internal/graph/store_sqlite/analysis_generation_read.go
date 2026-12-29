@@ -196,7 +196,7 @@ func (s *Store) AnalysisNodeMetrics(generationID int64, nodeIDs []string) ([]gra
 	if err := s.ensureAnalysisGenerationReadable(ctx, tx, generationID); err != nil {
 		return nil, err
 	}
-	rows, err := readAnalysisNodeMetrics(ctx, tx, generationID, ids)
+	rows, err := readAnalysisNodeMetrics(ctx, tx, generationID, ids, s.effectiveWithdrawn())
 	if err != nil {
 		return rows, err
 	}
@@ -220,20 +220,26 @@ func (s *Store) TryAnalysisNodeMetrics(generationID int64, nodeIDs []string) ([]
 	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
 		return nil, err
 	}
-	return readAnalysisNodeMetrics(context.Background(), s.db, generationID, ids)
+	return readAnalysisNodeMetrics(context.Background(), s.db, generationID, ids, s.effectiveWithdrawn())
 }
 
-func readAnalysisNodeMetrics(ctx context.Context, reader analysisReadQueryer, generationID int64, ids []string) ([]graph.AnalysisNodeMetric, error) {
+func readAnalysisNodeMetrics(ctx context.Context, reader analysisReadQueryer, generationID int64, ids []string, w *withdrawnRepoSet) ([]graph.AnalysisNodeMetric, error) {
 	args := make([]any, 0, len(ids)+1)
 	args = append(args, generationID)
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := reader.QueryContext(ctx, `
+	q := `
 		SELECT id, node_id, community_id, pagerank, authority, hub
 		FROM analysis_nodes
-		WHERE generation_id = ? AND node_id IN (`+analysisPlaceholders(len(ids))+`)
-		ORDER BY node_id`, args...)
+		WHERE generation_id = ? AND node_id IN (` + analysisPlaceholders(len(ids)) + `)`
+	if w != nil {
+		nodePred, wArgs := w.edgeEndpointNotWithdrawnSQL("node_id", "0")
+		q += ` AND ` + nodePred
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY node_id`
+	rows, err := reader.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -263,10 +269,18 @@ func (s *Store) ListAnalysisNodeMetrics(generationID int64, limit int, cursorNod
 	if err := s.ensureAnalysisGenerationReadable(ctx, tx, generationID); err != nil {
 		return nil, "", err
 	}
-	rows, err := tx.QueryContext(ctx, `
+	q := `
 		SELECT id, node_id, community_id, pagerank, authority, hub
-		FROM analysis_nodes WHERE generation_id = ? AND node_id > ?
-		ORDER BY node_id LIMIT ?`, generationID, cursorNodeID, limit+1)
+		FROM analysis_nodes WHERE generation_id = ? AND node_id > ?`
+	args := []any{generationID, cursorNodeID}
+	if w := s.effectiveWithdrawn(); w != nil {
+		nodePred, wArgs := w.edgeEndpointNotWithdrawnSQL("node_id", "0")
+		q += ` AND ` + nodePred
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY node_id LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -348,7 +362,7 @@ func (s *Store) TopAnalysisNodeMetrics(generationID int64, metric graph.Analysis
 		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	items, next, err := readTopAnalysisNodeMetrics(ctx, tx, generationID, metric, column, limit, cursor)
+	items, next, err := readTopAnalysisNodeMetrics(ctx, tx, generationID, metric, column, limit, cursor, s.effectiveWithdrawn())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -379,15 +393,20 @@ func (s *Store) TryTopAnalysisNodeMetrics(generationID int64, metric graph.Analy
 	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
 		return nil, nil, err
 	}
-	return readTopAnalysisNodeMetrics(context.Background(), s.db, generationID, metric, column, limit, cursor)
+	return readTopAnalysisNodeMetrics(context.Background(), s.db, generationID, metric, column, limit, cursor, s.effectiveWithdrawn())
 }
 
-func readTopAnalysisNodeMetrics(ctx context.Context, reader analysisReadQueryer, generationID int64, metric graph.AnalysisMetric, column string, limit int, cursor *graph.AnalysisMetricCursor) ([]graph.AnalysisNodeMetric, *graph.AnalysisMetricCursor, error) {
+func readTopAnalysisNodeMetrics(ctx context.Context, reader analysisReadQueryer, generationID int64, metric graph.AnalysisMetric, column string, limit int, cursor *graph.AnalysisMetricCursor, w *withdrawnRepoSet) ([]graph.AnalysisNodeMetric, *graph.AnalysisMetricCursor, error) {
 	query := `SELECT id, node_id, community_id, pagerank, authority, hub FROM analysis_nodes WHERE generation_id = ?`
 	args := []any{generationID}
 	if cursor != nil {
 		query += ` AND (` + column + ` < ? OR (` + column + ` = ? AND id > ?))`
 		args = append(args, cursor.Score, cursor.Score, cursor.RowID)
+	}
+	if w != nil {
+		nodePred, wArgs := w.edgeEndpointNotWithdrawnSQL("node_id", "0")
+		query += ` AND ` + nodePred
+		args = append(args, wArgs...)
 	}
 	query += ` ORDER BY ` + column + ` DESC, id ASC LIMIT ?`
 	args = append(args, limit+1)
@@ -427,10 +446,29 @@ func (s *Store) ListAnalysisCommunitySummaries(generationID int64, limit int, cu
 		return nil, "", err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `
-		SELECT community_id, label, hub, parent_id, size, cohesion
-		FROM analysis_communities WHERE generation_id = ? AND community_id > ?
-		ORDER BY community_id LIMIT ?`, generationID, cursorID, limit+1)
+	w := s.effectiveWithdrawn()
+	hubExpr := `c.hub`
+	var args []any
+	if w != nil {
+		hubPred, hubArgs := w.edgeEndpointNotWithdrawnSQL("c.hub", "0")
+		hubExpr = `CASE WHEN c.hub = '' OR (` + hubPred + `) THEN c.hub ELSE '' END`
+		args = append(args, hubArgs...)
+	}
+	q := `
+		SELECT c.community_id, c.label, ` + hubExpr + `, c.parent_id, c.size, c.cohesion
+		FROM analysis_communities AS c WHERE c.generation_id = ? AND c.community_id > ?`
+	args = append(args, generationID, cursorID)
+	if w != nil {
+		memberPred, memberArgs := w.edgeEndpointNotWithdrawnSQL("a.node_id", "0")
+		hubPred2, hubArgs2 := w.edgeEndpointNotWithdrawnSQL("c.hub", "0")
+		q += ` AND (EXISTS (SELECT 1 FROM analysis_nodes AS a WHERE a.generation_id = c.generation_id AND a.community_id = c.community_id AND ` + memberPred + `)` +
+			` OR (NOT EXISTS (SELECT 1 FROM analysis_nodes AS a0 WHERE a0.generation_id = c.generation_id AND a0.community_id = c.community_id) AND (c.hub = '' OR (` + hubPred2 + `))))`
+		args = append(args, memberArgs...)
+		args = append(args, hubArgs2...)
+	}
+	q += ` ORDER BY c.community_id LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -455,7 +493,7 @@ func (s *Store) ListAnalysisCommunitySummaries(generationID int64, limit int, cu
 		items = items[:limit]
 		next = items[len(items)-1].ID
 	}
-	if err := loadAnalysisCommunityFiles(ctx, tx, generationID, items); err != nil {
+	if err := loadAnalysisCommunityFiles(ctx, tx, generationID, items, w); err != nil {
 		return nil, "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -464,7 +502,7 @@ func (s *Store) ListAnalysisCommunitySummaries(generationID int64, limit int, cu
 	return items, next, nil
 }
 
-func loadAnalysisCommunityFiles(ctx context.Context, tx *sql.Tx, generationID int64, items []graph.AnalysisCommunitySummary) error {
+func loadAnalysisCommunityFiles(ctx context.Context, tx *sql.Tx, generationID int64, items []graph.AnalysisCommunitySummary, w *withdrawnRepoSet) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -475,10 +513,16 @@ func loadAnalysisCommunityFiles(ctx context.Context, tx *sql.Tx, generationID in
 		args = append(args, items[i].ID)
 		positions[items[i].ID] = i
 	}
-	rows, err := tx.QueryContext(ctx, `
-		SELECT community_id, file_path FROM analysis_community_files
-		WHERE generation_id = ? AND community_id IN (`+analysisPlaceholders(len(items))+`)
-		ORDER BY community_id, ordinal`, args...)
+	q := `
+		SELECT f.community_id, f.file_path FROM analysis_community_files AS f
+		WHERE f.generation_id = ? AND f.community_id IN (` + analysisPlaceholders(len(items)) + `)`
+	if w != nil {
+		filePred, fileArgs := w.filePathNotWithdrawnSQL("f.file_path", "0")
+		q += ` AND ` + filePred
+		args = append(args, fileArgs...)
+	}
+	q += ` ORDER BY f.community_id, f.ordinal`
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -507,11 +551,19 @@ func (s *Store) AnalysisCommunityMembers(generationID int64, communityID string,
 		return nil, "", err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `
+	q := `
 		SELECT id, node_id, community_id, pagerank, authority, hub
 		FROM analysis_nodes
-		WHERE generation_id = ? AND community_id = ? AND node_id > ?
-		ORDER BY node_id LIMIT ?`, generationID, communityID, cursorNodeID, limit+1)
+		WHERE generation_id = ? AND community_id = ? AND node_id > ?`
+	args := []any{generationID, communityID, cursorNodeID}
+	if w := s.effectiveWithdrawn(); w != nil {
+		nodePred, wArgs := w.edgeEndpointNotWithdrawnSQL("node_id", "0")
+		q += ` AND ` + nodePred
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY node_id LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -549,10 +601,23 @@ func (s *Store) ListAnalysisProcessSummaries(generationID int64, limit int, curs
 		return nil, "", err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `
-		SELECT process_id, name, entry_point, step_count, score, truncated
-		FROM analysis_processes WHERE generation_id = ? AND process_id > ?
-		ORDER BY process_id LIMIT ?`, generationID, cursorID, limit+1)
+	w := s.effectiveWithdrawn()
+	q := `
+		SELECT p.process_id, p.name, p.entry_point, p.step_count, p.score, p.truncated
+		FROM analysis_processes AS p WHERE p.generation_id = ? AND p.process_id > ?`
+	args := []any{generationID, cursorID}
+	if w != nil {
+		entryPred, entryArgs := w.edgeEndpointNotWithdrawnSQL("p.entry_point", "0")
+		stepPred, stepArgs := w.edgeEndpointNotWithdrawnSQL("n.node_id", "0")
+		q += ` AND (p.entry_point = '' OR (` + entryPred + `))` +
+			` AND (NOT EXISTS (SELECT 1 FROM analysis_process_steps s0 WHERE s0.generation_id = p.generation_id AND s0.process_id = p.process_id)` +
+			` OR EXISTS (SELECT 1 FROM analysis_process_steps s JOIN analysis_nodes n ON n.id = s.node_rowid WHERE s.generation_id = p.generation_id AND s.process_id = p.process_id AND ` + stepPred + `))`
+		args = append(args, entryArgs...)
+		args = append(args, stepArgs...)
+	}
+	q += ` ORDER BY p.process_id LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -579,7 +644,7 @@ func (s *Store) ListAnalysisProcessSummaries(generationID int64, limit int, curs
 		items = items[:limit]
 		next = items[len(items)-1].ID
 	}
-	if err := loadAnalysisProcessFiles(ctx, tx, generationID, items); err != nil {
+	if err := loadAnalysisProcessFiles(ctx, tx, generationID, items, w); err != nil {
 		return nil, "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -588,7 +653,7 @@ func (s *Store) ListAnalysisProcessSummaries(generationID int64, limit int, curs
 	return items, next, nil
 }
 
-func loadAnalysisProcessFiles(ctx context.Context, tx *sql.Tx, generationID int64, items []graph.AnalysisProcessSummary) error {
+func loadAnalysisProcessFiles(ctx context.Context, tx *sql.Tx, generationID int64, items []graph.AnalysisProcessSummary, w *withdrawnRepoSet) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -599,10 +664,16 @@ func loadAnalysisProcessFiles(ctx context.Context, tx *sql.Tx, generationID int6
 		args = append(args, items[i].ID)
 		positions[items[i].ID] = i
 	}
-	rows, err := tx.QueryContext(ctx, `
-		SELECT process_id, file_path FROM analysis_process_files
-		WHERE generation_id = ? AND process_id IN (`+analysisPlaceholders(len(items))+`)
-		ORDER BY process_id, ordinal`, args...)
+	q := `
+		SELECT f.process_id, f.file_path FROM analysis_process_files AS f
+		WHERE f.generation_id = ? AND f.process_id IN (` + analysisPlaceholders(len(items)) + `)`
+	if w != nil {
+		filePred, fileArgs := w.filePathNotWithdrawnSQL("f.file_path", "0")
+		q += ` AND ` + filePred
+		args = append(args, fileArgs...)
+	}
+	q += ` ORDER BY f.process_id, f.ordinal`
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -633,11 +704,19 @@ func (s *Store) AnalysisProcessSteps(generationID int64, processID string, limit
 		return nil, cursorOrdinal, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `
+	q := `
 		SELECT s.process_id, n.node_id, s.ordinal, s.depth
 		FROM analysis_process_steps s JOIN analysis_nodes n ON n.id = s.node_rowid
-		WHERE s.generation_id = ? AND s.process_id = ? AND s.ordinal > ?
-		ORDER BY s.ordinal LIMIT ?`, generationID, processID, cursorOrdinal, limit+1)
+		WHERE s.generation_id = ? AND s.process_id = ? AND s.ordinal > ?`
+	args := []any{generationID, processID, cursorOrdinal}
+	if w := s.effectiveWithdrawn(); w != nil {
+		nodePred, wArgs := w.edgeEndpointNotWithdrawnSQL("n.node_id", "0")
+		q += ` AND ` + nodePred
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY s.ordinal LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, cursorOrdinal, err
 	}
@@ -680,11 +759,17 @@ func (s *Store) AnalysisProcessesForNodes(generationID int64, nodeIDs []string) 
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := tx.QueryContext(ctx, `
+	q := `
 		SELECT DISTINCT n.node_id, s.process_id
 		FROM analysis_process_steps s JOIN analysis_nodes n ON n.id = s.node_rowid
-		WHERE s.generation_id = ? AND n.node_id IN (`+analysisPlaceholders(len(ids))+`)
-		ORDER BY n.node_id, s.process_id`, args...)
+		WHERE s.generation_id = ? AND n.node_id IN (` + analysisPlaceholders(len(ids)) + `)`
+	if w := s.effectiveWithdrawn(); w != nil {
+		nodePred, wArgs := w.edgeEndpointNotWithdrawnSQL("n.node_id", "0")
+		q += ` AND ` + nodePred
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY n.node_id, s.process_id`
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -710,6 +795,11 @@ func validAnalysisConceptDirection(direction graph.AnalysisConceptDirection) boo
 	return direction == graph.AnalysisConceptForward || direction == graph.AnalysisConceptReverse
 }
 
+// AnalysisConcepts reads persisted corpus-level identifier stems and
+// co-occurrence relations. Concept tokens do not carry repository ownership, so
+// during a transient repository withdrawal they remain read-only vocabulary
+// hints while every symbol or edge read triggered by concept expansion is still
+// filtered by the withdrawal predicate.
 func (s *Store) AnalysisConcepts(generationID int64, tokens []string, direction graph.AnalysisConceptDirection) (graph.AnalysisConceptQueryResult, error) {
 	if !validAnalysisConceptDirection(direction) {
 		return graph.AnalysisConceptQueryResult{}, fmt.Errorf("analysis generation: unsupported concept direction %q", direction)
@@ -840,6 +930,11 @@ func (s *Store) ListAnalysisConcepts(generationID int64, limit int, cursorToken 
 func (s *Store) LoadAnalysisBlob(generationID int64, component graph.AnalysisBlobComponent) ([]byte, bool, error) {
 	if !validAnalysisBlobComponent(component) {
 		return nil, false, fmt.Errorf("analysis generation: unsupported blob component %q", component)
+	}
+	// Pre-withdrawal CSR/Leiden blobs embed node IDs across all repositories;
+	// treat them as a cache miss on filtered handles while any repo is withdrawn.
+	if s.effectiveWithdrawn() != nil {
+		return nil, false, nil
 	}
 	ctx := s.readContext()
 	tx, err := s.beginAnalysisRead(ctx, generationID)

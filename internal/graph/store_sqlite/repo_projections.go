@@ -55,6 +55,13 @@ ORDER BY n.repo_prefix, n.file_path, n.language`
 // kind, and data-class columns. Node.Meta, docs, signatures, and edges never
 // cross the SQLite boundary.
 func (s *Store) RepoLanguageFileCounts(repoPrefixes []string) []graph.RepoLanguageFileCount {
+	if w := s.effectiveWithdrawn(); w != nil {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded {
+			return nil
+		}
+	}
 	reposJSON, ok := projectionJSON(repoPrefixes)
 	if !ok {
 		return nil
@@ -118,6 +125,13 @@ func (s *Store) RepoLanguageCountsContext(ctx context.Context, repoPrefixes []st
 		return nil, err
 	}
 	out := make(map[string]map[string]int)
+	if w := s.effectiveWithdrawn(); w != nil {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded {
+			return out, nil
+		}
+	}
 	reposJSON, ok := projectionJSON(repoPrefixes)
 	if !ok {
 		return out, nil
@@ -171,6 +185,13 @@ func (s *Store) RepoNodeIDsByKinds(repoPrefixes []string, kinds []graph.NodeKind
 
 // RepoNodeIDsByKindsContext reports read errors to callers that require a complete projection.
 func (s *Store) RepoNodeIDsByKindsContext(ctx context.Context, repoPrefixes []string, kinds []graph.NodeKind) ([]string, error) {
+	if w := s.effectiveWithdrawn(); w != nil {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded {
+			return nil, nil
+		}
+	}
 	reposJSON, ok := projectionJSON(repoPrefixes)
 	if !ok || len(kinds) == 0 {
 		return nil, nil
@@ -244,6 +265,9 @@ func (s *Store) RepoFilePaths(repoPrefix, workspaceID string, languages, extensi
 
 // RepoFilePathsContext reports read errors to callers that require a complete projection.
 func (s *Store) RepoFilePathsContext(ctx context.Context, repoPrefix, workspaceID string, languages, extensions []string) ([]string, error) {
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return nil, nil
+	}
 	const pathExpr = `COALESCE(NULLIF(n.file_path, ''), n.id)`
 	var query strings.Builder
 	query.WriteString(`SELECT DISTINCT ` + pathExpr + ` FROM nodes AS n WHERE n.repo_prefix = ? AND n.kind = 'file'`)
@@ -375,6 +399,14 @@ func (s repoPrefixedEdgeScanner) Scan(dest ...any) error {
 // the statement count remains one even for large workspaces and no edge source
 // requires a follow-up node lookup.
 func (s *Store) RepoEdgesByKinds(repoPrefixes []string, kinds []graph.EdgeKind) []graph.RepoEdgeRow {
+	w := s.effectiveWithdrawn()
+	if w != nil {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded {
+			return nil
+		}
+	}
 	reposJSON, ok := projectionJSON(repoPrefixes)
 	if !ok || len(kinds) == 0 {
 		return nil
@@ -392,7 +424,13 @@ func (s *Store) RepoEdgesByKinds(repoPrefixes []string, kinds []graph.EdgeKind) 
 		query = repoContractEdgesByKindsQuery()
 	}
 	read := s.newEdgeReader()
-	rows, err := s.db.Query(read.sql(query), reposJSON, kindsJSON, s.viewGen)
+	args := []any{reposJSON, kindsJSON, s.viewGen}
+	if w != nil {
+		toPred, wArgs := w.edgeEndpointKeyNotWithdrawnSQL("e.to_key")
+		query += ` WHERE ` + toPred
+		args = append(args, wArgs...)
+	}
+	rows, err := s.db.Query(read.sql(query), args...)
 	if err != nil {
 		panicOnFatal(err)
 		return nil

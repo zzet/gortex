@@ -36,7 +36,7 @@ func (s *Server) isPendingSourceMiss(ctx context.Context, id string) bool {
 	if editor := OverlayViewFromContext(ctx); editor != nil && editor.LayerReader() != nil && editor.LayerReader().HasFile(file) {
 		return false
 	}
-	owner, _ := s.indexerForRel(file)
+	owner, _ := s.indexerForRelCtx(ctx, file)
 	if owner == nil {
 		return false
 	}

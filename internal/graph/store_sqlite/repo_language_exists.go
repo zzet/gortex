@@ -19,6 +19,9 @@ func (s *Store) RepoHasLanguageContext(ctx context.Context, repoPrefix, language
 	if language == "" {
 		return false, nil
 	}
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return false, nil
+	}
 	var present bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM nodes

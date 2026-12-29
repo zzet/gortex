@@ -93,20 +93,21 @@ func (s *Server) retireCaughtUpProjection(proofCtx, ctx context.Context, root st
 	if !ok || watcher.TierState(entry.absPath).Generation != 0 {
 		return false
 	}
-	backend, ok := s.graph.(projectionStore)
+	base := s.requestBaseStore(ctx)
+	backend, ok := base.(projectionStore)
 	if !ok {
 		return false
 	}
 	// The catch-up is optional, so its reads stop where the read's allowance
 	// does. A store that cannot bound them keeps the unbounded reads.
 	store := backend
-	if bounded, ok := s.graph.(contextProjectionReader); ok {
+	if bounded, ok := base.(contextProjectionReader); ok {
 		store = &contextProjectionStore{ctx: proofCtx, reader: bounded}
 	}
 	var proveReadDelete func() bool
 	if entry.tombstone && entry.readDelete != nil && entry.readDelete.owner.Value() == idx {
 		proveReadDelete = func() bool {
-			owner, rel := s.indexerForRel(entry.graphPath)
+			owner, rel := s.indexerForRelCtx(ctx, entry.graphPath)
 			if owner != idx || idx.IsTracked(rel) || !s.readDeleteWatcherIdle(entry) {
 				return false
 			}
@@ -120,7 +121,7 @@ func (s *Server) retireCaughtUpProjection(proofCtx, ctx context.Context, root st
 			if err != nil || !absent {
 				return false
 			}
-			owner, rel = s.indexerForRel(entry.graphPath)
+			owner, rel = s.indexerForRelCtx(ctx, entry.graphPath)
 			info, err := os.Stat(root)
 			return err == nil && os.SameFile(entry.readDelete.root, info) && owner == idx && !idx.IsTracked(rel) &&
 				s.readDeleteWatcherIdle(entry) && liveProjectionForAcknowledgement(entry) && proofCtx.Err() == nil

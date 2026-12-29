@@ -25,6 +25,7 @@ func (s *Store) GetInEdgesByNodeIDsFromRepos(ids, repos []string) (map[string][]
 	if len(uniq) == 0 || len(repos) == 0 {
 		return nil, true, nil
 	}
+	w := s.effectiveWithdrawn()
 	named := make([]string, 0, len(repos))
 	unowned := false
 	for _, repo := range repos {
@@ -32,7 +33,13 @@ func (s *Store) GetInEdgesByNodeIDsFromRepos(ids, repos []string) (map[string][]
 			unowned = true
 			continue
 		}
+		if w != nil && w.has(repo) {
+			continue
+		}
 		named = append(named, repo)
+	}
+	if len(named) == 0 && !unowned {
+		return nil, true, nil
 	}
 	allowed, err := json.Marshal(named)
 	if err != nil {
@@ -43,8 +50,14 @@ func (s *Store) GetInEdgesByNodeIDsFromRepos(ids, repos []string) (map[string][]
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		chunk := uniq[i:minInt(i+lookupChunkSize, len(uniq))]
 		read := s.newEdgeReader()
-		q := read.sql(repoScopedInEdgesSQL(len(chunk), unowned))
-		rows, err := outlineRows(ctx, s.db, outlineQuery{sql: q, args: append(toAnyArgs(chunk), s.viewGen, string(allowed))})
+		q := repoScopedInEdgesSQL(len(chunk), unowned)
+		args := append(toAnyArgs(chunk), s.viewGen, string(allowed))
+		if w != nil {
+			toPred, wArgs := w.edgeEndpointKeyNotWithdrawnSQL("e.to_key")
+			q += ` AND ` + toPred
+			args = append(args, wArgs...)
+		}
+		rows, err := outlineRows(ctx, s.db, outlineQuery{sql: read.sql(q), args: args})
 		if err != nil {
 			return nil, false, err
 		}

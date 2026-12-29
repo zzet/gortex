@@ -37,6 +37,12 @@ func (q incomingSourceTxQuery) LookupIncomingSourceNode(ctx context.Context, rea
 		return false, false, nil
 	}
 	var exists bool
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		args := append([]any{id, s.viewGen}, wArgs...)
+		err := q.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ? AND view_gen = ? AND `+notIn+`)`, args...).Scan(&exists)
+		return exists, true, err
+	}
 	err := q.tx.QueryRowContext(ctx, incomingSourceNodeExistsSQL, id, s.viewGen).Scan(&exists)
 	return exists, true, err
 }
@@ -55,6 +61,12 @@ func (s *Store) IncomingSourceNodeExists(ctx context.Context, id string, query g
 		}
 	}
 	var exists bool
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		args := append([]any{id, s.viewGen}, wArgs...)
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ? AND view_gen = ? AND `+notIn+`)`, args...).Scan(&exists)
+		return exists, err
+	}
 	err := s.db.QueryRowContext(ctx, incomingSourceNodeExistsSQL, id, s.viewGen).Scan(&exists)
 	return exists, err
 }
@@ -112,12 +124,29 @@ func (s *Store) FindIncomingSourcesScoped(ctx context.Context, targetIDs []strin
 		return graph.BoundedIncomingSourceProjection{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	w := s.effectiveWithdrawn()
 	query := incomingSourceTxQuery{tx: tx, db: s.db}
 	filter := scope.NewFilter()
 	var page []incomingSourcePageRow
 	for _, target := range ids {
 		if err := ctx.Err(); err != nil {
 			return graph.BoundedIncomingSourceProjection{}, err
+		}
+		if w != nil {
+			var targetAllowed bool
+			var targetRepo string
+			err := tx.QueryRowContext(ctx, `SELECT repo_prefix FROM nodes WHERE id = ? AND view_gen = ?`, target, s.viewGen).Scan(&targetRepo)
+			switch err {
+			case nil:
+				targetAllowed = !w.has(targetRepo)
+			case sql.ErrNoRows:
+				targetAllowed = !w.idExcludedFallback(target)
+			default:
+				return graph.BoundedIncomingSourceProjection{}, err
+			}
+			if !targetAllowed {
+				continue
+			}
 		}
 		visible, err := filter.TargetVisible(ctx, target, query)
 		if err != nil {
@@ -170,6 +199,22 @@ func (s *Store) FindIncomingSourcesScoped(ctx context.Context, targetIDs []strin
 					continue
 				}
 				lastCandidate, hasLastCandidate = row.candidate, true
+				if w != nil {
+					var srcRepo string
+					err := tx.QueryRowContext(ctx, `SELECT repo_prefix FROM nodes WHERE id = ? AND view_gen = ?`, row.candidate.From, s.viewGen).Scan(&srcRepo)
+					switch err {
+					case nil:
+						if w.has(srcRepo) {
+							continue
+						}
+					case sql.ErrNoRows:
+						if w.idExcludedFallback(row.candidate.From) {
+							continue
+						}
+					default:
+						return graph.BoundedIncomingSourceProjection{}, err
+					}
+				}
 				allowed, err := filter.Allows(ctx, row.candidate, query)
 				if err != nil {
 					return graph.BoundedIncomingSourceProjection{}, err

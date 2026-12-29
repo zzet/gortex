@@ -30,9 +30,18 @@ func (s *Store) ScanNodeSearchKeys(ctx context.Context, pageSize int, yield func
 	// in-progress scan indefinitely. This paged stream is not a cross-page
 	// snapshot; cache revision equality cannot certify its completeness.
 	// FindFoldedNameCandidatesContext keeps selection and hydration in one view.
+	w := s.effectiveWithdrawn()
 	var highWater string
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id FROM nodes WHERE view_gen = ? ORDER BY id DESC LIMIT 1`, s.viewGen).Scan(&highWater)
+	var err error
+	if w == nil {
+		err = s.db.QueryRowContext(ctx,
+			`SELECT id FROM nodes WHERE view_gen = ? ORDER BY id DESC LIMIT 1`, s.viewGen).Scan(&highWater)
+	} else {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		args := append([]any{s.viewGen}, wArgs...)
+		err = s.db.QueryRowContext(ctx,
+			`SELECT id FROM nodes WHERE view_gen = ? AND `+notIn+` ORDER BY id DESC LIMIT 1`, args...).Scan(&highWater)
+	}
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -48,20 +57,43 @@ func (s *Store) ScanNodeSearchKeys(ctx context.Context, pageSize int, yield func
 		}
 
 		var rows *sql.Rows
-		if firstPage {
-			rows, err = s.db.QueryContext(ctx, `
+		if w == nil {
+			if firstPage {
+				rows, err = s.db.QueryContext(ctx, `
 SELECT id, kind, name, file_path, repo_prefix, workspace_id, project_id
 FROM nodes
 WHERE id <= ? AND view_gen = ?
 ORDER BY id
 LIMIT ?`, highWater, s.viewGen, pageSize)
-		} else {
-			rows, err = s.db.QueryContext(ctx, `
+			} else {
+				rows, err = s.db.QueryContext(ctx, `
 SELECT id, kind, name, file_path, repo_prefix, workspace_id, project_id
 FROM nodes
 WHERE id > ? AND id <= ? AND view_gen = ?
 ORDER BY id
 LIMIT ?`, after, highWater, s.viewGen, pageSize)
+			}
+		} else {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			if firstPage {
+				args := append([]any{highWater, s.viewGen}, wArgs...)
+				args = append(args, pageSize)
+				rows, err = s.db.QueryContext(ctx, `
+SELECT id, kind, name, file_path, repo_prefix, workspace_id, project_id
+FROM nodes
+WHERE id <= ? AND view_gen = ? AND `+notIn+`
+ORDER BY id
+LIMIT ?`, args...)
+			} else {
+				args := append([]any{after, highWater, s.viewGen}, wArgs...)
+				args = append(args, pageSize)
+				rows, err = s.db.QueryContext(ctx, `
+SELECT id, kind, name, file_path, repo_prefix, workspace_id, project_id
+FROM nodes
+WHERE id > ? AND id <= ? AND view_gen = ? AND `+notIn+`
+ORDER BY id
+LIMIT ?`, args...)
+			}
 		}
 		if err != nil {
 			return s.symbolSearchKeyReadError(ctx, err)

@@ -28,6 +28,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 // GetRepoIndexState returns the recorded freshness provenance for a repo.
 // The bool is false when no row exists yet (never-indexed / pre-feature).
 func (s *Store) GetRepoIndexState(repoPrefix string) (graph.RepoIndexState, bool, error) {
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return graph.RepoIndexState{RepoPrefix: repoPrefix}, false, nil
+	}
 	row := s.db.QueryRow(`
 SELECT indexed_sha, dirty, indexed_at, workspace_fp, node_count, edge_count, extractor_versions
   FROM repo_index_state WHERE view_gen = ? AND repo_prefix = ?`, s.viewGen, repoPrefix)

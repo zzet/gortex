@@ -21,7 +21,7 @@ type repoSnapshotCache struct {
 }
 
 func (c *repoSnapshotCache) get(ctx context.Context, g graph.Store, pin *graphview.BasePin) ([]repoEntry, time.Duration, error) {
-	return c.snapshotCache.get(ctx, pin, repoSnapshotTTL, "repo snapshot", func(queryCtx context.Context) ([]repoEntry, error) {
+	return c.snapshotCache.get(ctx, pin, repoSnapshotTTL, func() uint64 { return graph.WithdrawnRepoEpoch(g) }, "repo snapshot", func(queryCtx context.Context) ([]repoEntry, error) {
 		if reader, ok := g.(repoStatsContextReader); ok {
 			stats, err := reader.RepoStatsContext(queryCtx)
 			return repoEntries(stats), err

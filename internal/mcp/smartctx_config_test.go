@@ -15,13 +15,13 @@ import (
 func TestSmartContextDefaultOff(t *testing.T) {
 	s := &Server{} // no configManager → empty config
 	// No include_* args → every in-pack section off.
-	got := s.smartContextSections(map[string]any{}, "")
+	got := s.smartContextSections(context.Background(), map[string]any{}, "")
 	if got.Any() {
 		t.Errorf("smart_context in-pack sections should default off, got %+v", got)
 	}
 
 	// An explicit per-call opt-in turns the section on.
-	on := s.smartContextSections(map[string]any{"include_call_paths": true}, "")
+	on := s.smartContextSections(context.Background(), map[string]any{"include_call_paths": true}, "")
 	if !on.CallPaths {
 		t.Errorf("include_call_paths=true should enable CallPaths, got %+v", on)
 	}
@@ -34,7 +34,7 @@ func TestSmartContextDefaultOff_AttachNoop(t *testing.T) {
 	s := &Server{}
 	result := map[string]any{"relevant_symbols": []string{}}
 	// Default-off sections leave the pack untouched.
-	s.attachInPackSections(context.Background(), result, s.smartContextSections(map[string]any{}, ""), nil)
+	s.attachInPackSections(context.Background(), result, s.smartContextSections(context.Background(), map[string]any{}, ""), nil)
 	if _, ok := result["in_pack"]; ok {
 		t.Errorf("default-off should not add an in_pack block, got %+v", result["in_pack"])
 	}
@@ -265,7 +265,7 @@ func TestSmartContextAdaptive(t *testing.T) {
 		t.Fatalf("small-repo MaxCallPaths = %d, want 3", got)
 	}
 
-	cps := s.inPackCallPaths(roots)
+	cps := s.inPackCallPaths(t.Context(), roots)
 	if len(cps) != 3 {
 		t.Errorf("call_paths should be capped to 3 by the small-repo budget, got %d", len(cps))
 	}

@@ -6,6 +6,13 @@ import "github.com/zzet/gortex/internal/graph"
 // preflights. The repo join is driven by nodes_by_repo and never decodes Meta,
 // docs, signatures, or semantic sidecars.
 func (s *Store) RepoNodesLight(repoPrefixes []string) []*graph.Node {
+	if w := s.effectiveWithdrawn(); w != nil {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded {
+			return nil
+		}
+	}
 	reposJSON, ok := projectionJSON(repoPrefixes)
 	if !ok {
 		return nil

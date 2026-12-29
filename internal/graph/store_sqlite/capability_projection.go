@@ -107,9 +107,17 @@ func (s *Store) ScanRepoCapabilityEdges(
 	if yield == nil || (repoPrefixes != nil && len(repoPrefixes) == 0) {
 		return
 	}
+	w := s.effectiveWithdrawn()
 	allRepos := repoPrefixes == nil
 	var reposJSON string
 	if !allRepos {
+		if w != nil {
+			var allExcluded bool
+			repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+			if allExcluded {
+				return
+			}
+		}
 		var ok bool
 		reposJSON, ok = projectionJSON(repoPrefixes)
 		if !ok {
@@ -129,7 +137,16 @@ func (s *Store) ScanRepoCapabilityEdges(
 		return
 	}
 
-	stmt, err := readIndexed(capabilityProjectionPageQuery(s.viewGen, allRepos), s.db.Prepare)
+	query := capabilityProjectionPageQuery(s.viewGen, allRepos)
+	var wArgs []any
+	if w != nil {
+		nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
+		targetPred, targetArgs := w.edgeEndpointKeyNotWithdrawnSQL("e.to_key")
+		query = spliceWithdrawnSQL(query, "\nORDER BY e.id\nLIMIT ?", "\n  AND "+nodeNotIn+"\n  AND "+targetPred+"\nORDER BY e.id\nLIMIT ?")
+		wArgs = append(nodeArgs, targetArgs...)
+	}
+
+	stmt, err := readIndexed(query, s.db.Prepare)
 	if err != nil {
 		panicOnFatal(err)
 		return
@@ -138,7 +155,7 @@ func (s *Store) ScanRepoCapabilityEdges(
 
 	lastID := int64(0)
 	for lastID < highWater {
-		args := make([]any, 0, 13)
+		args := make([]any, 0, 13+len(wArgs))
 		if !allRepos {
 			args = append(args, reposJSON)
 		}
@@ -147,8 +164,9 @@ func (s *Store) ScanRepoCapabilityEdges(
 			string(graph.EdgeReadsConfig), string(graph.EdgeReads),
 			string(graph.EdgeWrites), string(graph.EdgeCalls),
 			string(graph.EdgeReads), string(graph.EdgeWrites), string(graph.KindField),
-			pageSize,
 		)
+		args = append(args, wArgs...)
+		args = append(args, pageSize)
 		rows, err := stmt.Query(args...)
 		if err != nil {
 			panicOnFatal(err)

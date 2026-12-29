@@ -200,5 +200,15 @@ func (s *Server) contentSearcherFor(ctx context.Context) (contentQuerier, bool) 
 	if view == nil || view.content == nil {
 		return nil, false
 	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 && len(view.content.sources) > 0 {
+		if baseReader, ok := view.content.sources[0].searcher.(graph.Reader); ok {
+			if relaxed, ok := graph.AllowingWithdrawnReader(baseReader, allowed...).(contentQuerier); ok && relaxed != view.content.sources[0].searcher {
+				cloned := make([]viewContentSource, len(view.content.sources))
+				copy(cloned, view.content.sources)
+				cloned[0].searcher = relaxed
+				return &viewContentSearcher{sources: cloned}, true
+			}
+		}
+	}
 	return view.content, true
 }

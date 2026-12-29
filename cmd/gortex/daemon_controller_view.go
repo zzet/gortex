@@ -405,7 +405,7 @@ func (c *realController) fileCoverageWithProbe(ctx context.Context, p daemon.Fil
 	}
 	reader := view.reader
 	if reader == nil {
-		reader = c.graph
+		reader = c.servingStore()
 	}
 	if reader == nil {
 		return out, nil
@@ -522,7 +522,7 @@ func (c *realController) dirCoverageWithProbe(ctx context.Context, p daemon.DirC
 	}
 	reader := view.reader
 	if reader == nil {
-		reader = c.graph
+		reader = c.servingStore()
 	}
 	if reader == nil {
 		return out, nil

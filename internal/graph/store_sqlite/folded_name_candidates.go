@@ -40,7 +40,7 @@ func (s *Store) findFoldedNameCandidatesContext(ctx context.Context, needle stri
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	keys, more, err := selectFoldedNameCandidates(ctx, tx, s.viewGen, needle, limit, filter)
+	keys, more, err := selectFoldedNameCandidatesWithdrawn(ctx, tx, s.viewGen, needle, limit, filter, s.effectiveWithdrawn())
 	if err != nil {
 		return nil, false, err
 	}
@@ -145,6 +145,10 @@ func foldedNameCandidatesSQL(generation int64, needle string) (string, []any) {
 }
 
 func selectFoldedNameCandidates(ctx context.Context, tx *sql.Tx, generation int64, needle string, limit int, filter graph.NameSearchFilter) ([]graph.NodeSearchKey, bool, error) {
+	return selectFoldedNameCandidatesWithdrawn(ctx, tx, generation, needle, limit, filter, nil)
+}
+
+func selectFoldedNameCandidatesWithdrawn(ctx context.Context, tx *sql.Tx, generation int64, needle string, limit int, filter graph.NameSearchFilter, w *withdrawnRepoSet) ([]graph.NodeSearchKey, bool, error) {
 	query, args := foldedNameCandidatesSQL(generation, needle)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -160,6 +164,9 @@ func selectFoldedNameCandidates(ctx context.Context, tx *sql.Tx, generation int6
 		if err := ctx.Err(); err != nil {
 			_ = rows.Close()
 			return nil, false, err
+		}
+		if w != nil && w.has(key.RepoPrefix) {
+			continue
 		}
 		compact := &graph.Node{ID: key.ID, Name: key.Name, Kind: key.Kind, FilePath: key.FilePath, RepoPrefix: key.RepoPrefix, WorkspaceID: key.WorkspaceID, ProjectID: key.ProjectID}
 		if filter.Allows(compact) {

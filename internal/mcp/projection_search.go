@@ -494,7 +494,7 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 			return ctx, annotateSearchRefusal(ctx, searchRefusalBindSnapshot, projectionSuperseded), false
 		}
 		entry := snapshot.entries[key]
-		idx, rel := s.indexerForRel(entry.graphPath)
+		idx, rel := s.indexerForRelCtx(ctx, entry.graphPath)
 		if idx == nil || idx.RepoPrefix() != entry.repoPrefix {
 			continue
 		}

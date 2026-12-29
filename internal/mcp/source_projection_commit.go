@@ -121,7 +121,7 @@ func (s *Server) publishLateCommittedFileProjection(record *mutationCommitRecord
 		defer unlock()
 		if !projectionPathCommitCurrent(key, retained, sequence) ||
 			entry.key != key || pathkey.MutationKey(path) != key ||
-			s.pickIndexerForPath(prepared.lateOwnerPath) != prepared.lateIndexer {
+			s.pickIndexerForPathForCtx(ctx, prepared.lateOwnerPath) != prepared.lateIndexer {
 			return
 		}
 		before, err := statDiskStamp(path)

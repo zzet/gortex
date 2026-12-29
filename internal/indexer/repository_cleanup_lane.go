@@ -6,8 +6,10 @@ import (
 	"sync"
 )
 
-// closeAndDrain permanently fences a legacy cleanup lane and remembers the
-// exact captured drain for retries.
+// closeAndDrain fences a cleanup lane and remembers the exact captured drain
+// for retries. The lane remains closed until cleanup finalization, unless an
+// unpurged cleanup is abandoned and abandonUnpurgedRepositoryUntrack reopens
+// the drained coordinator.
 func (c *repositoryMutationCoordinator) closeAndDrain() <-chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -120,7 +122,7 @@ func (mi *MultiIndexer) beginRepositoryCleanupLane(prefix string) (*repositoryCl
 // closed MI continuation. A successful return permits graph deletion, not
 // retracking. Full saga completion authorizes finalization separately.
 func (mi *MultiIndexer) purgeRepoForCleanup(ctx context.Context, prefix string, finalize func(*RepoMetadata) error) (int, int, error) {
-	return mi.untrackRepoCheckedRetainingAdmission(ctx, prefix, true, finalize, true)
+	return mi.untrackRepoWithOwner(ctx, prefix, true, finalize, true, nil, nil, nil)
 }
 
 func (mi *MultiIndexer) finalizeRepositoryCleanupLane(lane *repositoryCleanupLane) error {

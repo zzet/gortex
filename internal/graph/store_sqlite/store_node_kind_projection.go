@@ -21,6 +21,7 @@ func (s *Store) GetNodeKindsByIDsContext(ctx context.Context, ids []string) (map
 	}
 	ids = dedupeNonEmpty(ids)
 	out := make(map[string]graph.NodeKindRow, len(ids))
+	w := s.effectiveWithdrawn()
 	for start := 0; start < len(ids); start += lookupChunkSize {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -32,6 +33,9 @@ func (s *Store) GetNodeKindsByIDsContext(ctx context.Context, ids []string) (map
 				return nil, err
 			}
 			for id, row := range batch {
+				if w != nil && w.has(row.RepoPrefix) {
+					continue
+				}
 				out[id] = row
 			}
 			continue
@@ -47,6 +51,9 @@ func (s *Store) GetNodeKindsByIDsContext(ctx context.Context, ids []string) (map
 			if err := rows.Scan(&id, &row.Kind, &row.FilePath, &row.RepoPrefix); err != nil {
 				_ = rows.Close()
 				return nil, fmt.Errorf("scan node kind by id: %w", err)
+			}
+			if w != nil && w.has(row.RepoPrefix) {
+				continue
 			}
 			out[id] = row
 		}

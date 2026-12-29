@@ -61,6 +61,9 @@ var repoNamesSeekSQL = `SELECT ` + qualifiedNodeColumns("n", lookupNodeCols) + `
  WHERE n.name = w.value AND n.view_gen = ? AND +n.repo_prefix = ?`
 
 func (s *Store) CountRepoLanguageSymbols(repoPrefix string, languages []string) int {
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return 0
+	}
 	seen := make(map[string]struct{}, len(languages))
 	uniq := make([]string, 0, len(languages))
 	for _, language := range languages {

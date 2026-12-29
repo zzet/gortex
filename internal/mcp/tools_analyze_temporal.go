@@ -17,7 +17,7 @@ func (s *Server) handleAnalyzeTemporalOrphans(ctx context.Context, req mcp.CallT
 	// DetectTemporalOrphans takes a graph.Store, so the integrity walk itself
 	// runs on the base store; the row gates below read through the request
 	// reader, which drops entries whose subject the caller's buffers deleted.
-	rep := resolver.DetectTemporalOrphans(s.graph)
+	rep := resolver.DetectTemporalOrphans(s.requestBaseStore(ctx))
 	if s.scopeFiltersActive(ctx) {
 		reader := s.readerFor(ctx)
 		// Narrow each integrity-gap list to entries whose subject node is

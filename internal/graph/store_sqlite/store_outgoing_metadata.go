@@ -35,6 +35,7 @@ func (s *Store) outgoingMetadataContext(ctx context.Context, ids []string, limit
 		return nil, true, nil
 	}
 
+	w := s.effectiveWithdrawn()
 	out := make(map[string][]*graph.Edge, len(uniq))
 	total := 0
 	for i := 0; i < len(uniq); i += lookupChunkSize {
@@ -50,7 +51,16 @@ func (s *Store) outgoingMetadataContext(ctx context.Context, ids []string, limit
 			source, kindFilter = edgesOfSourceByKind, " AND kind IN ('calls','provides','consumes')"
 		}
 		read := s.newEdgeReader()
-		rows, err := queryEdgesOf(ctx, s.db, read, lookupEdgeCols, source, chunk, kindFilter+` LIMIT ?`, s.viewGen, queryLimit)
+		more := kindFilter
+		args := []any{s.viewGen}
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			more += ` AND ` + edgePred
+			args = append(args, wArgs...)
+		}
+		more += ` LIMIT ?`
+		args = append(args, queryLimit)
+		rows, err := queryEdgesOf(ctx, s.db, read, lookupEdgeCols, source, chunk, more, args...)
 		if err != nil {
 			return nil, true, err
 		}

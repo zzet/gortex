@@ -490,3 +490,17 @@ func (c *bundleCache) store(viewGen int64, b graph.SymbolBundle) {
 	c.entries[key] = &bundleCacheEntry{pkgKey: pkgKey, viewGen: viewGen, fp: fp, bundle: b, bytes: sz}
 	c.curBytes += sz
 }
+
+func (c *bundleCache) clearBase() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, e := range c.entries {
+		if e.viewGen == baseViewGeneration {
+			c.curBytes -= e.bytes
+			delete(c.entries, k)
+		}
+	}
+	if len(c.entries) == 0 {
+		c.curBytes = 0
+	}
+}

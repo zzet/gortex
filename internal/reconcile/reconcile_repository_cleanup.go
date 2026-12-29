@@ -27,6 +27,50 @@ type repositoryCleanupAttemptHooks interface {
 	BeginGraphCleanupAttempt(context.Context, string, ...string) (func(), error)
 }
 
+// repositoryCleanupCancelHooks notifies the lifecycle owner when an automatic
+// cleanup is refused and its journal entry is deleted so any unpurged
+// withdrawal hold can be released and the intact repository becomes visible
+// again.
+type repositoryCleanupCancelHooks interface {
+	CancelGraphCleanup(context.Context, string) error
+}
+
+type cancelingCleanupKey struct{}
+
+type cancelingCleanup struct {
+	cleanupID string
+	attemptID string
+}
+
+func withCancelingCleanup(ctx context.Context, cleanupID, attemptID string) context.Context {
+	if cleanupID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, cancelingCleanupKey{}, cancelingCleanup{
+		cleanupID: cleanupID,
+		attemptID: attemptID,
+	})
+}
+
+func cancelingCleanupFromContext(ctx context.Context) (cancelingCleanup, bool) {
+	if ctx == nil {
+		return cancelingCleanup{}, false
+	}
+	c, ok := ctx.Value(cancelingCleanupKey{}).(cancelingCleanup)
+	return c, ok && c.cleanupID != ""
+}
+
+func (r *Reconciler) cancelRepositoryCleanup(ctx context.Context, graphID string) error {
+	if graphID == "" {
+		return nil
+	}
+	hook, ok := r.hooks.(repositoryCleanupCancelHooks)
+	if !ok {
+		return nil
+	}
+	return hook.CancelGraphCleanup(ctx, graphID)
+}
+
 func (r *Reconciler) repositoryCleanupAttempt(ctx context.Context, graphID string) (context.Context, func()) {
 	if current, ok := ctx.Value(repositoryCleanupAttemptKey{}).(*repositoryCleanupAttempt); ok && current.owner == r {
 		current.add(graphID)
@@ -116,6 +160,7 @@ func (r *Reconciler) RepositoryCleanupPending(ctx context.Context, graphID, chec
 	if err != nil {
 		return false, err
 	}
+	exclude, hasExclude := cancelingCleanupFromContext(ctx)
 	for _, entry := range entries {
 		if entry.Phase == store_sqlite.CleanupPhaseDone {
 			continue
@@ -123,6 +168,9 @@ func (r *Reconciler) RepositoryCleanupPending(ctx context.Context, graphID, chec
 		target, err := decodeSagaTarget(entry)
 		if err != nil {
 			return false, err
+		}
+		if hasExclude && entry.CleanupID == exclude.cleanupID && target.AttemptID == exclude.attemptID {
+			continue
 		}
 		if target.GraphID == graphID && graphID != "" {
 			return true, nil

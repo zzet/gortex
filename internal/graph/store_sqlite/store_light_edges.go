@@ -26,19 +26,31 @@ const edgeColsLight = `(SELECT text FROM symbol_ids WHERE key = from_key), (SELE
 // in edge id order. Meta is left nil; only the promoted fields
 // (origin/tier/confidence/confidence_label/cross_repo/line) are hydrated.
 func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
+	w := s.effectiveWithdrawn()
 	uniq, args := aggDedupeEdgeKinds(kinds)
 	if len(uniq) == 0 {
 		if len(kinds) > 0 {
 			return nil // caller passed only empty kinds — nothing matches
 		}
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			return s.queryEdgesLightSQL(`SELECT `+edgeColsLight+` FROM edges WHERE view_gen = ? AND `+edgePred+` ORDER BY id`, append([]any{s.viewGen}, wArgs...)...)
+		}
 		return s.queryEdgesLightSQL(`SELECT `+edgeColsLight+` FROM edges WHERE view_gen = ? ORDER BY id`, s.viewGen)
 	}
 	if !s.analysisPaged {
-		out, err := readIndexed(`SELECT `+edgeColsLight+` FROM edges`+edgesByKindHint+
-			` WHERE kind IN (`+inPlaceholders(len(args))+`) AND view_gen = ? ORDER BY id`,
-			func(query string) ([]*graph.Edge, error) {
-				return s.queryEdgesLightSQLChecked(query, append(args, s.viewGen)...)
-			})
+		q := `SELECT ` + edgeColsLight + ` FROM edges` + edgesByKindHint +
+			` WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ?`
+		params := append(args, s.viewGen)
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			q += ` AND ` + edgePred
+			params = append(params, wArgs...)
+		}
+		q += ` ORDER BY id`
+		out, err := readIndexed(q, func(query string) ([]*graph.Edge, error) {
+			return s.queryEdgesLightSQLChecked(query, params...)
+		})
 		panicOnFatal(err)
 		return out
 	}

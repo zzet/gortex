@@ -30,6 +30,12 @@ func (s *Store) searchSymbolRepoSpanPlan(ctx context.Context, match, repo string
 // rows are mutable: reusing bounds outside this transaction could omit a newly
 // accepted document. afterProbe is used only by the snapshot regression test.
 func (s *Store) searchSymbolRepoSpanSnapshot(ctx context.Context, match, repo string, limit int, afterProbe func(*sql.Tx) error) ([]graph.SymbolHit, bool, error) {
+	if w := s.effectiveWithdrawn(); w != nil {
+		if w.has(repo) {
+			return nil, true, ctx.Err()
+		}
+		return nil, false, nil
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, true, err

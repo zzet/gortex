@@ -86,6 +86,11 @@ type bindingCappedNameQueries struct {
 func (s *Store) bindingCappedNameQueries(name string, scope graph.NodeScope, pathPrefixes []string) bindingCappedNameQueries {
 	// symbolPathPredicate names its table path_node.
 	predicate, filterArgs := outlineScopePredicate(scope, "path_node")
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("path_node.repo_prefix")
+		predicate += ` AND ` + notIn
+		filterArgs = append(filterArgs, wArgs...)
+	}
 	if len(pathPrefixes) > 0 {
 		pathPredicate, pathArgs := symbolPathPredicate(pathPrefixes)
 		predicate += ` AND (` + pathPredicate + `)`

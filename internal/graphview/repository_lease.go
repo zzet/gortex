@@ -1,6 +1,7 @@
 package graphview
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -414,6 +415,24 @@ func (l *RepositoryReadLease) Owners() []RepositoryOwner {
 	return owners
 }
 
+// RepoPrefixes returns the sorted, deduplicated repository prefixes pinned by
+// this read lease (covering both cataloged and raw owners). Serving readers
+// admitted before a repository begins withdrawal use this snapshot to retain a
+// coherent AllowingWithdrawn view until the request finishes.
+func (l *RepositoryReadLease) RepoPrefixes() []string {
+	if l == nil || len(l.states) == 0 {
+		return nil
+	}
+	prefixes := make([]string, 0, len(l.states))
+	for _, state := range l.states {
+		if p := state.prefix(); p != "" {
+			prefixes = append(prefixes, p)
+		}
+	}
+	slices.Sort(prefixes)
+	return slices.Compact(prefixes)
+}
+
 // Release drops the acquirer's hold on the admitted owner scope. It is
 // idempotent and safe on a nil lease.
 //
@@ -756,6 +775,46 @@ func (m *LeaseManager) FinalizeRepositoryCleanup(drain *RepositoryDrain) error {
 	return nil
 }
 
+// ReopenRepositoryCleanup reverses CloseRepositoryRegistration for a closing
+// dedicated repository owner whose unpurged automatic cleanup was refused or
+// abandoned. Existing reader leases stay valid and continue to decrement
+// state.readers on Release; the old drain handle is invalidated so stale
+// finalizers cannot remove the reopened registration.
+func (m *LeaseManager) ReopenRepositoryCleanup(drain *RepositoryDrain, prepare func() error) error {
+	if m == nil || drain == nil || drain.mgr != m || drain.state == nil {
+		return ErrRepositoryDrainInvalid
+	}
+	r := &m.repositories
+	r.registerMu.Lock()
+	defer r.registerMu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return ErrRepositoryAdmissionsStopped
+	}
+	state := drain.state
+	if state.finalized || state.drain != drain || !state.closing || state.rawOwner != nil || drain.transfer {
+		return ErrRepositoryDrainInvalid
+	}
+	if r.byPrefix[state.prefix()] != state || r.byGraph[state.owner.GraphID] != state {
+		return ErrRepositoryDrainInvalid
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return err
+		}
+	}
+	state.closing = false
+	state.drained = false
+	state.drain = nil
+	state.notifications = nil
+	delete(r.closing, state)
+	if len(r.closing) == 0 {
+		r.closing = nil
+	}
+	return nil
+}
+
 // ShutdownRepositoryAdmissions permanently denies registrations and all new
 // acquisitions in this owner domain. It closes each owner and returns the same
 // channel on every call; that channel closes when all owner leases drain. It
@@ -880,5 +939,28 @@ func (r *repositoryLeaseState) drainStoppedLocked() {
 	if r.stopped && !r.stoppedDrained && r.readers == 0 && r.broadReaders == 0 {
 		r.stoppedDrained = true
 		close(r.stoppedDone)
+	}
+}
+
+type admittedRepoPrefixesSinkKey struct{}
+
+// WithAdmittedRepoPrefixesSink attaches a callback to ctx so read admission
+// (e.g. MCP's AdmitDirectRead) can report the repository prefixes pinned by a
+// request's lease without widening the DirectReadAdmission signature.
+func WithAdmittedRepoPrefixesSink(ctx context.Context, sink func([]string)) context.Context {
+	if ctx == nil || sink == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, admittedRepoPrefixesSinkKey{}, sink)
+}
+
+// ReportAdmittedRepoPrefixes invokes any sink attached to ctx with a copy of
+// prefixes. No-op when ctx carries no sink or prefixes is empty.
+func ReportAdmittedRepoPrefixes(ctx context.Context, prefixes []string) {
+	if ctx == nil || len(prefixes) == 0 {
+		return
+	}
+	if sink, ok := ctx.Value(admittedRepoPrefixesSinkKey{}).(func([]string)); ok && sink != nil {
+		sink(slices.Clone(prefixes))
 	}
 }

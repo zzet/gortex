@@ -151,7 +151,8 @@ func (s *Server) ensureAnalysis() AnalysisAvailability {
 // without counting all nodes and edges on every report request.
 func (s *Server) analysisRevisionCurrentLocked(writer graph.AnalysisGenerationStore) bool {
 	return s.analysisEpoch > 0 && s.communitiesToken.analysisRevision == writer.AnalysisMutationRevision() &&
-		s.communitiesToken.edgeIdentity == s.graph.EdgeIdentityRevisions()
+		s.communitiesToken.edgeIdentity == s.graph.EdgeIdentityRevisions() &&
+		s.communitiesToken.withdrawnEpoch == graph.WithdrawnRepoEpoch(s.graph)
 }
 
 // startBackgroundAnalysis starts one background analysis pass unless one this

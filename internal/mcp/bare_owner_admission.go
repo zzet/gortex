@@ -41,6 +41,9 @@ func (s *Server) AdmitDirectRead(ctx context.Context) (func(), map[string]error,
 	if err != nil {
 		return nil, nil, err
 	}
+	if scope != nil {
+		graphview.ReportAdmittedRepoPrefixes(ctx, scope.RepoPrefixes())
+	}
 	var pending map[string]error
 	if len(fences) > 0 {
 		pending = make(map[string]error, len(fences))

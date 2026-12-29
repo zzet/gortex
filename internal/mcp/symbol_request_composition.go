@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"reflect"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -17,11 +18,21 @@ type preparedSymbolReaderKey struct{}
 // canonical reads/revisions and all existing lease/contract/freshness checks
 // still run. No result, revision, validity decision or source bytes are cached.
 type preparedSymbolReader struct {
-	server *Server
-	view   *requestView
-	base   graph.Reader
-	layers []*graph.OverlayLayer
-	reader graph.Reader
+	server  *Server
+	view    *requestView
+	base    graph.Reader
+	allowed []string
+	layers  []*graph.OverlayLayer
+	reader  graph.Reader
+}
+
+func sortedAllowedPrefixes(prefixes []string) []string {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	out := slices.Clone(prefixes)
+	slices.Sort(out)
+	return out
 }
 
 func sameSymbolReaderBase(a, b graph.Reader) bool {
@@ -33,6 +44,9 @@ func sameSymbolReaderBase(a, b graph.Reader) bool {
 
 func (p *preparedSymbolReader) matches(s *Server, ctx context.Context, base graph.Reader, layers []graph.OverlayLayerReader) bool {
 	if p.server != s || p.view != requestViewFromContext(ctx) || !sameSymbolReaderBase(p.base, base) || len(p.layers) != len(layers) {
+		return false
+	}
+	if !slices.Equal(p.allowed, sortedAllowedPrefixes(s.requestAllowedWithdrawnPrefixes(ctx))) {
 		return false
 	}
 	for i, layer := range layers {
@@ -79,6 +93,7 @@ func (s *Server) prepareSymbolRequestReader(ctx context.Context) context.Context
 	if !sameSymbolReaderBase(base, base) {
 		return ctx
 	}
-	prepared := &preparedSymbolReader{server: s, view: view, base: base, layers: concrete, reader: s.requestBaseReader(ctx)}
+	allowed := sortedAllowedPrefixes(s.requestAllowedWithdrawnPrefixes(ctx))
+	prepared := &preparedSymbolReader{server: s, view: view, base: base, allowed: allowed, layers: concrete, reader: s.requestBaseReader(ctx)}
 	return context.WithValue(ctx, preparedSymbolReaderKey{}, prepared)
 }

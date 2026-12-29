@@ -19,6 +19,7 @@ func (s *Store) VisitNodesByNameContext(ctx context.Context, name string, yield 
 	if yield == nil {
 		return nil
 	}
+	w := s.effectiveWithdrawn()
 	rows, err := s.stmtFindByName.QueryContext(ctx, name, s.viewGen)
 	if err != nil {
 		return err
@@ -35,6 +36,9 @@ func (s *Store) VisitNodesByNameContext(ctx context.Context, name string, yield 
 		node, scanErr := scanNodeCursor(rows)
 		if scanErr != nil {
 			return scanErr
+		}
+		if w != nil && w.nodeExcluded(node) {
+			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return err

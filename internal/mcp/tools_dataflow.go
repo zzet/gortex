@@ -92,7 +92,7 @@ func (s *Server) handleFlowBetween(ctx context.Context, req mcp.CallToolRequest)
 	// paths are computed over the base corpus even when the request carries
 	// an overlay or a routed view. Under a view that is a base-scoped answer
 	// the caller has to be told about.
-	engine := dataflow.New(s.graph).WithRefiner(s.dataflowRefiner(ctx))
+	engine := dataflow.New(s.requestBaseStore(ctx)).WithRefiner(s.dataflowRefiner(ctx))
 	paths, err := engine.FlowBetweenWithTier(ctx, source, sink, maxDepth, maxPaths, minTier)
 	if err != nil {
 		return mcp.NewToolResultError("flow_between stopped before the search finished: " + err.Error()), nil
@@ -137,7 +137,7 @@ func (s *Server) handleTracePath(ctx context.Context, req mcp.CallToolRequest) (
 	// callpath.New builds its traversal state over a graph.Store, so this
 	// path is computed over the base corpus even when the request carries an
 	// overlay or a routed view, and says so on the response under one.
-	res := callpath.New(s.graph).ShortestPath(source, sink, opts)
+	res := callpath.New(s.requestBaseStore(ctx)).ShortestPath(source, sink, opts)
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 
 	if s.isGCX(ctx, req) {
@@ -176,7 +176,7 @@ func (s *Server) handleTaintPaths(ctx context.Context, req mcp.CallToolRequest) 
 	// findings are computed over the base corpus even when the request
 	// carries an overlay or a routed view, and say so on the response under
 	// one.
-	engine := dataflow.New(s.graph).WithRefiner(s.dataflowRefiner(ctx))
+	engine := dataflow.New(s.requestBaseStore(ctx)).WithRefiner(s.dataflowRefiner(ctx))
 	findings, err := engine.TaintPathsWithTier(ctx, src, sink, maxDepth, limit, minTier)
 	if err != nil {
 		return mcp.NewToolResultError("taint_paths stopped before the search finished: " + err.Error()), nil
@@ -232,7 +232,7 @@ func (s *Server) dataflowRefiner(ctx context.Context) *dataflow.Refiner {
 	// graph.Store, so its symbol lookups read the base corpus even when the
 	// request carries an overlay view; only the source resolver above is
 	// overlay-aware.
-	return dataflow.NewRefiner(s.graph, resolve, 0)
+	return dataflow.NewRefiner(s.requestBaseStore(ctx), resolve, 0)
 }
 
 // describeNode returns a JSON-shaped summary of a graph node for

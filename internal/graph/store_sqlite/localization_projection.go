@@ -45,6 +45,11 @@ func (s *Store) FindNodesByNameBounded(
 	}
 
 	predicate, args := localizationNodePredicate(name, scope)
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		predicate += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return graph.BoundedNodeProjection{}, err
@@ -139,6 +144,11 @@ func (s *Store) FindFileNodesBounded(
 	}
 
 	predicate, args := localizationFileNodePredicate(filePath, scope)
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		predicate += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return graph.BoundedNodeProjection{}, err

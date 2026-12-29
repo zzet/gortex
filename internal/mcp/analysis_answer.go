@@ -35,11 +35,12 @@ type answerAnalysisSnapshot struct {
 // generation (its rows never change once published), so they are keyed by the
 // generation id and dropped when a different generation is observed.
 type answerAnalysisCache struct {
-	mu           sync.Mutex
-	generationID int64
-	topMetric    map[graph.AnalysisMetric]float64
-	concepts     *search.AutoConcepts
-	conceptsSet  bool
+	mu             sync.Mutex
+	generationID   int64
+	withdrawnEpoch uint64
+	topMetric      map[graph.AnalysisMetric]float64
+	concepts       *search.AutoConcepts
+	conceptsSet    bool
 }
 
 // answerAnalysisObserve refreshes the answer snapshot under a read lock it
@@ -79,12 +80,14 @@ func (s *Server) activeAnalysisQueryForAnswer() (graph.AnalysisQueryStore, graph
 }
 
 // answerAnalysisCacheFor returns the per-generation cache, reset when the
-// generation it holds is not the one named.
+// generation or withdrawal epoch it holds is not the one named.
 func (s *Server) answerAnalysisCacheFor(generationID int64) *answerAnalysisCache {
+	withdrawnEpoch := graph.WithdrawnRepoEpoch(s.graph)
 	c := &s.answerAnalysisValues
 	c.mu.Lock()
-	if c.generationID != generationID {
+	if c.generationID != generationID || c.withdrawnEpoch != withdrawnEpoch {
 		c.generationID = generationID
+		c.withdrawnEpoch = withdrawnEpoch
 		c.topMetric = nil
 		c.concepts = nil
 		c.conceptsSet = false
@@ -129,9 +132,10 @@ func (s *Server) answerAnalysisNodeMetricsBatched(nodeIDs []string) ([]graph.Ana
 // generation: the maximum of a metric over an immutable generation never
 // changes, so it is read once per generation instead of once per search.
 func (s *Server) answerTopAnalysisMetricValue(header graph.AnalysisGenerationHeader, metric graph.AnalysisMetric) (float64, error) {
+	withdrawnEpoch := graph.WithdrawnRepoEpoch(s.graph)
 	cache := s.answerAnalysisCacheFor(header.GenerationID)
 	cache.mu.Lock()
-	if value, ok := cache.topMetric[metric]; ok && cache.generationID == header.GenerationID {
+	if value, ok := cache.topMetric[metric]; ok && cache.generationID == header.GenerationID && cache.withdrawnEpoch == withdrawnEpoch {
 		cache.mu.Unlock()
 		return value, nil
 	}
@@ -153,14 +157,16 @@ func (s *Server) answerTopAnalysisMetricValue(header graph.AnalysisGenerationHea
 	if len(rows) > 0 {
 		value = analysisMetricValue(rows[0], metric)
 	}
-	cache.mu.Lock()
-	if cache.generationID == header.GenerationID {
-		if cache.topMetric == nil {
-			cache.topMetric = make(map[graph.AnalysisMetric]float64, 2)
+	if graph.WithdrawnRepoEpoch(s.graph) == withdrawnEpoch {
+		cache.mu.Lock()
+		if cache.generationID == header.GenerationID && cache.withdrawnEpoch == withdrawnEpoch {
+			if cache.topMetric == nil {
+				cache.topMetric = make(map[graph.AnalysisMetric]float64, 2)
+			}
+			cache.topMetric[metric] = value
 		}
-		cache.topMetric[metric] = value
+		cache.mu.Unlock()
 	}
-	cache.mu.Unlock()
 	return value, nil
 }
 
@@ -184,9 +190,10 @@ func (s *Server) autoConceptsForAnswer() *search.AutoConcepts {
 	if !ok {
 		return nil
 	}
+	withdrawnEpoch := graph.WithdrawnRepoEpoch(s.graph)
 	cache := s.answerAnalysisCacheFor(header.GenerationID)
 	cache.mu.Lock()
-	if cache.conceptsSet && cache.generationID == header.GenerationID {
+	if cache.conceptsSet && cache.generationID == header.GenerationID && cache.withdrawnEpoch == withdrawnEpoch {
 		concepts := cache.concepts
 		cache.mu.Unlock()
 		return concepts
@@ -209,21 +216,24 @@ func (s *Server) autoConceptsForAnswer() *search.AutoConcepts {
 		cursor = next
 	}
 	concepts := conceptsFromQuery(combined)
-	cache.mu.Lock()
-	if cache.generationID == header.GenerationID {
-		cache.concepts = concepts
-		cache.conceptsSet = true
+	if graph.WithdrawnRepoEpoch(s.graph) == withdrawnEpoch {
+		cache.mu.Lock()
+		if cache.generationID == header.GenerationID && cache.withdrawnEpoch == withdrawnEpoch {
+			cache.concepts = concepts
+			cache.conceptsSet = true
+		}
+		cache.mu.Unlock()
 	}
-	cache.mu.Unlock()
 	return concepts
 }
 
 // answerTokenMemo is the last graph token the answer path computed, with the
 // cheap revision counters it was computed at.
 type answerTokenMemo struct {
-	revision     uint64
-	edgeIdentity int
-	token        communityCacheToken
+	revision       uint64
+	edgeIdentity   int
+	withdrawnEpoch uint64
+	token          communityCacheToken
 }
 
 // communityTokenForAnswer is currentCommunityToken without its two whole-table
@@ -235,10 +245,10 @@ type answerTokenMemo struct {
 // reads per search. The counts can only change through a committed graph
 // write, and every committed write advances the store's analysis mutation
 // revision (finishAnalysisMutationLocked) — the counter the analysis
-// publication itself trusts to detect a changed graph. So while that revision
-// and the edge-identity revision stand where they stood, the last token is
-// still the token, and it is returned without counting. A store without that
-// revision is counted every time, as before.
+// publication itself trusts to detect a changed graph. So while that revision,
+// the edge-identity revision, and the withdrawal epoch stand where they stood,
+// the last token is still the token, and it is returned without counting. A
+// store without that revision is counted every time, as before.
 func (s *Server) communityTokenForAnswer() communityCacheToken {
 	writer, _ := s.analysisGenerationBackends()
 	if writer == nil {
@@ -246,14 +256,15 @@ func (s *Server) communityTokenForAnswer() communityCacheToken {
 	}
 	revision := writer.AnalysisMutationRevision()
 	edgeIdentity := s.graph.EdgeIdentityRevisions()
-	if memo := s.answerToken.Load(); memo != nil && memo.revision == revision && memo.edgeIdentity == edgeIdentity {
+	withdrawnEpoch := graph.WithdrawnRepoEpoch(s.graph)
+	if memo := s.answerToken.Load(); memo != nil && memo.revision == revision && memo.edgeIdentity == edgeIdentity && memo.withdrawnEpoch == withdrawnEpoch {
 		return memo.token
 	}
 	token := s.currentCommunityToken()
-	// Keep it only when no write landed while it was counted: the token then
-	// describes the graph at exactly this revision.
-	if token.analysisRevision == revision && token.edgeIdentity == edgeIdentity {
-		s.answerToken.Store(&answerTokenMemo{revision: revision, edgeIdentity: edgeIdentity, token: token})
+	// Keep it only when no write or withdrawal landed while it was counted:
+	// the token then describes the graph at exactly this revision and epoch.
+	if token.analysisRevision == revision && token.edgeIdentity == edgeIdentity && token.withdrawnEpoch == withdrawnEpoch {
+		s.answerToken.Store(&answerTokenMemo{revision: revision, edgeIdentity: edgeIdentity, withdrawnEpoch: withdrawnEpoch, token: token})
 	}
 	return token
 }

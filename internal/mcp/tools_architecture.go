@@ -178,7 +178,7 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		out["hierarchy"] = architectureHierarchy(s.graph, communities, resolution)
+		out["hierarchy"] = architectureHierarchy(s.requestBaseStore(ctx), communities, resolution)
 	}
 
 	return s.respondJSONOrTOON(ctx, req, out)

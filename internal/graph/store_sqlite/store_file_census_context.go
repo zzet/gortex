@@ -16,6 +16,9 @@ func (s *Store) FileMetasForRepoContext(ctx context.Context, repoPrefix string) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return []graph.FileMetaRow{}, nil
+	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT file_path, content_hash, size, node_count, errors FROM files WHERE view_gen = ? AND repo_prefix = ? ORDER BY file_path`,
 		s.viewGen, repoPrefix,

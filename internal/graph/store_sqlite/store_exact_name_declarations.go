@@ -88,6 +88,7 @@ func (s *Store) visitNodeDeclarationsByNames(ctx context.Context, names []string
 	return ctx.Err()
 }
 func (s *Store) visitNameDeclarationQuery(ctx context.Context, query string, args []any, yield func(*graph.Node) bool) (stopped bool, err error) {
+	w := s.effectiveWithdrawn()
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return false, err
@@ -104,6 +105,9 @@ func (s *Store) visitNameDeclarationQuery(ctx context.Context, query string, arg
 		n := new(graph.Node)
 		if err := rows.Scan(&n.ID, &n.Name, &n.Kind, &n.FilePath, &n.RepoPrefix); err != nil {
 			return false, err
+		}
+		if w != nil && w.nodeExcluded(n) {
+			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return false, err
