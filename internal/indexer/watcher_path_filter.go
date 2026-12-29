@@ -16,9 +16,9 @@ import (
 // It is an optimisation, not a security barrier: handleEvent still runs
 // the full isExcluded check, which additionally refuses symlinks that
 // escape the repo root. ConfigManager-owned watchers check its cached ignore
-// chain here too, so a removed ignore rule cannot keep hiding future events.
-// Unchanged policy reuses the compiled matcher; only a policy change schedules
-// the existing coalesced reconcile.
+// chain here too, at most once per excludePolicyReuse, so a removed ignore
+// rule cannot keep hiding future events. Unchanged policy reuses the compiled
+// matcher; only a policy change schedules the existing coalesced reconcile.
 type watcherExcludeFilter struct{ w *Watcher }
 
 // ShouldInclude reports whether the backend should deliver an event for
@@ -37,10 +37,11 @@ func (f *watcherExcludeFilter) ShouldInclude(path string) bool {
 	if f == nil || f.w == nil {
 		return true
 	}
-	m := f.w.currentExcludeMatcher()
+	m := f.w.recentExcludeMatcher()
 	if m == nil {
 		return true
 	}
+	path = f.w.eventPath(path)
 	root := f.w.indexer.rootPath
 	if root == "" {
 		return !m.MatchRelEither(path)
@@ -73,11 +74,11 @@ func (f *watcherExcludeFilter) ShouldSkipDir(path string) bool {
 	if f == nil || f.w == nil {
 		return false
 	}
-	m := f.w.currentExcludeMatcher()
+	m := f.w.recentExcludeMatcher()
 	if m == nil {
 		return false
 	}
-	path = filepath.Clean(path)
+	path = filepath.Clean(f.w.eventPath(path))
 	rel := path
 	if root := f.w.indexer.rootPath; root != "" {
 		var err error

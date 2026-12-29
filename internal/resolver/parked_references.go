@@ -62,7 +62,8 @@ func parkedReferences(g graph.Store, rows map[string][]*graph.Edge) (parked map[
 
 // admitWaitingLocked reads the references that wait under keys. If they are more
 // than a pass may look at, it says so and returns only the parked ones and those that
-// name something in declared, which the save has newly declared.
+// name something in declared, which the save has newly declared. In a pass that resolves
+// a refused leg in pages, these come first, and the pages come to the others.
 func (r *Resolver) admitWaitingLocked(leg string, keys []string, declared []newDeclaration, stats *ResolveStats) (rows map[string][]*graph.Edge, refused bool) {
 	var all map[string][]*graph.Edge
 	rows, fact, err := graph.AdmitIncomingRowsBounded(context.Background(), func(keys []string) map[string][]*graph.Edge {
@@ -73,13 +74,18 @@ func (r *Resolver) admitWaitingLocked(leg string, keys []string, declared []newD
 	if err == nil {
 		return rows, false
 	}
-	logIncomingAdmissionRefusal(r.logger, leg, len(keys), fact, err)
+	paged := stats.pageIncoming && fact.Refused // finishIncomingLeg comes to the others
+	if !paged {
+		logIncomingAdmissionRefusal(r.logger, leg, len(keys), fact, err)
+	} else if stats.incomingOverflow == nil {
+		stats.incomingOverflow = &incomingOverflow{parked: parkedRows(keys, all), carry: r.incomingCarried}
+	}
 	rows, over := parkedReferences(r.graph, all)
-	if over > 0 {
+	if over > 0 && !paged {
 		r.logger.Warn("resolver: parked references are over the limit too",
 			zap.String("leg", leg), zap.Int("stay_parked", over))
 	}
-	if names := addUsesOfNew(r.graph, rows, all, declared); len(names) > 0 {
+	if names := addUsesOfNew(r.graph, rows, all, declared); len(names) > 0 && !paged {
 		r.logger.Warn("resolver: uses of new declarations are over the limit too",
 			zap.String("leg", leg), zap.Int("names", len(names)), zap.Strings("rarest", names[:min(len(names), 10)]))
 	}

@@ -54,8 +54,9 @@ func helper() {}
 
 	eng := query.NewEngine(g)
 	srv := NewServer(eng, g, idx, nil, zap.NewNop(), nil)
-	// A batch can still settle its journal after its answer. Join it here, or it
-	// lands in the journal directory of whatever test runs then.
+	// An edit can answer before reindexing or journal settlement finishes.
+	// Drain both so a reindex cannot hold the process-wide topology gate
+	// into a synctest bubble, or a batch write into the next test's journal.
 	t.Cleanup(srv.DrainBackground)
 	srv.RunAnalysis()
 	return srv, dir

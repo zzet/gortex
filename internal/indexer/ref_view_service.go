@@ -67,6 +67,7 @@ func (l *CheckoutLifecycle) EnsureRefView(ctx context.Context, sel RefViewSelect
 	}
 	return manager.EnsureRefView(ctx, RefViewRequest{
 		GraphID:           sel.GraphID,
+		FamilyID:          dedicated.FamilyID,
 		SelectorKind:      sel.SelectorKind,
 		SelectorValue:     sel.SelectorValue,
 		RepoDir:           repoDir,

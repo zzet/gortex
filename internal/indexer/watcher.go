@@ -17,7 +17,7 @@ import (
 	"time"
 	"weak"
 
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
+	"github.com/gortexhq/fswatcher/v2"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
@@ -217,6 +217,8 @@ type Watcher struct {
 	excludePolicyMu            sync.Mutex
 	excludePolicyPatterns      []string
 	excludePolicyMatcher       *excludes.Matcher
+	excludePolicyReused        bool        // the backend filter reuses the matcher; a check is scheduled
+	excludePolicyCheck         *time.Timer // that check; guarded by mu, holds one asyncWork token
 	events                     chan GraphChangeEvent
 	history                    []GraphChangeEvent
 	historyMu                  sync.Mutex
@@ -333,6 +335,10 @@ type Watcher struct {
 	// already owns the repository lane. MultiWatcher installs its raw tail here.
 	pointReindexRaw func(string, *PublicationStamps) (*IndexResult, error)
 
+	// watchRoots are the roots of the latest backend. Its filter runs on
+	// the backend's goroutines.
+	watchRoots atomic.Pointer[[]watchRoot]
+
 	// poller is the adaptive-interval fallback that re-checks git
 	// HEAD movement and tracked-file mtimes on a timer, catching the
 	// changes the fsnotify backend misses (inotify watch exhaustion,
@@ -347,15 +353,14 @@ type Watcher struct {
 	// tree walk produces one coalesced follow-up pass. The kernel inotify queue
 	// can overflow (EventOverflow) or the backend can drop events
 	// under backpressure (the Dropped() channel), and either means we
-	// may have lost a create/modify with no path to re-index. macOS
-	// FSEvents self-heals (it re-scans on UserDropped/KernelDropped),
-	// but Linux inotify does not — without this the lost event waits on
-	// the up-to-1h janitor. reconcileFn is a test seam: nil in
-	// production (the real full-tree coordinator runs).
+	// may have lost a change with no path to re-index. Without this the
+	// lost event waits on the up-to-1h janitor. reconcileFn is a test
+	// seam: nil in production (the real full-tree coordinator runs).
 	reconcileMu         sync.Mutex
 	reconcilePending    bool
 	reconcileGeneration uint64
 	reconcileFn         func()
+	reconcilePace       reconcilePace
 
 	// pendingScanDirs coalesces newly-created directories awaiting a
 	// scoped subtree re-index — the new-subdir race (see enqueueDirScan).
@@ -886,27 +891,16 @@ func (w *Watcher) startNativeAttempt(
 	promoting bool,
 ) nativeStartOutcome {
 	ready := make(chan struct{})
-	// Own the events/dropped channels so the library never closes them on
-	// teardown. fswatcher's shutdown closes its events channel while its
-	// EventAggregator goroutine may still be flushing a final event into
-	// it — a "send on closed channel" panic under -race on the Linux
-	// inotify path (the aggregator's close() does not join its run loop).
-	// When we supply the channels, ownsEventsChannel is false and the
-	// library skips the close; the aggregator's send is already
-	// non-blocking, so a late flush lands harmlessly in our buffer (or
-	// the dropped channel) and our loop still exits on its own stop
-	// signal, not on the channel closing. Buffer sizes match the
-	// library's defaults so coalescing behaviour is unchanged.
+	// Own the events and dropped channels, so that the library never closes
+	// them: loop() ends on its own stop signal, and a stopped backend is
+	// reported by the goroutine below. The sizes are the library's defaults.
 	droppedSize := max(fswatcher.DefaultBufferSize/fswatcher.MaxDroppedBufferRatio, fswatcher.MinDroppedBuffer)
 	fswEvents := make(chan fswatcher.WatchEvent, fswatcher.DefaultBufferSize)
 	fswDropped := make(chan fswatcher.WatchEvent, droppedSize)
 
 	opts := []fswatcher.WatcherOpt{
-		// Disable fswatcher's internal debouncer. Its mergeEvents path
-		// mutates the Types backing array of an already-delivered event
-		// when a follow-up event for the same path arrives, racing with
-		// our consumer's read. Our per-file debounce + storm-mode logic
-		// is the authoritative coalescer anyway.
+		// Deliver events at once. Our per-file debounce and storm mode
+		// decide which of them belong together.
 		fswatcher.WithCooldown(0),
 		// Drop the library's own logging chatter; we surface what we
 		// care about through our own logger.
@@ -915,12 +909,17 @@ func (w *Watcher) startNativeAttempt(
 		// Without this the first events after Start race against
 		// stream registration and silently disappear.
 		fswatcher.WithReadyChannel(ready),
-		// We own the channels (see above) — eliminates the teardown
-		// send-on-closed-channel race.
+		// We own the channels (see above).
 		fswatcher.WithCustomChannels(fswEvents, fswDropped),
+		// Report .gitignore, .github and other hidden paths too. The exclude
+		// rules decide which of them count.
+		fswatcher.WithHidden(),
 	}
 	filter := &watcherExcludeFilter{w: w}
+	roots := make([]watchRoot, 0, len(absPaths))
 	for _, absPath := range absPaths {
+		root := newWatchRoot(absPath, w.indexer.rootPath)
+		roots = append(roots, root)
 		// Hand the backend our exclude matcher so events under ignored
 		// trees — .git, node_modules, vendor, target — are dropped at the
 		// source instead of crossing the event channel, the aggregator and
@@ -930,10 +929,11 @@ func (w *Watcher) startNativeAttempt(
 		// This does not reduce the inotify watch count on Linux: the
 		// backend's recursive walk adds a watch per subdirectory without
 		// consulting the filter (fswatcher watcher_linux_inotify.go), and
-		// the filter is applied only on the event path. Cutting the watch
-		// count needs a change upstream.
-		opts = append(opts, fswatcher.WithPath(backendWatchPath(absPath), fswatcher.WithPathFilter(filter)))
+		// the filter is applied only on the event path. Skipping excluded
+		// folders in that walk would cut the count.
+		opts = append(opts, fswatcher.WithPath(root.reported, fswatcher.WithPathFilter(filter)))
 	}
+	w.watchRoots.Store(&roots)
 
 	var (
 		fsw fswatcher.Watcher
@@ -1668,9 +1668,7 @@ func (w *Watcher) drainInitialReplayFrom(
 			if !ok {
 				return nil, errors.New("watcher: event stream closed during startup replay drain")
 			}
-			if err := w.mergeInitialReplayEvent(deferred, event); err != nil {
-				return nil, err
-			}
+			w.mergeInitialReplayEvent(deferred, event)
 			if !t.Stop() {
 				select {
 				case <-t.C:
@@ -1690,15 +1688,10 @@ func (w *Watcher) drainInitialReplayFrom(
 	}
 }
 
-func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent, event fswatcher.WatchEvent) error {
-	for _, eventType := range event.Types {
-		if eventType == fswatcher.EventOverflow {
-			return errors.New("watcher: event stream overflowed during startup replay barrier")
-		}
-	}
-	path := filepath.Clean(normalizeEventPath(event.Path, w.indexer.rootPath))
-	if path == "." || isProbeMarkerPath(path) {
-		return nil
+func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent, event fswatcher.WatchEvent) {
+	path := filepath.Clean(w.eventPath(event.Path))
+	if isProbeMarkerPath(path) || (path == "." && !hasEventType(event.Types, fswatcher.EventOverflow)) {
+		return
 	}
 	event.Path = path
 	if prior, exists := events[path]; exists {
@@ -1714,7 +1707,6 @@ func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent
 		event.Types = merged
 	}
 	events[path] = event
-	return nil
 }
 
 // reconcileInitialReplayThroughMarkers closes the Darwin FSEvents startup
@@ -1891,9 +1883,7 @@ func (w *Watcher) reconcileInitialReplayThroughMarkersFrom(
 			if isProbeMarkerPath(event.Path) {
 				continue
 			}
-			if err := w.mergeInitialReplayEvent(deferred, event); err != nil {
-				return fmt.Errorf("%w: %w", errStartupBarrierIncomplete, err)
-			}
+			w.mergeInitialReplayEvent(deferred, event)
 		case _, ok := <-droppedCh:
 			if !ok {
 				droppedCh = nil
@@ -1985,7 +1975,11 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 		return nil
 	}
 	paths := make([]string, 0, len(events))
-	for path := range events {
+	for path, event := range events {
+		if hasEventType(event.Types, fswatcher.EventOverflow) {
+			w.handleEvent(event)
+			continue
+		}
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
@@ -2019,7 +2013,7 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 				continue
 			}
 		}
-		if _, ok := w.indexer.effectiveLanguage(path, nil); !ok && kind != ChangeDeleted && kind != ChangeRenamed {
+		if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
 			continue
 		}
 		if _, replay := unchanged[path]; replay {
@@ -2076,7 +2070,7 @@ func (w *Watcher) matchingInitialReplayReceipts(
 		if err != nil || before.IsDir() {
 			continue
 		}
-		if _, supported := w.indexer.effectiveLanguage(path, nil); !supported {
+		if !w.supportsFile(path) {
 			continue
 		}
 		relPath := w.indexer.relKey(path)
@@ -2142,16 +2136,20 @@ func (w *Watcher) matchingInitialReplayReceipts(
 
 // Stop halts the watcher and cleans up resources.
 func (w *Watcher) Stop() error {
-	// Close global admission first. Every point timer and auxiliary reconcile
-	// drainer takes an asyncWork token while holding this same gate, so no Add
-	// can race the Wait below. A timer whose Stop succeeds hands its token back
-	// here; a callback that is already runnable retains ownership until return.
+	// Close global admission first. Every point timer, exclude-policy check
+	// and auxiliary reconcile drainer takes an asyncWork token while holding
+	// this same gate, so no Add can race the Wait below. A timer whose Stop
+	// succeeds hands its token back here; a callback that is already runnable
+	// retains ownership until return.
 	w.mu.Lock()
 	w.stopping = true
 	for _, timer := range w.pending {
 		if timer.Stop() {
 			w.asyncWork.Done()
 		}
+	}
+	if w.excludePolicyCheck != nil && w.excludePolicyCheck.Stop() {
+		w.asyncWork.Done()
 	}
 	w.pending = make(map[string]*time.Timer)
 	w.pendingGeneration = make(map[string]uint64)
@@ -2597,23 +2595,32 @@ func (w *Watcher) beginReconcileWork() bool {
 // collapses into at most one reconcile in flight: the first caller sets
 // One worker drains reconcileGeneration off the event loop. Concurrent
 // callers only advance the dirty generation and return; the active worker
-// observes it after the current walk and runs one follow-up. Best-effort and
-// logged — the event loop is never blocked.
+// observes it after the current walk and runs one follow-up. Walks after the
+// first keep a pause (see reconcilePace). Best-effort and logged — the event
+// loop is never blocked.
 func (w *Watcher) triggerOverflowReconcile(reason string) {
 	w.triggerFullTreeReconcile(reason, false)
 }
 
+// triggerFullTreeReconcile schedules the walk. An expected one answers a known
+// change of state rather than lost events, so it does not wait for the pause.
 func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 	if !w.beginReconcileWork() {
 		return
 	}
 	w.reconcileGeneration++
+	if expected {
+		w.reconcilePace.hurry()
+	}
 	if w.reconcilePending {
 		w.reconcileMu.Unlock()
 		w.asyncWork.Done()
 		return
 	}
 	w.reconcilePending = true
+	now := time.Now()
+	w.reconcilePace.signalled(now)
+	delay := w.reconcilePace.delay(now)
 	w.reconcileMu.Unlock()
 
 	if w.logger != nil {
@@ -2624,6 +2631,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 		} else {
 			w.logger.Warn("watcher: event signal lost — scheduling full-tree reconcile",
 				zap.String("reason", reason),
+				zap.Duration("delay", delay),
 				zap.String("root", w.indexer.rootPath))
 		}
 	}
@@ -2636,27 +2644,26 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 				return
 			}
 			w.reconcileMu.Lock()
+			w.reconcilePace.finished(time.Now(), false)
 			w.reconcilePending = false
 			w.reconcileMu.Unlock()
 		}()
 		defer w.guardWatcherPanic("overflow-reconcile")
 
 		for {
-			w.reconcileMu.Lock()
-			generation := w.reconcileGeneration
-			fn := w.reconcileFn
-			w.reconcileMu.Unlock()
+			generation, fn := w.awaitReconcileTurn()
 
+			var result *IndexResult
 			var err error
 			switch {
 			case fn != nil:
 				fn()
 			case w.treeReindex != nil:
-				_, err = w.treeReindex(w.stopCtx)
+				result, err = w.treeReindex(w.stopCtx)
 			case w.batchReindex != nil:
-				_, err = w.batchReindex(nil)
+				result, err = w.batchReindex(nil)
 			default:
-				_, err = w.indexer.reconcileTreeUntil(w.stopCtx)
+				result, err = w.indexer.reconcileTreeUntil(w.stopCtx)
 			}
 			if errors.Is(err, errReindexStopped) {
 				return
@@ -2667,7 +2674,13 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 					zap.Error(err))
 			}
 
+			// A walk that finds a change did useful work, so the pause does not
+			// grow after it. A generator that keeps writing sources still gets
+			// about one walk per second.
+			foundChange := err == nil && result != nil &&
+				(result.StaleFileCount > 0 || result.DeletedFileCount > 0 || result.FullRetrack)
 			w.reconcileMu.Lock()
+			w.reconcilePace.finished(time.Now(), foundChange)
 			if w.reconcileGeneration == generation {
 				w.reconcilePending = false
 				normalExit = true
@@ -2808,23 +2821,28 @@ func isGortexAtomicTemp(path string) bool {
 	return true
 }
 
+// overflowIsExcluded reports whether all changes an overflow event stands for
+// lie in an excluded folder. FSEvents names the folder in which it lost
+// changes, often one below .git. Linux names none and Windows the root.
+func (w *Watcher) overflowIsExcluded(path string) bool {
+	if path == "" || w.indexer.rootPath == "" {
+		return false
+	}
+	rel, err := filepath.Rel(w.indexer.rootPath, w.eventPath(path))
+	return err == nil && rel != "." && filepath.IsLocal(rel) && (&watcherExcludeFilter{w: w}).ShouldSkipDir(path)
+}
+
 func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
-	// Kernel queue overflow arrives as a pathless EventOverflow on the
-	// Events channel: the Linux inotify and Windows backends emit it when
-	// the kernel drops events and cannot tell us which paths were lost.
-	// macOS FSEvents never emits it — the darwin backend absorbs
-	// UserDropped/KernelDropped by re-scanning the affected subtree
-	// internally — so this branch is effectively Linux/Windows-only. With
-	// no path to re-index, trigger a coalesced full-tree reconcile and
-	// stop; every path-based step below would misfire on the empty path.
-	for _, t := range event.Types {
-		if t == fswatcher.EventOverflow {
+	// The backend lost changes and cannot say which. A coalesced full-tree
+	// reconcile finds them; the path-based steps below cannot.
+	if hasEventType(event.Types, fswatcher.EventOverflow) {
+		if !w.overflowIsExcluded(event.Path) {
 			w.triggerOverflowReconcile("queue-overflow")
-			return
 		}
+		return
 	}
 
-	path := normalizeEventPath(event.Path, w.indexer.rootPath)
+	path := w.eventPath(event.Path)
 	// Guarded edits use atomic temp files in the watched directory. They are
 	// implementation artifacts, not source changes; indexing them duplicates
 	// the subsequent target-file patch and can monopolize the serialized queue.
@@ -2903,17 +2921,19 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		}
 	}
 
-	// Only process files with a detectable language — an extension
-	// the registry knows, or an unknown-extension script the shebang
-	// fallback can place.
-	if _, ok := w.indexer.effectiveLanguage(path, nil); !ok {
-		// Still handle remove for previously indexed files.
-		if kind != ChangeDeleted && kind != ChangeRenamed {
-			return
-		}
+	// Removals must still evict previously indexed files.
+	if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
+		return
 	}
 
 	w.scheduleNativeEvent(path, kind)
+}
+
+// supportsFile matches the scoped walk after exclusion and confinement checks.
+// Root go.mod and go.work affect the graph even without a language extractor.
+func (w *Watcher) supportsFile(path string) bool {
+	adm := w.indexer.admitUnexcludedWalkFile(path, -1)
+	return adm.admit || adm.manifest
 }
 
 // scheduleNativeEvent holds echoes before storm accounting and rechecks tool
@@ -2976,7 +2996,7 @@ func (w *Watcher) mutationAdmissionPath(ctx context.Context, filePath string) (s
 	if w.isExcluded(absPath) {
 		return "", nil
 	}
-	if _, ok := w.indexer.effectiveLanguage(absPath, nil); !ok {
+	if !w.supportsFile(absPath) {
 		return "", nil
 	}
 	select {
@@ -4982,6 +5002,20 @@ func (w *Watcher) snapshotSymbols(graphKey string) []*graph.Node {
 	return snapshot
 }
 
+// eventPath returns the path of a backend event with its root spelled as
+// Gortex registered it, and the part below in Unicode NFC, the form of every
+// graph key.
+func (w *Watcher) eventPath(path string) string {
+	if roots := w.watchRoots.Load(); roots != nil {
+		for _, root := range *roots {
+			if rest, ok := root.below(path); ok {
+				return root.join(pathkey.Normalize(rest))
+			}
+		}
+	}
+	return normalizeEventPath(path, w.indexer.rootPath)
+}
+
 // normalizeEventPath aligns an event path emitted by the OS-level
 // backend with the form the indexer stored when it walked the tree.
 //
@@ -5024,34 +5058,6 @@ func normalizeEventPath(path, rootPath string) string {
 		return path
 	}
 	return stripped
-}
-
-// backendWatchPath returns the form of root to register with the fswatcher
-// backend.
-//
-// The backend resolves a path-scoped option — our exclude filter — by string
-// prefix against the registered root (fswatcher findMostSpecificWatchPath).
-// On macOS, FSEvents reports the symlink-resolved path, so a root registered
-// as /var/... never prefix-matches an event at /private/var/..., the backend
-// finds no owning watch path, and the filter is silently skipped for every
-// event. The result is not a wrong answer — handleEvent re-checks excludes —
-// but the whole ignored tree (.git object churn, node_modules) crosses
-// the channel, the aggregator and the storm counter unfiltered. Registering
-// the resolved form makes the match succeed.
-//
-// Event paths are unaffected: FSEvents already emits the resolved form, and
-// normalizeEventPath maps it back to whichever form the indexer root uses.
-// Confined to darwin because inotify reports paths as registered — resolving
-// there would emit canonical paths the rest of the daemon does not expect.
-func backendWatchPath(root string) string {
-	if runtime.GOOS != "darwin" {
-		return root
-	}
-	resolved, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return root
-	}
-	return resolved
 }
 
 // pickKind reduces the aggregated event-type set from fswatcher to a
@@ -5152,6 +5158,58 @@ func (w *Watcher) perFolderIgnores() *excludes.Hierarchical {
 	return idx.perFolderIgnores(root)
 }
 
+// excludePolicyReuse is how long the backend filter reuses one check of the
+// exclude policy. A check stats every ignore file of the chain, which costs
+// more than matching the path.
+const excludePolicyReuse = 50 * time.Millisecond
+
+// recentExcludeMatcher is currentExcludeMatcher for the backend filter, which
+// runs on every raw event, those below ignored trees too. The first event
+// checks the policy, and the events of the next excludePolicyReuse reuse the
+// result.
+//
+// A policy change in that window cannot hide a file for good: every reuse is
+// followed by the scheduled check, without waiting for another event. It
+// finds the change and starts the full reconcile, which reads the tree after
+// the change.
+func (w *Watcher) recentExcludeMatcher() *excludes.Matcher {
+	if w.currentExcludePatterns == nil {
+		return w.excludes
+	}
+	w.excludePolicyMu.Lock()
+	if w.excludePolicyReused {
+		m := w.excludePolicyMatcher
+		w.excludePolicyMu.Unlock()
+		return m
+	}
+	w.excludePolicyMu.Unlock()
+
+	m := w.currentExcludeMatcher()
+	w.excludePolicyMu.Lock()
+	schedule := !w.excludePolicyReused
+	w.excludePolicyReused = true
+	w.excludePolicyMu.Unlock()
+	if schedule {
+		w.mu.Lock()
+		if !w.stopping {
+			w.asyncWork.Add(1)
+			w.excludePolicyCheck = time.AfterFunc(excludePolicyReuse, w.recheckExcludePolicy)
+		}
+		w.mu.Unlock()
+	}
+	return m
+}
+
+// recheckExcludePolicy ends a reuse window. It ends the window before the
+// check, so an event that reused the old result is always checked after.
+func (w *Watcher) recheckExcludePolicy() {
+	defer w.asyncWork.Done()
+	w.excludePolicyMu.Lock()
+	w.excludePolicyReused = false
+	w.excludePolicyMu.Unlock()
+	w.currentExcludeMatcher()
+}
+
 // currentExcludeMatcher refreshes only when ConfigManager's immutable merged
 // snapshot changes. The cached chain lookup also observes ancestor ignore files
 // outside the watched root, which cannot be invalidated by local events alone.
@@ -5174,7 +5232,7 @@ func (w *Watcher) currentExcludeMatcher() *excludes.Matcher {
 		// A policy change affects existing payload too. Reuse the bounded,
 		// coalesced full reconcile to withdraw newly ignored files and discover
 		// newly unignored source even when those files receive no own event.
-		w.triggerOverflowReconcile("exclude-policy-changed")
+		w.triggerFullTreeReconcile("exclude-policy-changed", true)
 	}
 	return m
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -41,7 +42,7 @@ func TestUpgradeInstallMethodDetection(t *testing.T) {
 		{"brew_cellar", "/opt/homebrew/Cellar/gortex/0.48.0/bin/gortex", InstallBrew, "brew upgrade gortex"},
 		{"brew_intel", "/usr/local/Cellar/gortex/0.48.0/bin/gortex", InstallBrew, "brew upgrade gortex"},
 		{"scoop_windows", `C:\Users\x\scoop\apps\gortex\current\gortex.exe`, InstallScoop, "scoop update gortex"},
-		{"go_install", "/Users/x/go/bin/gortex", InstallGoInstall, "go install github.com/zzet/gortex/cmd/gortex@latest"},
+		{"go_install", "/Users/x/go/bin/gortex", InstallGoInstall, "git pull && make install"},
 		{"installer_script", "/Users/x/.local/bin/gortex", InstallScript, "curl -fsSL https://get.gortex.dev | sh"},
 		{"installer_ps1", `C:\Users\x\AppData\Local\Programs\gortex\gortex.exe`, InstallScriptPS, "irm https://get.gortex.dev/install.ps1 | iex"},
 		// os.Executable and %LOCALAPPDATA% can disagree on casing; Windows
@@ -60,15 +61,25 @@ func TestUpgradeInstallMethodDetection(t *testing.T) {
 			if cmd != c.wantCmd {
 				t.Errorf("upgradeInstructions(%q) cmd = %q, want %q", got, cmd, c.wantCmd)
 			}
-			if (cmd == "") != manual {
-				t.Errorf("manual flag inconsistent with command for %q", got)
+			// A source build is a manual step even with a command: it runs in
+			// a checkout gortex can't locate.
+			if wantManual := cmd == "" || got == InstallGoInstall; manual != wantManual {
+				t.Errorf("upgradeInstructions(%q) manual = %v, want %v", got, manual, wantManual)
 			}
 		})
 	}
 
-	// A version pin flows into the go-install target.
-	if cmd, _ := upgradeInstructions(InstallGoInstall, "v0.49.0"); cmd != "go install github.com/zzet/gortex/cmd/gortex@v0.49.0" {
-		t.Errorf("pinned go install cmd = %q", cmd)
+	// A version pin flows into the source build as a release tag. `go install
+	// …@version` is never suggested: it always fails for this module (#3385).
+	for pin, want := range map[string]string{
+		"v0.49.0": "git fetch --tags && git checkout v0.49.0 && make install",
+		"0.49.0":  "git fetch --tags && git checkout v0.49.0 && make install",
+		"main":    "git fetch --tags && git checkout main && make install",
+		"latest":  "git pull && make install",
+	} {
+		if cmd, _ := upgradeInstructions(InstallGoInstall, pin); cmd != want {
+			t.Errorf("source build cmd for pin %q = %q, want %q", pin, cmd, want)
+		}
 	}
 	// …and into the PowerShell installer through GORTEX_VERSION, normalised to
 	// the tag form install.ps1 downloads.
@@ -85,9 +96,56 @@ func TestUpgradeInstallMethodDetection(t *testing.T) {
 	}
 }
 
+// TestUpgradeSourceBuild: a binary in the Go bin folder was built from a
+// checkout, so `gortex upgrade` prints the commands to run there (with and
+// without a pin), and --run ends with an error instead of starting a command
+// that can't succeed (issue #3385).
+func TestUpgradeSourceBuild(t *testing.T) {
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	// The test binary's folder stands in for the Go bin folder. The pin keeps
+	// the latest-release lookup off the network ("latest" is no pin).
+	t.Setenv("GOBIN", filepath.Dir(exe))
+	origRun := upgradeRun
+	t.Cleanup(func() { upgradeRun = origRun })
+
+	cases := []struct {
+		name, pin, wantCmd string
+		run                bool
+	}{
+		{"latest", "latest", "git pull && make install", false},
+		{"pinned", "v0.49.0", "git fetch --tags && git checkout v0.49.0 && make install", false},
+		{"run_latest", "latest", "git pull && make install", true},
+		{"run_pinned", "v0.49.0", "git fetch --tags && git checkout v0.49.0 && make install", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			upgradeRun = c.run
+			var out bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&out)
+			cmd.SetErr(io.Discard)
+
+			err := runUpgrade(cmd, []string{c.pin})
+			got := out.String()
+			assert.Contains(t, got, "install method: go-install")
+			assert.Contains(t, got, "\n  "+c.wantCmd+"\n")
+			assert.Contains(t, got, "get.gortex.dev")
+			assert.NotContains(t, got, "go install")
+			assert.NotContains(t, got, "$ ", "--run must not start the command")
+			if c.run {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "checkout")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 // TestValidateUpgradePin proves only a release tag reaches the PowerShell
 // installer's command string — anything else could break out of the quoted
-// literal — while go install keeps accepting branch / commit pins.
+// literal — while a source build keeps accepting branch / commit pins.
 func TestValidateUpgradePin(t *testing.T) {
 	assert.NoError(t, validateUpgradePin(InstallScriptPS, ""))
 	assert.NoError(t, validateUpgradePin(InstallScriptPS, "v0.64.0"))
@@ -114,12 +172,12 @@ func TestUpgradeRunCommandUsesShellOnlyForPipelines(t *testing.T) {
 		t.Fatalf("script installer command args = %#v", cmd.Args)
 	}
 
-	cmd = upgradeExecCommand(ctx, InstallGoInstall, "go install github.com/zzet/gortex/cmd/gortex@latest")
-	if got := cmd.Args[0]; got != "go" {
+	cmd = upgradeExecCommand(ctx, InstallBrew, "brew upgrade gortex")
+	if got := cmd.Args[0]; got != "brew" {
 		t.Fatalf("plain argv command should exec directly, got %q args %v", got, cmd.Args)
 	}
-	if len(cmd.Args) != 3 || cmd.Args[1] != "install" || cmd.Args[2] != "github.com/zzet/gortex/cmd/gortex@latest" {
-		t.Fatalf("go install command args = %#v", cmd.Args)
+	if len(cmd.Args) != 3 || cmd.Args[1] != "upgrade" || cmd.Args[2] != "gortex" {
+		t.Fatalf("brew command args = %#v", cmd.Args)
 	}
 
 	// The PowerShell installer is a PowerShell pipeline: it must reach

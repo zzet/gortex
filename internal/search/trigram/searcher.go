@@ -2,6 +2,7 @@ package trigram
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -285,8 +286,9 @@ func (s *Searcher) GrepPathsExcept(ctx context.Context, query string, filters gr
 	if query == "" || ctx.Err() != nil {
 		return nil
 	}
-	return s.grepCandidates(ctx, s.candidates(query), limit, grepPathFilter(filters, excluded), func(text string) bool {
-		return strings.Contains(text, query)
+	needle := []byte(query)
+	return s.grepCandidates(ctx, s.candidates(query), limit, grepPathFilter(filters, excluded), func(text []byte) bool {
+		return bytes.Contains(text, needle)
 	})
 }
 
@@ -375,12 +377,12 @@ func (s *Searcher) grepRegexpUnder(ctx context.Context, re *regexp.Regexp, requi
 		slices.Sort(docIDs)
 	}
 
-	return s.grepCandidates(ctx, docIDs, limit, under, re.MatchString)
+	return s.grepCandidates(ctx, docIDs, limit, under, re.Match)
 }
 
 // grepCandidates preserves file and line order across updates and checks the
 // scope before opening files or spending any of the result limit.
-func (s *Searcher) grepCandidates(ctx context.Context, docIDs []uint32, limit int, under, match func(string) bool) []Match {
+func (s *Searcher) grepCandidates(ctx context.Context, docIDs []uint32, limit int, under func(string) bool, match func([]byte) bool) []Match {
 	if len(docIDs) == 0 {
 		return nil
 	}
@@ -415,9 +417,8 @@ func (s *Searcher) grepCandidates(ctx context.Context, docIDs []uint32, limit in
 				return matches
 			}
 			line++
-			text := scanner.Text()
-			if match(text) {
-				matches = append(matches, Match{Path: rel, Line: line, Text: text})
+			if match(scanner.Bytes()) {
+				matches = append(matches, Match{Path: rel, Line: line, Text: scanner.Text()})
 				if limit > 0 && len(matches) >= limit {
 					_ = f.Close()
 					return matches

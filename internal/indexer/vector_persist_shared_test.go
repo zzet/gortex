@@ -48,5 +48,5 @@ func assertDelegatedVectorPublication(t *testing.T, idx *Indexer) {
 	require.True(t, ok, "vector publication must install a hybrid backend")
 	require.NotNil(t, hybrid.VectorIndex())
 	require.Greater(t, hybrid.VectorIndex().Count(), 0)
-	require.Zero(t, hybrid.VectorSizeBytes(), "durable delegation must retain no heap HNSW")
+	require.Zero(t, hybrid.VectorSizeBytes(), "durable delegation must retain no vectors on the heap")
 }

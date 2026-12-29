@@ -127,9 +127,14 @@ type SuperRef struct {
 // Import is one name-binding import: Local is the identifier the file
 // sees; Path is a slash-separated location hint used to prefer the
 // matching definition file when several nodes share the name.
+//
+// Module is the path of what Local means if that is a module, "" if the
+// language's import doesn't say it. An import that can only name a module has
+// no Path.
 type Import struct {
-	Local string
-	Path  string
+	Local  string
+	Path   string
+	Module string `json:",omitempty"`
 }
 
 // AliasRef is one trait-use adaptation that renames an aliased member

@@ -13,13 +13,16 @@ import (
 // Imports take the form `use dep::name::symbol` where `dep::` is a
 // conventional prefix for the package namespace; we keep the full
 // path intact for the unresolved key.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	noirFnRe     = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?fn\s+([A-Za-z_]\w*)`)
-	noirStructRe = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?struct\s+([A-Za-z_]\w*)`)
-	noirTraitRe  = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?trait\s+([A-Za-z_]\w*)`)
-	noirImplRe   = regexp.MustCompile(`(?m)^\s*impl\s+([A-Za-z_]\w*)`)
-	noirModRe    = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?mod\s+([A-Za-z_]\w*)`)
-	noirUseRe    = regexp.MustCompile(`(?m)^\s*use\s+([\w:]+)`)
+	noirFnRe     = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?fn\s+([A-Za-z_]\w*)`)
+	noirStructRe = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?struct\s+([A-Za-z_]\w*)`)
+	noirTraitRe  = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?trait\s+([A-Za-z_]\w*)`)
+	noirImplRe   = regexp.MustCompile(`(?m)^[ \t]*impl\s+([A-Za-z_]\w*)`)
+	noirModRe    = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?mod\s+([A-Za-z_]\w*)`)
+	noirUseRe    = regexp.MustCompile(`(?m)^[ \t]*use\s+([\w:]+)`)
 )
 
 // NoirExtractor extracts Aztec Noir source using regex.

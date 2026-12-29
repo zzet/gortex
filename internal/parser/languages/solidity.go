@@ -14,14 +14,17 @@ import (
 // state variables, and struct / enum definitions. Imports resolve
 // to file paths (`./X.sol`) or named symbols
 // (`import {IERC20} from "./IERC20.sol"`).
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	solContractRe = regexp.MustCompile(`(?m)^\s*(abstract\s+contract|contract|library|interface)\s+(\w+)`)
-	solFuncRe     = regexp.MustCompile(`(?m)^\s*function\s+(\w+)\s*\(`)
-	solModifierRe = regexp.MustCompile(`(?m)^\s*modifier\s+(\w+)\s*\(?`)
-	solEventRe    = regexp.MustCompile(`(?m)^\s*event\s+(\w+)\s*\(`)
-	solStructRe   = regexp.MustCompile(`(?m)^\s*struct\s+(\w+)\s*\{`)
-	solEnumRe     = regexp.MustCompile(`(?m)^\s*enum\s+(\w+)\s*\{`)
-	solImportRe   = regexp.MustCompile(`(?m)^\s*import\s+(?:\{[^}]*\}\s+from\s+)?["']([^"']+)["']`)
+	solContractRe = regexp.MustCompile(`(?m)^[ \t]*(abstract\s+contract|contract|library|interface)\s+(\w+)`)
+	solFuncRe     = regexp.MustCompile(`(?m)^[ \t]*function\s+(\w+)\s*\(`)
+	solModifierRe = regexp.MustCompile(`(?m)^[ \t]*modifier\s+(\w+)\s*\(?`)
+	solEventRe    = regexp.MustCompile(`(?m)^[ \t]*event\s+(\w+)\s*\(`)
+	solStructRe   = regexp.MustCompile(`(?m)^[ \t]*struct\s+(\w+)\s*\{`)
+	solEnumRe     = regexp.MustCompile(`(?m)^[ \t]*enum\s+(\w+)\s*\{`)
+	solImportRe   = regexp.MustCompile(`(?m)^[ \t]*import\s+(?:\{[^}]*\}\s+from\s+)?["']([^"']+)["']`)
 	solVarRe      = regexp.MustCompile(`(?m)^\s+(?:public|private|internal|external)?\s*(\w+(?:\[\])?)\s+(?:public\s+|private\s+|internal\s+|constant\s+|immutable\s+)*(\w+)\s*(?:=|;)`)
 	solCallRe     = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*\(`)
 

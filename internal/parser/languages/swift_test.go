@@ -286,3 +286,41 @@ func run() {
 		t.Errorf("receiver_type = %v, want Widget (chain builder().withX() returns Widget)", build.Meta["receiver_type"])
 	}
 }
+
+// Typed throws, a sending result, nonisolated(unsafe) and isolated deinit are
+// read as written: the deinit is a method that calls, not a field named
+// "isolated", and the return type is Data.
+func TestSwiftExtractor_RecentSyntax(t *testing.T) {
+	src := []byte(`struct Loader {
+  nonisolated(unsafe) static var shared = 1
+  func load() throws(LoadError) -> Data { decode() }
+  func send(_ body: (sending Int) -> Void) async -> sending Data { body(1) }
+  isolated deinit {
+    close()
+  }
+  func close() {}
+}
+`)
+	res, err := NewSwiftExtractor().Extract("demo.swift", src)
+	require.NoError(t, err)
+
+	names := map[string]graph.NodeKind{}
+	for _, n := range res.Nodes {
+		names[n.Name] = n.Kind
+	}
+	assert.Equal(t, graph.KindMethod, names["deinit"])
+	assert.NotContains(t, names, "isolated")
+
+	var calls, returns []string
+	for _, e := range res.Edges {
+		switch {
+		case e.Kind == graph.EdgeCalls:
+			calls = append(calls, e.To)
+		case e.Kind == graph.EdgeTypedAs && e.From == "demo.swift::Loader.send":
+			returns = append(returns, e.To)
+		}
+	}
+	assert.Contains(t, calls, "unresolved::close")
+	assert.Contains(t, returns, "unresolved::Data")
+	assert.NotContains(t, returns, "unresolved::sending")
+}

@@ -21,6 +21,7 @@ import (
 
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/lspuri"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 )
@@ -39,6 +40,13 @@ type routerLSPPeer struct {
 }
 
 func newRouterLSPPeer(t *testing.T, hold string) *routerLSPPeer {
+	t.Helper()
+	return newRouterLSPPeerAnswering(t, hold, nil)
+}
+
+// newRouterLSPPeerAnswering is newRouterLSPPeer with a peer that answers
+// textDocument/codeAction with what codeActions returns for the peer's file.
+func newRouterLSPPeerAnswering(t *testing.T, hold string, codeActions func(path string) []lsp.CodeActionOrCommand) *routerLSPPeer {
 	t.Helper()
 	stack := newViewStack(t)
 	path := filepath.Join(stack.repoRoot, "pin.rs")
@@ -108,6 +116,9 @@ func newRouterLSPPeer(t *testing.T, hold string) *routerLSPPeer {
 				result = map[string]any{"capabilities": map[string]any{
 					"hoverProvider": true, "callHierarchyProvider": true, "codeActionProvider": true,
 				}}
+			}
+			if req.Method == "textDocument/codeAction" && codeActions != nil {
+				result = codeActions(path)
 			}
 			reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 			if _, err := fmt.Fprintf(c, "Content-Length: %d\r\n\r\n%s", len(reply), reply); err != nil {
@@ -256,5 +267,66 @@ func TestSimulateDiagnosticsReleasesItsServerOnPanic(t *testing.T) {
 	}()
 	if n := f.inUse(t); n != 0 {
 		t.Fatalf("panicking simulation left %d pins", n)
+	}
+}
+
+// A save that ends fix_all_in_file must not hide what the tool changed before:
+// an agent that only reads "failed" goes on with the text it knew.
+func TestFixAllInFileReportsChangedFilesWhenASaveEndsIt(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		savedRound int
+		want       string
+		touched    bool
+		says       string
+	}{
+		{"after a round was written", 2, "// saved\nfn first() {}\n", true, "stopped early"},
+		{"before anything was written", 1, "// saved\nfn target() {}\n", false, "fix-all failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			round := 0
+			f := newRouterLSPPeerAnswering(t, "", func(path string) []lsp.CodeActionOrCommand {
+				round++
+				names := []string{"target", "first", "second"}
+				if round == tc.savedRound {
+					text, _ := os.ReadFile(path)
+					_ = os.WriteFile(path, append([]byte("// saved\n"), text...), 0o600)
+				}
+				return []lsp.CodeActionOrCommand{{Title: "Rename", Kind: lsp.CodeActionKindQuickFix, Edit: &lsp.WorkspaceEdit{
+					Changes: map[string][]lsp.TextEdit{lspuri.PathToURI(path): {{
+						Range:   lsp.Range{Start: lsp.Position{Character: 3}, End: lsp.Position{Character: 3 + len(names[round-1])}},
+						NewText: names[round],
+					}}},
+				}}}
+			})
+			res, err := f.stack.srv.handleFixAllInFile(t.Context(), mcp.CallToolRequest{Params: mcp.CallToolParams{Arguments: map[string]any{
+				"path": f.path, "max_iterations": tc.savedRound, "diagnostic_timeout_ms": 1, "format": "json",
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := res.Content[0].(mcp.TextContent).Text
+			if !strings.Contains(text, tc.says) || !strings.Contains(text, "pin.rs: the file changed while edits were being collected") {
+				t.Errorf("answer does not say why it stopped: %s", text)
+			}
+			if res.IsError == tc.touched {
+				t.Fatalf("IsError = %v: %s", res.IsError, text)
+			}
+			if tc.touched {
+				var out struct {
+					FilesTouched   []string `json:"files_touched"`
+					AppliedActions int      `json:"applied_actions"`
+				}
+				if err := json.Unmarshal([]byte(text), &out); err != nil {
+					t.Fatal(err)
+				}
+				if len(out.FilesTouched) != 1 || filepath.Base(out.FilesTouched[0]) != "pin.rs" || out.AppliedActions != 1 {
+					t.Errorf("answer does not name the changed file: %s", text)
+				}
+			}
+			if got, _ := os.ReadFile(f.path); string(got) != tc.want {
+				t.Errorf("file = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

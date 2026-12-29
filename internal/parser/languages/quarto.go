@@ -336,9 +336,9 @@ func chunkLanguage(info string) (lang string, ok bool) {
 		inner = inner[:c]
 	}
 	lang = strings.TrimSpace(inner)
-	// A leading `=` (e.g. `{=html}`) marks a raw passthrough block.
-	lang = strings.TrimPrefix(lang, "=")
-	if lang == "" {
+	// A raw block (`{=html}`), Pandoc attributes (`{.python}`, `{#lst-a .r}`)
+	// and an escaped chunk (`{{python}}`) are shown or passed through, never run.
+	if lang == "" || strings.ContainsRune("=.#{", rune(lang[0])) {
 		return "", false
 	}
 	return lang, true

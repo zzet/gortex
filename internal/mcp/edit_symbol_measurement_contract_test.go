@@ -137,9 +137,9 @@ func TestEditSymbolMeasurementFixtureUsesActualSpliceAndExplicitAbsence(t *testi
 						case "go":
 							require.Contains(t, afterNode.Meta["signature"], "optional")
 						case "typescript":
-							require.Equal(t, "function Target()", afterNode.Meta["signature"], "producer parameter detail is proved by exact source, not invented metadata")
+							require.Equal(t, "function Target(optional?: number): number", afterNode.Meta["signature"])
 						case "python":
-							require.Equal(t, "def Target(...)", afterNode.Meta["signature"], "producer parameter detail is proved by exact source, not invented metadata")
+							require.Equal(t, "def Target(optional=0)", afterNode.Meta["signature"])
 						}
 					}
 				default:

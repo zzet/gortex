@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -49,6 +50,29 @@ func TestHandleFlowBetween_DirectPath(t *testing.T) {
 	first := payload.Paths[0]
 	if !contains(first.IDs, "Source") {
 		t.Logf("path does not reference Source by short name (this is fine: IDs are full): %v", first.IDs)
+	}
+}
+
+func TestHandleDataflowTools_CancelledContext(t *testing.T) {
+	srv := dataflowTestServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{
+		"source_id":      findFunctionID(t, srv, "Driver") + "#param:input",
+		"sink_id":        findFunctionID(t, srv, "Sink") + "#param:payload",
+		"source_pattern": "exact:input",
+		"sink_pattern":   "exact:Sink",
+	}
+	for name, handle := range map[string]func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error){
+		"flow_between": srv.handleFlowBetween,
+		"taint_paths":  srv.handleTaintPaths,
+	} {
+		res, err := handle(ctx, req)
+		require.NoError(t, err)
+		require.True(t, res.IsError, name)
+		require.Contains(t, res.Content[0].(mcplib.TextContent).Text, "context canceled", name)
 	}
 }
 

@@ -12,11 +12,14 @@ import (
 // high-signal forms for extraction are `proc`, `namespace eval`,
 // `package require`, and `source`. Namespaces and proc names can be
 // qualified with `::`.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	tclProcRe      = regexp.MustCompile(`(?m)^\s*proc\s+((?:::)?\w+(?:::\w+)*)`)
-	tclNamespaceRe = regexp.MustCompile(`(?m)^\s*namespace\s+eval\s+((?:::)?\w+(?:::\w+)*)`)
-	tclPackageRe   = regexp.MustCompile(`(?m)^\s*package\s+require\s+([\w:.-]+)`)
-	tclSourceRe    = regexp.MustCompile(`(?m)^\s*source\s+(\S+)`)
+	tclProcRe      = regexp.MustCompile(`(?m)^[ \t]*proc\s+((?:::)?\w+(?:::\w+)*)`)
+	tclNamespaceRe = regexp.MustCompile(`(?m)^[ \t]*namespace\s+eval\s+((?:::)?\w+(?:::\w+)*)`)
+	tclPackageRe   = regexp.MustCompile(`(?m)^[ \t]*package\s+require\s+([\w:.-]+)`)
+	tclSourceRe    = regexp.MustCompile(`(?m)^[ \t]*source\s+(\S+)`)
 )
 
 // TclExtractor extracts Tcl source using regex.

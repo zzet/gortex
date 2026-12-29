@@ -126,6 +126,9 @@ func (s *Server) publishBatchProjections(ctx context.Context, state *batchTransa
 		holdProjectionForAcknowledgement(projectionAcknowledgementFrom(ctx, s), pendingFileProjections, member.Entry)
 	}
 	_ = pendingFileProjections.publishCohort(members) // cache refusal never changes disk authority
+	for _, file := range receipt.Files {
+		pendingFileProjections.noteUnpublishedToolWrite(pathkey.MutationKey(file.Path), sequence)
+	}
 }
 
 // One deadline covers the complete readback frontier, never the durable writer.

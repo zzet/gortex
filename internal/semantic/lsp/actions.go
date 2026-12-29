@@ -5,11 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // wholeFileEnd returns the (line, character) position of the end of
@@ -51,8 +55,8 @@ type FixAllOptions struct {
 	// defaults to {quickfix, source.organizeImports}.
 	Kinds []string
 	// MaxIterations bounds how many round-trips the loop performs;
-	// each iteration applies at most one batch of actions and
-	// re-collects diagnostics. Zero defaults to 5.
+	// each iteration applies at most one batch of actions that don't
+	// overlap and re-collects diagnostics. Zero defaults to 5.
 	MaxIterations int
 	// MaxActionsPerIter caps the number of actions applied per
 	// iteration. Zero defaults to 50.
@@ -73,7 +77,8 @@ type FixAllOptions struct {
 type FixAllResult struct {
 	// Iterations is the number of apply/re-diagnose cycles run.
 	Iterations int
-	// AppliedActions is the total number of actions written to disk.
+	// AppliedActions is the total number of actions written to disk. An
+	// iteration that stopped after writing some of its files adds none.
 	AppliedActions int
 	// FilesTouched lists the absolute paths whose contents changed.
 	FilesTouched []string
@@ -84,6 +89,22 @@ type FixAllResult struct {
 // FixAllInFile loops codeAction → apply → re-collect-diagnostics until
 // no further changes are produced or the iteration cap is reached.
 // Modelled on agent-lsp's `/lsp-fix-all` workflow.
+//
+// The actions of one answer all give positions in the same text, so an
+// iteration collects their edits and writes them together. An action that
+// overlaps one already collected is left out; the next iteration asks the
+// server about it again. If a save is detected in the initial
+// check, the batch is skipped. A later save may stop a batch after earlier
+// files were written. The next iteration retries from disk. A save detected
+// on the last iteration is reported as an error.
+//
+// The edits also have to be for the text this iteration asked about. If the
+// server was sent another text of one of the files before the answers were in
+// (preview_edit and simulate_chain do that without touching disk), the batch is
+// skipped. An action whose edits name another version of a file is left out.
+//
+// An error can come after files were changed, by an earlier iteration or
+// earlier in the same one. The result returned with it lists them.
 //
 // The provider must have been initialised (EnsureClient + the file
 // opened — FixAllInFile will open the file itself if necessary).
@@ -130,9 +151,21 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 
 	result := &FixAllResult{}
 	touched := make(map[string]bool)
+	defer func() { // also when an error ends the run
+		result.FilesTouched = slices.Sorted(maps.Keys(touched))
+		if d, ok := p.LastDiagnostics(opts.AbsPath); ok {
+			result.FinalDiagnostics = d
+		}
+	}()
+	var changed error // set when the last iteration's edits were for another text
 
 	for iter := 0; iter < opts.MaxIterations; iter++ {
 		result.Iterations = iter + 1
+		if p.sendSaved(opts.AbsPath) {
+			_ = p.WaitForDiagnostics(opts.Context, opts.AbsPath, opts.DiagnosticTimeout)
+		}
+		batch := workspaceEditBatch{versions: p.sentVersions(), sent: p.sentText, texts: map[string][]byte{}}
+		batch.text(opts.AbsPath) // before the request, as the answer is for this text
 		// Snapshot diagnostics for this iteration.
 		diags, _ := p.LastDiagnostics(opts.AbsPath)
 
@@ -185,34 +218,252 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 			if err := guardWorkspaceEdit(*edit, opts.PathGuard); err != nil {
 				return result, err
 			}
-			files, err := writeWorkspaceEdit(*edit, opts.PathGuard)
-			if err != nil {
-				return result, fmt.Errorf("apply workspace edit: %w", err)
+			if batch.add(*edit) {
+				applied++
 			}
-			for _, f := range files {
-				touched[f] = true
-				_ = p.changeDocument(f, mustReadFile(f))
-			}
-			applied++
 		}
-		result.AppliedActions += applied
-		if applied == 0 {
+		var files []string
+		err = p.sameVersions(&batch)
+		if err == nil {
+			files, err = writeWorkspaceEdit(batch.workspaceEdit(), batch.texts, opts.PathGuard)
+		}
+		for _, f := range files {
+			touched[f] = true
+			_ = p.changeDocument(f, mustReadFile(f))
+		}
+		changed = nil
+		if errors.Is(err, errTextChanged) || errors.Is(err, errOtherVersion) {
+			changed = err
+			for path := range batch.texts {
+				p.sendSaved(path)
+			}
+		} else if err != nil {
+			return result, fmt.Errorf("apply workspace edit: %w", err)
+		} else if applied == 0 && batch.refused != nil {
+			// Ask again instead of calling the file clean. Nothing was sent, so
+			// there are no new diagnostics to wait for.
+			changed = batch.refused
+			continue
+		} else if applied == 0 {
 			// No work this iteration — converge.
 			break
+		} else {
+			result.AppliedActions += applied
 		}
 		// Wait for the server to refresh diagnostics so the next
 		// iteration sees the new state. Best-effort; if no waiter
 		// fires we move on with the cached snapshot.
 		_ = p.WaitForDiagnostics(opts.Context, opts.AbsPath, opts.DiagnosticTimeout)
 	}
-	if d, ok := p.LastDiagnostics(opts.AbsPath); ok {
-		result.FinalDiagnostics = d
+	return result, changed
+}
+
+// sentText returns the text of a file the server was sent last, if any. That is
+// the text its answers are for.
+func (p *Provider) sentText(absPath string) ([]byte, bool) {
+	p.docMu.RLock()
+	defer p.docMu.RUnlock()
+	text, ok := p.sourceCache[absPath]
+	return text, ok
+}
+
+// sentVersions returns the version of every open document as the server was
+// sent it last.
+func (p *Provider) sentVersions() map[string]int {
+	p.docMu.RLock()
+	defer p.docMu.RUnlock()
+	return maps.Clone(p.docVersions)
+}
+
+// sameVersions returns an error if the server was sent another text of a file
+// in the batch since batch.versions was taken, even one that was taken back
+// since. A file opened in between (version 1) was sent as it is on disk.
+func (p *Provider) sameVersions(batch *workspaceEditBatch) error {
+	now := p.sentVersions()
+	for _, path := range slices.Sorted(maps.Keys(batch.texts)) {
+		if before, open := batch.versions[path]; now[path] != before && (open || now[path] > 1) {
+			return fmt.Errorf("%s: %w", path, errOtherVersion)
+		}
 	}
-	for f := range touched {
-		result.FilesTouched = append(result.FilesTouched, f)
+	return nil
+}
+
+// sendSaved sends the server the text of a file it knows if the file holds
+// something else by now, and reports whether it did.
+func (p *Provider) sendSaved(absPath string) bool {
+	sent, ok := p.sentText(absPath)
+	text, err := os.ReadFile(absPath)
+	return ok && err == nil && !bytes.Equal(sent, text) && p.changeDocument(absPath, string(text)) == nil
+}
+
+// workspaceEditBatch collects the edits of several code actions that were
+// computed for the same text, so they can be written in one step.
+type workspaceEditBatch struct {
+	versions map[string]int                      // Provider.sentVersions before the request
+	sent     func(absPath string) ([]byte, bool) // see Provider.sentText
+	files    map[string]TextDocumentEdit         // absPath → the edits taken so far
+	texts    map[string][]byte                   // absPath → the text the edits refer to
+	refused  error                               // set when an action named another version of a file
+}
+
+// add takes all edits of one action into the batch. It takes none and returns
+// false when the action changes no text, alone or together with the batch, when
+// one of its edits overlaps an edit already in the batch, or when the edits of
+// one file name different document versions, because their positions then refer
+// to different texts. The same goes for an edit that names another version than
+// the server had been sent when it was asked.
+func (b *workspaceEditBatch) add(edit WorkspaceEdit) bool {
+	docs := edit.DocumentChanges
+	if len(docs) == 0 {
+		for uri, edits := range edit.Changes {
+			docs = append(docs, TextDocumentEdit{
+				TextDocument: VersionedTextDocumentIdentifier{URI: uri},
+				Edits:        edits,
+			})
+		}
 	}
-	sort.Strings(result.FilesTouched)
-	return result, nil
+	own := map[string]TextDocumentEdit{}
+	for _, doc := range docs {
+		path := uriToAbsPath(doc.TextDocument.URI)
+		if path == "" {
+			continue
+		}
+		doc.Edits = b.realEdits(path, doc.Edits)
+		if len(doc.Edits) == 0 {
+			continue
+		}
+		if _, ok := commonVersion(b.versions[path], doc.TextDocument.Version); !ok {
+			b.refused = fmt.Errorf("%s: %w", path, errOtherVersion)
+			return false
+		}
+		joined, ok := joinEdits(own[path], doc)
+		if !ok {
+			return false
+		}
+		own[path] = joined
+	}
+	if !b.changesText(own) {
+		return false
+	}
+	all := maps.Clone(b.files)
+	if all == nil {
+		all = map[string]TextDocumentEdit{}
+	}
+	for path, doc := range own {
+		for _, taken := range all[path].Edits {
+			for _, e := range doc.Edits {
+				if rangesConflict(taken.Range, e.Range) {
+					return false
+				}
+			}
+		}
+		joined, ok := joinEdits(all[path], doc)
+		if !ok {
+			return false
+		}
+		all[path] = joined
+	}
+	if !b.changesText(all) {
+		return false
+	}
+	b.files = all
+	return true
+}
+
+// workspaceEdit returns everything taken into the batch.
+func (b *workspaceEditBatch) workspaceEdit() WorkspaceEdit {
+	var edit WorkspaceEdit
+	for _, path := range slices.Sorted(maps.Keys(b.files)) {
+		edit.DocumentChanges = append(edit.DocumentChanges, b.files[path])
+	}
+	return edit
+}
+
+// text returns the text the edits of a file refer to: what the server was sent
+// or, for a file it reads itself, what the file held when the batch first
+// needed it. It returns false if that can't be read; writing then reports why.
+func (b *workspaceEditBatch) text(path string) ([]byte, bool) {
+	if text, ok := b.texts[path]; ok {
+		return text, true
+	}
+	text, ok := b.sent(path)
+	if !ok {
+		var err error
+		if text, err = os.ReadFile(path); err != nil {
+			return nil, false
+		}
+	}
+	b.texts[path] = text
+	return text, true
+}
+
+// realEdits leaves out the edits that put back the text they replace. They
+// would otherwise keep other actions away from their place in every iteration.
+func (b *workspaceEditBatch) realEdits(path string, edits []TextEdit) []TextEdit {
+	text, ok := b.text(path)
+	if !ok {
+		return edits
+	}
+	var out []TextEdit
+	for _, e := range edits {
+		start, _ := lspPositionToOffset(text, e.Range.Start)
+		end, _ := lspPositionToOffset(text, e.Range.End)
+		if start > end || string(text[start:end]) != e.NewText {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// changesText reports whether the edits together change any file.
+func (b *workspaceEditBatch) changesText(files map[string]TextDocumentEdit) bool {
+	for path, doc := range files {
+		text, ok := b.text(path)
+		if !ok {
+			return true
+		}
+		after, err := applyEditsToContent(text, doc.Edits)
+		if err != nil || !bytes.Equal(after, text) {
+			return true
+		}
+	}
+	return false
+}
+
+// joinEdits puts the edits of b after those of a, or returns false when the
+// two name different versions of the document. The zero value joins with any.
+func joinEdits(a, b TextDocumentEdit) (TextDocumentEdit, bool) {
+	version, ok := commonVersion(a.TextDocument.Version, b.TextDocument.Version)
+	b.TextDocument.Version = version
+	b.Edits = slices.Concat(a.Edits, b.Edits)
+	return b, ok
+}
+
+// commonVersion returns the document version two edits both refer to, or false
+// when they name different ones. 0 counts as none, like null: the documents
+// opened here start at 1.
+func commonVersion(a, b int) (int, bool) {
+	if a == 0 {
+		return b, true
+	}
+	return a, b == 0 || a == b
+}
+
+// rangesConflict reports whether two edits of one text can't both be applied:
+// their ranges overlap, or they start at the same position, where the result
+// would depend on their order.
+func rangesConflict(a, b Range) bool {
+	if a.Start == b.Start {
+		return true
+	}
+	return positionBefore(a.Start, b.End) && positionBefore(b.Start, a.End)
+}
+
+func positionBefore(a, b Position) bool {
+	if a.Line != b.Line {
+		return a.Line < b.Line
+	}
+	return a.Character < b.Character
 }
 
 // ApplyCodeAction is the single-action analogue of FixAllInFile.
@@ -244,7 +495,7 @@ func (p *Provider) ApplyCodeActionGuarded(action CodeActionOrCommand, guard func
 	if err := guardWorkspaceEdit(*edit, guard); err != nil {
 		return nil, err
 	}
-	files, err := writeWorkspaceEdit(*edit, guard)
+	files, err := writeWorkspaceEdit(*edit, nil, guard)
 	if err != nil {
 		return nil, err
 	}
@@ -296,8 +547,16 @@ func guardWorkspaceEdit(edit WorkspaceEdit, guard func(absPath string) error) er
 // Edits within a single file are applied in reverse position order so
 // earlier edits don't shift the offsets of later ones.
 func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
-	return writeWorkspaceEdit(edit, nil)
+	return writeWorkspaceEdit(edit, nil, nil)
 }
+
+// errTextChanged says that a file no longer holds the text the edits were
+// computed for. Files written before that was noticed stay changed.
+var errTextChanged = errors.New("the file changed while edits were being collected, so the rest of them were not written")
+
+// errOtherVersion says that the server computed edits for another text of a file
+// than the one it was asked about.
+var errOtherVersion = errors.New("the edits are for another version of the file, so they were not written")
 
 // writeWorkspaceEdit is WriteWorkspaceEdit with guard, when non-nil, run
 // again on each file immediately before it is written — on the file's
@@ -305,7 +564,11 @@ func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
 // resolved path. guardWorkspaceEdit vets every target before the first write;
 // this repeats the check at the write so a parent directory swapped for a
 // link in between cannot carry it elsewhere.
-func writeWorkspaceEdit(edit WorkspaceEdit, guard func(absPath string) error) ([]string, error) {
+//
+// texts holds the text the edits of a file refer to, where the caller knows
+// it. A change detected before the first write skips the batch.
+// A later mismatch returns the files already written and errTextChanged.
+func writeWorkspaceEdit(edit WorkspaceEdit, texts map[string][]byte, guard func(absPath string) error) ([]string, error) {
 	type fileEdit struct {
 		path  string
 		edits []TextEdit
@@ -329,6 +592,28 @@ func writeWorkspaceEdit(edit WorkspaceEdit, guard func(absPath string) error) ([
 		}
 	}
 
+	unchanged := func(path string) error {
+		text, ok := texts[path]
+		if !ok {
+			return nil
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", path, err)
+		}
+		if !bytes.Equal(content, text) {
+			return fmt.Errorf("%s: %w", path, errTextChanged)
+		}
+		return nil
+	}
+	// An answer can edit another file without editing the file the
+	// request was made for. Check that source snapshot as well.
+	for _, path := range slices.Sorted(maps.Keys(texts)) {
+		if err := unchanged(path); err != nil {
+			return nil, err
+		}
+	}
+
 	touched := make([]string, 0, len(grouped))
 	for _, fe := range grouped {
 		content, err := os.ReadFile(fe.path)
@@ -346,7 +631,11 @@ func writeWorkspaceEdit(edit WorkspaceEdit, guard func(absPath string) error) ([
 				return touched, fmt.Errorf("workspace edit refused: %w", err)
 			}
 		}
-		// Atomic write: temp + rename.
+		info, err := os.Stat(target)
+		if err != nil {
+			return touched, err
+		}
+		// Atomic write: temp + rename, keeping the file's permission bits.
 		tmp, err := os.CreateTemp(filepath.Dir(target), ".gortex-edit-*")
 		if err != nil {
 			return touched, err
@@ -356,10 +645,21 @@ func writeWorkspaceEdit(edit WorkspaceEdit, guard func(absPath string) error) ([
 			_ = os.Remove(tmp.Name())
 			return touched, err
 		}
-		if err := tmp.Close(); err != nil {
+		if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
 			return touched, err
 		}
-		if err := os.Rename(tmp.Name(), target); err != nil {
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmp.Name())
+			return touched, err
+		}
+		// Again right before the file is replaced.
+		if err := unchanged(fe.path); err != nil {
+			_ = os.Remove(tmp.Name())
+			return touched, err
+		}
+		if err := platform.ReplaceFile(tmp.Name(), target); err != nil {
 			_ = os.Remove(tmp.Name())
 			return touched, err
 		}
@@ -378,14 +678,17 @@ func applyEditsToContent(content []byte, edits []TextEdit) ([]byte, error) {
 		return content, nil
 	}
 	// Sort edits by start position descending so applying one
-	// doesn't invalidate the offsets of the next.
-	sorted := make([]TextEdit, len(edits))
-	copy(sorted, edits)
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].Range.Start.Line != sorted[j].Range.Start.Line {
-			return sorted[i].Range.Start.Line > sorted[j].Range.Start.Line
+	// doesn't invalidate the offsets of the next. At one position a
+	// replacement goes before the insertions, and those go last to
+	// first, because LSP wants them in the text in the order listed.
+	sorted := slices.Clone(edits)
+	slices.Reverse(sorted)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, b := sorted[i].Range, sorted[j].Range
+		if a.Start != b.Start {
+			return positionBefore(b.Start, a.Start)
 		}
-		return sorted[i].Range.Start.Character > sorted[j].Range.Start.Character
+		return positionBefore(b.End, a.End)
 	})
 
 	out := make([]byte, len(content))

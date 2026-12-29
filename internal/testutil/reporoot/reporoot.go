@@ -15,9 +15,8 @@
 // their tests; a lookup at call time would resolve against whichever test
 // ran last.
 //
-// "Root" means the nearest enclosing module, not the git checkout. A test
-// under internal/thirdparty/renameio or internal/thirdparty/go-pointer, which
-// carry their own go.mod, would resolve to that submodule.
+// "Root" means the nearest enclosing module, not the git checkout. A test in a
+// directory below another go.mod would resolve to that nested module.
 package reporoot
 
 import (

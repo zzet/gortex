@@ -48,6 +48,27 @@ func TestTOMLExtractor_FileNode(t *testing.T) {
 	assert.Equal(t, "test.toml", files[0].Name)
 }
 
+func TestTOMLExtractor_CargoExampleTargets(t *testing.T) {
+	src := []byte("[package]\nname = \"app\"\nautoexamples = false\n\n[[example]]\nname = \"tour\"\n\n[[example]]\nname = \"demo\"\npath = \"tools/demo.rs\"\n")
+	result, err := NewTOMLExtractor().Extract("crates/app/Cargo.toml", src)
+	require.NoError(t, err)
+
+	_, stamped := result.Nodes[0].Meta["cargo_example_paths"]
+	require.False(t, stamped, "example evidence belongs on the [package] node, the node its readers consult")
+
+	var pkg *graph.Node
+	for _, n := range result.Nodes {
+		if n.Name == "[package]" {
+			pkg = n
+		}
+	}
+	require.NotNil(t, pkg)
+	auto, _ := pkg.Meta["cargo_autoexamples"].(bool)
+	require.False(t, auto)
+	require.Equal(t, []string{"examples/tour.rs", "examples/tour/main.rs", "tools/demo.rs"},
+		pkg.Meta["cargo_example_paths"])
+}
+
 func TestTOMLExtractor_CargoLibraryName(t *testing.T) {
 	for _, tc := range []struct{ file, src, want string }{
 		{"Cargo.toml", "[package]\nname = \"some-app\"\n", "some_app"},

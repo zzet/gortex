@@ -154,8 +154,9 @@ public extension Validator {
 			memberOf[e.From] = e.To
 		}
 	}
-	assert.Equal(t, "Validator.swift::Validator", memberOf["Validator.swift::Validator.<init>"])
-	assert.Equal(t, "Validator.swift::Validator", memberOf["Validator.swift::Validator.check"])
+	// The file only extends Validator, so the resolver finds the type.
+	assert.Equal(t, "unresolved::Validator", memberOf["Validator.swift::Validator.<init>"])
+	assert.Equal(t, "unresolved::Validator", memberOf["Validator.swift::Validator.check"])
 
 	ids := map[string]bool{}
 	for _, n := range res.Nodes {

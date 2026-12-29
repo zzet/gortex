@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -384,33 +385,8 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 	}
 	notePassFaults("hierarchy")
 
-	// The resolution step of this same apply may have bound pending calls
-	// whose TEST callers live outside merged.Files (the definition-side
-	// plan never names the caller file, and its flags may be declaration-
-	// only). Drain that retargeted frontier and reconcile those callers
-	// regardless of plan flags — without it a call that resolves later
-	// than its projection pass never gains its EdgeTests.
 	notePassFaults("prelude")
-	phase := time.Now()
-	retargeted := mi.drainRetargetedTestCallFiles(prefixSet)
-	// A re-parsed test file lost its tests rows with the eviction, also when
-	// the save changed nothing they are derived from.
-	for _, file := range merged.structuralFiles {
-		if looksLikeTestPath(file) {
-			retargeted = appendUniqueSorted(retargeted, file)
-		}
-	}
-	if merged.Flags.Has(DerivedInvalidatesRuntime) || merged.Flags.Has(DerivedInvalidatesTests) {
-		files := merged.Files
-		if len(files) > 0 && len(retargeted) > 0 {
-			files = appendUniqueSorted(append([]string(nil), files...), retargeted...)
-		}
-		report.TestSymbols, report.TestEdges = markTestSymbolsAndEmitEdgesScoped(g, scopedPrefixes, files...)
-	} else if len(retargeted) > 0 {
-		report.TestSymbols, report.TestEdges = markTestSymbolsAndEmitEdgesScoped(g, scopedPrefixes, retargeted...)
-	}
-	report.TestsMs = time.Since(phase).Milliseconds()
-	notePassFaults("tests")
+	var phase time.Time
 	if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 {
 		phase = time.Now()
 		// A save that adds/re-parents a type can hang a new derived type
@@ -455,11 +431,12 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		report.FrameworkMs = time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 	}
+	var externalFiles []string
+	phase = time.Now()
 	if !frameworkRuns && len(merged.structuralFiles) > 0 {
 		// Unchanged framework inputs do not imply that their output rows
 		// survived a structural reparse. Rebind the fresh file-local reads and
 		// external terminals evicted with these files, without a registry run.
-		phase = time.Now()
 		selection := mi.frameworkSynthesizerSelection(scopedPrefixes)
 		report.Framework += resolver.ResolveValueRefsForFilesWithSelection(
 			g, scopedPrefixes, merged.structuralFiles,
@@ -471,17 +448,29 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		)
 		report.FrameworkMs += time.Since(phase).Milliseconds()
 		notePassFaults("framework")
+		// The Rust scope pass binds overrides, enum variants, calls through
+		// fields and mounts. Its rows of a reparsed file went with the
+		// eviction, also when a comment is all that changed. The resolver's
+		// scoped loader follows the manifest frontier and annotations. The
+		// other passes already did their part above.
+		var rustFiles []string
+		for _, file := range merged.structuralFiles {
+			if strings.HasSuffix(file, ".rs") || merged.rustMount && strings.HasSuffix(file, "Cargo.toml") {
+				rustFiles = append(rustFiles, file)
+			}
+		}
+		if len(rustFiles) > 0 {
+			phase = time.Now()
+			framework := resolver.RunFrameworkSynthesizersScopedForFilesWithSelection(
+				g, scopedPrefixes, rustFiles, false, selection.Only(resolver.SynthRustScope),
+			)
+			report.Framework += framework.Total
+			report.FrameworkMs += time.Since(phase).Milliseconds()
+			notePassFaults("framework")
+		}
 		phase = time.Now()
-		report.ExternalCalls = resolver.SynthesizeExternalCallsForFiles(
-			g, mi.externalCallSynthesisEnabled(), merged.structuralFiles,
-		)
-		report.ExternalCallsMs = time.Since(phase).Milliseconds()
-		notePassFaults("external_calls")
-	}
-	if merged.Flags.Has(DerivedInvalidatesDeclarations) ||
-		merged.Flags.Has(DerivedInvalidatesImports) ||
-		merged.Flags.Has(DerivedInvalidatesRuntime) {
-		phase = time.Now()
+		externalFiles = merged.structuralFiles
+	} else if frameworkRuns {
 		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes).WithSQLCallsitePrior(merged.sqlPriorNames)
 		fnValues := prior.fnValues(g, merged)
 		if fnValues != nil {
@@ -522,11 +511,46 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		report.FrameworkMs = time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 		phase = time.Now()
+		externalFiles = merged.Files
+	}
+
+	// The resolution step of this same apply may have bound pending calls
+	// whose TEST callers live outside merged.Files (the definition-side
+	// plan never names the caller file, and its flags may be declaration-
+	// only). Drain that retargeted frontier and reconcile those callers
+	// regardless of plan flags — without it a call that resolves later
+	// than its projection pass never gains its EdgeTests.
+	retargeted := mi.drainRetargetedTestCallFiles(prefixSet)
+	// A re-parsed test file lost its tests rows with the eviction, also when
+	// the save changed nothing they are derived from.
+	for _, file := range merged.structuralFiles {
+		if looksLikeTestPath(file) {
+			retargeted = appendUniqueSorted(retargeted, file)
+		}
+	}
+	if merged.Flags.Has(DerivedInvalidatesRuntime) || merged.Flags.Has(DerivedInvalidatesTests) {
+		files := merged.Files
+		if len(files) > 0 && len(retargeted) > 0 {
+			files = appendUniqueSorted(append([]string(nil), files...), retargeted...)
+		}
+		report.TestSymbols, report.TestEdges = markTestSymbolsAndEmitEdgesScoped(g, scopedPrefixes, files...)
+	} else if len(retargeted) > 0 {
+		report.TestSymbols, report.TestEdges = markTestSymbolsAndEmitEdgesScoped(g, scopedPrefixes, retargeted...)
+	}
+	report.TestsMs = time.Since(phase).Milliseconds()
+	notePassFaults("tests")
+
+	// External placeholders are not coverage targets. Only materialize them
+	// once test edges have been projected from the resolved calls.
+	if len(externalFiles) > 0 {
+		phase = time.Now()
 		report.ExternalCalls = resolver.SynthesizeExternalCallsForFiles(
-			g, mi.externalCallSynthesisEnabled(), merged.Files,
+			g, mi.externalCallSynthesisEnabled(), externalFiles,
 		)
 		report.ExternalCallsMs = time.Since(phase).Milliseconds()
 		notePassFaults("external_calls")
+	}
+	if frameworkRuns {
 		phase = time.Now()
 		report.CrossRepo = resolver.DetectCrossRepoEdgesForFiles(g, merged.Files)
 		report.CrossRepoMs = time.Since(phase).Milliseconds()

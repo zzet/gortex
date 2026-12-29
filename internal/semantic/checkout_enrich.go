@@ -12,6 +12,11 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+// ReasonOverWorkspaceCap is a pass's Reason when the workspace cap admitted none
+// of its languages. A generation records it with its missing producers, and code
+// reads it back to tell a refusal, which passes, from a pass that cannot succeed.
+const ReasonOverWorkspaceCap = "every language server workspace this checkout needs is over the global cap"
+
 // CheckoutEnrichRequest is one enrichment pass over a routed checkout's
 // working copy, run against the payload of the generation that describes it.
 type CheckoutEnrichRequest struct {
@@ -187,7 +192,7 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 	}
 	report.GoPass = evidence.goPass
 	if len(admitted) == 0 {
-		report.Reason = "every language server workspace this checkout needs is over the global cap"
+		report.Reason = ReasonOverWorkspaceCap
 		// AcquireCommitted logged each refusal of a committed pass already, with
 		// the held and idle counts, so this line is for an edit's pass alone.
 		if !committed {

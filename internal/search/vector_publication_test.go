@@ -81,8 +81,8 @@ func TestNewDelegatedVectorHasNoHeapIndexAndUsesDurableStats(t *testing.T) {
 	}}
 	backend := NewDelegatedVector(384, delegate, 17, 2)
 
-	if backend.graph != nil {
-		t.Fatal("delegated backend allocated an in-process HNSW graph")
+	if backend.vecs != nil || backend.pos != nil {
+		t.Fatal("delegated backend keeps vectors in process")
 	}
 	if got := backend.Count(); got != 17 {
 		t.Fatalf("Count() = %d, want complete durable count 17", got)
@@ -91,8 +91,8 @@ func TestNewDelegatedVectorHasNoHeapIndexAndUsesDurableStats(t *testing.T) {
 	if got := backend.Count(); got != 17 {
 		t.Fatalf("Count() = %d after delegated Add, want unchanged durable count 17", got)
 	}
-	if backend.graph != nil {
-		t.Fatal("delegated Add allocated an in-process HNSW graph")
+	if backend.vecs != nil || backend.pos != nil {
+		t.Fatal("delegated Add kept a vector in process")
 	}
 	if !backend.HasChunks() {
 		t.Fatal("HasChunks() = false, want durable chunk metadata")

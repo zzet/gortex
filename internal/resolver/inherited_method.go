@@ -93,16 +93,21 @@ func (r *Resolver) parentTypes(e *graph.Edge, child *graph.Node) []*graph.Node {
 // file, else in the same directory, else in the repository. It returns nil when
 // the closest of these holds more than one. The parts of a C# partial type are one.
 func (r *Resolver) typeNear(e *graph.Edge, name, file string) *graph.Node {
+	return nearestType(r.cachedFindNodesByNameInRepoForEdge(name, r.callerRepoPrefix(e), e), file, r.dirFor)
+}
+
+// nearestType is typeNear for the declarations of one name.
+func nearestType(named []*graph.Node, file string, dirFor func(string) string) *graph.Node {
 	var closest *graph.Node
 	best, unique := 0, false
-	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, r.callerRepoPrefix(e), e) {
+	for _, n := range named {
 		if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
 			continue
 		}
 		rank := 1
 		if n.FilePath == file {
 			rank = 3
-		} else if r.dirFor(n.FilePath) == r.dirFor(file) {
+		} else if dirFor(n.FilePath) == dirFor(file) {
 			rank = 2
 		}
 		if rank > best {

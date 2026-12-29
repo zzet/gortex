@@ -1,16 +1,18 @@
 package search
 
 import (
+	"cmp"
+	"container/heap"
+	"math"
+	"slices"
 	"sync"
-
-	"github.com/coder/hnsw"
 
 	"github.com/zzet/gortex/internal/graph"
 )
 
 // VectorDelegate is the subset of graph.VectorSearcher the
 // VectorBackend shim consults when it's been told to delegate
-// instead of holding an in-process HNSW. Exported (with a
+// instead of keeping the vectors in process. Exported (with a
 // graph.VectorHit return) so the indexer can install a delegate
 // without writing a translation layer — search already depends on
 // graph for SymbolHit, so the type sharing is free.
@@ -18,16 +20,25 @@ type VectorDelegate interface {
 	SimilarTo(vec []float32, limit int) ([]graph.VectorHit, error)
 }
 
-// VectorBackend stores and searches embedding vectors using HNSW index.
+// VectorBackend stores embedding vectors and finds the ones nearest to a query
+// by cosine distance.
 //
-// When a delegate is installed, the in-process HNSW is absent: Add ignores
-// process-local writes, while Search forwards to the delegate's SimilarTo.
-// Durable hits carry their parent IDs, so chunk results can be collapsed
-// without retaining a process-local chunk map.
+// Without a delegate it keeps the vectors in process, and Search compares the
+// query with every one of them, so the answer is exact.
+//
+// With a delegate installed it keeps no vectors: Add ignores process-local
+// writes, while Search forwards to the delegate's SimilarTo. Durable hits carry
+// their parent IDs, so chunk results can be collapsed without retaining a
+// process-local chunk map.
 type VectorBackend struct {
-	graph *hnsw.Graph[string]
-	count int
-	dims  int
+	// The process-local vectors. ids[i] has norm norms[i] and the values
+	// vecs[i*dims:(i+1)*dims]; pos maps an id back to i.
+	ids     []string
+	pos     map[string]int
+	vecs    []float32
+	norms   []float64
+	idBytes int // length of all ids together, for SizeBytes
+	dims    int
 	// chunkMap maps a synthetic chunk vector ID ("<symbolID>#chunkK")
 	// to its parent symbol ID. It is non-empty only for the legacy
 	// in-process build path; durable delegates return ParentID with each hit.
@@ -35,7 +46,7 @@ type VectorBackend struct {
 	mu       sync.RWMutex
 
 	// delegate is the optional durable vector searcher. Delegated backends
-	// never retain an in-process HNSW graph. delegateCount is the complete
+	// keep no vectors in process. delegateCount is the complete
 	// durable corpus size; delegateChunkCount is the number of vectors that
 	// represent chunks rather than whole symbols.
 	delegate           VectorDelegate
@@ -45,16 +56,11 @@ type VectorBackend struct {
 
 // NewVector creates a vector search backend for the given embedding dimensions.
 func NewVector(dims int) *VectorBackend {
-	g := hnsw.NewGraph[string]()
-	g.Distance = hnsw.CosineDistance
-	return &VectorBackend{
-		graph: g,
-		dims:  dims,
-	}
+	return &VectorBackend{dims: dims}
 }
 
 // NewDelegatedVector creates a vector backend that routes searches to a
-// durable store without allocating an in-process HNSW graph. vectorCount and
+// durable store and keeps no vectors in process. vectorCount and
 // chunkCount describe the complete durable corpus, not just this process's
 // writes, so warm-started hybrid search is enabled immediately.
 func NewDelegatedVector(dims int, delegate VectorDelegate, vectorCount, chunkCount int) *VectorBackend {
@@ -107,7 +113,8 @@ func (v *VectorBackend) HasChunks() bool {
 	return v.delegateChunkCount > 0 || len(v.chunkMap) > 0
 }
 
-// Add indexes a symbol with its embedding vector.
+// Add indexes a symbol with its embedding vector, replacing the vector of an id
+// that is already there. A vector whose width is not the backend's is ignored.
 func (v *VectorBackend) Add(id string, vector []float32) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -118,14 +125,27 @@ func (v *VectorBackend) Add(id string, vector []float32) {
 		// persisting searchable data.
 		return
 	}
-	v.graph.Add(hnsw.Node[string]{
-		Key:   id,
-		Value: hnsw.Vector(vector),
-	})
-	v.count++
+	if len(vector) != v.dims || v.dims <= 0 {
+		return
+	}
+	if i, ok := v.pos[id]; ok {
+		copy(v.vecs[i*v.dims:], vector)
+		v.norms[i] = vectorNorm(vector)
+		return
+	}
+	if v.pos == nil {
+		v.pos = make(map[string]int)
+	}
+	v.pos[id] = len(v.ids)
+	v.ids = append(v.ids, id)
+	v.vecs = append(v.vecs, vector...)
+	v.norms = append(v.norms, vectorNorm(vector))
+	v.idBytes += len(id)
 }
 
-// Search returns the k nearest neighbors to the query vector.
+// Search returns the k nearest neighbors to the query vector, the nearest
+// first. In process, equal distances are ordered by id, and neither a query of
+// another width nor a zero vector, stored or asked for, matches anything.
 func (v *VectorBackend) Search(query []float32, k int) []string {
 	if k <= 0 {
 		return nil
@@ -178,15 +198,92 @@ func (v *VectorBackend) Search(query []float32, k int) []string {
 	}
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	if v.count == 0 || v.graph == nil {
+	if len(v.ids) == 0 || len(query) != v.dims {
 		return nil
 	}
-	results := v.graph.Search(hnsw.Vector(query), k)
-	ids := make([]string, len(results))
-	for i, r := range results {
-		ids[i] = r.Key
+	queryNorm := vectorNorm(query)
+	if queryNorm == 0 {
+		return nil
+	}
+	// best holds at most k hits. Once it is full it is a heap with the farthest
+	// hit at the root, which a nearer one replaces.
+	best := make(farthestFirst, 0, min(k, len(v.ids)))
+	for i, id := range v.ids {
+		if v.norms[i] == 0 {
+			continue
+		}
+		similarity := dot(query, v.vecs[i*v.dims:(i+1)*v.dims]) / (queryNorm * v.norms[i])
+		hit := vectorMatch{id: id, distance: 1 - similarity}
+		switch {
+		case len(best) < k:
+			best = append(best, hit)
+			if len(best) == k {
+				heap.Init(&best)
+			}
+		case hit.compare(best[0]) < 0:
+			best[0] = hit
+			heap.Fix(&best, 0)
+		}
+	}
+	slices.SortFunc(best, vectorMatch.compare)
+	ids := make([]string, len(best))
+	for i, hit := range best {
+		ids[i] = hit.id
 	}
 	return ids
+}
+
+// vectorMatch is one candidate of an in-process search.
+type vectorMatch struct {
+	id       string
+	distance float64
+}
+
+// compare orders matches from the nearest to the farthest, then by id.
+func (m vectorMatch) compare(other vectorMatch) int {
+	return cmp.Or(cmp.Compare(m.distance, other.distance), cmp.Compare(m.id, other.id))
+}
+
+// farthestFirst is a heap.Interface with the farthest match at the root.
+type farthestFirst []vectorMatch
+
+func (h farthestFirst) Len() int           { return len(h) }
+func (h farthestFirst) Less(i, j int) bool { return h[i].compare(h[j]) > 0 }
+func (h farthestFirst) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *farthestFirst) Push(x any)        { *h = append(*h, x.(vectorMatch)) }
+func (h *farthestFirst) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return last
+}
+
+// vectorNorm returns the Euclidean length of vector, or 0 if it cannot be
+// compared with others: all zeros, or holding a NaN or an infinite value.
+func vectorNorm(vector []float32) float64 {
+	n := math.Sqrt(dot(vector, vector))
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0
+	}
+	return n
+}
+
+// dot returns the dot product of two vectors of the same length. Four separate
+// sums let the processor work on four values at once.
+func dot(a, b []float32) float64 {
+	b = b[:len(a)]
+	var s0, s1, s2, s3 float64
+	i := 0
+	for ; i+4 <= len(a); i += 4 {
+		s0 += float64(a[i]) * float64(b[i])
+		s1 += float64(a[i+1]) * float64(b[i+1])
+		s2 += float64(a[i+2]) * float64(b[i+2])
+		s3 += float64(a[i+3]) * float64(b[i+3])
+	}
+	for ; i < len(a); i++ {
+		s0 += float64(a[i]) * float64(b[i])
+	}
+	return s0 + s1 + s2 + s3
 }
 
 // Count returns the number of indexed vectors.
@@ -196,29 +293,29 @@ func (v *VectorBackend) Count() int {
 	if v.delegate != nil {
 		return v.delegateCount
 	}
-	return v.count
+	return len(v.ids)
 }
 
 // Dims returns the embedding dimensionality.
 func (v *VectorBackend) Dims() int { return v.dims }
 
-// SizeBytes estimates HNSW's heap footprint. The raw vector storage
-// (dims × 4 B) is a small fraction of the total — each node also
-// carries layer neighbor lists, priority-queue scratch, and the
-// string-keyed maps that drive graph navigation. Calibrated against
-// heap profiles on a 68k-vector index (50 dims, default M=16): live
-// was ~408 MiB, i.e. ~6 KiB per vector overall. Using dims×4 + 5900 B
-// keeps the formula honest as dims change (MiniLM at 384 would push
-// the dims×4 term to 1.5 KiB per vector, overhead stays roughly flat).
+// SizeBytes returns the heap held by the process-local vectors: the arrays by
+// their capacity, the text of the ids, and an estimate for the position map.
 func (v *VectorBackend) SizeBytes() uint64 {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	if v.delegate != nil || v.count == 0 || v.graph == nil {
+	if v.delegate != nil || len(v.ids) == 0 {
 		return 0
 	}
-	const hnswOverhead = 5900 // neighbor lists + map headers + priority-queue slack
-	perVector := uint64(v.dims)*4 + hnswOverhead
-	return uint64(v.count) * perVector
+	const (
+		stringHeader = 16
+		mapEntry     = 48 // string header, position and the map's spare room
+	)
+	return uint64(cap(v.vecs))*4 +
+		uint64(cap(v.norms))*8 +
+		uint64(cap(v.ids))*stringHeader +
+		uint64(v.idBytes) +
+		uint64(len(v.pos))*mapEntry
 }
 
 // Close releases all process-local vector state. A delegate is externally
@@ -230,8 +327,7 @@ func (v *VectorBackend) Close() {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.graph = nil
-	v.count = 0
+	v.ids, v.pos, v.vecs, v.norms, v.idBytes = nil, nil, nil, nil, 0
 	v.chunkMap = nil
 	v.delegate = nil
 	v.delegateCount = 0

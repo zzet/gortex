@@ -115,7 +115,10 @@ func (s *Server) handleGetUntestedSymbols(ctx context.Context, req mcp.CallToolR
 // Test symbols are classified by graph.NodeIsTest — the indexer's is_test
 // stamp (test-file location or a runner annotation such as Rust #[test]),
 // then the canonical path predicate — so this agrees with every other
-// consumer of that stamp across languages without special-casing here.
+// consumer of that stamp across languages. Rust is narrower, matching
+// candidateTestCoverage: only harness-attribute roots seed, and only
+// qualifying calls edges propagate (rustCoverageCall), because the
+// is_test stamp also covers every uncalled helper in a Rust tests/ file.
 //
 // Seeds the frontier via NodesByKind(function|method) so disk backends
 // only materialise the two kinds rather than the whole node table.
@@ -131,13 +134,39 @@ func (s *Server) handleGetUntestedSymbols(ctx context.Context, req mcp.CallToolR
 func reachableFromTests(g graph.Reader) map[string]bool {
 	// Seed: every test function/method (graph.NodeIsTest). NodesByKind
 	// pushes the kind filter into the backend; the test check stays Go.
+	// Rust functions are held apart for harness-root classification.
 	seeds := make([]string, 0)
+	// Languages are recorded only for nodes the walk actually visits
+	// (seeds first, then each layer's discoveries). A single Rust file
+	// in a large Go/TS graph must not turn this into a whole-repo map.
+	languages := make(map[string]string)
+	var rustNodes []*graph.Node
+	hasRust := false
 	for _, kind := range []graph.NodeKind{graph.KindFunction, graph.KindMethod} {
 		for n := range g.NodesByKind(kind) {
-			if n == nil || !graph.NodeIsTest(g, n) {
+			if n == nil {
+				continue
+			}
+			lang := n.Language
+			if lang == "" && rustFilePath(n.FilePath) {
+				lang = "rust"
+			}
+			if lang == "rust" {
+				hasRust = true
+				rustNodes = append(rustNodes, n)
+				continue
+			}
+			if !graph.NodeIsTest(g, n) {
 				continue
 			}
 			seeds = append(seeds, n.ID)
+			languages[n.ID] = lang
+		}
+	}
+	if hasRust {
+		for id := range rustTestRoots(context.Background(), g, rustNodes) {
+			seeds = append(seeds, id)
+			languages[id] = "rust"
 		}
 	}
 	if len(seeds) == 0 {
@@ -145,14 +174,21 @@ func reachableFromTests(g graph.Reader) map[string]bool {
 	}
 
 	kinds := []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences}
-	if rf, ok := g.(graph.ReachableForwardByKinds); ok {
-		if got := rf.ReachableForwardByKinds(seeds, kinds); got != nil {
-			return got
+	if !hasRust {
+		if rf, ok := g.(graph.ReachableForwardByKinds); ok {
+			if got := rf.ReachableForwardByKinds(seeds, kinds); got != nil {
+				return got
+			}
+			return map[string]bool{}
 		}
-		return map[string]bool{}
 	}
 
-	// Fallback: layer-by-layer BFS using per-id GetOutEdges.
+	// Fallback (and the Rust path): layer-by-layer BFS with one batched
+	// GetOutEdgesByNodeIDs per layer (the same IN-list shape as the
+	// pushed-down walk), and endpoint languages for the layer resolved
+	// in one batched lookup — never a point lookup per node or edge.
+	// Rust-touching edges must additionally be qualifying calls; every
+	// other edge keeps the legacy calls/references rule.
 	covered := make(map[string]bool, len(seeds))
 	frontier := make([]string, 0, len(seeds))
 	for _, id := range seeds {
@@ -162,16 +198,45 @@ func reachableFromTests(g graph.Reader) map[string]bool {
 		}
 	}
 	for len(frontier) > 0 {
-		next := frontier[:0:0]
-		for _, id := range frontier {
-			for _, e := range g.GetOutEdges(id) {
+		var layerEdges []*graph.Edge
+		var unknown []string
+		seenUnknown := make(map[string]bool)
+		for _, edges := range g.GetOutEdgesByNodeIDs(frontier) {
+			for _, e := range edges {
 				if e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeReferences {
 					continue
 				}
-				if !covered[e.To] {
-					covered[e.To] = true
-					next = append(next, e.To)
+				layerEdges = append(layerEdges, e)
+				if _, ok := languages[e.To]; !ok && !seenUnknown[e.To] {
+					seenUnknown[e.To] = true
+					unknown = append(unknown, e.To)
 				}
+			}
+		}
+		if hasRust && len(unknown) > 0 {
+			for id, n := range g.GetNodesByIDs(unknown) {
+				if n != nil {
+					lang := n.Language
+					if lang == "" && rustFilePath(n.FilePath) {
+						lang = "rust"
+					}
+					languages[id] = lang
+				}
+			}
+			for _, id := range unknown {
+				if _, ok := languages[id]; !ok {
+					languages[id] = ""
+				}
+			}
+		}
+		next := frontier[:0:0]
+		for _, e := range layerEdges {
+			if hasRust && (languages[e.From] == "rust" || languages[e.To] == "rust") && !rustCoverageCall(e) {
+				continue
+			}
+			if !covered[e.To] {
+				covered[e.To] = true
+				next = append(next, e.To)
 			}
 		}
 		frontier = next

@@ -14,14 +14,17 @@ import (
 // standard `modifier* ReturnType NAME(args) { ... }`. Apex has no
 // user-visible import statement (namespaces resolve via System/sObject
 // metadata), so we emit nothing on the import edge.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	apexClassRe     = regexp.MustCompile(`(?m)^\s*(?:global\s+|public\s+|private\s+|protected\s+|virtual\s+|abstract\s+|with\s+sharing\s+|without\s+sharing\s+|inherited\s+sharing\s+)*class\s+(\w+)`)
-	apexInterfaceRe = regexp.MustCompile(`(?m)^\s*(?:global\s+|public\s+|private\s+)*interface\s+(\w+)`)
-	apexEnumRe      = regexp.MustCompile(`(?m)^\s*(?:global\s+|public\s+|private\s+)*enum\s+(\w+)`)
-	apexTriggerRe   = regexp.MustCompile(`(?m)^\s*trigger\s+(\w+)\s+on\s+\w+`)
+	apexClassRe     = regexp.MustCompile(`(?m)^[ \t]*(?:global\s+|public\s+|private\s+|protected\s+|virtual\s+|abstract\s+|with\s+sharing\s+|without\s+sharing\s+|inherited\s+sharing\s+)*class\s+(\w+)`)
+	apexInterfaceRe = regexp.MustCompile(`(?m)^[ \t]*(?:global\s+|public\s+|private\s+)*interface\s+(\w+)`)
+	apexEnumRe      = regexp.MustCompile(`(?m)^[ \t]*(?:global\s+|public\s+|private\s+)*enum\s+(\w+)`)
+	apexTriggerRe   = regexp.MustCompile(`(?m)^[ \t]*trigger\s+(\w+)\s+on\s+\w+`)
 	// Method: modifiers + return type + NAME(args) {. We exclude keywords
 	// that would otherwise match (if, for, while, switch, return, new).
-	apexMethodRe = regexp.MustCompile(`(?m)^\s*(?:global\s+|public\s+|private\s+|protected\s+|static\s+|virtual\s+|override\s+|abstract\s+|final\s+|webservice\s+|testmethod\s+|transient\s+)+(?:[\w<>,.\[\]\s]+?)\s+(\w+)\s*\([^)]*\)\s*\{`)
+	apexMethodRe = regexp.MustCompile(`(?m)^[ \t]*(?:global\s+|public\s+|private\s+|protected\s+|static\s+|virtual\s+|override\s+|abstract\s+|final\s+|webservice\s+|testmethod\s+|transient\s+)+(?:[\w<>,.\[\]\s]+?)\s+(\w+)\s*\([^)]*\)\s*\{`)
 	apexCallRe   = regexp.MustCompile(`\b([a-zA-Z_]\w*)\s*\(`)
 )
 

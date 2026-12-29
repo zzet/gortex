@@ -329,7 +329,6 @@ func (r *mutationCommitRecord) markCommittedContent(newSHA string, bytesWritten 
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.disk = mutationDiskCommitted
 	if r.commitSeq == 0 {
 		r.commitSeq = mutationDiskCommitSequence.Add(1)
@@ -338,6 +337,11 @@ func (r *mutationCommitRecord) markCommittedContent(newSHA string, bytesWritten 
 	r.newSHA = newSHA
 	r.bytesWritten = bytesWritten
 	r.committedAt = time.Now()
+	sequence := r.commitSeq
+	r.mu.Unlock()
+	if r.absPath != "" {
+		noteProjectionPathCommit(pathkey.MutationKey(r.absPath), sequence)
+	}
 }
 
 // recordGraph stamps the graph half of the receipt from the freshness outcome

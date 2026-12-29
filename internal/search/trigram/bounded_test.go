@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -54,6 +55,30 @@ func TestGrepPathsBoundedHonorsCancellationAndResultCap(t *testing.T) {
 	require.Len(t, matches, 2)
 	require.Equal(t, 2, stats.ScannedFiles)
 	require.True(t, stats.Incomplete)
+}
+
+// The scanner reuses its byte buffer across lines and files. A returned
+// match must retain its own text, including CRLF handling and invalid UTF-8.
+func TestGrepPathsBoundedPreservesMatchText(t *testing.T) {
+	root, paths := boundedSearchFixture(t, 2, func(i int) string {
+		if i == 0 {
+			return "ignore\r\nneedle-é\r\nneedle-\xff\nignore\nneedle-last"
+		}
+		return "needle-other\n"
+	})
+	want := []Match{
+		{Path: paths[0], Line: 2, Text: "needle-é"},
+		{Path: paths[0], Line: 3, Text: "needle-\xff"},
+		{Path: paths[0], Line: 5, Text: "needle-last"},
+		{Path: paths[1], Line: 1, Text: "needle-other"},
+	}
+	literal, literalStats := GrepPathsBounded(t.Context(), root, paths, "needle-", 0, 0)
+	regex, regexStats := GrepRegexpPathsBounded(t.Context(), root, paths,
+		regexp.MustCompile("needle-(é|�|last|other)$"), "", 0, 0)
+	require.Equal(t, want, literal)
+	require.Equal(t, want, regex)
+	require.Equal(t, BoundedSearchStats{CandidateFiles: 2, ScannedFiles: 2}, literalStats)
+	require.Equal(t, literalStats, regexStats)
 }
 
 func TestGrepBoundedUsesWarmTrigramCandidates(t *testing.T) {
@@ -238,5 +263,20 @@ func BenchmarkGrepPathsBoundedShortLiteralMiss(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		GrepPathsBounded(ctx, root, paths, "ku", 24, 512)
+	}
+}
+
+func BenchmarkGrepPathsBoundedManyUnmatchedLines(b *testing.B) {
+	root, paths := boundedSearchFixture(b, 128, func(int) string {
+		return strings.Repeat("namespace Fixture; public sealed class Type {}\n", 128)
+	})
+	ctx := context.Background()
+	matches, stats := GrepPathsBounded(ctx, root, paths, "absent", 24, 0)
+	require.Empty(b, matches)
+	require.False(b, stats.Incomplete)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		GrepPathsBounded(ctx, root, paths, "absent", 24, 0)
 	}
 }
