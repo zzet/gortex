@@ -21,6 +21,9 @@ type addedDeclarations struct {
 	owners map[string][]goTypeKey
 	embeds goEmbeddings
 	moves  map[addedMove]bool
+	// dropped are the reuse keys dropReuse and dropReuseOfMoreReferences
+	// opened, so a deletion importer does not bind those calls again by line.
+	dropped []reuseKey
 }
 
 // addedMove is one question to mayMove: a member of target's type is linked, a
@@ -119,6 +122,25 @@ func (a *addedDeclarations) dropReuse(reuse map[reuseKey]*reuseVal) {
 		owners, added := a.owners[key.name]
 		if added && (!confirmedGoBind(key, bind) || a.mayMove(key, bind, owners)) {
 			poisonReuse(reuse, key)
+			a.dropped = append(a.dropped, key)
+		}
+	}
+}
+
+// dropLineReuse forgets the line binds of calls whose plain reuse key an added
+// declaration opened. Line reuse exists so a deletion can poison the shared key
+// and still restore a surviving call; it must not put back a call that this
+// save left open because the added declaration may take it.
+func (a *addedDeclarations) dropLineReuse(lines map[lineReuseKey]*reuseVal) {
+	if a == nil || len(lines) == 0 || len(a.dropped) == 0 {
+		return
+	}
+	for lineKey := range lines {
+		for _, key := range a.dropped {
+			if lineKey.from == key.from && lineKey.kind == key.kind && lineKey.name == key.name {
+				delete(lines, lineKey)
+				break
+			}
 		}
 	}
 }
@@ -151,6 +173,7 @@ func (a *addedDeclarations) dropReuseOfMoreReferences(reuse map[reuseKey]*reuseV
 	for bind, key := range confirmed {
 		if len(lines[bind]) > bind.lines {
 			poisonReuse(reuse, key)
+			a.dropped = append(a.dropped, key)
 		}
 	}
 }

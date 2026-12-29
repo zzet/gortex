@@ -709,11 +709,30 @@ type Indexer struct {
 	// two claims distinct. A fresh Indexer per daemon run starts it false.
 	reparsedThisRun atomic.Bool
 
-	// forcedReparse names the files (absolute, cleaned) a per-save batch must
-	// re-derive from source even when their bytes are unchanged: the
-	// surviving importers of a deleted file (deletion_importers.go). Set and
-	// cleared by reindexIncrementalFilesBatched, under the repository lane.
+	// forcedReparse names the files (absolute, cleaned) a batch must re-derive
+	// from source while dropping their prior resolution snapshot (extractor
+	// restatements and per-file delta dependents).
 	forcedReparse map[string]struct{}
+	// deletionImporterKeys maps the surviving importers (absolute, cleaned) of a
+	// batch's deleted files to the reuse keys claimed by their prior edges into
+	// those deleted files (deletion_importers.go). Set and cleared by
+	// reindexIncrementalFilesBatched, under the repository lane.
+	deletionImporterKeys map[string]map[reuseKey]struct{}
+	// deletionImporterLines holds, for an unchanged deletion importer, the
+	// surviving call binds keyed by line and receiver evidence. A poisoned
+	// plain key can still restore the call that stayed on its line.
+	deletionImporterLines map[string]map[lineReuseKey]*reuseVal
+	// deletionBatchGraphPaths names the graph files this deletion batch
+	// rewrites or removes. A self-field call skips line reuse when the file
+	// that declares its struct is in this set, so the Rust scope pass can
+	// follow a field type that changed in the same batch.
+	deletionBatchGraphPaths map[string]struct{}
+	// phpDeletionDispatchOnce holds PHP override dispatch until the deletion
+	// batch has reparsed every importer. A chunk, and the single-file
+	// fallback, would otherwise rebuild the type hierarchy again.
+	phpDeletionDispatchOnce         bool
+	phpDeletionDispatchFiles        []string
+	phpDeletionDispatchWriteRefused bool
 	// deletionImporters are those of them that the batch reads for no other reason,
 	// by graph path.
 	deletionImporters map[string]struct{}
@@ -6242,7 +6261,13 @@ func (idx *Indexer) indexFile(
 		// still unresolved so the forward pass can skip re-trying them
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
-		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
+		captureSrc := []byte(nil)
+		if was := storedExtractionGraphFingerprints(priorNodes); was.semantic != "" && was.metadata != "" {
+			if fresh, _, ok := extractionFingerprints(result); ok && fresh.semantic == was.semantic && fresh.metadata == was.metadata {
+				captureSrc = src
+			}
+		}
+		reuseIdx, priorUnresolved, priorVis = captureIncrementalStateSrc(idx.graph, graphPath, captureSrc)
 		if markerBatch != nil {
 			// The captured prior resolutions carry mount provenance for
 			// every mount edge reuse can represent; its presence is the
@@ -6264,6 +6289,10 @@ func (idx *Indexer) indexFile(
 	}
 	if idx.forceReparseDropsResolutions(absPath) {
 		reuseIdx, priorUnresolved = nil, nil
+	} else if idx.isDeletionImporter(absPath) {
+		idx.poisonDeletionImporterReuse(absPath, reuseIdx)
+		pruneBuiltinReuse(reuseIdx)
+		priorUnresolved = nil
 	}
 
 	// We hold a usable result: evict the old state now, then add the
@@ -6374,7 +6403,12 @@ func (idx *Indexer) indexFile(
 	added.dropReuseOfMoreReferences(reuseIdx, result.Edges)
 	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, added.owners)
 	markerBatch.reopenAddedNames([]string{graphPath}, added.owners)
-	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
+	var lineReuse map[lineReuseKey]*reuseVal
+	if idx.isDeletionImporter(absPath) && len(reuseIdx) > 0 && fileLinesUnchanged(priorNodes, result.Nodes) {
+		lineReuse = idx.deletionImporterLines[filepath.Clean(absPath)]
+		added.dropLineReuse(lineReuse)
+	}
+	if reused := applyResolvedOutEdgesRestoring(idx.graph, result.Edges, reuseIdx, newNodeIDs, lineReuse); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
@@ -6471,6 +6505,9 @@ func (idx *Indexer) indexFile(
 		}
 		resolveStarted := time.Now()
 		resolveStats := idx.resolver.ResolveFileAndIncoming(graphPath)
+		if resolveStats != nil && resolveStats.WriteRefused {
+			idx.phpDeletionDispatchWriteRefused = true
+		}
 		markerBatch.recordResolveStats(resolveStats)
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
@@ -6478,6 +6515,9 @@ func (idx *Indexer) indexFile(
 		idx.resolver.SetPriorCSharpPartials(nil)
 		if resolveStats != nil && len(resolveStats.RebindPartialNames) > 0 {
 			markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(resolveStats.RebindPartialNames, []string{idx.repoPrefix}))
+		}
+		if idx.isDeletionImporter(absPath) && languages.IsPHPSourcePath(graphPath) {
+			idx.dispatchDeletionImporterPHPFiles([]string{graphPath})
 		}
 		// A global-using edit changes every dependent file's visibility
 		// without touching the files themselves — nothing above re-resolves

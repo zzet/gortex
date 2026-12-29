@@ -540,7 +540,7 @@ func TestExactBindingReuse_CaptureAndApplyScopes(t *testing.T) {
 		{From: caller.ID, To: file + "::dynHelper", Kind: graph.EdgeCalls, FilePath: file,
 			Meta: map[string]any{graph.JSAmbientShadowMeta: graph.JSShadowModule, "resolution": "value_callee"}},
 	}
-	reuse, _ := captureIncrementalStateFromView([]*graph.Node{caller}, map[string][]*graph.Edge{caller.ID: prior}, nodesByID)
+	reuse, _ := captureIncrementalStateFromView([]*graph.Node{caller}, map[string][]*graph.Edge{caller.ID: prior}, nodesByID, nil)
 
 	fresh := func(name string, meta map[string]any) *graph.Edge {
 		return &graph.Edge{From: caller.ID, To: "unresolved::" + name, Kind: graph.EdgeCalls, FilePath: file, Meta: meta}
@@ -563,7 +563,7 @@ func TestExactBindingReuse_CaptureAndApplyScopes(t *testing.T) {
 	for id := range nodesByID {
 		existing[id] = struct{}{}
 	}
-	applyResolvedOutEdgesFromView(list, reuse, existing)
+	applyResolvedOutEdgesFromView(list, reuse, existing, nil)
 
 	for local, to := range map[string]string{"alpha": "src/lib.ts::alpha", "aliased": "src/lib.ts::orig", "semantic": "src/lib.ts::semantic"} {
 		e := edges[local]
