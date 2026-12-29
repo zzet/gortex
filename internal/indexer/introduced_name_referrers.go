@@ -112,7 +112,7 @@ func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, 
 			calls := graph.InEdgesByNodeIDsOfKinds(idx.graph, chunk, []graph.EdgeKind{graph.EdgeCalls})
 			for _, id := range chunk {
 				for _, e := range calls[id] {
-					if !idx.introducedNameCall(e, targets[id], batchFiles) {
+					if !idx.introducedNameCall(e, targets[id], a.receivers, batchFiles) {
 						continue
 					}
 					group.edges = append(group.edges, e)
@@ -156,10 +156,16 @@ const introducedNameReadChunk = 64
 
 // introducedNameCall reports whether e is a call the step decides again: a
 // call on an object bound to target, from a file of this repository outside
-// the batch, not marked cross-repo, not confirmed by a language server, and
-// not typed as target's own class. A call from another repository is that
-// repository's to decide, with the cross-repo pass after it.
-func (idx *Indexer) introducedNameCall(e *graph.Edge, target *graph.Node, batchFiles map[string]struct{}) bool {
+// the batch, not marked cross-repo and not confirmed by a language server. A
+// call from another repository is that repository's to decide, with the
+// cross-repo pass after it.
+//
+// A call whose receiver is a known class, by its recorded type or a class name
+// it is called through, is decided again only when that class gained a method
+// of the name (added) and isn't target's own. Otherwise target may be the
+// method the class inherits, and the catch-up can't walk the inheritance chain
+// to find it again: `Index.as_view()` bound to `View.as_view` would end open.
+func (idx *Indexer) introducedNameCall(e *graph.Edge, target *graph.Node, added, batchFiles map[string]struct{}) bool {
 	if e == nil || target == nil || e.To != target.ID || e.FilePath == "" || e.Kind != graph.EdgeCalls || e.CrossRepo || confirmedLink(e) {
 		return false
 	}
@@ -172,9 +178,46 @@ func (idx *Indexer) introducedNameCall(e *graph.Edge, target *graph.Node, batchF
 	if !callOnObject(e, target) {
 		return false
 	}
-	// The parser recorded the receiver's type, and it is the class the call is
-	// bound to: a method of another class can't take the call over.
-	return !sameTypeName(stringMeta(e.Meta, "receiver_type"), stringMeta(target.Meta, "receiver"))
+	class, known := receiverClass(e)
+	if sameTypeName(class, stringMeta(target.Meta, "receiver")) {
+		return false
+	}
+	if !known {
+		return true
+	}
+	for receiver := range added {
+		if sameTypeName(class, receiver) {
+			return true
+		}
+	}
+	return false
+}
+
+// receiverClass returns the class a call's receiver is known to be: its
+// recorded type, or the class it is called through (`Index.as_view()`,
+// `Index::asView()`). A PHP `parent::` or `self::` call is known too, under
+// that word: the class is the caller's own or its parent's. JavaScript and
+// TypeScript record any bare receiver's spelling, so there only a capitalised
+// one counts as a class, as the Python and Java readers decide before they
+// record it. A PHP property whose type the reader took from a doc comment
+// (`$this->io->writeError()`) is known with no name: the resolver follows the
+// property's type in a full index, which the catch-up can't. In Go a type
+// other than the target's own is an interface or an embedding, not a class the
+// target is inherited by, so a Go receiver type keeps the rule of the same
+// type only.
+func receiverClass(e *graph.Edge) (string, bool) {
+	if t := stringMeta(e.Meta, "receiver_type"); t != "" {
+		return t, !strings.HasSuffix(e.FilePath, ".go")
+	}
+	if stringMeta(e.Meta, "php_property_root") != "" || stringMeta(e.Meta, "php_property_path") != "" {
+		return "", true
+	}
+	if closureJSTSPath(e.FilePath) {
+		name := stringMeta(e.Meta, "receiver_name")
+		return name, name != "" && name[0] >= 'A' && name[0] <= 'Z'
+	}
+	name := staticReceiver(e)
+	return name, name != ""
 }
 
 // sameTypeName reports whether two type spellings name the same bare type,

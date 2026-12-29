@@ -371,3 +371,98 @@ func introducedNameStoreCalls(store graph.Store) []string {
 	sort.Strings(out)
 	return out
 }
+
+// A call through a subclass name binds to the method the subclass inherits,
+// and a call through a PHP property to the method of the type its doc comment
+// names. A save that adds an unrelated method of that name elsewhere leaves
+// both, as main does: the catch-up can't walk an inheritance chain or follow a
+// property's type to decide them again (Flask's `SomeView.as_view(...)`).
+func TestIndexFile_IntroducedNameLeavesCallsThroughASubclass(t *testing.T) {
+	cases := []struct {
+		name, saved, added, caller, inherited string
+		files                                 map[string]string
+	}{
+		{
+			name: "python class method", saved: "other.py", caller: "pages.py", inherited: "views.py::View.as_view",
+			added: "class Other:\n    def as_view(self):\n        return 2\n",
+			files: map[string]string{
+				"views.py": "class View:\n    @classmethod\n    def as_view(cls, name):\n        return name\n",
+				"pages.py": "from views import View\n\n\nclass Index(View):\n    pass\n\n\n" +
+					"def page():\n    return Index.as_view(\"index\")\n\n\n" +
+					"def local_page():\n    class Local(View):\n        pass\n    return Local.as_view(\"local\")\n",
+				"other.py": "x = 1\n",
+			},
+		},
+		{
+			name: "typescript static method", saved: "svc/other.ts", caller: "svc/pages.ts", inherited: "svc/views.ts::View.asView",
+			added: "export class Other {\n  asView() { return 2 }\n}\n",
+			files: map[string]string{
+				"svc/views.ts": "export class View {\n  static asView(name: string) { return name }\n}\n",
+				"svc/pages.ts": "import { View } from './views'\n\nexport class Index extends View {}\n\nexport function page() { return Index.asView('index') }\n",
+				"svc/other.ts": "export const x = 1\n",
+			},
+		},
+		{
+			name: "java static method", saved: "src/shop/Other.java", caller: "src/shop/Pages.java", inherited: "src/shop/View.java::View.asView",
+			added: "package shop;\n\npublic class Other {\n    public String asView() { return \"x\"; }\n}\n",
+			files: map[string]string{
+				"src/shop/View.java":  "package shop;\n\npublic class View {\n    public static String asView(String name) { return name; }\n}\n",
+				"src/shop/Index.java": "package shop;\n\npublic class Index extends View {}\n",
+				"src/shop/Pages.java": "package shop;\n\npublic class Pages {\n    public String page() { return Index.asView(\"index\"); }\n}\n",
+				"src/shop/Other.java": "package shop;\n\npublic class Other {}\n",
+			},
+		},
+		{
+			name: "php static method", saved: "src/Other.php", caller: "src/pages.php", inherited: "src/View.php::View.asView",
+			added: "<?php\nclass Other {\n    public function asView() { return 2; }\n}\n",
+			files: map[string]string{
+				"src/View.php":  "<?php\nclass View {\n    public static function asView($name) { return $name; }\n}\n",
+				"src/Index.php": "<?php\nclass Index extends View {}\n",
+				"src/pages.php": "<?php\nfunction page() { return Index::asView('index'); }\n",
+				"src/Other.php": "<?php\nclass Other {}\n",
+			},
+		},
+		{
+			name: "php property typed in a doc comment", saved: "src/Other.php", caller: "src/Installer.php", inherited: "src/IOInterface.php::IOInterface.writeError",
+			added: "<?php\nclass Other {\n    public function writeError(string $m): void {}\n}\n",
+			files: map[string]string{
+				"src/IOInterface.php": "<?php\ninterface IOInterface { public function writeError(string $m): void; }\n",
+				"src/Installer.php": "<?php\nclass Installer\n{\n    /** @var IOInterface */\n    private $io;\n" +
+					"    public function __construct(IOInterface $io) { $this->io = $io; }\n" +
+					"    public function run(): void { $this->io->writeError(\"run\"); }\n}\n",
+				"src/Other.php": "<?php\nclass Other {}\n",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newLinkRepo(t, tc.files)
+			before := introducedNameFileCalls(r.store, tc.caller)
+			require.NotEmpty(t, before)
+			for _, call := range before {
+				require.True(t, strings.HasSuffix(call, " -> repo/"+tc.inherited), "indexed: %v", before)
+			}
+			r.save(map[string]string{tc.saved: tc.added})
+			assert.Equal(t, before, introducedNameFileCalls(r.store, tc.caller), "the save keeps the inherited links")
+		})
+	}
+}
+
+// introducedNameFileCalls lists the calls out of every node of a file of
+// the repository "repo".
+func introducedNameFileCalls(store graph.Store, file string) []string {
+	var ids []string
+	for _, n := range store.GetFileNodes("repo/" + file) {
+		ids = append(ids, n.ID)
+	}
+	var out []string
+	for id, edges := range store.GetOutEdgesByNodeIDs(ids) {
+		for _, e := range edges {
+			if e.Kind == graph.EdgeCalls {
+				out = append(out, fmt.Sprintf("%s -> %s", id, e.To))
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
