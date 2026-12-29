@@ -270,7 +270,7 @@ require (
 	github.com/tree-sitter/tree-sitter-html v0.23.2
 	github.com/tree-sitter/tree-sitter-java v0.23.5
 	github.com/tree-sitter/tree-sitter-javascript v0.25.0
-	github.com/tree-sitter/tree-sitter-ocaml v0.26.0
+	github.com/tree-sitter/tree-sitter-ocaml v0.26.1-0.20260919125042-3b2e14e0697d
 	github.com/tree-sitter/tree-sitter-php v0.26.0
 	github.com/tree-sitter/tree-sitter-python v0.25.0
 	github.com/tree-sitter/tree-sitter-ruby v0.23.1
