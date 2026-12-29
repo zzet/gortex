@@ -7317,14 +7317,24 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	// and `App\Entities\User`, which the bare name cannot tell apart. Narrowing
 	// only — when no candidate matches, the full set is ranked as before, so
 	// this can sharpen a binding but never lose one.
-	if narrowed := phpNarrowByTargetFQN(e, candidates); len(narrowed) > 0 {
-		candidates = narrowed
+	narrowed := false
+	if next := phpNarrowByTargetFQN(e, candidates); len(next) > 0 {
+		candidates, narrowed = next, true
 	}
 
 	// C#: narrow to the namespaces the file imports or encloses — same
 	// narrowing-only contract as the PHP pass above. See csharp_ns_narrow.go.
-	if narrowed := r.csharpNarrowByNamespace(e, candidates); len(narrowed) > 0 {
-		candidates = narrowed
+	if next := r.csharpNarrowByNamespace(e, candidates); len(next) > 0 {
+		candidates, narrowed = next, true
+	}
+
+	// An unqualified parent declared in the same file wins over canonical
+	// cross-file ranking (issue #3408): `class Top(Base)` resolves to the Base
+	// of its own file, so a fresh index and a single-file save agree.
+	if local := r.sameFileParentType(e, name, candidates, narrowed); local != nil {
+		e.To = local.ID
+		stats.Resolved++
+		return
 	}
 
 	// Land the edge on the canonical type/interface definition. The
