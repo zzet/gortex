@@ -35,16 +35,21 @@ func layerMutationLookupBelow(ctx context.Context, req BuildRequest, plan buildP
 	}
 }
 
-func (l *lowerLayerMutations) compose(layer graph.Store) receiverMutationReader {
+func (l *lowerLayerMutations) compose(layer graph.Store, seedDirs map[string]struct{}) receiverMutationReader {
 	if l == nil {
 		return layer
 	}
+	dirs := make(map[string]struct{}, len(seedDirs))
+	for d := range seedDirs {
+		dirs[d] = struct{}{}
+	}
 	return &composedMutationReader{
-		layer:    layer,
-		lower:    l,
-		resolved: make(map[string]*graph.Node),
-		fromBase: make(map[string]bool),
-		inLayer:  make(map[string]bool),
+		layer:      layer,
+		lower:      l,
+		resolved:   make(map[string]*graph.Node),
+		fromBase:   make(map[string]bool),
+		inLayer:    make(map[string]bool),
+		methodDirs: dirs,
 	}
 }
 
@@ -61,11 +66,12 @@ func (l *lowerLayerMutations) err() error {
 // composedMutationReader lives for one synchronous indirectMutationEdgesWithLower
 // pass, so its per-ID node caches need no locking.
 type composedMutationReader struct {
-	layer    graph.Store
-	lower    *lowerLayerMutations
-	resolved map[string]*graph.Node // nil entry records a confirmed miss
-	fromBase map[string]bool
-	inLayer  map[string]bool
+	layer      graph.Store
+	lower      *lowerLayerMutations
+	resolved   map[string]*graph.Node // nil entry records a confirmed miss
+	fromBase   map[string]bool
+	inLayer    map[string]bool
+	methodDirs map[string]struct{}
 }
 
 func (c *composedMutationReader) isSuperseded(node *graph.Node) bool {
@@ -102,9 +108,15 @@ func (c *composedMutationReader) GetNodesByIDs(ids []string) map[string]*graph.N
 			if baseNode := inBase[id]; baseNode != nil && !c.isSuperseded(baseNode) {
 				c.resolved[id] = baseNode
 				c.fromBase[id] = true
+				if baseNode.Kind == graph.KindMethod {
+					c.methodDirs[nodePackageDir(baseNode.ID)] = struct{}{}
+				}
 				continue
 			}
 			c.resolved[id] = inLayer[id]
+			if inLayer[id] != nil && inLayer[id].Kind == graph.KindMethod {
+				c.methodDirs[nodePackageDir(inLayer[id].ID)] = struct{}{}
+			}
 		}
 	}
 	out := make(map[string]*graph.Node, len(ids))
@@ -264,6 +276,11 @@ func (c *composedMutationReader) FindNodesByNamesInRepo(names []string, repoPref
 		if n == nil || n.Kind != graph.KindField || c.isSuperseded(n) {
 			return true
 		}
+		if len(c.methodDirs) > 0 {
+			if _, ok := c.methodDirs[nodePackageDir(n.ID)]; !ok {
+				return true
+			}
+		}
 		if _, seen := existing[n.ID]; seen {
 			return true
 		}
@@ -291,17 +308,19 @@ func (c *composedMutationReader) FindNodesByNamesInRepo(names []string, repoPref
 
 func indirectMutationEdgesWithLower(g graph.Store, lower *lowerLayerMutations) []indirectMutSpec {
 	var seeds []*graph.Node
+	seedDirs := make(map[string]struct{})
 	for n := range g.NodesByKind(graph.KindMethod) {
 		if n == nil || n.Meta == nil {
 			continue
 		}
 		if rt, _ := n.Meta["receiver"].(string); rt != "" {
 			seeds = append(seeds, n)
+			seedDirs[nodePackageDir(n.ID)] = struct{}{}
 		}
 	}
 	if len(seeds) == 0 {
 		return nil
 	}
-	specs, _ := indirectMutationEdgesForRoots(lower.compose(g), seeds, map[string]struct{}{})
+	specs, _ := indirectMutationEdgesForRoots(lower.compose(g, seedDirs), seeds, map[string]struct{}{})
 	return specs
 }

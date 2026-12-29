@@ -96,6 +96,24 @@ func TestCommitLayerIndirectMutationsMatchCleanIndex(t *testing.T) {
 				fieldLinksEdit(t, tree, "pkg/a.go", "s.B()", "s.B()\n\t_ = 1")
 				fieldLinksEdit(t, tree, "pkg/c.go", "s.count++", "s.other = 2")
 			},
+			// Known limit: b.go is unchanged outside the layer, so composed keeps
+			// base's B -> count via C (verified by running focus: ""); focus checks A.
+			focus: "pkg/a.go::S.A",
+		},
+		{
+			name: "changed caller follows moved callee through unchanged context",
+			base: map[string]string{
+				"go.mod":       "module example.com/mut\n\ngo 1.22\n",
+				"pkg/types.go": "package pkg\n\ntype S struct {\n\tcount int\n\tother int\n}\n",
+				"pkg/a.go":     "package pkg\n\nfunc (s *S) A() {}\n",
+				"pkg/b.go":     "package pkg\n\nfunc (s *S) B() { s.helper() }\n",
+				"pkg/old.go":   "package pkg\n\nfunc (s *S) helper() { s.count++ }\n",
+			},
+			edit: func(t *testing.T, tree map[string]string) {
+				fieldLinksEdit(t, tree, "pkg/a.go", "func (s *S) A() {}", "func (s *S) A() { s.B() }")
+				fieldLinksEdit(t, tree, "pkg/old.go", "", "")
+				fieldLinksEdit(t, tree, "pkg/new.go", "", "package pkg\n\nfunc (s *S) helper() { s.other++ }\n")
+			},
 			focus: "pkg/a.go::S.A",
 		},
 		{
@@ -150,12 +168,14 @@ func TestCommitLayerIndirectMutationsMatchCleanIndex(t *testing.T) {
 
 type stubFieldDeclReader struct {
 	graph.Reader
-	nodes map[string]*graph.Node
-	err   error
-	calls int
+	nodes  map[string]*graph.Node
+	err    error
+	calls  int
+	getIDs []string
 }
 
 func (s *stubFieldDeclReader) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	s.getIDs = append(s.getIDs, ids...)
 	out := make(map[string]*graph.Node, len(ids))
 	for _, id := range ids {
 		if n := s.nodes[id]; n != nil {
@@ -240,13 +260,32 @@ func TestComposedMutationReaderEdgeCases(t *testing.T) {
 			repo:       "",
 			superseded: map[string]struct{}{"pkg/old.go": {}},
 		}
-		comp := lower.compose(graph.New())
+		comp := lower.compose(graph.New(), nil)
 		got := comp.FindNodesByNames([]string{"live"})
 		if len(got["live"]) != 1 || got["live"][0].ID != live.ID || got["live"][0].Meta["receiver"] != "S" {
 			t.Fatalf("FindNodesByNames = %+v, want only hydrated %s", got["live"], live.ID)
 		}
 		if lower.err() != nil {
 			t.Fatalf("unexpected error: %v", lower.err())
+		}
+	})
+
+	t.Run("FindNodesByNamesInRepo filters base fields by evaluated method directories before full load", func(t *testing.T) {
+		samePkg := &graph.Node{ID: "repo/pkg/types.go::S.mu", Kind: graph.KindField, Name: "mu", RepoPrefix: "repo", FilePath: "repo/pkg/types.go", Meta: map[string]any{"receiver": "S"}}
+		otherPkg := &graph.Node{ID: "repo/other/other.go::O.mu", Kind: graph.KindField, Name: "mu", RepoPrefix: "repo", FilePath: "repo/other/other.go", Meta: map[string]any{"receiver": "O"}}
+		base := &stubFieldDeclReader{nodes: map[string]*graph.Node{samePkg.ID: samePkg, otherPkg.ID: otherPkg}}
+		lower := &lowerLayerMutations{
+			ctx:  context.Background(),
+			base: commitLayerBase{Reader: base},
+			repo: "repo",
+		}
+		comp := lower.compose(graph.New(), map[string]struct{}{"repo/pkg": {}})
+		got := comp.FindNodesByNames([]string{"mu"})
+		if len(got["mu"]) != 1 || got["mu"][0].ID != samePkg.ID {
+			t.Fatalf("FindNodesByNames = %+v, want only %s", got["mu"], samePkg.ID)
+		}
+		if len(base.getIDs) != 1 || base.getIDs[0] != samePkg.ID {
+			t.Fatalf("GetNodesByIDs called with %v, want only [%s]", base.getIDs, samePkg.ID)
 		}
 	})
 
@@ -258,7 +297,7 @@ func TestComposedMutationReaderEdgeCases(t *testing.T) {
 			base: commitLayerBase{Reader: base},
 			repo: "repo",
 		}
-		comp := lower.compose(graph.New())
+		comp := lower.compose(graph.New(), nil)
 		_ = comp.FindNodesByNames([]string{"count"})
 		if !errors.Is(lower.err(), wantErr) {
 			t.Fatalf("lower.err() = %v, want %v", lower.err(), wantErr)
