@@ -1227,6 +1227,11 @@ func edgeReceiverType(e *graph.Edge) string {
 		around, _ := e.Meta["scope_lookup"].(string)
 		return "cpp::" + q + "|" + around
 	}
+	// So are the methods in `Reader(1).size()` and `Writer(1).size()`.
+	if made, _ := e.Meta["scope_temporary"].(string); made != "" {
+		around, _ := e.Meta["scope_lookup"].(string)
+		return "cpp:temporary:" + made + "|" + around
+	}
 	return ""
 }
 

@@ -148,7 +148,8 @@ type cppDeferredCall struct {
 	// std::size() or key.size().
 	bare bool
 	// scopes holds what stands in front of the name: a::b::c() has a and b,
-	// and ::b::c() has an empty scope and b.
+	// and ::b::c() has an empty scope and b. For a member call on a temporary,
+	// a::T(1).c(), it is a and T.
 	scopes    []string
 	startByte uint32
 	receiver  string
@@ -219,11 +220,13 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 			case m.Captures["callm.expr"] != nil:
 				expr := m.Captures["callm.expr"]
 				calls = append(calls, cppDeferredCall{
-					name:     m.Captures["callm.method"].Text,
-					line:     expr.StartLine + 1,
-					isMember: true,
-					receiver: cppCallReceiverText(expr.Node, src),
-					argTypes: extractCppCallArgTypes(expr.Node, src),
+					name:      m.Captures["callm.method"].Text,
+					line:      expr.StartLine + 1,
+					isMember:  true,
+					receiver:  cppCallReceiverText(expr.Node, src),
+					scopes:    cppTemporaryType(expr.Node, src),
+					startByte: expr.Node.StartByte(),
+					argTypes:  extractCppCallArgTypes(expr.Node, src),
 				})
 
 			case m.Captures["callq.expr"] != nil:
@@ -335,7 +338,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				edge.Meta = map[string]any{}
 			}
 			scopes := aliases.expand(c.scopes, c.startByte)
-			edge.Meta["scope_qualifier"] = strings.Join(scopes, "::")
+			if c.isMember {
+				edge.Meta["scope_temporary"] = strings.Join(scopes, "::")
+			} else {
+				edge.Meta["scope_qualifier"] = strings.Join(scopes, "::")
+			}
 			if scopes[0] != "" && scopes[0] != "std" {
 				lookup := append([]string{namespaces[callerID]}, aliases.opened(c.startByte)...)
 				if around := strings.Join(lookup, ","); around != "" {
@@ -1121,6 +1128,35 @@ func cppArgTypeHint(arg *sitter.Node, src []byte) string {
 		}
 	}
 	return ""
+}
+
+// cppTemporaryType returns the segments of what stands in front of the arguments
+// in `a::T(1).c()` or `a::T{1}.c()`, with an empty one first if that starts
+// with ::. With parentheses it can be a function as well as a type.
+func cppTemporaryType(call *sitter.Node, src []byte) []string {
+	fn := call.ChildByFieldName("function")
+	if op := fn.ChildByFieldName("operator"); op == nil || op.Content(src) != "." {
+		return nil // T(1)->c() calls what operator-> returns
+	}
+	made := fn.ChildByFieldName("argument")
+	for made != nil && made.Type() == "parenthesized_expression" {
+		made = made.NamedChild(0)
+	}
+	if made == nil {
+		return nil
+	}
+	var name *sitter.Node
+	switch made.Type() {
+	case "call_expression":
+		name = made.ChildByFieldName("function")
+	case "compound_literal_expression":
+		name = made.ChildByFieldName("type")
+	}
+	segments := cppAliasTarget(name, src)
+	if len(segments) > 0 && name.Type() == "qualified_identifier" && name.ChildByFieldName("scope") == nil {
+		return append([]string{""}, segments...)
+	}
+	return segments
 }
 
 // cppCallReceiverText returns the receiver expression text of a member call
