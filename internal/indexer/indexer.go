@@ -11432,6 +11432,9 @@ func (idx *Indexer) extractExternalModules() error {
 	// root is a package-manager workspace and materialise its
 	// root→member edges.
 	idx.extractPackageWorkspace()
+	// Cargo manifests at any depth link to their workspace lock's
+	// exact versions; the root-manifest loop above cannot see them.
+	idx.refreshAllCargoLinks()
 	return nil
 }
 

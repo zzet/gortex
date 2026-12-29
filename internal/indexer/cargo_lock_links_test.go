@@ -1,0 +1,310 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
+package indexer
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
+)
+
+const cargoLockTestRegistry = "registry+https://github.com/rust-lang/crates.io-index"
+
+func cargoLockTestLock(ownName, ownVersion, deps string, pkgs map[string]string) string {
+	var b strings.Builder
+	b.WriteString("version = 4\n\n[[package]]\nname = \"" + ownName + "\"\nversion = \"" + ownVersion + "\"\ndependencies = [\n")
+	b.WriteString(deps)
+	b.WriteString("\n]\n")
+	names := make([]string, 0, len(pkgs))
+	for name := range pkgs {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		b.WriteString("\n[[package]]\nname = \"" + name + "\"\nversion = \"" + pkgs[name] + "\"\nsource = \"" + cargoLockTestRegistry + "\"\nchecksum = \"sha256:x\"\n")
+	}
+	return b.String()
+}
+
+// app/ and other/ are independent nested workspaces locking the SAME
+// serde version: their lock entries are file-owned, so neither
+// workspace's edges can evict or shadow the other's. ws/ is a
+// workspace root whose member inherits serde from
+// [workspace.dependencies].
+func TestCargoLockLinksFreshAndSaves(t *testing.T) {
+	serdeDep := func(v string) string {
+		return " \"serde " + v + " (" + cargoLockTestRegistry + ")\",\n \"tokio 1.40.0 (" + cargoLockTestRegistry + ")\""
+	}
+	manifest := func(name string, deps string) string {
+		return "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n" + deps + "\n"
+	}
+	files := map[string]string{
+		"app/Cargo.toml":   manifest("app", "serde = \"1.0\"\nmytokio = { package = \"tokio\", version = \"1\" }"),
+		"app/Cargo.lock":   cargoLockTestLock("app", "0.1.0", serdeDep("1.0.219"), map[string]string{"serde": "1.0.219", "tokio": "1.40.0"}),
+		"app/src/lib.rs":   "pub fn app() {}\n",
+		"other/Cargo.toml": manifest("other", "serde = \"1.0\""),
+		"other/Cargo.lock": cargoLockTestLock("other", "0.1.0", " \"serde 1.0.219 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.219"}),
+		"other/src/lib.rs": "pub fn other() {}\n",
+		"ws/Cargo.toml": `[workspace]
+members = ["crates/app"]
+
+[workspace.dependencies]
+serde = "1.0"
+`,
+		"ws/Cargo.lock":            cargoLockTestLock("app", "0.1.0", " \"serde 1.0.180 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.180"}),
+		"ws/crates/app/Cargo.toml": manifest("app", "serde = { workspace = true }"),
+		"ws/crates/app/src/lib.rs": "pub fn wsapp() {}\n",
+		// Orphan lock beside a claimed member: while the ws root
+		// claims crates/app this lock must never be used for it.
+		"ws/crates/app/Cargo.lock": cargoLockTestLock("app", "0.1.0", " \"serde 9.9.9 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "9.9.9"}),
+		// Subtable + target-specific subtable declaration spellings.
+		"sub/Cargo.toml": `[package]
+name = "sub"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies.serde]
+version = "1"
+
+[target.'cfg(unix)'.dependencies]
+itoa = "1"
+
+[target.'cfg(unix)'.dependencies.tokio]
+version = "1"
+`,
+		"sub/Cargo.lock": cargoLockTestLock("sub", "0.1.0", " \"serde 1.0.219 ("+cargoLockTestRegistry+")\",\n \"itoa 1.0.15 ("+cargoLockTestRegistry+")\",\n \"tokio 1.40.0 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.219", "itoa": "1.0.15", "tokio": "1.40.0"}),
+		"sub/src/lib.rs": "pub fn sub() {}\n",
+		// a/ is a virtual workspace claiming a/app via a bare "*"
+		// glob; b/ is an unrelated independent workspace. Saving
+		// manifests from both in one batch must never cross-apply.
+		"a/Cargo.toml":     "[workspace]\nmembers = [\"*\"]\n",
+		"a/app/Cargo.toml": manifest("app2", "serde = \"1\""),
+		"a/Cargo.lock":     cargoLockTestLock("app2", "0.1.0", " \"serde 1.0.219 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.219"}),
+		"a/app/src/lib.rs": "pub fn aapp() {}\n",
+		"b/Cargo.toml":     manifest("bapp", "serde = \"1\""),
+		"b/Cargo.lock":     cargoLockTestLock("bapp", "0.1.0", " \"serde 1.0.200 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.200"}),
+		"b/src/lib.rs":     "pub fn bapp() {}\n",
+	}
+
+	// LockEntryEdges are the manifest dependency-node -> lock-entry
+	// references this pass owns, normalized for repo-prefix spelling.
+	collect := func(g graph.Store) []string {
+		norm := func(id string) string { return strings.TrimPrefix(id, "repo/") }
+		var out []string
+		for e := range g.EdgesByKind(graph.EdgeReferences) {
+			if e == nil || !strings.Contains(e.To, "::package:") {
+				continue
+			}
+			// Lock-internal references start at a lock entry; the
+			// manifest links under test start in a Cargo.toml.
+			if strings.Contains(e.From, "Cargo.lock::") {
+				continue
+			}
+			out = append(out, norm(e.From)+" -> "+norm(e.To))
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	build := func(root string) *MultiIndexer {
+		t.Helper()
+		cm := newTestConfigManager(t)
+		cm.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: "repo"}})
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewRustExtractor())
+		reg.Register(languages.NewTOMLExtractor())
+		mi := NewMultiIndexer(openTestSqlite(t), reg, search.NewNull(), cm, zap.NewNop())
+		_, err := mi.IndexAll()
+		require.NoError(t, err)
+		mi.ResetBatch()
+		return mi
+	}
+
+	for _, entry := range []string{"batch", "file"} {
+		t.Run(entry, func(t *testing.T) {
+			root := t.TempDir()
+			tree := make(map[string]string, len(files))
+			for rel, body := range files {
+				tree[rel] = body
+				writeWorkspaceFile(t, root, rel, body)
+			}
+			mi := build(root)
+			save := func(rel, body string) {
+				t.Helper()
+				writeWorkspaceFile(t, root, rel, body)
+				tree[rel] = body
+				abs := filepath.Join(root, filepath.FromSlash(rel))
+				if entry == "batch" {
+					_, err := mi.IncrementalReindexRepo("repo", []string{abs})
+					require.NoError(t, err)
+				} else {
+					require.NoError(t, mi.GetIndexer("repo").IndexFile(abs))
+				}
+			}
+			checkParity := func() {
+				t.Helper()
+				freshRoot := t.TempDir()
+				for rel, body := range tree {
+					writeWorkspaceFile(t, freshRoot, rel, body)
+				}
+				require.Equal(t, collect(build(freshRoot).graph), collect(mi.graph))
+			}
+
+			joined := strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:serde@1.0.219")
+			assert.Contains(t, joined, "app/Cargo.toml::mytokio -> app/Cargo.lock::package:tokio@1.40.0", "renamed dep links via its manifest key node")
+			assert.Contains(t, joined, "other/Cargo.toml::serde -> other/Cargo.lock::package:serde@1.0.219", "same version, other workspace, its own entry")
+			assert.Contains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/Cargo.lock::package:serde@1.0.180", "workspace-inherited dep links via the member's own lock entry")
+			assert.NotContains(t, joined, "ws/crates/app/Cargo.lock::package:", "the orphan member-local lock must not be used while the root claims the member")
+			assert.Contains(t, joined, "sub/Cargo.toml::[dependencies.serde] -> sub/Cargo.lock::package:serde@1.0.219", "subtable declaration hangs from its subtable node")
+			assert.Contains(t, joined, "sub/Cargo.toml::itoa -> sub/Cargo.lock::package:itoa@1.0.15")
+			assert.Contains(t, joined, "dependencies.tokio] -> sub/Cargo.lock::package:tokio@1.40.0", "target-specific subtable declaration hangs from its target subtable node")
+			assert.Contains(t, joined, "a/app/Cargo.toml::serde -> a/Cargo.lock::package:serde@1.0.219")
+			assert.Contains(t, joined, "b/Cargo.toml::serde -> b/Cargo.lock::package:serde@1.0.200")
+			checkParity()
+
+			// Lockfile-only save: manifests unchanged, serde bumps
+			// in app's lock only.
+			save("app/Cargo.lock", cargoLockTestLock("app", "0.1.0", serdeDep("1.0.220"), map[string]string{"serde": "1.0.220", "tokio": "1.40.0"}))
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:serde@1.0.220")
+			assert.NotContains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:serde@1.0.219")
+			assert.Contains(t, joined, "other/Cargo.toml::serde -> other/Cargo.lock::package:serde@1.0.219", "unrelated workspace untouched by app's lock change")
+			checkParity()
+
+			if entry != "batch" {
+				return
+			}
+			// Lockfile removal: app's references fail closed (no
+			// guessed versions), and other/ keeps its same-version
+			// entry and edge — deleting one lock cannot evict the
+			// other's file-owned entry.
+			require.NoError(t, os.Remove(filepath.Join(root, "app", "Cargo.lock")))
+			delete(tree, "app/Cargo.lock")
+			_, err := mi.IncrementalReindexRepo("repo", []string{filepath.Join(root, "app", "Cargo.lock")})
+			require.NoError(t, err)
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.NotContains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:")
+			assert.Contains(t, joined, "other/Cargo.toml::serde -> other/Cargo.lock::package:serde@1.0.219")
+			require.NotNil(t, mi.graph.GetNode("repo/other/Cargo.lock::package:serde@1.0.219"))
+			checkParity()
+
+			// Lockfile creation rebinds the unchanged manifest.
+			save("app/Cargo.lock", cargoLockTestLock("app", "0.1.0", serdeDep("1.0.221"), map[string]string{"serde": "1.0.221", "tokio": "1.40.0"}))
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:serde@1.0.221")
+			checkParity()
+
+			// Manifest-only incompatible requirement change with
+			// the lock untouched (stale): the old locked version
+			// must no longer be claimed, while compatible deps
+			// in the same manifest keep their links.
+			save("app/Cargo.toml", manifest("app", "serde = \"2.0\"\nmytokio = { package = \"tokio\", version = \"1\" }"))
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.NotContains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:", "stale lock version must not be claimed for an incompatible requirement")
+			assert.Contains(t, joined, "app/Cargo.toml::mytokio -> app/Cargo.lock::package:tokio@1.40.0")
+			checkParity()
+
+			save("app/Cargo.toml", manifest("app", "serde = \"1.0\"\nmytokio = { package = \"tokio\", version = \"1\" }"))
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "app/Cargo.toml::serde -> app/Cargo.lock::package:serde@1.0.221")
+			checkParity()
+
+			// Two independent workspaces saved in ONE batch: a's
+			// "*" glob must never claim b, and neither refresh may
+			// erase the other's links.
+			writeWorkspaceFile(t, root, "a/app/Cargo.toml", files["a/app/Cargo.toml"]+"# touch a\n")
+			writeWorkspaceFile(t, root, "b/Cargo.toml", files["b/Cargo.toml"]+"# touch b\n")
+			tree["a/app/Cargo.toml"] = files["a/app/Cargo.toml"] + "# touch a\n"
+			tree["b/Cargo.toml"] = files["b/Cargo.toml"] + "# touch b\n"
+			_, err = mi.IncrementalReindexRepo("repo", []string{
+				filepath.Join(root, "a", "app", "Cargo.toml"),
+				filepath.Join(root, "b", "Cargo.toml"),
+			})
+			require.NoError(t, err)
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "a/app/Cargo.toml::serde -> a/Cargo.lock::package:serde@1.0.219")
+			assert.Contains(t, joined, "b/Cargo.toml::serde -> b/Cargo.lock::package:serde@1.0.200", "b must never be treated as under a's * glob")
+			checkParity()
+
+			// Membership removal (root manifest only): crates/app
+			// leaves the ws workspace — its former ws-lock links
+			// must be reconciled away. Its `workspace = true` dep
+			// no longer resolves standalone (fail-closed, exactly
+			// as a fresh index decides), so no lock links it yet.
+			save("ws/Cargo.toml", "[workspace]\nmembers = []\nexclude = [\"crates/app\"]\n\n[workspace.dependencies]\nserde = \"1.0\"\n")
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.NotContains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/Cargo.lock::package:", "departed member keeps no stale ws-lock links")
+			assert.NotContains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/crates/app/Cargo.lock::package:", "inherited dep cannot resolve outside the workspace")
+			checkParity()
+
+			// Standalone again: the member rewrites the dep to a
+			// plain requirement (as leaving a workspace forces),
+			// and now its own lock — the former orphan — is
+			// authoritative.
+			save("ws/crates/app/Cargo.toml", manifest("app", "serde = \"9.9\""))
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/crates/app/Cargo.lock::package:serde@9.9.9", "standalone, its own lock is authoritative")
+			checkParity()
+
+			// Membership restored (root and member manifest): ws
+			// lock authoritative again and the orphan links
+			// reconciled away.
+			save("ws/Cargo.toml", files["ws/Cargo.toml"])
+			save("ws/crates/app/Cargo.toml", files["ws/crates/app/Cargo.toml"])
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/Cargo.lock::package:serde@1.0.180")
+			assert.NotContains(t, joined, "ws/crates/app/Cargo.lock::package:", "orphan lock ignored again once the root claims the member")
+			checkParity()
+
+			// Inherited root dependency removal (root manifest
+			// only): the member manifest is unchanged, but serde
+			// no longer resolves through the ws lock.
+			save("ws/Cargo.toml", "[workspace]\nmembers = [\"crates/app\"]\n")
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.NotContains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/Cargo.lock::package:", "removed inherited dep drops its stale link")
+			assert.NotContains(t, joined, "ws/crates/app/Cargo.lock::package:", "still claimed by ws, so the orphan lock stays unused")
+			checkParity()
+
+			// Lock-only transitions for a virtual-workspace member
+			// (member manifest never touched): membership is
+			// derived from the workspace root, not surviving edges
+			// to the new lock entries.
+			save("ws/Cargo.toml", files["ws/Cargo.toml"])
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/Cargo.lock::package:serde@1.0.180")
+			checkParity()
+
+			save("ws/Cargo.lock", cargoLockTestLock("app", "0.1.0", " \"serde 1.0.181 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.181"}))
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/Cargo.lock::package:serde@1.0.181", "lock-only bump rebinds the unchanged member")
+			assert.NotContains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/Cargo.lock::package:serde@1.0.180")
+			checkParity()
+
+			require.NoError(t, os.Remove(filepath.Join(root, "ws", "Cargo.lock")))
+			delete(tree, "ws/Cargo.lock")
+			_, err = mi.IncrementalReindexRepo("repo", []string{filepath.Join(root, "ws", "Cargo.lock")})
+			require.NoError(t, err)
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.NotContains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/Cargo.lock::package:", "lock deletion drops the member link (fail closed)")
+			checkParity()
+
+			save("ws/Cargo.lock", cargoLockTestLock("app", "0.1.0", " \"serde 1.0.182 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.182"}))
+			joined = strings.Join(collect(mi.graph), "\n")
+			assert.Contains(t, joined, "ws/crates/app/Cargo.toml::serde -> ws/Cargo.lock::package:serde@1.0.182", "lock recreation rebinds the unchanged member")
+			checkParity()
+		})
+	}
+}

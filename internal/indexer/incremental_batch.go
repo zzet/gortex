@@ -177,6 +177,16 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	idx.loadFileIndexFailures()
 	defer idx.flushFileIndexFailures()
 	cargoBefore := idx.cargoPackagesBefore(staleFiles, deletedFiles)
+	// The package entries in the replacement lock must be in the graph
+	// before we can rebind dependencies from unchanged manifests.
+	if cargoFileTouched(staleFiles) || cargoFileTouched(deletedFiles) {
+		touched := append(slices.Clone(staleFiles), deletedFiles...)
+		defer func() {
+			if idx.batchRefusal() == nil {
+				idx.refreshCargoLinksForTouched(touched)
+			}
+		}()
+	}
 	// Non-deferred resolution finishes inside each chunk and each fallback.
 	// Hold PHP override dispatch until every importer of this batch is back,
 	// then fan out once.

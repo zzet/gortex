@@ -92,6 +92,9 @@ func (idx *Indexer) extractExternalModulesForCensus(reg *contracts.Registry) {
 		}
 	}
 	idx.extractPackageWorkspace()
+	// Cargo manifests at any depth link to their workspace lock's
+	// exact versions; the root-manifest loop above cannot see them.
+	idx.refreshAllCargoLinks()
 }
 
 // Called after final graph/FTS/vector publication, and after actual contract
