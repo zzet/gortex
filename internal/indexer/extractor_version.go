@@ -108,6 +108,7 @@ var extractorVersions = map[string]int{
 	"fsharp":     2,  // a type with attributes is named after itself, not after one of them (was: unversioned, the implicit baseline 1)
 
 	"shader":       2, // calls are recorded with their function, a declaration has its own start and end, HLSL resources and interface blocks are indexed, and comments give nothing (was: unversioned, the implicit baseline 1)
+	"assembly":     2, // a call has its own line and its target no @PLT suffix, a global or extern list gives every name, and block comments give nothing (was: unversioned, the implicit baseline 1)
 	"coffeescript": 2, // a function whose default value has parentheses, such as `f = (a, b = (1)) -> a`, is a function, and `f = (g (x) -> x)` is not (was: unversioned, the implicit baseline 1)
 
 	// Config files: node metadata (signatures, search signatures) now has
@@ -211,6 +212,11 @@ var extractorSaltExtLang = map[string]string{
 	".fxh":    "shader",
 	".hlsli":  "shader",
 	".psh":    "shader",
+	".asm":    "assembly",
+	".s":      "assembly",
+	".nasm":   "assembly",
+	".masm":   "assembly",
+	".a65":    "assembly",
 	".ahk":    "autohotkey",
 	".ahkl":   "autohotkey",
 	".ah2":    "autohotkey",

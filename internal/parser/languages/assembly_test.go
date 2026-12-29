@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -131,4 +132,92 @@ func TestAssemblyExtractor_EmptyInput(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
+}
+
+// asmLinks returns the edges of one kind as "from -> to@line".
+func asmLinks(t *testing.T, src string, kind graph.EdgeKind) []string {
+	t.Helper()
+	res, err := NewAssemblyExtractor().Extract("f.S", []byte(src))
+	require.NoError(t, err)
+	var links []string
+	for _, ed := range res.Edges {
+		if ed.Kind == kind {
+			links = append(links, fmt.Sprintf("%s -> %s@%d", ed.From, ed.To, ed.Line))
+		}
+	}
+	return links
+}
+
+func TestAssemblyExtractor_CallLine(t *testing.T) {
+	assert.Equal(t, []string{
+		"f.S::main -> unresolved::first@3",
+		"f.S::main -> unresolved::second@6",
+		"f.S::next -> unresolved::third@8",
+		"f.S::next -> unresolved::fourth@9",
+	}, asmLinks(t, `main:
+
+	call first
+
+	nop
+	call second
+
+next:	call third
+1:	call fourth
+`, graph.EdgeCalls))
+}
+
+func TestAssemblyExtractor_CallThroughPLT(t *testing.T) {
+	assert.Equal(t, []string{
+		"f.S::main -> unresolved::puts@2",
+		"f.S::main -> unresolved::helper@3",
+		"f.S::main -> unresolved::_Sleep@4@4",
+	}, asmLinks(t, `main:
+	call puts@PLT
+	bl helper@notoc
+	call _Sleep@4
+`, graph.EdgeCalls))
+}
+
+func TestAssemblyExtractor_BlockComments(t *testing.T) {
+	src := `/*
+old:
+	call unused
+*/
+main:	# see src/*.S
+	call one /* not
+	call two
+	*/ ; call it
+	.ascii "/*"
+	call three
+	.ascii "*/"
+`
+	assert.Equal(t, []string{
+		"f.S::main -> unresolved::one@6",
+		"f.S::main -> unresolved::three@10",
+	}, asmLinks(t, src, graph.EdgeCalls))
+	assert.Equal(t, []string{"f.S -> f.S::main@5"}, asmLinks(t, src, graph.EdgeDefines))
+}
+
+func TestAssemblyExtractor_NameLists(t *testing.T) {
+	src := `global main:function, helper ; and, more
+extern printf, puts:proc, _exit
+main:
+helper:
+other:
+`
+	assert.Equal(t, []string{
+		"f.S -> unresolved::printf@2",
+		"f.S -> unresolved::puts@2",
+		"f.S -> unresolved::_exit@2",
+	}, asmLinks(t, src, graph.EdgeImports))
+
+	res, err := NewAssemblyExtractor().Extract("f.asm", []byte(src))
+	require.NoError(t, err)
+	var global []string
+	for _, n := range res.Nodes {
+		if n.Meta["global"] == true {
+			global = append(global, n.Name)
+		}
+	}
+	assert.Equal(t, []string{"main", "helper"}, global)
 }
