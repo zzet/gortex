@@ -42,10 +42,6 @@ import (
 // packages) trivially exceeds this and falls back.
 const changedFractionFullRecompute = 0.5
 
-// leidenPartition is the raw, pre-renumbering output of a Leiden
-// run: the data an incremental re-run needs to re-seed from. It is
-// deliberately distinct from CommunityResult, which carries only
-// renumbered "community-N" ids and omits singletons.
 // leidenNeighbor is one entry in a node's sorted undirected adjacency
 // slice. Keeping id and weight together removes the separate nbrOrder
 // string copy and the per-edge map lookup (#3564).
@@ -54,6 +50,10 @@ type leidenNeighbor struct {
 	weight float64
 }
 
+// leidenPartition is the raw, pre-renumbering output of a Leiden
+// run: the data an incremental re-run needs to re-seed from. It is
+// deliberately distinct from CommunityResult, which carries only
+// renumbered "community-N" ids and omits singletons.
 type leidenPartition struct {
 	// comm maps an original symbol-node id to its stable raw
 	// community key (an arbitrary member id, not "community-N").
@@ -152,7 +152,6 @@ func buildLeidenGraph(g graph.Store, pace *Pace) *leidenGraph {
 		pace.Tick()
 		neighbors[k.a] = append(neighbors[k.a], leidenNeighbor{id: k.b, weight: w})
 	}
-	weights = nil
 
 	degree := make(map[string]float64, len(neighbors))
 	for id, nbrs := range neighbors {
