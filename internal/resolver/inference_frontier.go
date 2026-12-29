@@ -297,6 +297,9 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 		typeIDSet[edge.To] = struct{}{}
 	}
 	if len(rows) == 0 {
+		if len(rustParents) == 0 {
+			return 0
+		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		return r.bindRustOverrideParents(rustParents)

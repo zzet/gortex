@@ -72,12 +72,15 @@ pub trait Sub: Curve { fn domain(&self); }
 
 func TestRustOverrideInferenceKeepsCrossCrateDeclaredMethod(t *testing.T) {
 	const lib = "provider/src/lib.rs"
+	const inner = "provider/src/inner.rs"
 	const impl = "app/examples/run.rs"
-	r := newLinkRepo(t, map[string]string{
-		"provider/Cargo.toml": "[package]\nname = 'provider'\nedition = '2021'\n",
-		"app/Cargo.toml":      "[package]\nname = 'app'\nedition = '2021'\n[dependencies]\nprovider = { path = '../provider' }\n",
-		lib:                   "pub trait Runner { fn run(&self); }\n",
-		impl: `use provider::Runner;
+	for _, tc := range []struct{ name, decl string }{{"direct", lib}, {"reexport", inner}} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				"provider/Cargo.toml": "[package]\nname = 'provider'\nedition = '2021'\n",
+				"app/Cargo.toml":      "[package]\nname = 'app'\nedition = '2021'\n[dependencies]\nprovider = { path = '../provider' }\n",
+				tc.decl:               "pub trait Runner { fn run(&self); }\n",
+				impl: `use provider::Runner;
 struct Worker;
 trait Debug { fn run(&self); }
 impl Runner for Worker { fn run(&self) {} }
@@ -85,18 +88,46 @@ impl Debug for Worker { fn run(&self) {} }
 impl Worker { fn run(&self) {} }
 fn main() {}
 `,
-	})
-	var sources []string
-	for e := range r.store.EdgesByKind(graph.EdgeOverrides) {
-		if e.To != "repo/"+lib+"::Runner.run" {
-			continue
-		}
-		require.Equal(t, graph.OriginASTInferred, e.Origin)
-		require.Equal(t, "unresolved::Runner.run", e.Meta["rust_override_fallback"])
-		m := r.store.GetNode(e.From)
-		require.NotNil(t, m)
-		raw, _ := m.Meta["rust_impl_trait"].(string)
-		sources = append(sources, raw)
+			}
+			if tc.decl == inner {
+				files[lib] = "mod inner; pub use inner::Runner;\n"
+			}
+			r := newLinkRepo(t, files)
+			var sources []string
+			for e := range r.store.EdgesByKind(graph.EdgeOverrides) {
+				if e.To != "repo/"+tc.decl+"::Runner.run" {
+					continue
+				}
+				require.Equal(t, graph.OriginASTInferred, e.Origin)
+				require.Equal(t, "unresolved::Runner.run", e.Meta[graph.MetaRustOverrideFallback])
+				m := r.store.GetNode(e.From)
+				require.NotNil(t, m)
+				raw, _ := m.Meta["rust_impl_trait"].(string)
+				sources = append(sources, raw)
+			}
+			require.Equal(t, []string{"Runner"}, sources)
+		})
 	}
-	require.Equal(t, []string{"Runner"}, sources)
+}
+
+func TestRustOverrideInferenceRespectsSameNamedTraitsInDifferentModules(t *testing.T) {
+	const lib = "app/src/lib.rs"
+	for _, mod := range []string{"a", "b"} {
+		t.Run(mod, func(t *testing.T) {
+			r := newLinkRepo(t, map[string]string{
+				lib:            "mod a; mod b; use " + mod + "::Run; struct X; impl Run for X { fn run(&self) {} }",
+				"app/src/a.rs": "pub trait Run { fn run(&self); }",
+				"app/src/b.rs": "pub trait Run { fn run(&self); }",
+			})
+			var targets []string
+			for e := range r.store.EdgesByKind(graph.EdgeOverrides) {
+				m := r.store.GetNode(e.From)
+				if m != nil && m.FilePath == "repo/"+lib {
+					targets = append(targets, e.To)
+				}
+			}
+			require.Len(t, targets, 1)
+			require.Contains(t, []string{"repo/app/src/" + mod + ".rs::Run.run", "unresolved::Run.run"}, targets[0], "must not guess the other module's trait")
+		})
+	}
 }
