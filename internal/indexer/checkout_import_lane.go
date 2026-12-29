@@ -105,7 +105,9 @@ func resumeImportBuildLane(ctx context.Context, yieldable bool) (context.Context
 func (c *CheckoutCoordinator) prepareImportPreamble(ctx context.Context, sample gitstate.DirtySnapshot, route store_sqlite.CheckoutRoute) (func(), error) {
 	noop := func() {}
 	lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
-	if lane == nil {
+	if lane == nil || typecheckRepairFrom(ctx) != nil {
+		// A type-check repair imports nothing. Off the lane it would have to
+		// queue to come back, and a repair never queues.
 		return noop, nil
 	}
 	if route.State != store_sqlite.RouteActive || route.CommitGenerationID <= 0 || route.DirtyGenerationID <= 0 {
@@ -220,7 +222,24 @@ func (g *ViewBuildGate) acquirePlace(ctx context.Context, place *chan struct{}) 
 		*place = make(chan struct{}, 1)
 	}
 	slot := *place
+	trackCommitWait := place == &g.commitPass
 	g.mu.Unlock()
+	select {
+	case slot <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-slot }) }, nil
+	default:
+	}
+	if trackCommitWait {
+		g.mu.Lock()
+		g.commitPassWaiters++
+		g.mu.Unlock()
+		defer func() {
+			g.mu.Lock()
+			g.commitPassWaiters--
+			g.mu.Unlock()
+		}()
+	}
 	select {
 	case slot <- struct{}{}:
 		var once sync.Once
@@ -228,6 +247,12 @@ func (g *ViewBuildGate) acquirePlace(ctx context.Context, place *chan struct{}) 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func (g *ViewBuildGate) commitPassWaiting() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.commitPassWaiters > 0
 }
 
 // importPreparationEpochs excludes the mutable corpus and generations the

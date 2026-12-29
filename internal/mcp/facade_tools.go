@@ -1422,23 +1422,35 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		}
 	}
 	handler := legacy.handler
-	if spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation) {
-		if raw, supplied := normalized["path"]; supplied {
-			selected, refusal := s.changeFileSymbols(ctx, raw, normalized)
-			if refusal != nil && spec.Operation == "impact" && selected.State == fileStateAbsent {
-				// The file is about to be created. That has an answer, so the
-				// pre-edit check does not fail on it.
-				refusal = nil
-				delete(normalized, "path")
-				handler = s.newFileImpactHandler(selected.File)
-			}
-			if refusal != nil {
-				outcome = facadeOutcomeInvalidArgument
-				return refusal, nil
-			}
-			if spec.Operation == "impact" {
-				ctx = withImpactTargetFile(ctx, selected.File)
-			}
+	targetFile, byFile := normalized["path"]
+	byFile = byFile && spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation)
+	lookUpFile := func() *mcpgo.CallToolResult {
+		handler = legacy.handler
+		selected, refusal := s.changeFileSymbols(ctx, targetFile, normalized)
+		if refusal != nil && spec.Operation == "impact" && selected.Partial {
+			// A partial parse may leave only the file. Walk its incoming
+			// edges without claiming that every definition was checked.
+			refusal = nil
+			delete(normalized, "path")
+			normalized["ids"] = encodeSymbolIDField([]string{selected.File})
+		}
+		if refusal != nil && spec.Operation == "impact" && selected.State == fileStateAbsent {
+			// The file is about to be created. That has an answer, so the
+			// pre-edit check does not fail on it.
+			refusal = nil
+			delete(normalized, "path")
+			delete(normalized, "ids")
+			handler = s.newFileImpactHandler(selected.File)
+		}
+		if refusal == nil && spec.Operation == "impact" {
+			ctx = withImpactTargetFile(ctx, selected)
+		}
+		return refusal
+	}
+	if byFile {
+		if refusal := lookUpFile(); refusal != nil {
+			outcome = facadeOutcomeInvalidArgument
+			return refusal, nil
 		}
 	}
 	forwarded := req
@@ -1446,8 +1458,35 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	forwarded.Params.Arguments = normalized
 	forwarded.Params.RawArguments = nil
 	freshness := takeRequestFreshness(&forwarded)
-	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
-		return refusal, nil
+	ctx = withConsumerWaitDeadline(ctx, spec.Legacy, freshness)
+	if byFile && freshness.requireFresh {
+		// The rounds below share one budget.
+		ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
+	}
+	for {
+		if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
+			return refusal, nil
+		}
+		// The middleware took its witnesses before this wait. The edit just waited
+		// for voids them, so the answer needs ones taken after it.
+		pinned, releaseExplicitFreshness := s.captureExplicitFreshness(ctx, forwarded)
+		if releaseExplicitFreshness != nil {
+			defer releaseExplicitFreshness()
+		}
+		ctx = pinned
+		if !byFile || !freshness.requireFresh {
+			break
+		}
+		// An edit published since the lookup can have changed which symbols the
+		// target file defines. Look again, and wait for what the new ones need.
+		before := normalized["ids"]
+		if refusal := lookUpFile(); refusal != nil {
+			outcome = facadeOutcomeInvalidArgument
+			return refusal, nil
+		}
+		if normalized["ids"] == before {
+			break
+		}
 	}
 	ctx = withFacadeCall(ctx, spec)
 	ctx = withProjectedReadToolFacts(ctx, spec.Legacy)

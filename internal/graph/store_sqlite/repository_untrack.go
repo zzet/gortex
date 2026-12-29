@@ -53,6 +53,7 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 		return false, err
 	}
 	defer s.writeMu.Unlock()
+	defer s.beginContractReceiptRemoval(prefix)()
 
 	current, err := s.PayloadInputRevisionContext(ctx)
 	if err != nil {

@@ -448,7 +448,7 @@ struct Foo {}
 impl Foo {
     fn target(&self) {}
 }
-fn helper() {}
+mod util;
 fn receiver_caller(foo: &Foo) {
     foo.target();
 }
@@ -456,6 +456,7 @@ fn module_caller() {
     crate::util::helper();
 }
 `,
+		"util.rs": "pub fn helper() {}\n",
 	})
 	resolver.ResolveRustScopeCalls(g)
 	targetMethod := findNodeByNameKind(g, "target", graph.KindMethod)

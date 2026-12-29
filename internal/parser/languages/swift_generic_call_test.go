@@ -90,3 +90,30 @@ func TestSwiftExtractor_PlainMemberCallEmitsEdge(t *testing.T) {
 	assert.Contains(t, byLine[6], "unresolved::*.free",
 		"a self-qualified call is a call")
 }
+
+// The grammar can bind a call's arguments to an operator expression that ends
+// in the callee, and reads `copy.x` as the `copy` keyword. Each line is still
+// a call of the name after the last dot.
+func TestSwiftExtractor_CalleeInsideOperatorEmitsEdge(t *testing.T) {
+	src := []byte(`func f() {
+  copy.append(x)
+  consume.a.b(x)
+  check(!children.contains { $0 == 1 })
+  path = "/" + route.path.map { $0 }.joined()
+  let i = now - lock.withLock { $0 }
+  let n = format(.number.notation(.compactName))
+  value ?? fallback.map { $0 }
+}
+`)
+	res, err := NewSwiftExtractor().Extract("demo.swift", src)
+	require.NoError(t, err)
+	byLine := genericCallTargets(res)
+
+	assert.Contains(t, byLine[2], "unresolved::*.append")
+	assert.Contains(t, byLine[3], "unresolved::*.b")
+	assert.Contains(t, byLine[4], "unresolved::*.contains")
+	assert.Contains(t, byLine[5], "unresolved::*.map")
+	assert.Contains(t, byLine[6], "unresolved::*.withLock")
+	assert.Contains(t, byLine[7], "unresolved::*.notation")
+	assert.Contains(t, byLine[8], "unresolved::*.map")
+}

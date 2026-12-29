@@ -86,6 +86,8 @@ type reuseVal struct {
 	// module index and later export deltas read.
 	jsBindingName   string
 	jsBindingModule string
+	// lines is on how many lines the file had this bind under the plain key.
+	lines int
 }
 
 // reuseResolutionTag reads the provenance tag a reuse must carry —
@@ -195,7 +197,8 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	var semMeta map[string]any
 	if includeSemanticMeta {
 		semMeta = reuseSemanticMeta(e)
-	} else if strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
+	} else if e.Meta["via"] == "rust_test_mount" ||
+		strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
 		semMeta = reuseSemanticMeta(e)
 		for _, key := range reuseSemanticMetaKeys {
 			delete(semMeta, key)
@@ -207,11 +210,13 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	} else if cur, seen := reuse[k]; seen {
 		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
 			poisonReuse(reuse, k) // ambiguous -> never reuse
+		} else if cur != nil {
+			cur.lines++
 		}
 	} else {
 		reuse[k] = &reuseVal{
 			to: e.To, target: target, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
-			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta,
+			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta, lines: 1,
 		}
 	}
 	if e.Kind != graph.EdgeCalls || e.Meta == nil {
@@ -298,26 +303,13 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
-// dropReuseOfAddedNames makes the resolver decide every reference whose name
-// gained a declaration in the reparse. The captured target may have been a
-// guess: a call to a method its type did not declare yet binds to another
-// type's method of that name.
-func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}) {
-	if len(added) == 0 {
-		return
-	}
-	for key := range reuse {
-		if _, ok := added[key.name]; ok {
-			poisonReuse(reuse, key)
-		}
-	}
-}
-
-// pendingWithoutAddedNames does the same for the references that were open
-// before the reparse. The forward pass skips what looks like one of them, by
-// name and whatever stands before it: an open `s.get()` would keep a
-// `requests.get()` open whose link dropReuseOfAddedNames has just dropped.
-func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) []*graph.Edge {
+// pendingWithoutAddedNames makes the resolver decide again about the references
+// that were open before the reparse and whose name gained a declaration, as
+// addedDeclarations.dropReuse does for the linked ones. The forward pass skips
+// what looks like one of them, by name and whatever stands before it: an open
+// `s.get()` would keep a `requests.get()` open whose link dropReuse has just
+// dropped.
+func pendingWithoutAddedNames(pending []*graph.Edge, added map[string][]goTypeKey) []*graph.Edge {
 	if len(added) == 0 {
 		return pending
 	}
@@ -330,34 +322,6 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 	})
 }
 
-// collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It does not compare IDs, because
-// some contain a line and change when the declaration only moves. Of several
-// declarations with one ID, such as a field and a method of the same name in
-// Rust, the store has only the last one, so only that one counts in fresh.
-func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
-	fresh, _ = storedExtractionIdentities(fresh, nil)
-	type declaration struct {
-		kind           graph.NodeKind
-		receiver, name string
-	}
-	counts := make(map[declaration]int)
-	count := func(nodes []*graph.Node, step int) {
-		for _, n := range nodes {
-			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
-			}
-		}
-	}
-	count(prior, -1)
-	count(fresh, 1)
-	for d, n := range counts {
-		if n > 0 {
-			names[d.name] = struct{}{}
-		}
-	}
-}
-
 // lookupReuseVal finds the captured resolution a freshly extracted pending
 // edge may take, or nil. A bare JS/TS call consults its scoped key first; a
 // poisoned scoped key ends the lookup rather than falling through to the
@@ -368,6 +332,9 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	}
 	if e.Meta != nil && (e.Meta["via"] == "store-factory" || e.Meta["ref_context"] == "vue_import") {
 		return nil
+	}
+	if kotlinImportedCall(e) {
+		return nil // the import may be new, and the captured link made without it
 	}
 	ambient := e.Meta[graph.JSAmbientShadowMeta]
 	if ambient != nil && ambient != graph.JSShadowModule {
@@ -795,6 +762,9 @@ func (idx *Indexer) reresolveCSharpGlobalUsingDependents(changed []string, exclu
 		}
 	}
 	idx.observeIncrementalCatchup("resolve", resolveList)
+	if batch != nil {
+		batch.csharpDependentsResolved = true
+	}
 	batch.recordResolveStats(idx.resolver.ResolveFilesAndIncoming(resolveList))
 }
 
@@ -830,8 +800,14 @@ func rustImportedCall(e *graph.Edge) bool {
 	return e.Kind == graph.EdgeCalls && (e.Meta["resolution"] == "rust_use" || e.CrossRepo && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil))
 }
 
+// kotlinImportedCall reports a Kotlin call of a name that its file imports. The
+// import decides its target, and an edit can change the import alone.
+func kotlinImportedCall(e *graph.Edge) bool {
+	return e.Meta["kotlin_import"] != nil
+}
+
 func reusableResolvedEdge(e *graph.Edge) bool {
-	if e == nil || e.To == "" || rustImportedCall(e) {
+	if e == nil || e.To == "" || rustImportedCall(e) || kotlinImportedCall(e) {
 		return false
 	}
 	if _, exact := e.Meta[graph.JSBindingNameMeta]; exact {
@@ -884,6 +860,12 @@ func edgeReceiverType(e *graph.Edge) string {
 	if e.Meta["scope_kind"] == "unqualified" {
 		return "cpp:bare"
 	}
+	// `fmt::format()` and `text::format()` are different functions, and
+	// `using namespace` decides which `detail::format()` is meant.
+	if q, _ := e.Meta["scope_qualifier"].(string); q != "" {
+		around, _ := e.Meta["scope_lookup"].(string)
+		return "cpp::" + q + "|" + around
+	}
 	return ""
 }
 
@@ -891,12 +873,17 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
-	storeBinding, refContext, csharpReceiver          string
+	rustChainRoot                                     string
+	storeBinding, refContext, staticReceiver          string
+	swiftImports                                      string
 	rustParentGlob                                    bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
 	// import path so a different module's same-named symbol gets a fresh lookup.
 	pythonImport string
 	pythonAttr   bool
+	// The class name and source line can stay identical while its import moves.
+	// Compare the module for both same-line carry and resolved-edge reuse.
+	parentImport string
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
 	// binds the first to the caller's own file and may leave the second
@@ -905,28 +892,44 @@ type bindingQualifier struct {
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
-	return bindingQualifier{
+	q := bindingQualifier{
 		factory:          stringMeta(e.Meta, "receiver_expr"),
 		rustPath:         stringMeta(e.Meta, "rust_path"),
 		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
+		rustChainRoot:    stringMeta(e.Meta, "rust_chain_root"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
-		csharpReceiver:   csharpReceiver(e),
+		staticReceiver:   staticReceiver(e),
+		swiftImports:     stringMeta(e.Meta, "swift_imports"),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
+		parentImport:     stringMeta(e.Meta, graph.ParentImportMeta),
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
+	// Async descriptors replace ordinary receiver expressions and use
+	// their own pipe-delimited grammar. Never reuse a previous factory.
+	if expr := stringMeta(e.Meta, "rust_async_recv_expr"); expr != "" {
+		q.rustReceiverExpr = expr
+	}
+	return q
 }
 
-// csharpReceiver returns what stands before the member in a C# call, if the file does not
-// tell its type. That may be the name of a class. StringAssert.AreEqual of the repository
-// and Assert.AreEqual of a library are then two calls, and only the first has a target.
-func csharpReceiver(e *graph.Edge) string {
-	switch path.Ext(e.FilePath) {
-	case ".cs", ".razor", ".cshtml":
+// staticReceiver separates same-named methods when the extractor knows the
+// receiver spelling but not its type. JS and TS also stamp receiver_name on
+// local variables: renaming one must not discard a confirmed call.
+func staticReceiver(e *graph.Edge) string {
+	if e.Meta == nil {
+		return ""
+	}
+	switch ExtractorLangForFile(e.FilePath) {
+	case "csharp", "java", "kotlin", "python":
 		return stringMeta(e.Meta, "receiver_name")
+	case "ruby":
+		return stringMeta(e.Meta, "recv_const")
+	case "php":
+		return stringMeta(e.Meta, "scope_kind")
 	}
 	return ""
 }
@@ -940,9 +943,12 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
+	}
+	if q.rustParentGlob {
+		key = append(key, 'g')
 	}
 	if q.receiverSelf {
 		key = append(key, 's')

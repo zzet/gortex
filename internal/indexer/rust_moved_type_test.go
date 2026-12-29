@@ -53,6 +53,7 @@ const (
 
 func rustArgFiles() map[string]string {
 	files := unrelatedRustFiles()
+	files["app/Cargo.toml"] = "[package]\nname = 'app'\nedition = '2021'\n"
 	maps.Copy(files, map[string]string{"app/src/lib.rs": rustArgLib, "app/src/calls.rs": rustArgCalls, "app/src/arg.rs": rustArg, "app/tests/arg.rs": rustArgTest, "app/src/other.rs": "// nothing yet\n"})
 	return files
 }
@@ -67,25 +68,24 @@ func TestSaveMovesRustCallsWithTheirType(t *testing.T) {
 	between := files{"app/src/other.rs": "pub struct Other;\nimpl Other {\n    pub fn run(self) -> u8 { 1 }\n}\n"}
 	at := files{"app/src/arg.rs": reexport, "app/src/arg/moved.rs": rustArg}
 	early := files{"app/src/other.rs": "use crate::arg::moved::Arg;\npub fn early(arg: Arg) { arg.long(\"x\"); }\n"}
-	saved, all := []string{"together"}, []string{"together", "while off"}
+	all := []string{"together", "while off"}
 	for _, tc := range []struct {
 		name  string
 		steps []files
-		how   []string // a start does not know the names that a file no longer declares
 		// The removal of a file reads its callers again. Their test links are made
 		// before the Rust pass links the calls, as in a new index.
 		reread bool
 	}{
-		{"at once", []files{at}, all, false},
-		{"first the new file", []files{moved, old}, saved, false},
-		{"another file in between", []files{moved, between, old}, saved, false},
-		{"first the old file", []files{old, moved}, saved, false},
-		{"first the old file, another one in between", []files{old, between, moved}, saved, false},
-		{"a caller of the new type in between", []files{moved, early, old}, saved, false},
-		{"there and back", []files{at, back}, all, true},
-		{"another signature", []files{{"app/src/arg.rs": strings.ReplaceAll(rustArg, "l: &str", "l: &str, short: bool")}}, all, false},
+		{"at once", []files{at}, false},
+		{"first the new file", []files{moved, old}, false},
+		{"another file in between", []files{moved, between, old}, false},
+		{"first the old file", []files{old, moved}, false},
+		{"first the old file, another one in between", []files{old, between, moved}, false},
+		{"a caller of the new type in between", []files{moved, early, old}, false},
+		{"there and back", []files{at, back}, true},
+		{"another signature", []files{{"app/src/arg.rs": strings.ReplaceAll(rustArg, "l: &str", "l: &str, short: bool")}}, false},
 	} {
-		for _, how := range tc.how {
+		for _, how := range all {
 			t.Run(tc.name+"/"+how, func(t *testing.T) {
 				w, now := saveRustSteps(t, rustArgFiles(), tc.steps, how)
 				requireRustCallsFollowed(t, w, now, !tc.reread)
@@ -108,7 +108,8 @@ func TestSaveMovesRustCallsWhileTooManyWait(t *testing.T) {
 		steps      []files
 		how        []string
 	}{
-		// In the folder of Arg, a guess links the many calls: they wait as soon as Arg goes.
+		// The large linked group has a known receiver. A nearby method with
+		// the same name is not evidence that an untyped call goes to it.
 		{"linked until the type goes", "app/src/many.rs", true, []files{{"app/src/arg.rs": reexport, "app/src/arg/moved.rs": rustArg}}, how},
 		{"open all the time", "app/src/deep/many.rs", false, []files{{"app/src/arg.rs": reexport}, {"app/src/arg/moved.rs": rustArg}}, how[:1]},
 	} {
@@ -116,7 +117,10 @@ func TestSaveMovesRustCallsWhileTooManyWait(t *testing.T) {
 			t.Run(tc.name+"/"+how, func(t *testing.T) {
 				files := rustArgFiles()
 				files[tc.many] = "pub fn many(q: &Queue) {\n    q.help();\n}\n"
-				w := newStartWorkspace(t, files, languages.NewRustExtractor())
+				if tc.linked {
+					files[tc.many] = "use crate::arg::Arg;\npub fn many(q: &Arg) { q.help(); }\n"
+				}
+				w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 				markTestSymbolsAndEmitEdges(w.store)
 				require.Equal(t, tc.linked, !graph.IsUnresolvedTarget(repeatRustCall(t, w.store, tc.many)))
 				now := w.saveRustSteps(t, files, tc.steps, how)
@@ -149,9 +153,19 @@ func repeatRustCall(t *testing.T, g graph.Store, file string) string {
 // the files, and checks the links of its tests.
 func requireRustCallsFollowed(t *testing.T, w *startWorkspace, files map[string]string, tests bool) {
 	t.Helper()
-	fresh := newStartWorkspace(t, files, languages.NewRustExtractor())
+	fresh := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 	calls := rustLinkRows(t, fresh.store, graph.EdgeCalls)
-	require.Equal(t, 6, strings.Count(strings.Join(calls, "\n"), "::Arg.long "), "calls in a new index: %v", calls)
+	var longCallers []string
+	for edge := range fresh.store.EdgesByKind(graph.EdgeCalls) {
+		if strings.HasSuffix(edge.To, "::Arg.long") && edge.FilePath != "app/src/other.rs" {
+			longCallers = append(longCallers, edge.From)
+		}
+	}
+	require.ElementsMatch(t, []string{
+		"app/src/calls.rs::typed", "app/src/calls.rs::chained", "app/src/calls.rs::path",
+		"app/src/calls.rs::inline", "app/tests/arg.rs::chained", "app/src/calls.rs::guessed",
+	}, longCallers, "the five calls with a proven receiver, and the one that only the name tells: %v", calls)
+	require.Regexp(t, "::guessed -> [^ ]*::Arg.long ast_inferred(\n|$)", strings.Join(calls, "\n"))
 	require.Equal(t, calls, rustLinkRows(t, w.store, graph.EdgeCalls), "a new index of the same files")
 	if !tests {
 		return
@@ -163,20 +177,21 @@ func requireRustCallsFollowed(t *testing.T, w *startWorkspace, files map[string]
 	require.NotContains(t, links, "open")
 }
 
-// While a type is in no file, a call by name alone goes to a function of the name of its
-// method. When the type is back, that guess is made anew.
-func TestRustGuessIsMadeAnewWithTheType(t *testing.T) {
+// Neither a method on a temporarily absent type nor an untyped closure
+// receiver can invoke a free function that happens to have the same name.
+func TestRustMissingReceiverDoesNotBindFreeFunction(t *testing.T) {
 	const reexport, test = "mod moved;\npub use moved::Arg;\n", "#[cfg(test)]\nmod tests {\n    #[test]\n    fn long() {}\n}\n"
 	away := []map[string]string{{"app/src/arg/moved.rs": rustArg}, {"app/src/arg.rs": reexport + test}, {"app/src/arg/moved.rs": ""}}
 	for _, tc := range []struct {
 		steps []map[string]string
 		to    string
-	}{{away, "app/src/arg.rs::long"}, {append(away, map[string]string{"app/src/arg.rs": rustArg + test}), "app/src/arg.rs::Arg.long"}} {
+	}{{away, "open long"}, {append(away, map[string]string{"app/src/arg.rs": rustArg + test}), "app/src/arg.rs::Arg.long"}} {
 		w, _ := saveRustSteps(t, rustArgFiles(), tc.steps, "together")
 		links := strings.Join(rustLinkRows(t, w.store, graph.EdgeCalls), "\n")
 		for _, caller := range []string{"typed", "guessed"} {
 			require.Contains(t, links, "::"+caller+" -> "+tc.to+" ")
 		}
+		require.NotContains(t, links, " -> app/src/arg.rs::long ")
 	}
 }
 
@@ -185,7 +200,7 @@ func TestRustGuessIsMadeAnewWithTheType(t *testing.T) {
 func TestRustCallsWaitForTheirTypeBesideAnother(t *testing.T) {
 	files := rustArgFiles()
 	files["app/src/other.rs"] = "pub struct Flag;\nimpl Flag {\n    pub fn long(self, l: &str) -> Self { self }\n    pub fn help(self) -> Self { self }\n}\n"
-	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 	calls := func() string {
 		rows := rustLinkRows(t, w.store, graph.EdgeCalls)
 		return strings.Join(slices.DeleteFunc(rows, func(row string) bool {

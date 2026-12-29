@@ -10,7 +10,7 @@ import (
 
 // A Cargo dependency is relative to the manifest declaring its path, not
 // the consumer's src directory. Inherited paths are relative to the workspace.
-func rustValueDependency(get func(string) *graph.Node, pkg *graph.Node, name string, dep map[string]any) *graph.Node {
+func rustValueDependency(get func(string) *graph.Node, pkg *graph.Node, name string, dep map[string]any, foreign bool) *graph.Node {
 	root := path.Dir(pkg.FilePath)
 	if dep["path"] == "" {
 		for dir := root; ; dir = path.Dir(dir) {
@@ -31,8 +31,18 @@ func rustValueDependency(get func(string) *graph.Node, pkg *graph.Node, name str
 		return nil
 	}
 	provider := get(path.Join(root, dir, "Cargo.toml::[package]"))
-	if provider == nil || provider.RepoPrefix != pkg.RepoPrefix || provider.ID == pkg.ID {
+	if provider == nil || provider.ID == pkg.ID || (provider.RepoPrefix != pkg.RepoPrefix) != foreign {
 		return nil
+	}
+	if foreign {
+		// A path which climbs out of a checkout is not evidence that an
+		// arbitrary repository happens to live beside it. Require an exact
+		// package path in the same project or configured workspace.
+		sharedProject := pkg.ProjectID != "" && pkg.ProjectID == provider.ProjectID
+		sharedWorkspace := pkg.WorkspaceID != "" && pkg.WorkspaceID == provider.WorkspaceID
+		if !isCrossRepoHop(pkg.RepoPrefix, provider.RepoPrefix) || !rustValueSameProject(pkg, provider) || !sharedProject && !sharedWorkspace {
+			return nil
+		}
 	}
 	want, _ := dep["package"].(string)
 	if want == "" {
@@ -60,6 +70,10 @@ func rustValueLibrary(pkg *graph.Node) string {
 type rustCargoProviders struct {
 	packages sync.Map // rustCargoDirectory -> func() *graph.Node
 	files    sync.Map // rustValueProviderKey -> func() string
+	items    sync.Map // file -> func() map[rustItemKey]*graph.Node
+	uses     sync.Map // file -> func() map[string][]rustUseItem
+	roots    sync.Map // rustValuePlace -> rustValueRoot
+	answers  sync.Map // rustValuePlace -> rustValueAnswer
 }
 
 type rustCargoDirectory struct {
@@ -67,8 +81,8 @@ type rustCargoDirectory struct {
 }
 
 type rustValueProviderKey struct {
-	repo, pkg, name string
-	dev, own        bool
+	repo, pkg, name   string
+	dev, own, foreign bool
 }
 
 // Share the entire walk (including absent packages) between sibling files
@@ -97,6 +111,10 @@ func (c *rustCargoProviders) packageFor(get func(string) *graph.Node, repo, dir 
 // A scoped miss is authoritative: a dependency not listed by Cargo must
 // not be replaced by a guess based on a sibling directory's name.
 func (c *rustCargoProviders) lookup(get func(string) *graph.Node, repo, file, name string) (string, bool) {
+	return c.lookupProvider(get, repo, file, name, false)
+}
+
+func (c *rustCargoProviders) lookupProvider(get func(string) *graph.Node, repo, file, name string, foreign bool) (string, bool) {
 	pkg := c.packageFor(get, repo, path.Dir(file))
 	if pkg == nil {
 		return "", false
@@ -108,7 +126,7 @@ func (c *rustCargoProviders) lookup(get func(string) *graph.Node, repo, file, na
 		return "", false
 	}
 	scope := rustValueProviderKey{
-		repo: repo, pkg: pkg.ID, name: name, dev: test,
+		repo: repo, pkg: pkg.ID, name: name, dev: test, foreign: foreign,
 		own: (test || rel == "src/main.rs" || strings.HasPrefix(rel, "src/bin/")) && pkg.Meta["cargo_library_name"] == name,
 	}
 	load, ok := c.files.Load(scope)
@@ -122,7 +140,7 @@ func (c *rustCargoProviders) lookup(get func(string) *graph.Node, repo, file, na
 
 func rustValueProviderFile(get func(string) *graph.Node, pkg *graph.Node, scope rustValueProviderKey) string {
 	var file string
-	if scope.own {
+	if scope.own && !scope.foreign {
 		file = rustValueLibrary(pkg)
 	}
 	for _, key := range []string{"cargo_dependencies", "cargo_dev_dependencies"} {
@@ -132,7 +150,7 @@ func rustValueProviderFile(get func(string) *graph.Node, pkg *graph.Node, scope 
 		deps, _ := pkg.Meta[key].(map[string]any)
 		for alias, raw := range deps {
 			dep, _ := raw.(map[string]any)
-			provider := rustValueDependency(get, pkg, alias, dep)
+			provider := rustValueDependency(get, pkg, alias, dep, scope.foreign)
 			if provider == nil {
 				continue
 			}

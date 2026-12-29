@@ -117,3 +117,26 @@ func TestFirstTrackedFamilyWorktreeKeepsChoiceButExplainsPrimary(t *testing.T) {
 	require.Contains(t, output.String(), "will become this Git family's tracked primary")
 	require.Contains(t, output.String(), "default-branch checkout")
 }
+
+// A linked worktree that is itself configured (an earlier --as-worktree track)
+// is not refused again: a re-track creates no new graph and reaches the
+// already-tracked answer.
+func TestTrackConfiguredLinkedWorktreeIsNotRefusedAgain(t *testing.T) {
+	for _, online := range []bool{false, true} {
+		t.Run(map[bool]string{false: "offline", true: "running"}[online], func(t *testing.T) {
+			resetTrackGuidanceSeams(t)
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			primary, linked := guidanceGitFamily(t)
+			primary, linked = pathkey.CanonicalExistingRoot(primary), pathkey.CanonicalExistingRoot(linked)
+			trackDaemonRunningFn = func() bool { return online }
+			trackFamilyProbeFn = func() ([]string, error) { return []string{primary, linked}, nil }
+			gc, err := config.LoadGlobal()
+			require.NoError(t, err)
+			gc.Repos = []config.RepoEntry{{Path: primary}, {Path: linked, AsWorktree: true}}
+			require.NoError(t, gc.Save())
+			var output bytes.Buffer
+			require.False(t, refuseAutomaticWorktree(&output, linked, gc), "a configured worktree was refused: %s", output.String())
+			require.Empty(t, output.String())
+		})
+	}
+}

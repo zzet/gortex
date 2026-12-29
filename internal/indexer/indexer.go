@@ -605,6 +605,7 @@ type Indexer struct {
 	fileMtimePersistenceDirty atomic.Bool
 	lastIndexTime             time.Time
 	totalDetected             int
+	walkedGoModules           atomic.Pointer[goNestedModules] // of the last full walk
 	mtimeMu                   sync.RWMutex
 
 	// contractCache memoizes the contract-extractor output per file.
@@ -3540,6 +3541,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	idx.warnIfWalkAdmittedNothing(absRoot, len(files))
 	reporter.Report("walking files", len(files), len(files))
+	walked := newGoNestedModules()
+	for _, file := range files {
+		if strings.HasSuffix(file.path, ".go") {
+			walked.add(absRoot, idx.relKey(file.path))
+		}
+	}
+	idx.walkedGoModules.Store(walked)
 	// Capture raw content identities while the parser already owns each source
 	// buffer. A nil collector keeps the disabled path allocation-free.
 	merkleBaseline := newMerkleBaselineCollector(idx.merkleEnabled(), len(files))
@@ -5423,29 +5431,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			coldManifests.contractsReady = true
 		}
 
-		// Test-edge pass — runs once the call graph is final. Skipped
-		// under deferGlobalPasses so a batch caller can fold this into
-		// one global pass after the per-repo loop.
 		if !idx.deferGlobalPasses.Load() {
-			reporter.Report("test edge pass", 0, 0)
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			marked, emitted, err := markTestSymbolsAndEmitEdgesContext(ctx, idx.graph)
-			if err != nil {
-				return nil, err
-			}
-			if marked > 0 || emitted > 0 {
-				idx.logger.Info("test edges emitted",
-					zap.Int("test_symbols", marked),
-					zap.Int("edges", emitted),
-				)
-			}
-			// The graph-wide projection above already covers every test
-			// caller ResolveAll noted on the retarget frontier; discard it
-			// so the first warm save does not re-project the whole test
-			// corpus under ResolveMutex for nothing.
-			idx.resolver.TakeRetargetedTestCallFiles()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -5511,6 +5497,27 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					zap.Any("per_synthesizer", rep.Per),
 				)
 			}
+			// Project tests after framework resolution: a qualified Rust call
+			// can still be unresolved until the Rust scope pass runs.
+			reporter.Report("test edge pass", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			marked, emitted, err := markTestSymbolsAndEmitEdgesContext(ctx, idx.graph)
+			if err != nil {
+				return nil, err
+			}
+			if marked > 0 || emitted > 0 {
+				idx.logger.Info("test edges emitted",
+					zap.Int("test_symbols", marked),
+					zap.Int("edges", emitted),
+				)
+			}
+			// The graph-wide projection above already covers every test
+			// caller ResolveAll noted on the retarget frontier; discard it
+			// so the first warm save does not re-project the whole test
+			// corpus under ResolveMutex for nothing.
+			idx.resolver.TakeRetargetedTestCallFiles()
 			// External-call placeholder synthesis (opt-in) — runs after
 			// the resolver and stub passes so only genuinely un-indexed
 			// external targets are left to materialise.
@@ -6103,8 +6110,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesInto(legacyCarried, sharedNodes), coChange...))
-			idx.indexSharedAnnotations([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesTouching(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedNodes([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6138,8 +6145,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesInto(legacyCarried, sharedNodes), coChange...))
-			idx.indexSharedAnnotations([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesTouching(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedNodes([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6224,6 +6231,8 @@ func (idx *Indexer) indexFile(
 	var priorUnresolved []*graph.Edge
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
+	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.resolver.GoModules)
+	added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
 	visCaptured := false
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
 		snapshotStarted := time.Now()
@@ -6234,6 +6243,19 @@ func (idx *Indexer) indexFile(
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
 		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
+		if markerBatch != nil {
+			// The captured prior resolutions carry mount provenance for
+			// every mount edge reuse can represent; its presence is the
+			// trigger for re-deriving this file's mount rows in the
+			// derived tail, recorded here in the prior read itself.
+			for _, v := range reuseIdx {
+				if v != nil && v.semanticMeta["via"] == "rust_test_mount" {
+					markerBatch.rustMount = true
+					break
+				}
+			}
+		}
+		added.dropReuse(reuseIdx)
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))
@@ -6316,6 +6338,7 @@ func (idx *Indexer) indexFile(
 	}
 
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
+	carryRustTestMountFiles(graphPath, priorNodes, result.Nodes)
 	evictExisting(result.Nodes)
 
 	// Reuse prior resolutions for edges whose source-side shape is unchanged
@@ -6335,7 +6358,7 @@ func (idx *Indexer) indexFile(
 	// the file — the reuse key carries no visibility evidence, so both the
 	// captured resolutions and the prior-unresolved skip are stale.
 	freshVis := csharpVisibilityStampForNodes(result.Nodes)
-	changedImports := visCaptured && closureJSTSPath(relPath) &&
+	changedImports := visCaptured && importsAffectBinding(relPath) &&
 		importSurfaceChanged(storedDerivedFingerprints(priorNodes), storedDerivedFingerprints(result.Nodes))
 	resolutionStale := idx.inputsStaleForFile(relPath)
 	if resolutionStale || visCaptured && priorVis != freshVis || changedImports {
@@ -6348,11 +6371,9 @@ func (idx *Indexer) indexFile(
 		markerBatch.reopenFiles([]string{graphPath})
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
-	addedNames := make(map[string]struct{})
-	collectAddedNames(addedNames, priorNodes, result.Nodes)
-	dropReuseOfAddedNames(reuseIdx, addedNames)
-	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, addedNames)
-	markerBatch.reopenAddedNames([]string{graphPath}, addedNames)
+	added.dropReuseOfMoreReferences(reuseIdx, result.Edges)
+	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, added.owners)
+	markerBatch.reopenAddedNames([]string{graphPath}, added.owners)
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
@@ -6976,22 +6997,30 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	}
 	evicted := make(map[string]struct{}, len(nodes))
 	refIDs := make([]string, 0, len(nodes))
+	var ownerIDs []string
 	for _, n := range nodes {
 		if n == nil {
 			continue
 		}
 		evicted[n.ID] = struct{}{}
-		if n.Kind == graph.KindFile || (n.Name != "" && graph.IsReferenceableSymbol(n.Kind)) {
+		if graph.IsCodeownersOwner(n) {
+			ownerIDs = append(ownerIDs, n.ID)
+		}
+		if n.Kind == graph.KindFile || n.Kind == graph.KindLicense || (n.Name != "" && graph.IsReferenceableSymbol(n.Kind)) {
 			refIDs = append(refIDs, n.ID)
 		}
 	}
-	if len(refIDs) == 0 {
+	if len(refIDs) == 0 && len(ownerIDs) == 0 {
 		return nil, nil, nil, nil
 	}
 	// Fetch the whole changed file's incoming adjacency in one bounded store
 	// operation. On SQLite this is chunked under the parameter limit; more
 	// importantly, it avoids one transaction/query per definition in the file.
 	inEdges := idx.graph.GetInEdgesByNodeIDs(refIDs)
+	var ownerEdges map[string][]*graph.Edge
+	if len(ownerIDs) > 0 {
+		ownerEdges = idx.graph.GetOutEdgesByNodeIDs(ownerIDs)
+	}
 	npmConsumers, err := restubTrackedNpmImportsFromView(idx.graph, evicted, inEdges)
 	if err != nil {
 		return nil, nil, nil, err
@@ -7007,20 +7036,21 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		// The fresh parse is not yet repository-prefixed; node IDs are.
 		fresh = newJSFreshImportIndex(extractionNodes(result), idx.prefixPath)
 	}
-	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
+	typeOwners := newGoTypeOwners(idx.graph, evicted, nodes, idx.prefixedTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
+	batch = append(batch, typeOwners.membersOfNamesakes()...)
 	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
 	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
-		if isSharedAnnotationNode(n) {
+		if isSharedNode(n) {
 			statedAt := ""
 			if _, stated := survivingIDs[n.ID]; stated {
 				statedAt = graphPath
 			}
-			links, owner := carrySharedAnnotation(n, inEdges[n.ID], func(e *graph.Edge) bool {
-				_, fromEvicted := evicted[e.From]
-				return !fromEvicted && e.FilePath != graphPath
-			}, statedAt)
+			links, owner := carrySharedNode(n, sharedNodeLinks(n, inEdges, ownerEdges), func(end string, e *graph.Edge) bool {
+				_, endEvicted := evicted[end]
+				return !endEvicted && e.FilePath != graphPath
+			}, statedAt, idx.graph.GetNode)
 			if len(links) > 0 {
 				carried = append(carried, links...)
 				if owner != nil && sharedNodes != nil {
@@ -7081,7 +7111,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				continue // already a pending stub
 			}
 			if graph.EdgeKeptByOtherFile(e.Kind) {
-				if _, survives := survivingIDs[n.ID]; survives {
+				if _, survives := survivingIDs[n.ID]; survives && !typeOwners.movedInFile(e, n) {
 					if _, dup := carriedSeen[e]; !dup {
 						carriedSeen[e] = struct{}{}
 						carried = append(carried, e)
@@ -10901,7 +10931,8 @@ func (idx *Indexer) lookupVarTypeForContract(
 
 func parseFirstNonErrorReturnType(sig string) string {
 	sig = strings.TrimSpace(sig)
-	if !strings.HasPrefix(sig, "func") {
+	// JavaScript and TypeScript headers start with `function`.
+	if !strings.HasPrefix(sig, "func") || strings.HasPrefix(sig, "function") {
 		return ""
 	}
 	sig = strings.TrimSpace(strings.TrimPrefix(sig, "func"))
@@ -11416,12 +11447,9 @@ func (idx *Indexer) extractOneModuleManifestSource(
 			manifestNode.Meta = map[string]any{"php_autoload_roots": encodeComposerAutoloadRoots(roots)}
 		}
 	}
-	// The TOML extractor stamps the same name on its own node for this file.
-	// This node replaces it, so carry the name the Rust resolver reads.
+	// Preserve the same Cargo targets as the TOML extractor on replacement.
 	if filepath.Base(relPath) == "Cargo.toml" {
-		if name := modules.CargoLibraryName(src); name != "" {
-			manifestNode.Meta = map[string]any{"cargo_library_name": name}
-		}
+		modules.ApplyCargoTargets(manifestNode, src)
 	}
 	allNodes := append([]*graph.Node{manifestNode}, nodes...)
 	idx.applyRepoPrefix(allNodes, edges)

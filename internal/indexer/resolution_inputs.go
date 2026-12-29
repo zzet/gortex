@@ -418,6 +418,7 @@ type resolutionCompletion struct {
 	catchupErr            error    // interrupted whole-pass or refused-write catch-up error
 	warm                  bool
 	frontier              []string // nil means a deferred full build
+	vanished              []string // removed names that the file frontier cannot enumerate
 	// The fields below are guarded by resolutionMu. A mutation that overtook
 	// this pending warmup holds its certificate until it finishes. claimed
 	// records that a shared resolve picked the warmup up and is running;
@@ -433,7 +434,10 @@ type resolutionRetry struct {
 	inputs     *resolutionInputs
 	files      map[string]bool // relative paths; nil means the pass did not complete discovery
 	scopedOnly bool            // true when created solely by a scoped refusal on already-certified inputs
-	parked     bool            // true when it only stands for a catch-up a watcher hold left behind (catchup_carry.go)
+	// parked is true when it only stands for work that a later catch-up does
+	// anyway: one that a watcher hold left behind (catchup_carry.go), or the
+	// incoming backlog.
+	parked bool
 }
 
 // persistedInputsStamp identifies an inputs record this indexer wrote or
@@ -777,7 +781,7 @@ func (idx *Indexer) certifiesAtRefFacts(batch *reparsePendingEnrichmentBatch) (*
 		work.inputs == nil || work.inputs.digest == "" || batch.resolutionWriteRefused() {
 		return nil, false
 	}
-	if idx.resolutionInputsChanged || idx.resolutionRetry != nil || idx.hasPendingResolutionRetry() || idx.warmupPending() {
+	if idx.resolutionInputsChanged || idx.resolutionRetry != nil || idx.owesResolution() || idx.warmupPending() {
 		return nil, false
 	}
 	store, ok := idx.graph.(*store_sqlite.Store)
@@ -1066,7 +1070,7 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 		return passErr
 	}
 	prior := idx.appliedResolution.Load()
-	pendingRetry := idx.hasPendingResolutionRetry()
+	pendingRetry := idx.owesResolution()
 	needsStamp := prior == nil || work.inputs == nil || prior.digest != work.inputs.digest || idx.resolutionRetry != nil || idx.resolutionInputsChanged || pendingRetry
 	idx.resolutionInputsChanged = false
 	idx.resolutionAffected = nil
@@ -1106,7 +1110,8 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 		if prev := idx.resolutionRetry; prev != nil && prev.files != nil {
 			files = prev.files
 		}
-		idx.resolutionRetry = &resolutionRetry{inputs: work.inputs, files: files, scopedOnly: !hadUncertifiedInputs}
+		idx.resolutionRetry = &resolutionRetry{inputs: work.inputs, files: files, scopedOnly: !hadUncertifiedInputs,
+			parked: !hadUncertifiedInputs && len(files) == 0 && !idx.hasPendingResolutionRetry()}
 		idx.appliedResolution.Store(nil)
 		return errors.Join(passErr, invErr)
 	} else {
@@ -1120,6 +1125,7 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 				work.frontier = nil
 			} else {
 				work.frontier = appendUniqueSorted(work.frontier, prev.frontier...)
+				work.vanished = appendUniqueSorted(work.vanished, prev.vanished...)
 			}
 		}
 		idx.warmResolution = &work

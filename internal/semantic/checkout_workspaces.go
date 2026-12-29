@@ -253,6 +253,27 @@ func (w *CheckoutWorkspaces) AcquireCommitted(language, root string, preempt fun
 	return release, true
 }
 
+// CommittedRoom reports whether AcquireCommitted would admit a pass in language
+// now. It reserves nothing: a caller about to start a build whose only purpose is
+// that pass uses it to wait for a slot instead of building to find out. It counts
+// a new entry: a committed one lives only while its pass runs, and a caller that
+// has not started its build has none.
+func (w *CheckoutWorkspaces) CommittedRoom(language string) bool {
+	if w == nil || language == "" {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	room := w.cap - w.charged - w.weightFor(language)
+	for _, ref := range w.evictionOrderLocked(true) {
+		if room >= 0 {
+			break
+		}
+		room += w.live[ref].weight
+	}
+	return room >= 0
+}
+
 // admitCommitted is admit for a committed tree's pass. The third return is nil
 // when the pass was admitted; otherwise it logs the refusal, and like the stops
 // it is the caller's to run once the mutex is released.

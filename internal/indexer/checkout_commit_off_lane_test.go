@@ -270,3 +270,133 @@ func TestTheCommitPassStoppedWhileItIsWrittenLeavesNothing(t *testing.T) {
 	require.NoError(t, f.askForLane(t.Context()))
 	require.True(t, runOneBackgroundCycle(t, c).CommitBuilt)
 }
+
+// A type-check repair never queues for the lane, and an edit of its own checkout
+// ends it only while it has the lane. So it does not leave it.
+func TestATypecheckRepairStaysInTheLane(t *testing.T) {
+	// With one compiler every commit pass stays in the lane.
+	t.Setenv("GORTEX_GOTYPES_CONCURRENCY", "2")
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	b.buildRefused(t)
+	release()
+	before, during := f.gate.Stats().AdmittedBackground, uint64(0)
+	b.duringRepair(func(context.Context) { during = f.gate.Stats().AdmittedBackground })
+	out := b.poll(t)
+	require.NoError(t, out.Err)
+	require.True(t, out.Recomposed)
+	require.Equal(t, before+1, during, "the repair left the lane")
+}
+
+// The lane looks free while a commit build elsewhere runs its pass outside it. A
+// repair that took it would keep that build from its first row.
+func TestATypecheckRepairWaitsForACommitPassOutsideTheLane(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	b.buildRefused(t)
+	release()
+	passDone, err := f.gate.acquirePlace(t.Context(), &f.gate.commitPass)
+	require.NoError(t, err)
+	require.True(t, idle(b.poll(t)), "a repair started beside a commit pass")
+	passDone()
+	out := b.poll(t)
+	require.NoError(t, out.Err)
+	require.True(t, out.Recomposed)
+}
+
+// waitForCommitPass runs one cycle of c while the commit-pass place is held,
+// runs meanwhile once c has left the lane to wait for that place, then releases
+// the place and returns c's cycle outcome.
+func (f *commitResumeFixture) waitForCommitPass(t *testing.T, c *CheckoutCoordinator, meanwhile func(ctx context.Context)) CheckoutCycle {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	releasePlace, err := f.gate.acquirePlace(ctx, &f.gate.commitPass)
+	require.NoError(t, err)
+	placeReleased := false
+	defer func() {
+		if !placeReleased {
+			releasePlace()
+		}
+	}()
+
+	entered := make(chan struct{}, 1)
+	c.cycleBarrier = func(context.Context) { entered <- struct{}{} }
+	outcomes := make(chan CheckoutCycle, 1)
+	c.cycleDone = func(out CheckoutCycle) { outcomes <- out }
+	defer func() { c.cycleBarrier, c.cycleDone = nil, nil }()
+
+	go c.cycle(ctx)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("the commit build did not enter the lane")
+	}
+	// Once c detaches to wait for commitPass, another background build can
+	// take and release the lane immediately.
+	releaseLane, err := f.gate.Acquire(ctx, ViewBuildBackground)
+	require.NoError(t, err)
+	releaseLane()
+	require.Eventually(t, f.gate.commitPassWaiting, 5*time.Second, time.Millisecond, "the commit build did not block on commitPass")
+
+	meanwhile(ctx)
+	placeReleased = true
+	releasePlace()
+
+	select {
+	case out := <-outcomes:
+		return out
+	case <-ctx.Done():
+		t.Fatal("the commit build did not finish after releasing commitPass")
+		return CheckoutCycle{}
+	}
+}
+
+// When another worktree publishes the same commit's layer while this one waits
+// for the commit-pass place, this checkout reuses that layer instead of
+// building a second copy.
+func TestTheCommitPassReusesALayerPublishedWhileItWaits(t *testing.T) {
+	f, c := offLaneFixture(t)
+	target := builderGit(t, f.worktree, "rev-parse", "HEAD")
+	second, _ := f.secondWorktreeCoordinator(t, target)
+	second.commitPassInLane = true
+
+	var built CheckoutCycle
+	out := f.waitForCommitPass(t, c, func(context.Context) {
+		built = runOneBackgroundCycle(t, second)
+		require.NoError(t, built.Err)
+		require.True(t, built.CommitBuilt)
+	})
+	require.NoError(t, out.Err)
+	require.False(t, out.CommitBuilt, "the second worktree rebuilt a commit layer that was already published")
+	require.True(t, out.CommitReused)
+	require.Equal(t, built.CommitGenerationID, out.CommitGenerationID)
+}
+
+// If this checkout commits again while waiting for the commit-pass place, it
+// must not adopt the layer built for the old commit.
+func TestTheCommitPassDoesNotReuseAnOldLayerAfterAnotherCommit(t *testing.T) {
+	f, c := offLaneFixture(t)
+	target := builderGit(t, f.worktree, "rev-parse", "HEAD")
+	second, _ := f.secondWorktreeCoordinator(t, target)
+	second.commitPassInLane = true
+
+	var built CheckoutCycle
+	out := f.waitForCommitPass(t, c, func(context.Context) {
+		built = runOneBackgroundCycle(t, second)
+		require.NoError(t, built.Err)
+		require.True(t, built.CommitBuilt)
+		builderWriteTree(t, f.worktree, map[string]string{"more.go": "package fixture\nfunc More() { Pivot() }\n"})
+		builderGit(t, f.worktree, "add", "-A")
+		builderGit(t, f.worktree, "commit", "-m", "more")
+	})
+	require.False(t, out.CommitBuilt)
+	require.False(t, out.CommitReused, "the checkout adopted a commit layer for an older HEAD")
+	require.NotEqual(t, built.CommitGenerationID, out.CommitGenerationID)
+
+	next := runOneBackgroundCycle(t, c)
+	require.NoError(t, next.Err)
+	require.True(t, next.CommitBuilt)
+}

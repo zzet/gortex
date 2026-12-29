@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
+	"github.com/gortexhq/fswatcher/v2"
 
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"

@@ -120,6 +120,7 @@ var surfacePositionalMetaKeys = map[string]struct{}{
 	"alloc_in_loop":       {},
 	"recursion_in_loop":   {},
 	// body-derived texts and signatures
+	"clone_body":  {},
 	"clone_sig":   {},
 	"body":        {},
 	"body_hash":   {},
@@ -134,6 +135,9 @@ var surfacePositionalMetaKeys = map[string]struct{}{
 func DeclarationSurfaceOf(nodes []*graph.Node) DeclarationSurface {
 	perKey := make(map[string][]string)
 	for _, node := range nodes {
+		for key, digest := range rustReexportStubs(node) {
+			perKey[key] = append(perKey[key], digest)
+		}
 		if node == nil || node.Name == "" || !graph.IsReferenceableSymbol(node.Kind) {
 			continue
 		}
@@ -381,6 +385,16 @@ func (r *Resolver) vanishedDeclarationKeys(paths []string, nodesByFile map[strin
 		for key := range r.priorDeclarations[path] {
 			if _, still := current[key]; !still {
 				out = append(out, key)
+			}
+		}
+		// The keys of a file's nodes don't include the names it re-exports.
+		if before, known := r.priorDeclarations[path]; known {
+			for _, node := range nodesByFile[path] {
+				for key, digest := range rustReexportStubs(node) {
+					if !slices.Contains(strings.Split(before[key], "\x1e"), digest) {
+						out = append(out, key)
+					}
+				}
 			}
 		}
 	}
