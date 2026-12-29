@@ -35,6 +35,7 @@ func TestParentImportEvidence(t *testing.T) {
 		{"relative import under another name", NewPythonExtractor(), "app/sub.py", "from .b2 import Other as Base\nclass Sub(Base): pass\n", graph.EdgeExtends, ""},
 		{"class below the import", NewPythonExtractor(), "sub.py", "from b2 import Base\nclass Base(Base): pass\nclass Sub(Base): pass\n", graph.EdgeExtends, "b2 ."},
 		{"import below the class", NewPythonExtractor(), "sub.py", "class Base: pass\nfrom b2 import Base\nclass Sub(Base): pass\n", graph.EdgeExtends, "b2"},
+		{"class, import, class again", NewPythonExtractor(), "sub.py", "class Base: pass\nfrom b2 import Base\nclass Base: pass\nclass Sub(Base): pass\n", graph.EdgeExtends, "."},
 		{"class for a failed import", NewPythonExtractor(), "sub.py", "try:\n    from b2 import Base\nexcept ImportError:\n    class Base: pass\nclass Sub(Base): pass\n", graph.EdgeExtends, "b2"},
 		{"class of the file", NewPythonExtractor(), "sub.py", "class Base: pass\nclass Sub(Base): pass\n", graph.EdgeExtends, "."},
 		{"class of the file in each function, one node for both", NewPythonExtractor(), "sub.py", "def f():\n    class Base: pass\n    class Sub(Base): pass\ndef g():\n    class Base: pass\n    class Sub(Base): pass\n", graph.EdgeExtends, "."},
