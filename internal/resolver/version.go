@@ -179,8 +179,9 @@ import (
 // project depend far less on how many processors index it.
 // A class extends the parent of that name in its own file, before one of another file, and never
 // itself.
-// Rust type references, derives and qualified calls follow the caller's
-// module declarations instead of choosing a same-named target.
+// Rust qualified calls follow the caller's module declarations instead
+// of choosing a same-named target: competing mounts stay open, agreeing
+// mounts keep the narrower visibility, and a mount save rebinds callers.
 const ResolutionSemanticsVersion = 47
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

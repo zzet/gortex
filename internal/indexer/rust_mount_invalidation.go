@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // rustMountChange is one module whose mount evidence differs between the
@@ -23,25 +24,29 @@ type rustMountDecl struct {
 	literal         string
 	visibility      string
 	declarationOnly bool
+	blocked         bool
 }
 
 func rustMountDeclsByKey(nodes []*graph.Node) (map[string]map[rustMountDecl]struct{}, map[string][]string) {
 	tuples := make(map[string]map[rustMountDecl]struct{})
 	paths := make(map[string][]string)
 	for _, n := range nodes {
-		if n == nil || n.Kind != graph.KindPackage || n.Language != "rust" || n.Meta["type_flavor"] != "module" {
+		if n == nil || n.Kind != graph.KindPackage || n.Language != "rust" || n.Meta["type_flavor"] != "module" || n.Meta["rust_block_local"] == true {
 			continue
 		}
 		scope, _ := n.Meta["scope_mod"].(string)
 		literal, _ := n.Meta["rust_module_path"].(string)
-		visibility, _ := n.Meta["visibility"].(string)
+		visibility, _ := n.Meta["rust_visibility_scope"].(string)
+		if visibility == "" {
+			visibility, _ = n.Meta["visibility"].(string)
+		}
 		key := scope + "\x00" + n.Name
 		set := tuples[key]
 		if set == nil {
 			set = make(map[rustMountDecl]struct{})
 			tuples[key] = set
 		}
-		set[rustMountDecl{literal: literal, visibility: visibility, declarationOnly: n.Meta["declaration_only"] == true}] = struct{}{}
+		set[rustMountDecl{literal: literal, visibility: visibility, declarationOnly: n.Meta["declaration_only"] == true, blocked: n.Meta["rust_mount_blocked"] == true}] = struct{}{}
 		paths[key] = append(paths[key], rustMountTargetCandidates(n, scope)...)
 	}
 	return tuples, paths
@@ -116,32 +121,73 @@ func rustMountTargetCandidates(decl *graph.Node, scope string) []string {
 	return out
 }
 
-// rustTypePathThroughModule reports whether a written type path denotes a
-// type inside module (scope-qualified): the module segments sit directly
-// before the trailing type segment, under any crate/self/super head.
-func rustTypePathThroughModule(written, module string) bool {
+// rustPathThroughModule reports whether a written path passes through
+// module (scope-qualified): its segments appear contiguously with at
+// least one segment (a submodule or the leaf) after them, under any
+// crate/self/super head. Descendant calls (`crate::api::handlers::list`
+// through a retargeted `api`) match here.
+func rustPathThroughModule(written, module string) bool {
 	segs := strings.Split(written, "::")
 	modSegs := strings.Split(module, "::")
-	if len(segs) <= len(modSegs) {
-		return false
-	}
-	at := len(segs) - 1 - len(modSegs)
-	for i, seg := range modSegs {
-		if segs[at+i] != seg {
-			return false
+	for i := 0; i+len(modSegs) < len(segs); i++ {
+		matched := true
+		for j, seg := range modSegs {
+			if segs[i+j] != seg {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
-// parkRustMountTypeLinks parks the qualified calls in
+// rustMountDescendantFiles walks the module declarations actually
+// present in the graph from roots to every descendant mount file.
+// Reachability is bounded by the visited set; no directory scan occurs.
+func rustMountDescendantFiles(g graph.Reader, roots []string) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(roots))
+	queue := append([]string(nil), roots...)
+	for len(queue) > 0 {
+		file := queue[0]
+		queue = queue[1:]
+		if file == "" {
+			continue
+		}
+		if _, ok := seen[file]; ok {
+			continue
+		}
+		seen[file] = struct{}{}
+		out = append(out, file)
+		for _, n := range g.GetFileNodes(file) {
+			if n == nil || n.Kind != graph.KindPackage || n.Language != "rust" || n.Meta["type_flavor"] != "module" || n.Meta["rust_block_local"] == true {
+				continue
+			}
+			scope, _ := n.Meta["scope_mod"].(string)
+			for _, cand := range rustMountTargetCandidates(n, scope) {
+				if _, dup := seen[cand]; dup {
+					continue
+				}
+				if g.GetNode(cand) != nil {
+					queue = append(queue, cand)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// parkRustMountCallLinks parks the qualified calls in
 // other files bound through a changed mount's old or new target files,
 // and returns the files to re-resolve (the caller's rebindParkedCalls):
 // bound links by those targets' in-edges, and still-open links a mount
 // change just made resolvable by the stub keys their function
 // names own. Links in the changed file itself are fresh from its
 // re-parse and resolve with it, never parked.
-func (idx *Indexer) parkRustMountTypeLinks(graphPath string, prior, fresh []*graph.Node, batch *reparsePendingEnrichmentBatch) []string {
+func (idx *Indexer) parkRustMountCallLinks(graphPath string, prior, fresh []*graph.Node, batch *reparsePendingEnrichmentBatch) []string {
 	if !strings.HasSuffix(graphPath, ".rs") {
 		return nil
 	}
@@ -160,7 +206,7 @@ func (idx *Indexer) parkRustMountTypeLinks(graphPath string, prior, fresh []*gra
 		}
 	}
 	for _, change := range changes {
-		for _, p := range change.paths {
+		for _, p := range rustMountDescendantFiles(idx.graph, change.paths) {
 			for _, n := range idx.graph.GetFileNodes(p) {
 				if n == nil || byID[n.ID] != nil {
 					continue
@@ -180,14 +226,33 @@ func (idx *Indexer) parkRustMountTypeLinks(graphPath string, prior, fresh []*gra
 		return nil
 	}
 	kinds := []graph.EdgeKind{graph.EdgeCalls}
+	aliasesByFile := make(map[string]map[string][]string)
 	through := func(e *graph.Edge) bool {
 		written, _ := e.Meta["rust_path"].(string)
 		if written == "" {
 			return false
 		}
 		for _, change := range changes {
-			if rustTypePathThroughModule(written, change.module) {
+			if rustPathThroughModule(written, change.module) {
 				return true
+			}
+		}
+		// `use crate::model as m; m::f()` writes the alias head, which
+		// the call walk follows to the same mount.
+		head, tail, qualified := strings.Cut(written, "::")
+		if !qualified || head == "crate" || head == "self" || head == "super" {
+			return false
+		}
+		aliases, ok := aliasesByFile[e.FilePath]
+		if !ok {
+			aliases = resolver.RustModuleAliasPaths(idx.graph, e.FilePath)
+			aliasesByFile[e.FilePath] = aliases
+		}
+		for _, source := range aliases[head] {
+			for _, change := range changes {
+				if rustPathThroughModule(source+"::"+tail, change.module) {
+					return true
+				}
 			}
 		}
 		return false
@@ -223,7 +288,8 @@ func (idx *Indexer) parkRustMountTypeLinks(graphPath string, prior, fresh []*gra
 	// by the stub keys their function names own.
 	for _, edges := range graph.InEdgesByNodeIDsOfKinds(idx.graph, stubIDs, kinds) {
 		for _, e := range edges {
-			if e == nil || e.FilePath == graphPath || !graph.IsUnresolvedTarget(e.To) {
+			if e == nil || e.FilePath == graphPath || !graph.IsUnresolvedTarget(e.To) ||
+				idx.repoPrefix != "" && !strings.HasPrefix(e.FilePath, idx.repoPrefix+"/") {
 				continue
 			}
 			if !through(e) {
