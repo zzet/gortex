@@ -5618,7 +5618,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	} else if err := publishBaseline(); err != nil {
 		return nil, err
 	}
-	idx.indexGen.Add(1) // invalidate the trigram search cache
+	idx.indexGen.Add(1)
+	// This pass names no files, so nothing can patch the text index. Drop it:
+	// kept, the next edit would patch its own file and mark the rest current.
+	idx.releaseTrigramSearcher()
 	// The persisted counters are what the planner-statistics freshness check
 	// measures growth with, and on the direct-SQLite path this is the only
 	// point in the pass where they and the corpus are both current — which is
