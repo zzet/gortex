@@ -778,11 +778,11 @@ func stampPythonParentImports(edges []*graph.Edge, scope *pyScope) {
 		var module string
 		if prefix, ok := strings.CutSuffix(qualified, "."+name); ok {
 			// import b2 as b; class Sub(b.Base)
-			module, _ = scope.lookupImport(prefix)
+			module, _, _ = scope.lookupImport(prefix)
 			if strings.Contains(prefix, ".") && module != prefix {
 				continue
 			}
-		} else if path, ok := scope.lookupImport(name); ok {
+		} else if path, _, ok := scope.lookupImport(name); ok {
 			// from b2 import Base; class Sub(Base)
 			module, ok = strings.CutSuffix(path, "."+name)
 			if !ok {

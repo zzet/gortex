@@ -3,6 +3,9 @@
 package indexer
 
 import (
+	"fmt"
+	"os"
+	"sort"
 	"path/filepath"
 	"testing"
 
@@ -389,6 +392,148 @@ def use():
 				pythonCallTargets(store, "flask/tests/test_edit.py::use"),
 				"after edit to flask.dumps",
 			)
+		})
+	}
+}
+
+// A package below a folder that is not an import root (like SQLAlchemy's
+// `lib/sqlalchemy`) still resolves submodule calls (`testing.util.resolve_lambda`,
+// `testing.config.skip_test`), both on a fresh index and across delete/restore.
+func TestPythonSubmoduleBelowLibFolder(t *testing.T) {
+	files := map[string]string{
+		"lib/sqlalchemy/__init__.py":         "",
+		"lib/sqlalchemy/testing/__init__.py": "",
+		"lib/sqlalchemy/testing/util.py":     "def resolve_lambda(fn):\n    return fn\n",
+		"lib/sqlalchemy/testing/config.py":   "def skip_test(reason):\n    return reason\n",
+		"test/test_suite.py": "" +
+			"from sqlalchemy import testing\n\n\n" +
+			"def test_calls():\n" +
+			"    testing.util.resolve_lambda(None)\n" +
+			"    testing.config.skip_test('skip')\n",
+	}
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range files {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			store, idx := indexPythonRepo(t, storeKind, dir)
+			want := []string{
+				"repo/lib/sqlalchemy/testing/config.py::skip_test",
+				"repo/lib/sqlalchemy/testing/util.py::resolve_lambda",
+			}
+			assert.ElementsMatch(t, want, pythonCallTargets(store, "repo/test/test_suite.py::test_calls"), "fresh index")
+
+			utilPath := filepath.Join(dir, "lib/sqlalchemy/testing/util.py")
+			require.NoError(t, os.Remove(utilPath))
+			_, err := idx.IncrementalReindexPaths(dir, []string{"lib/sqlalchemy/testing/util.py"})
+			require.NoError(t, err)
+			assert.NotContains(t, pythonCallTargets(store, "repo/test/test_suite.py::test_calls"), "repo/lib/sqlalchemy/testing/util.py::resolve_lambda")
+
+			writeFileMk(t, utilPath, files["lib/sqlalchemy/testing/util.py"])
+			_, err = idx.IncrementalReindexPaths(dir, []string{"lib/sqlalchemy/testing/util.py"})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, want, pythonCallTargets(store, "repo/test/test_suite.py::test_calls"), "after delete and restore")
+		})
+	}
+}
+
+// Deleting and restoring a submodule file (`django/contrib/admin/checks.py`)
+// must re-link every call in surviving callers (`tests/admin_checks/tests.py`)
+// so the graph matches a fresh index: both submodule calls through the parent
+// package (`admin.checks.check_dependencies`) and method calls on classes
+// defined in the restored module (`checker.check`).
+func TestPythonSubmoduleDeleteAndRestore(t *testing.T) {
+	files := map[string]string{
+		"django/__init__.py":               "",
+		"django/contrib/__init__.py":       "",
+		"django/contrib/admin/__init__.py": "",
+		"django/contrib/admin/checks.py": "" +
+			"def check_dependencies():\n" +
+			"    return []\n\n\n" +
+			"class ModelAdminChecks:\n" +
+			"    def check(self, obj):\n" +
+			"        return []\n",
+		"django/core/__init__.py":        "",
+		"django/core/checks/__init__.py": "",
+		"django/core/checks/other.py": "" +
+			"class OtherChecks:\n" +
+			"    def check(self, obj):\n" +
+			"        return []\n",
+		"tests/admin_checks/tests.py": "" +
+			"from django.contrib import admin\n" +
+			"from django.contrib.admin import checks\n\n\n" +
+			"def test_via_admin_attr():\n" +
+			"    admin.checks.check_dependencies()\n" +
+			"    checker = admin.checks.ModelAdminChecks()\n" +
+			"    checker.check(None)\n\n\n" +
+			"def test_via_checks_import():\n" +
+			"    checks.check_dependencies()\n" +
+			"    checker = checks.ModelAdminChecks()\n" +
+			"    checker.check(None)\n",
+	}
+	callerLinks := func(store graph.Store) []string {
+		var out []string
+		for _, e := range store.AllEdges() {
+			if e.FilePath != "repo/tests/admin_checks/tests.py" {
+				continue
+			}
+			switch e.Kind {
+			case graph.EdgeCalls, graph.EdgeInstantiates, graph.EdgeTests, graph.EdgeImports:
+				out = append(out, fmt.Sprintf("%s [%s] -> %s L%d", e.From, e.Kind, e.To, e.Line))
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range files {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			store, idx := indexPythonRepo(t, storeKind, dir)
+			fresh := callerLinks(store)
+			require.Contains(t, pythonCallTargets(store, "repo/tests/admin_checks/tests.py::test_via_admin_attr"), "repo/django/contrib/admin/checks.py::check_dependencies")
+			require.Contains(t, pythonCallTargets(store, "repo/tests/admin_checks/tests.py::test_via_admin_attr"), "repo/django/contrib/admin/checks.py::ModelAdminChecks.check")
+			require.Contains(t, pythonCallTargets(store, "repo/tests/admin_checks/tests.py::test_via_checks_import"), "repo/django/contrib/admin/checks.py::check_dependencies")
+			require.Contains(t, pythonCallTargets(store, "repo/tests/admin_checks/tests.py::test_via_checks_import"), "repo/django/contrib/admin/checks.py::ModelAdminChecks.check")
+
+			checksPath := filepath.Join(dir, "django/contrib/admin/checks.py")
+			require.NoError(t, os.Remove(checksPath))
+			_, err := idx.IncrementalReindexPaths(dir, []string{"django/contrib/admin/checks.py"})
+			require.NoError(t, err)
+			require.NotContains(t, pythonCallTargets(store, "repo/tests/admin_checks/tests.py::test_via_admin_attr"), "repo/django/contrib/admin/checks.py::check_dependencies")
+
+			writeFileMk(t, checksPath, files["django/contrib/admin/checks.py"])
+			_, err = idx.IncrementalReindexPaths(dir, []string{"django/contrib/admin/checks.py"})
+			require.NoError(t, err)
+			assert.Equal(t, fresh, callerLinks(store), "restoring checks.py must restore the exact links of a fresh index")
+		})
+	}
+}
+
+// An open submodule call (`flask.other.dumps`) must not make `edgeShape` skip
+// resolving a newly added `flask.json.dumps` in the same function on a save.
+func TestPythonAttrPathOpenCallDoesNotSkipSiblingOnSave(t *testing.T) {
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileMk(t, filepath.Join(dir, "src/flask/__init__.py"), "")
+			writeFileMk(t, filepath.Join(dir, "src/flask/json/__init__.py"), "def dumps(obj):\n    return str(obj)\n")
+			callerPath := filepath.Join(dir, "tests/test_shape.py")
+			writeFileMk(t, callerPath, "import flask\n\n\ndef use():\n    return flask.other.dumps({})\n")
+
+			store, idx := indexPythonRepoWithPrefix(t, storeKind, dir, "flask")
+			require.Equal(t, []string{"unresolved::extern::flask::dumps"}, pythonCallTargets(store, "flask/tests/test_shape.py::use"))
+
+			writeFileMk(t, callerPath, "import flask\n\n\ndef use():\n    a = flask.other.dumps({})\n    b = flask.json.dumps({})\n    return a, b\n")
+			require.NoError(t, idx.IndexFile(callerPath))
+			assert.ElementsMatch(t, []string{
+				"unresolved::extern::flask::dumps",
+				"flask/src/flask/json/__init__.py::dumps",
+			}, pythonCallTargets(store, "flask/tests/test_shape.py::use"))
 		})
 	}
 }

@@ -142,6 +142,11 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			}
 		}
 	}
+	for _, abs := range idx.pythonExternCallersOfAdded(names) {
+		if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+			importers[abs] = struct{}{}
+		}
+	}
 	return idx.forceImporterReads(importers)
 }
 
@@ -360,4 +365,127 @@ func lastTwoNames(name string) (folder, last string) {
 func externalSpecifier(target string) string {
 	specifier, _, _ := strings.Cut(strings.TrimPrefix(target, "external::"), "::")
 	return specifier
+}
+
+// pythonExternCallersOfAdded finds surviving Python files in this repository
+// that hold open extern:: or submodule py_attr_path edges into a newly added
+// (or restored) Python module. When a submodule file is deleted while its
+// parent package remains in the repository (for example
+// `django/contrib/admin/checks.py`), its callers' imports stay inside the
+// repository (`django/contrib/admin/__init__.py`) and their calls stay on
+// `unresolved::extern::` stubs rather than `external::` / `module::pypi:`
+// targets, so ExternalImportTargets and pythonImports do not see them.
+func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
+	type externExpect struct {
+		wantAttr   string
+		importOnly bool
+	}
+	expect := map[string][]externExpect{}
+	addExpect := func(target string, ex externExpect) {
+		for _, cur := range expect[target] {
+			if cur == ex {
+				return
+			}
+		}
+		expect[target] = append(expect[target], ex)
+	}
+	prefix := idx.prefixPath("")
+	for file := range names.files {
+		rel, own := strings.CutPrefix(file, prefix)
+		if !own || !pythonSourcePath(rel) {
+			continue
+		}
+		stem := strings.TrimSuffix(strings.TrimSuffix(rel, ".pyi"), ".py")
+		if stem == "__init__" || stem == "" {
+			continue
+		}
+		stem = strings.TrimSuffix(stem, "/__init__")
+		parts := strings.Split(stem, "/")
+		if len(parts) == 0 {
+			continue
+		}
+		symSet := map[string]struct{}{}
+		for _, n := range idx.graph.GetFileNodes(file) {
+			if n == nil {
+				continue
+			}
+			if n.Kind == graph.KindFile && n.Meta != nil {
+				if reexports, _ := n.Meta[graph.PyReexportsMeta].(map[string]any); len(reexports) > 0 {
+					for name := range reexports {
+						if name != "" && name != graph.PyReexportStar {
+							symSet[name] = struct{}{}
+						}
+					}
+				}
+				continue
+			}
+			if n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
+				symSet[n.Name] = struct{}{}
+			}
+		}
+		last := parts[len(parts)-1]
+		for i := range parts {
+			mod := strings.Join(parts[i:], ".")
+			addExpect("unresolved::extern::"+mod+"::"+last, externExpect{importOnly: true})
+			for sym := range symSet {
+				addExpect("unresolved::extern::"+mod+"::"+sym, externExpect{})
+				addExpect("unresolved::extern::"+mod+"."+sym+"::"+sym, externExpect{})
+			}
+			for j := i + 1; j < len(parts); j++ {
+				parentMod := strings.Join(parts[i:j], ".")
+				attrPath := strings.Join(parts[j:], ".")
+				addExpect("external-call::dep::"+parentMod, externExpect{wantAttr: attrPath})
+				for sym := range symSet {
+					addExpect("unresolved::extern::"+parentMod+"::"+sym, externExpect{wantAttr: attrPath})
+					addExpect("dep::"+parentMod+"::"+sym, externExpect{wantAttr: attrPath})
+				}
+			}
+		}
+	}
+	if len(expect) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for target, edges := range idx.graph.GetInEdgesByNodeIDs(slices.Collect(maps.Keys(expect))) {
+		allowed := expect[target]
+		for _, e := range edges {
+			if e == nil || !pythonSourcePath(e.FilePath) {
+				continue
+			}
+			relCaller, own := strings.CutPrefix(e.FilePath, prefix)
+			if !own {
+				continue
+			}
+			matched := false
+			for _, ex := range allowed {
+				if ex.importOnly {
+					if e.Kind == graph.EdgeImports {
+						matched = true
+						break
+					}
+					continue
+				}
+				switch e.Kind {
+				case graph.EdgeCalls, graph.EdgeImports, graph.EdgeInstantiates, graph.EdgeReferences, graph.EdgeExtends:
+				default:
+					continue
+				}
+				if stringMeta(e.Meta, "py_attr_path") == ex.wantAttr {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(relCaller)))
+			if _, dup := seen[abs]; !dup {
+				seen[abs] = struct{}{}
+				out = append(out, abs)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }

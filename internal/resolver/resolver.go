@@ -8656,6 +8656,42 @@ func (r *Resolver) noteImportTargetReindexes(batch []graph.UnresolvedEdgeTargetR
 // only a directory entry point counts for a bare specifier, and a declared
 // external npm dependency contributes no in-repo directory at all.
 func (r *Resolver) importedDirForSpec(callerFile, spec string) string {
+	if isPythonSourcePath(callerFile) && strings.Contains(spec, ".") && isDottedPythonModule(spec) {
+		callerRepo := ""
+		if n := r.graph.GetNode(callerFile); n != nil {
+			callerRepo = n.RepoPrefix
+		}
+		if file, _ := r.resolvePythonDottedImport(spec, callerRepo); file != "" {
+			return filePathDir(file)
+		}
+		top, _, _ := strings.Cut(spec, ".")
+		if isPythonStdlibTop(top) {
+			return ""
+		}
+		stem := strings.ReplaceAll(spec, ".", "/")
+		keys := []string{lastPathComponent(stem)}
+		if dir := filePathDir(stem); dir != "" && dir != "." && dir != "/" {
+			if parent := lastPathComponent(dir); parent != "" && parent != keys[0] {
+				keys = append(keys, parent)
+			}
+		}
+		for _, key := range keys {
+			if key == "" {
+				continue
+			}
+			for _, files := range [][]graph.FileNodeIdentity{r.dirIndex[key], r.lastDirIndex[key]} {
+				for _, f := range files {
+					if callerRepo != "" && f.RepoPrefix != callerRepo {
+						continue
+					}
+					if pythonModuleFileMatches(f.FilePath, spec) {
+						return filePathDir(f.FilePath)
+					}
+				}
+			}
+		}
+		return ""
+	}
 	bare := isJSTSBareSpecifier(callerFile, spec)
 	if bare && declaresExternalNpmDep(r.npmDep, callerFile, spec) {
 		return ""

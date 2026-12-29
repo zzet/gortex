@@ -420,31 +420,54 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 			return false
 		}
 		subMod := importPath + "." + attrPath
-		// Only try the submodule reading when importPath.attrPath maps to an
-		// indexed module file, and skip the `from a.b import f` reading so
-		// `pkg.Cls.method()` never binds to class Cls and outside chains like
-		// `datetime.datetime.now()` keep their original classification.
-		file, _ := r.resolvePythonDottedImport(subMod, callerRepo)
-		if file == "" {
-			return false
-		}
+		// Only try the submodule reading for the exact subMod path (skipping
+		// the `from a.b import f` reading so `pkg.Cls.method()` never binds
+		// to class Cls and outside chains like `datetime.datetime.now()` keep
+		// their original classification). Prefer a module under the
+		// repository's import roots ("" or "src"); on a miss (for example a
+		// package below `lib/`), fall back to pythonModuleFileMatches for
+		// subMod, and finally check for a class nested inside a class of
+		// importPath (e.g. `nodes.Collector.CollectError`).
 		candidates, err := r.cachedFindExternNodesByName(symbol, e)
 		if err != nil {
 			return false
 		}
+		if file, _ := r.resolvePythonDottedImport(subMod, callerRepo); file != "" {
+			if match := matchPythonModuleNode(candidates, func(fp string) bool {
+				return fp == file
+			}, callerRepo); match != nil {
+				r.bindPythonModuleExtern(e, match, callerRepo, stats)
+				return true
+			}
+			if path.Base(file) == "__init__.py" {
+				if initNode := r.cachedGetNode(file); initNode != nil {
+					if match := r.pythonReexportedNode(e, []*graph.Node{initNode}, symbol, callerRepo); match != nil {
+						r.bindPythonModuleExtern(e, match, callerRepo, stats)
+						return true
+					}
+				}
+			}
+			return false
+		}
+		top, _, _ := strings.Cut(importPath, ".")
+		if isPythonStdlibTop(top) {
+			return false
+		}
 		if match := matchPythonModuleNode(candidates, func(fp string) bool {
-			return fp == file
+			return pythonModuleFileMatches(fp, subMod)
 		}, callerRepo); match != nil {
 			r.bindPythonModuleExtern(e, match, callerRepo, stats)
 			return true
 		}
-		if path.Base(file) == "__init__.py" {
-			if initNode := r.cachedGetNode(file); initNode != nil {
-				if match := r.pythonReexportedNode(e, []*graph.Node{initNode}, symbol, callerRepo); match != nil {
-					r.bindPythonModuleExtern(e, match, callerRepo, stats)
-					return true
-				}
+		if inits := r.pythonPackageInits(subMod, callerRepo); len(inits) > 0 {
+			if match := r.pythonReexportedNode(e, inits, symbol, callerRepo); match != nil {
+				r.bindPythonModuleExtern(e, match, callerRepo, stats)
+				return true
 			}
+		}
+		if match := r.matchPythonNestedClass(candidates, importPath, attrPath, callerRepo); match != nil {
+			r.bindPythonModuleExtern(e, match, callerRepo, stats)
+			return true
 		}
 		return false
 	}
@@ -486,6 +509,33 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 		}
 	}
 	return false
+}
+
+// matchPythonNestedClass matches a unique KindType candidate in importPath
+// enclosed inside a KindType named attrPath (for example
+// `nodes.Collector.CollectError` in pytest), without ever matching methods or
+// top-level functions.
+func (r *Resolver) matchPythonNestedClass(candidates []*graph.Node, importPath, attrPath, callerRepo string) *graph.Node {
+	if attrPath == "" || strings.Contains(attrPath, ".") {
+		return nil
+	}
+	var nested []*graph.Node
+	for _, c := range candidates {
+		if c == nil || c.Kind != graph.KindType || !pythonModuleFileMatches(c.FilePath, importPath) {
+			continue
+		}
+		outer := r.cachedGetNode(c.FilePath + "::" + attrPath)
+		if outer == nil || outer.Kind != graph.KindType {
+			continue
+		}
+		if outer.StartLine < c.StartLine && c.EndLine <= outer.EndLine {
+			nested = append(nested, c)
+		}
+	}
+	if len(nested) == 0 {
+		return nil
+	}
+	return matchPythonModuleNode(nested, func(string) bool { return true }, callerRepo)
 }
 
 func (r *Resolver) bindPythonModuleExtern(e *graph.Edge, match *graph.Node, callerRepo string, stats *ResolveStats) {

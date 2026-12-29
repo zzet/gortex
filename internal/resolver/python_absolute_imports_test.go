@@ -677,3 +677,144 @@ func TestResolveExtern_PythonCallInRepoNarrowCheck(t *testing.T) {
 		assert.Equal(t, 1, stats.External)
 	})
 }
+
+func TestResolvePythonSubmoduleBelowLib(t *testing.T) {
+	t.Run("package below lib/ resolves submodule function and re-export", func(t *testing.T) {
+		resolveLambda := &graph.Node{
+			ID: "repo/lib/sqlalchemy/testing/util.py::resolve_lambda", Kind: graph.KindFunction,
+			Name: "resolve_lambda", FilePath: "repo/lib/sqlalchemy/testing/util.py", RepoPrefix: "repo",
+		}
+		skipTest := &graph.Node{
+			ID: "repo/lib/sqlalchemy/testing/config_impl.py::skip_test", Kind: graph.KindFunction,
+			Name: "skip_test", FilePath: "repo/lib/sqlalchemy/testing/config_impl.py", RepoPrefix: "repo",
+		}
+		configInit := &graph.Node{
+			ID: "repo/lib/sqlalchemy/testing/config/__init__.py", Kind: graph.KindFile,
+			Name: "__init__.py", FilePath: "repo/lib/sqlalchemy/testing/config/__init__.py", RepoPrefix: "repo",
+			Meta: map[string]any{
+				graph.PyReexportsMeta: map[string]any{
+					"skip_test": "sqlalchemy.testing.config_impl#skip_test",
+				},
+			},
+		}
+		eUtil := &graph.Edge{
+			From: "repo/test/test_suite.py::test_it", To: "unresolved::extern::sqlalchemy.testing::resolve_lambda",
+			Kind: graph.EdgeCalls, FilePath: "repo/test/test_suite.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "sqlalchemy.testing", "py_attr_path": "util"},
+		}
+		eConfig := &graph.Edge{
+			From: "repo/test/test_suite.py::test_it", To: "unresolved::extern::sqlalchemy.testing::skip_test",
+			Kind: graph.EdgeCalls, FilePath: "repo/test/test_suite.py", Line: 6,
+			Meta: map[string]any{"py_import_path": "sqlalchemy.testing", "py_attr_path": "config"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{
+				"repo/lib/sqlalchemy/__init__.py",
+				"repo/lib/sqlalchemy/testing/__init__.py",
+				"repo/lib/sqlalchemy/testing/util.py",
+				"repo/lib/sqlalchemy/testing/config_impl.py",
+			},
+			[]*graph.Node{resolveLambda, skipTest, configInit}, eUtil, eConfig)
+
+		stats := resolvePyExtern(r, eUtil)
+		assert.Equal(t, resolveLambda.ID, eUtil.To)
+		assert.Equal(t, 1, stats.Resolved)
+
+		stats = resolvePyExtern(r, eConfig)
+		assert.Equal(t, skipTest.ID, eConfig.To)
+		assert.Equal(t, 1, stats.Resolved)
+	})
+
+	t.Run("negative: stdlib chain does not fall back to lib/ file", func(t *testing.T) {
+		fakeJoin := &graph.Node{
+			ID: "repo/lib/os/path/__init__.py::join", Kind: graph.KindFunction,
+			Name: "join", FilePath: "repo/lib/os/path/__init__.py", RepoPrefix: "repo",
+		}
+		e := &graph.Edge{
+			From: "repo/test/test_suite.py::test_it", To: "unresolved::extern::os::join",
+			Kind: graph.EdgeCalls, FilePath: "repo/test/test_suite.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "os", "py_attr_path": "path"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{"repo/lib/os/path/__init__.py"}, []*graph.Node{fakeJoin}, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "repo::stdlib::os::join", e.To)
+		assert.Equal(t, 1, stats.External)
+	})
+}
+
+func TestResolvePythonNestedClassInModule(t *testing.T) {
+	collector := &graph.Node{
+		ID: "repo/src/_pytest/nodes.py::Collector", Kind: graph.KindType,
+		Name: "Collector", FilePath: "repo/src/_pytest/nodes.py", RepoPrefix: "repo",
+		StartLine: 10, EndLine: 30,
+	}
+	collectError := &graph.Node{
+		ID: "repo/src/_pytest/nodes.py::CollectError", Kind: graph.KindType,
+		Name: "CollectError", FilePath: "repo/src/_pytest/nodes.py", RepoPrefix: "repo",
+		StartLine: 12, EndLine: 15,
+	}
+	otherCls := &graph.Node{
+		ID: "repo/src/_pytest/nodes.py::Other", Kind: graph.KindType,
+		Name: "Other", FilePath: "repo/src/_pytest/nodes.py", RepoPrefix: "repo",
+		StartLine: 35, EndLine: 45,
+	}
+	collectMethod := &graph.Node{
+		ID: "repo/src/_pytest/nodes.py::Collector.collect", Kind: graph.KindMethod,
+		Name: "collect", FilePath: "repo/src/_pytest/nodes.py", RepoPrefix: "repo",
+		StartLine: 18, EndLine: 22,
+	}
+
+	eNested := &graph.Edge{
+		From: "repo/testing/test_nodes.py::test_it", To: "unresolved::extern::_pytest.nodes::CollectError",
+		Kind: graph.EdgeCalls, FilePath: "repo/testing/test_nodes.py", Line: 5,
+		Meta: map[string]any{"py_import_path": "_pytest.nodes", "py_attr_path": "Collector"},
+	}
+	eWrongOuter := &graph.Edge{
+		From: "repo/testing/test_nodes.py::test_it", To: "unresolved::extern::_pytest.nodes::CollectError",
+		Kind: graph.EdgeCalls, FilePath: "repo/testing/test_nodes.py", Line: 6,
+		Meta: map[string]any{"py_import_path": "_pytest.nodes", "py_attr_path": "Other"},
+	}
+	eMethod := &graph.Edge{
+		From: "repo/testing/test_nodes.py::test_it", To: "unresolved::extern::_pytest.nodes::collect",
+		Kind: graph.EdgeCalls, FilePath: "repo/testing/test_nodes.py", Line: 7,
+		Meta: map[string]any{"py_import_path": "_pytest.nodes", "py_attr_path": "Collector"},
+	}
+	r := seedPythonExternGraphWithFiles(t, "repo/testing/test_nodes.py", "repo",
+		[]string{"repo/src/_pytest/__init__.py", "repo/src/_pytest/nodes.py"},
+		[]*graph.Node{collector, collectError, otherCls, collectMethod},
+		eNested, eWrongOuter, eMethod)
+
+	stats := resolvePyExtern(r, eNested)
+	assert.Equal(t, collectError.ID, eNested.To)
+	assert.Equal(t, 1, stats.Resolved)
+
+	stats = resolvePyExtern(r, eWrongOuter)
+	assert.Equal(t, "unresolved::extern::_pytest.nodes::CollectError", eWrongOuter.To)
+	assert.Equal(t, 1, stats.Unresolved)
+
+	stats = resolvePyExtern(r, eMethod)
+	assert.Equal(t, "unresolved::extern::_pytest.nodes::collect", eMethod.To)
+	assert.Equal(t, 1, stats.Unresolved)
+}
+
+func TestEdgeShapeSeparatesPythonAttrPath(t *testing.T) {
+	r := New(graph.New())
+	mk := func(attrPath string) *graph.Edge {
+		meta := map[string]any{"py_import_path": "flask"}
+		if attrPath != "" {
+			meta["py_attr_path"] = attrPath
+		}
+		return &graph.Edge{
+			From: "repo/app.py::use", To: "unresolved::extern::flask::dumps",
+			Kind: graph.EdgeCalls, FilePath: "repo/app.py", Line: 5, Meta: meta,
+		}
+	}
+	sBare := r.edgeShape(mk(""))
+	sJSON := r.edgeShape(mk("json"))
+	sOther := r.edgeShape(mk("other"))
+	assert.NotEqual(t, sBare, sJSON)
+	assert.NotEqual(t, sJSON, sOther)
+	assert.NotEqual(t, sBare, sOther)
+}
