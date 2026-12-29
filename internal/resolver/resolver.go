@@ -778,6 +778,11 @@ type Resolver struct {
 	csharpNSByFile map[string]csharpFileNS
 	csharpNSMu     sync.RWMutex
 
+	// javaImportsByFile memoises the types that each Java file imports one by
+	// one. It lives as long as csharpNSByFile, under the same lock. See
+	// java_import_narrow.go.
+	javaImportsByFile map[string]map[string]string
+
 	// csharpGlobalByDir maps a compilation-unit key (nearest-ancestor
 	// csproj directory, else the declaring file's directory) to the
 	// namespaces its files' `global using` directives import;
@@ -3964,6 +3969,7 @@ func (r *Resolver) clearLookupCache() {
 	r.rustExamples.Clear()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
+	r.javaImportsByFile = nil
 	r.csharpNSMu.Unlock()
 }
 
@@ -3985,6 +3991,7 @@ func (r *Resolver) clearCSharpVisibilityCaches() {
 	r.csharpGlobalByDir = nil
 	r.csharpProjDirs = nil
 	r.csharpNSByFile = nil
+	r.javaImportsByFile = nil
 	r.csharpTypeNodesByName = nil
 	r.csharpAncestorsByType = nil
 	r.csharpMemberNamesByType = nil

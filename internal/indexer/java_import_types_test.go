@@ -1,8 +1,9 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,9 +35,10 @@ func typeLinksOf(g graph.Reader, file string) []string {
 // The import that names a type decides what its simple name means in a Java file.
 func TestJavaTypeFollowsItsImport(t *testing.T) {
 	const (
-		use       = "class Use {\n    Object make() { return new Test(); }\n}\n"
-		otherTest = "package app.other;\n\npublic class Test {}\n"
-		link      = " instantiates repo/app/other/Test.java::Test"
+		use         = "class Use {\n    Object make() { return new Test(); }\n}\n"
+		otherTest   = "package app.other;\n\npublic class Test {}\n"
+		samePackage = "package app;\n\npublic class Test {}\n"
+		kotlinUse   = "package app\n\nimport app.other.Test\n\nclass Use : Test() {\n    val made: Test = Test()\n}\n"
 	)
 	for _, tc := range []struct {
 		name  string
@@ -53,7 +55,7 @@ func TestJavaTypeFollowsItsImport(t *testing.T) {
 		{"a whole package", map[string]string{"app/Use.java": "package app;\n\nimport app.other.*;\n\n" + use, "app/other/Test.java": otherTest}, "repo/app/other/Test.java::Test"},
 		{"the nested types of a class", map[string]string{"app/Use.java": "package app;\n\nimport org.junit.Test.*;\n\n" + use, "app/Test.java": "package app;\n\nclass Test {}\n"}, "repo/app/Test.java::Test"},
 		{"a static method", map[string]string{"app/Use.java": "package app;\n\nimport static org.junit.Make.Test;\n\n" + use, "app/Test.java": "package app;\n\nclass Test {}\n"}, "repo/app/Test.java::Test"},
-		{"its own nested type", map[string]string{"app/Use.java": "package app;\n\nimport org.junit.Test;\n\nclass Use {\n    Object make() { return new Test(); }\n    static class Test {}\n}\n"}, "repo/app/Use.java::Test"},
+		{"its own nested type", map[string]string{"app/Use.java": "package app;\n\nimport org.junit.Test;\n\nclass Use {\n    Object make() { return new Test(); }\n    static class Test {}\n}\n", "app/other/Test.java": otherTest}, "repo/app/Use.java::Test"},
 		{"written with its package", map[string]string{"app/Use.java": "package app;\n\nimport org.junit.Test;\n\nclass Use {\n    Object make() { return new app.other.Test(); }\n}\n", "app/other/Test.java": otherTest}, "repo/app/other/Test.java::Test"},
 		{"a Kotlin type", map[string]string{"app/Use.java": "package app;\n\nimport app.other.Test;\n\n" + use, "app/other/Types.kt": "package app.other\n\nclass Test\n"}, "repo/app/other/Types.kt::Test"},
 	} {
@@ -77,36 +79,61 @@ func TestJavaTypeFollowsItsImport(t *testing.T) {
 		})
 	}
 
-	// An annotation and a parent, as in a test class. A save that only changes the import
-	// gives the links of a new index.
-	t.Run("the import changes", func(t *testing.T) {
-		file := func(imported string) string {
-			return "package app;\n\nimport " + imported + ".Test;\n\nclass Use extends Test {\n    @Test\n    Object make() { return new Test(); }\n}\n"
+	// Only the imports of Java files count here. These are the links that a Kotlin file had before.
+	kotlinLinks := []string{"5 extends repo/app/Test.java::Test", "6 instantiates repo/app/Test.java::Test"}
+	t.Run("a Kotlin file", func(t *testing.T) {
+		dir := builderTempDir(t, "repo")
+		builderWriteTree(t, dir, map[string]string{"app/Use.kt": kotlinUse, "app/Test.java": samePackage, "app/other/Test.java": otherTest})
+		store := builderOpenStore(t, "new")
+		builderIndex(t, store, dir)
+		require.Equal(t, kotlinLinks, typeLinksOf(store, "repo/app/Use.kt"))
+	})
+
+	// An annotation and a parent, as in a test class. Each save gives the links of a new index.
+	t.Run("saves", func(t *testing.T) {
+		const inPackage, inOther = "repo/app/Test.java::Test", "repo/app/other/Test.java::Test"
+		use := func(imported string) string {
+			return "package app;\n\n" + imported + "\n\nclass Use extends Test {\n    @Test\n    Object make() { return new Test(); }\n}\n"
 		}
 		dir := builderTempDir(t, "repo")
-		builderWriteTree(t, dir, map[string]string{"app/Use.java": file("org.junit"), "app/other/Test.java": otherTest})
+		builderWriteTree(t, dir, map[string]string{"app/Use.java": use("import org.junit.Test;"), "app/Use.kt": kotlinUse, "app/Test.java": samePackage, "app/other/Test.java": otherTest})
 		store := builderOpenStore(t, "saves")
 		idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
 		defer idx.Close()
 		idx.SetRepoPrefix(builderRepoPrefix)
 		_, err := idx.Index(dir)
 		require.NoError(t, err)
-		require.NotContains(t, typeLinksOf(store, "repo/app/Use.java"), "7"+link)
-		for i, imported := range []string{"app.other", "org.junit", "app.other"} {
-			step := map[string]string{"app/Use.java": file(imported)}
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "app", "Use.java"), []byte(step["app/Use.java"]), 0o600))
-			_, err := idx.IncrementalReindexPaths(dir, slices.Sorted(maps.Keys(step)))
-			require.NoError(t, err)
+		for i, step := range []struct {
+			name, file, text string // no text: the file is deleted
+			want             string // what Test means in Use.java, "" if the links stay open
+		}{
+			{"a type of the project", "app/Use.java", use("import app.other.Test;"), inOther},
+			{"a library", "app/Use.java", use("import org.junit.Test;"), ""},
+			{"back", "app/Use.java", use("import app.other.Test;"), inOther},
+			{"no import", "app/Use.java", use(""), inPackage},
+			{"the import again", "app/Use.java", use("import app.other.Test;"), inOther},
+			{"the type deleted", "app/other/Test.java", "", ""},
+			{"the type restored", "app/other/Test.java", otherTest, inOther},
+		} {
+			file := filepath.Join(dir, filepath.FromSlash(step.file))
+			if step.text == "" {
+				require.NoError(t, os.Remove(file), step.name)
+			} else {
+				require.NoError(t, os.WriteFile(file, []byte(step.text), 0o600), step.name)
+			}
+			_, err := idx.IncrementalReindexPaths(dir, []string{step.file})
+			require.NoError(t, err, step.name)
 			clean := builderOpenStore(t, fmt.Sprint("clean", i))
 			builderIndex(t, clean, dir)
 			links := typeLinksOf(store, "repo/app/Use.java")
-			require.Equal(t, typeLinksOf(clean, "repo/app/Use.java"), links, "step %d", i+1)
-			if imported == "app.other" {
-				require.Contains(t, links, "7"+link)
-				require.Contains(t, links, "5 references repo/app/other/Test.java::Test")
-				require.Contains(t, links, "6 references repo/app/other/Test.java::Test")
-			} else {
-				require.NotContains(t, fmt.Sprint(links), "app/other/Test.java")
+			require.Equal(t, typeLinksOf(clean, "repo/app/Use.java"), links, step.name)
+			require.Equal(t, kotlinLinks, typeLinksOf(store, "repo/app/Use.kt"), step.name)
+			if step.want == "" {
+				require.NotContains(t, fmt.Sprint(links), "Test.java::Test", step.name)
+				continue
+			}
+			for _, link := range []string{"5 references ", "6 references ", "7 instantiates "} {
+				require.Contains(t, links, link+step.want, step.name)
 			}
 		}
 	})
