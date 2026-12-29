@@ -1,0 +1,163 @@
+package indexer
+
+import (
+	"context"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"weak"
+
+	"github.com/zzet/gortex/internal/graphview"
+)
+
+// A journal starts at a checked disk inventory. Every notification records a
+// path before aggregation, and only a successful point publication can extend
+// the chain of accepted source observations. A gap costs a full proof.
+const relationPathLimit = 64
+
+type relationJournal struct {
+	coverageLost atomic.Bool
+	filteredGit  atomic.Int64
+	events       atomic.Uint64
+	active       atomic.Bool
+
+	mu      sync.Mutex
+	cert    *relationCertificate
+	covered graphview.BaseSourceStamp
+	dirty   map[string]bool // relative path -> published since the last notification
+
+	barriers relationBarriers
+	work     relationFlights
+}
+
+func (j *relationJournal) directoryChanged() {
+	// The Linux backend does not report every failed dynamic inotify
+	// registration. No later marker at the root can prove the missing
+	// subtree. Only a new registration may establish coverage again.
+	if runtime.GOOS == "linux" {
+		j.coverageLost.Store(true)
+	}
+	j.invalidate()
+}
+
+func (j *relationJournal) discardLocked() {
+	j.active.Store(false)
+	j.cert = nil
+	j.covered = graphview.BaseSourceStamp{}
+	j.dirty = nil
+}
+
+func (j *relationJournal) invalidate() {
+	j.mu.Lock()
+	j.events.Add(1)
+	j.discardLocked()
+	j.mu.Unlock()
+}
+
+func (j *relationJournal) record(rel string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.events.Add(1)
+	if j.cert != nil {
+		j.recordLocked(filepath.ToSlash(rel), false)
+	}
+}
+
+func (j *relationJournal) recordLocked(rel string, published bool) {
+	_, directory := j.cert.inventory.directories[rel]
+	_, known := j.dirty[rel]
+	if directory || !known && len(j.dirty) >= relationPathLimit {
+		j.discardLocked()
+		return
+	}
+	if j.dirty == nil {
+		j.dirty = make(map[string]bool)
+	}
+	j.dirty[rel] = published
+}
+
+func (j *relationJournal) advance(from, to graphview.BaseSourceStamp, rel string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.events.Add(1)
+	if j.cert == nil || j.covered != from {
+		j.discardLocked()
+		return
+	}
+	j.covered = to
+	j.recordLocked(rel, true)
+}
+
+func (j *relationJournal) publish(idx *Indexer, source graphview.BaseSourceStamp, stamp relationWatchStamp, inventory *relationInventory) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.events.Load() != stamp.events || j.coverageLost.Load() {
+		return
+	}
+	j.cert = &relationCertificate{index: weak.Make(idx), watch: stamp, inventory: inventory}
+	j.covered = source
+	j.dirty = nil
+	j.active.Store(true)
+}
+
+func (j *relationJournal) plan(idx *Indexer, source graphview.BaseSourceStamp, stamp relationWatchStamp) (*relationCertificate, []string, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	cert := j.cert
+	if cert == nil || cert.index.Value() != idx || j.covered != source || j.events.Load() != stamp.events ||
+		cert.watch.relationCoverage != stamp.relationCoverage {
+		return nil, nil, false
+	}
+	if len(j.dirty) == 0 {
+		if stamp != cert.watch {
+			return nil, nil, false
+		}
+		return cert, nil, false
+	}
+	var refresh bool
+	paths := make([]string, 0, len(j.dirty))
+	for rel, published := range j.dirty {
+		paths = append(paths, rel)
+		refresh = refresh || !published
+	}
+	return cert, paths, refresh
+}
+
+// Bring ordinary native saves forward instead of making a strict read wait
+// for the debounce and then queue a second reparse. A running timer still
+// owns its callback, so reset only one we stopped while holding its lock.
+func (w *Watcher) settleRelationPoints(ctx context.Context) error {
+	for {
+		w.mu.Lock()
+		if w.stopping || len(w.mutationWaiters) == 0 {
+			w.mu.Unlock()
+			return ctx.Err()
+		}
+		for path, timer := range w.pending {
+			waiter := w.mutationWaiters[path][w.pendingGeneration[path]]
+			if waiter.native && !waiter.retry && waiter.timerObservation == nil && timer.Stop() {
+				timer.Reset(0)
+			}
+		}
+		if w.relationWake == nil {
+			w.relationWake = make(chan struct{})
+		}
+		wake := w.relationWake
+		w.mu.Unlock()
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.done:
+			return errWatcherStopped
+		}
+	}
+}
+
+func (w *Watcher) wakeRelationReadersLocked() {
+	if w.relationWake != nil {
+		close(w.relationWake)
+		w.relationWake = nil
+	}
+}

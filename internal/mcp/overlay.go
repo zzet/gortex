@@ -316,7 +316,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				// Only this selection may serve a linked checkout's withdrawn
 				// working tree, and only to the reads that bind projections.
 				selectCtx := s.withLinkedPendingRead(ctx, &req, legacyName, freshness, capabilities)
-				view, viewErr = s.resolveRequestView(change.from(selectCtx), selector, s.requestViewPolicy(&req, freshness))
+				policy := s.requestViewPolicy(&req, freshness)
+				policy.strictRelations = strictRelationRequest(legacyName, freshness)
+				view, viewErr = s.resolveRequestView(change.from(selectCtx), selector, policy)
 			}
 			if viewErr != nil {
 				control := checkoutControlFromContext(ctx)
@@ -354,9 +356,21 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Publishing is a no-op when no firewall frame is above us (an
 		// unbounded call).
 		noteRetainedRequest(ctx, view, scope)
+		dedicated := view != nil && view.dedicatedRead != nil
+		if dedicated {
+			ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, view.freshnessOutcome().deadline)
+			var release func()
+			ctx, release = s.captureExplicitFreshness(ctx, req)
+			if release == nil {
+				return mcp.NewToolResultError(exactnessWithdrawnRefusal(baseChangedFallbackReason).Error()), nil
+			}
+			defer release()
+		}
 		ctx = withConsumerWaitDeadline(ctx, legacyName, freshness)
-		if refusal := s.awaitWatchedFreshness(ctx, legacyName, req, freshness); refusal != nil {
-			return refusal, nil
+		if !dedicated {
+			if refusal := s.awaitWatchedFreshness(ctx, legacyName, req, freshness); refusal != nil {
+				return refusal, nil
+			}
 		}
 		ctx = projectedReadBudgetAfterFreshness(ctx)
 		if requireExactView && view != nil && view.rider != nil && !view.rider.Exact {
@@ -458,16 +472,22 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			ctx = withDiffContextTrimHint(ctx)
 		}
 		ctx = withExplicitBudget(ctx, req)
-		ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
 		// A fresh relation read reads only while no indexed file is half
 		// replaced, and is voided if a replacement began or ended during it
 		// (fresh_read_replace_guard.go).
 		var replaceGuard *freshReadGuard
 		var replaceIDs, replaceFiles []string
-		if freshReadReplaceGuarded(ctx, legacyName, req, freshness) {
-			_, replaceIDs, replaceFiles = freshnessTargets(legacyName, req)
+		if dedicated || freshReadReplaceGuarded(ctx, legacyName, req, freshness) {
+			var baseRepo string
+			if dedicated {
+				// Only the named BASE reader excludes sibling repositories. AUTO
+				// still proves the entire corpus, even for one explicit symbol.
+				baseRepo = baseNarrowedRepoPrefix(view)
+			} else {
+				_, replaceIDs, replaceFiles = freshnessTargets(legacyName, req)
+			}
 			guard, pending, waitErr := s.awaitQuietReplace(ctx, freshness.effectiveDeadline(time.Now(), ctx),
-				s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles))
+				s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles), baseRepo)
 			if waitErr != nil {
 				return nil, waitErr
 			}
@@ -482,9 +502,19 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if view != nil && len(view.pendingGraphProjectionKeys) > 0 {
 			ctx = withRequestProjectionFacts(ctx)
 		}
-		walkCtx, refuseParked := withFreshImpactWalks(ctx, legacyName, req, freshness)
-		res, hErr := s.invokeAcknowledgedLeaf(walkCtx, req, h)
-		res = refuseParked(res, hErr)
+		// Resolve direct selectors only inside the guard. Facades do this at
+		// their normalized leaf. A recoverable miss needs the same overlap
+		// and owner checks as a hit: repository eviction can hide a target.
+		var hErr error
+		if dedicated && req.Params.Name == legacyName {
+			res, hErr = s.bindDedicatedRelations(ctx, view.dedicatedRead, &req)
+		}
+		if res == nil && hErr == nil {
+			ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+			walkCtx, refuseParked := withFreshImpactWalks(ctx, legacyName, req, freshness)
+			res, hErr = s.invokeAcknowledgedLeaf(walkCtx, req, h)
+			res = refuseParked(res, hErr)
+		}
 		// A refusal carries no answer to tear, so it stands. Audited reads
 		// with a projection allowance are checked later, once their own
 		// ownership checks have passed (below).
@@ -492,7 +522,18 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		replaceAudited := auditedProjectionRead && replaceAllowance
 		if replaceGuard != nil && !replaceAudited && hErr == nil && (res == nil || !res.IsError) &&
 			replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
+			if dedicated {
+				return freshReadReplacePending(view.freshnessOutcome().waited), nil
+			}
 			return nil, errFreshReadReplaced
+		}
+		if dedicated && hErr == nil && res != nil && !res.IsError {
+			if err := s.validateDedicatedRelations(ctx, view, req); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			if view.dedicatedRead.guidance {
+				return res, nil
+			}
 		}
 		if hErr == nil && res != nil && !res.IsError && lateExactnessRefusalIsSafe(req.Params.Name) {
 			if err := contractCoreReadError(ctx); err != nil {

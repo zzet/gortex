@@ -714,22 +714,22 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		generation uint64
 	}
 	states := make(map[string]pathState)
+	// Test reader ownership before scanning pending bytes for a target
+	// name. A narrowed BASE cannot read a sibling; AUTO still covers it.
+	base := baseNarrowedRepoPrefix(requestViewFromContext(ctx))
 	scopedKey := func(path string) (string, bool) {
-		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, path), prefix+"/") {
-				return "", false
-			}
-		}
-		if len(ids)+len(files) > 0 && !inScope(path) {
+		key := s.repoRelativeForRequest(ctx, path)
+		if base != "" && !strings.HasPrefix(key, base+"/") || len(ids)+len(files) > 0 && !inScope(path) {
 			return "", false
 		}
-		if scope == "file" && s.hasRequestProjectionFact(ctx, path) {
-			return "", false
-		}
-		return s.repoRelativeForRequest(ctx, path), true
+		return key, true
+	}
+	unprojectedKey := func(path string) (string, bool) {
+		key, ok := scopedKey(path)
+		return key, ok && (scope != "file" || !s.hasRequestProjectionFact(ctx, path))
 	}
 	put := func(path, state string, generation uint64) {
-		key, ok := scopedKey(path)
+		key, ok := unprojectedKey(path)
 		if !ok {
 			return
 		}
@@ -738,7 +738,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		}
 	}
 	putReconcile := func(path, state string) {
-		if key, ok := scopedKey(path); ok {
+		if key, ok := unprojectedKey(path); ok {
 			prior := states[key]
 			if prior.state != "failed" {
 				states[key] = pathState{state, prior.generation}
@@ -753,13 +753,8 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 	}
 	for file, reason := range deferredFiles {
 		if reason == "watcher_unavailable" {
-			if len(ids)+len(files) > 0 && !inScope(file) {
+			if _, ok := scopedKey(file); !ok {
 				continue
-			}
-			if len(ids)+len(files) == 0 {
-				if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
-					continue
-				}
 			}
 			label.backgroundMissing = true
 			put(file, "pending", 0)
@@ -771,15 +766,10 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		}
 	}
 	for _, file := range storeBusyFiles {
-		if len(ids)+len(files) > 0 && !inScope(file) {
+		key, ok := scopedKey(file)
+		if !ok {
 			continue
 		}
-		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
-				continue
-			}
-		}
-		key := s.repoRelativeForRequest(ctx, file)
 		prior := states[key]
 		if prior.state != "failed" {
 			states[key] = pathState{"pending", prior.generation}
@@ -1105,6 +1095,15 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 		}
 		for _, id := range ids {
 			file := graph.IDFile(id)
+			if file == "" {
+				// A partial file impact can walk a bound file node. Its ID
+				// is the path itself, not a path::symbol handle.
+				if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil {
+					if node := s.readerFor(ctx).GetNode(id); node != nil && node.Kind == graph.KindFile {
+						file = node.FilePath
+					}
+				}
+			}
 			if file == "" || !inScope(file) {
 				return label
 			}
@@ -1212,6 +1211,10 @@ func (s *Server) canonicalFreshnessPrefixes(ctx context.Context) []string {
 // Whether the answer can carry the label (compact text cannot) is decided
 // where the label is claimed: compact is not an option of every tool.
 func (s *Server) captureExplicitFreshness(ctx context.Context, req mcp.CallToolRequest) (context.Context, func()) {
+	// A nested facade must not reset the beginning of a strict read.
+	if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil && ctx.Value(explicitFreshnessPinKey{}) != nil {
+		return ctx, nil
+	}
 	if !requestBoolArg(&req, requireFreshArgName) || s.materializer == nil || s.materializer.Leases == nil || s.multiIndexer == nil {
 		return ctx, nil
 	}

@@ -3,6 +3,7 @@ package indexer
 import (
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/excludes"
@@ -24,47 +25,48 @@ type watcherExcludeFilter struct{ w *Watcher }
 // ShouldInclude reports whether the backend should deliver an event for
 // path. A watcher with no matcher includes everything.
 func (f *watcherExcludeFilter) ShouldInclude(path string) bool {
-	// Handshake probes are the watcher's own liveness signal, not repository
-	// content, and the startup barrier writes them into <root>/.git so they
-	// stay out of git status. Excluding them here would drop the very event
-	// Start is waiting for and hang the barrier until it times out. Every
-	// downstream consumer (mergeInitialReplayEvent, the barrier tail loop,
-	// handleEvent) already discards probe paths, so admitting them costs one
-	// channel send and never reaches the indexer.
-	if isProbeMarkerPath(path) {
-		return true
-	}
 	if f == nil || f.w == nil {
 		return true
 	}
-	m := f.w.recentExcludeMatcher()
-	if m == nil {
+	w := f.w
+	path = w.eventPath(path)
+	if w.isProbeMarkerPath(path) {
 		return true
 	}
-	path = f.w.eventPath(path)
-	root := f.w.indexer.rootPath
+	m := w.recentExcludeMatcher()
+	root := w.indexer.rootPath
 	if root == "" {
-		return !m.MatchRelEither(path)
-	}
-	// An ignore file's events keep the per-folder rule cache current, even
-	// when the file itself is excluded; the full check still keeps it out
-	// of the index.
-	if slices.Contains(dirIgnoreFiles, filepath.Base(path)) {
-		return true
+		return m == nil || !m.MatchRelEither(path)
 	}
 	rel, err := filepath.Rel(root, path)
-	// Defer MCP config paths to the full check, without statting paths in
-	// this backend hot path. Other agent-config paths fall to the Builtin
-	// exclusion below.
-	if err == nil && (excludes.IsAgentConfigMCPDir(rel) || excludes.IsAgentConfigMCPFile(rel)) {
-		return true
-	}
-	// The backend does not know whether this is a file or a folder.
-	// A directory-only negation must keep its folder events deliverable.
 	if err != nil {
+		w.relations.invalidate()
 		return true
 	}
-	return !m.MatchRelEither(rel)
+	ignore := slices.Contains(dirIgnoreFiles, filepath.Base(path))
+	include := m == nil || ignore || excludes.IsAgentConfigMCPDir(rel) || excludes.IsAgentConfigMCPFile(rel) || !m.MatchRelEither(rel)
+	// Record before aggregation: a second save can move notification of the
+	// first behind our barrier. Git's object store and reflogs cannot hold
+	// admitted sources. Windows also echoes the marker's parent directory.
+	if rel == ".git" || !include && relationGitNoise(rel) {
+		if !include {
+			w.relations.filteredGit.Add(1)
+		}
+	} else if !include || ignore || rel == ".gortex.yaml" || !filepath.IsLocal(rel) {
+		w.relations.invalidate()
+	} else {
+		w.relations.record(rel)
+	}
+	return include
+}
+
+func relationGitNoise(rel string) bool {
+	git, sub, ok := strings.Cut(rel, string(filepath.Separator))
+	if !ok || git != ".git" {
+		return false
+	}
+	dir, _, _ := strings.Cut(sub, string(filepath.Separator))
+	return dir == "objects" || dir == "logs"
 }
 
 // ShouldSkipDir reports whether a manual backend rescan can omit a whole
@@ -89,15 +91,41 @@ func (f *watcherExcludeFilter) ShouldSkipDir(path string) bool {
 	}
 	// Startup probes live at the watch root or directly inside its .git
 	// directory. MCP config folders likewise need their child events.
-	if filepath.Base(path) == ".git" || isProbeMarkerPath(path) || excludes.IsAgentConfigMCPDir(rel) {
+	if filepath.Base(path) == ".git" || f.w.isProbeMarkerPath(path) || excludes.IsAgentConfigMCPDir(rel) {
 		return false
 	}
 	return m.MatchRel(filepath.ToSlash(rel) + "/")
 }
 
-// isProbeMarkerPath reports whether path names a watcher handshake probe.
-// Single definition so the backend filter and every event-loop consumer
-// agree on what a probe looks like.
-func isProbeMarkerPath(path string) bool {
-	return strings.Contains(filepath.Base(path), probeMarker)
+// Only generated marker names at a watched root or in its Git directory
+// are control traffic. A source containing the prefix is still a source.
+func (w *Watcher) isProbeMarkerPath(path string) bool {
+	if !probeBasename(filepath.Base(path)) {
+		return false
+	}
+	dir := filepath.Dir(path)
+	if filepath.Base(dir) == ".git" {
+		dir = filepath.Dir(dir)
+	}
+	if roots := w.watchRoots.Load(); roots != nil {
+		return slices.ContainsFunc(*roots, func(r watchRoot) bool { return dir == r.reported || dir == r.registered })
+	}
+	return dir == w.indexer.rootPath
+}
+
+func probeBasename(name string) bool {
+	suffix, ok := strings.CutPrefix(name, watcherProbePrefix)
+	if !ok {
+		return false
+	}
+	sequence, index, ok := strings.Cut(suffix, "-")
+	if !ok {
+		return false
+	}
+	n, err := strconv.ParseUint(sequence, 10, 64)
+	if err != nil || n == 0 || n > watcherProbeSeq.Load() {
+		return false
+	}
+	_, err = strconv.ParseUint(index, 10, 64)
+	return err == nil
 }

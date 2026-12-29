@@ -19,6 +19,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 const repositoryMutationPathCap = 2048
@@ -28,52 +29,60 @@ var errRepositoryMutationCoordinatorClosed = errors.New("repository mutation coo
 type repositoryMutationExecutor func(paths []string) (*IndexResult, error)
 
 type repositoryMutationScope struct {
-	full  bool
-	paths map[string]struct{}
+	full     bool
+	overflow bool
+	paths    map[string]bool
 }
 
 func (s *repositoryMutationScope) merge(paths []string) error {
-	// Explicit paths are validated before any shared scope mutation. Even a
-	// pending full request must not let a malformed waiter join its outcome.
+	// Even a full request must not let a malformed waiter join its outcome.
 	for _, path := range paths {
 		if path == "" {
 			return errEmptyRepositoryMutationPath
 		}
 	}
-	if s.full {
-		return nil
-	}
 	if len(paths) == 0 {
 		s.full = true
-		s.paths = nil
-		return nil
-	}
-	if s.paths == nil {
-		s.paths = make(map[string]struct{}, len(paths))
-	}
-	for _, path := range paths {
-		s.paths[filepath.Clean(path)] = struct{}{}
-		if len(s.paths) > repositoryMutationPathCap {
-			s.full = true
-			s.paths = nil
-			return nil
-		}
+	} else {
+		s.add(paths)
 	}
 	return nil
 }
 
+// A full walk subsumes discovery but not the ownership probes for explicit
+// deletions. Keep those names up to the same cap, in either admission order.
+func (s *repositoryMutationScope) add(paths []string) {
+	if s.overflow {
+		return
+	}
+	if s.paths == nil {
+		s.paths = make(map[string]bool, min(len(paths), repositoryMutationPathCap))
+	}
+	for _, path := range paths {
+		path = filepath.ToSlash(filepath.Clean(path))
+		if path == "." {
+			s.full = true
+			continue
+		}
+		if len(s.paths) == repositoryMutationPathCap && !s.paths[path] {
+			*s = repositoryMutationScope{full: true, overflow: true}
+			return
+		}
+		s.paths[path] = true
+	}
+}
+
 func (s *repositoryMutationScope) take() []string {
-	if s.full {
-		s.full = false
-		s.paths = nil
+	scope := *s
+	*s = repositoryMutationScope{}
+	if scope.full {
 		return nil
 	}
-	paths := make([]string, 0, len(s.paths))
-	for path := range s.paths {
+	paths := make([]string, 0, len(scope.paths))
+	for path := range scope.paths {
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
-	s.paths = nil
 	return paths
 }
 
@@ -88,6 +97,8 @@ type repositoryMutationWaiter struct {
 	readRepair *repositoryReadRepairRequest
 	sourceEdit *repositorySourceEditWaiter
 	stop       context.Context
+	relations  bool
+	watcher    *Watcher
 }
 
 // repositoryMutationCoordinator is the stable single mutation lane for one repository.
@@ -124,7 +135,7 @@ type repositoryMutationCoordinator struct {
 	batchAdmissionHook func()
 	executor           repositoryMutationExecutor
 	observedExecutor   func([]string, *ReadRepairObservation, *repositorySourceEditReads) (*IndexResult, error)
-	stoppableExecutor  func([]string, func() bool) (*IndexResult, error)
+	modeExecutor       func([]string, incrementalPathMode) (*IndexResult, error)
 	logger             *zap.Logger
 	// outputGeneration wraps ONE executed coalesced batch in an
 	// output-generation receipt. The coalescing lane, not the queuing caller,
@@ -146,6 +157,7 @@ type repositoryMutationCoordinator struct {
 	requestedGeneration uint64
 	completedGeneration uint64
 	pending             repositoryMutationScope
+	forcedFiles         repositoryMutationScope // only explicit relation paths bypass staleness
 	waiters             []*repositoryMutationWaiter
 	readRepairPending   bool
 	sourceEditPending   bool
@@ -177,17 +189,54 @@ func (c *repositoryMutationCoordinator) reconcileWaiter(
 	readRepair *repositoryReadRepairRequest,
 	stop context.Context,
 ) (*IndexResult, error) {
+	waiter := &repositoryMutationWaiter{stop: stop}
+	if readRepair != nil && readRepair.complete != nil {
+		request := *readRepair
+		waiter.readRepair = &request
+	}
+	return c.waitForReconcile(ctx, paths, waiter)
+}
+
+// A relation reader needs a completed rebind, not the ordinary reconcile
+// contract under which a refused write can be queued for a later retry.
+// Check its result outside the shared receipt and only for this waiter.
+func (c *repositoryMutationCoordinator) reconcileRelations(ctx context.Context, paths []string, w *Watcher) (*IndexResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, err := c.waitForReconcile(ctx, paths, &repositoryMutationWaiter{stop: ctx, relations: true, watcher: w})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return result, ctxErr
+	}
+	if err != nil {
+		return result, err
+	}
+	if result == nil {
+		return nil, errors.New("relation reconcile returned no result")
+	}
+	if result.resolutionErr != nil {
+		return result, result.resolutionErr
+	}
+	if result.ResolutionWriteRefused {
+		return result, resolver.ErrReindexWriteRefused
+	}
+	if result.mutationErr != nil {
+		return result, result.mutationErr
+	}
+	if result.catchupParked || len(result.FailedFiles) != 0 || len(result.Errors) != 0 || result.QuarantinedFiles != 0 {
+		return result, errors.New("incomplete relation reconcile")
+	}
+	return result, nil
+}
+
+func (c *repositoryMutationCoordinator) waitForReconcile(ctx context.Context, paths []string, waiter *repositoryMutationWaiter) (*IndexResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	waiter := &repositoryMutationWaiter{done: make(chan repositoryMutationOutcome, 1), stop: stop}
-	if readRepair != nil && readRepair.complete != nil {
-		request := *readRepair
-		waiter.readRepair = &request
-	}
+	waiter.done = make(chan repositoryMutationOutcome, 1)
 	if err := c.enqueueReconcile(ctx, paths, waiter); err != nil {
 		return nil, err
 	}
@@ -195,8 +244,8 @@ func (c *repositoryMutationCoordinator) reconcileWaiter(
 	case outcome := <-waiter.done:
 		return outcome.result, outcome.err
 	case <-ctx.Done():
-		// Admission is durable. Cancellation stops this caller waiting but does
-		// not abandon disk reconciliation or the dirty follow-up generation.
+		// Ordinary admissions are durable. Only the drain can decide that
+		// every reader of a relation-only batch has abandoned its request.
 		return nil, ctx.Err()
 	}
 }
@@ -210,13 +259,16 @@ func (c *repositoryMutationCoordinator) enqueueReconcile(ctx context.Context, pa
 	if c.bareOwner != nil || c.untrackAdmission != nil {
 		return errRepositoryUntrackInProgress
 	}
-	if waiter.sourceEdit != nil {
+	if waiter.sourceEdit != nil || waiter.relations {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
 	if err := c.pending.merge(paths); err != nil {
 		return err
+	}
+	if waiter.relations && len(paths) > 0 {
+		c.forcedFiles.add(paths)
 	}
 	c.requestedGeneration++
 	waiter.generation = c.requestedGeneration
@@ -228,12 +280,16 @@ func (c *repositoryMutationCoordinator) enqueueReconcile(ctx context.Context, pa
 		// the lane moves to the interactive queue.
 		c.promoteDrainLocked()
 	}
-	if !c.running {
+	c.startDrainLocked()
+	return nil
+}
+
+func (c *repositoryMutationCoordinator) startDrainLocked() {
+	if !c.running && len(c.waiters) > 0 {
 		c.running = true
 		c.workCount++
 		go c.drain()
 	}
-	return nil
 }
 
 func (c *repositoryMutationCoordinator) drain() {
@@ -284,7 +340,10 @@ func (c *repositoryMutationCoordinator) drain() {
 			return
 		}
 		generation := c.requestedGeneration
+		explicit := c.pending
 		paths := c.pending.take()
+		forcedFiles := c.forcedFiles
+		c.forcedFiles = repositoryMutationScope{}
 		waiters := c.waiters
 		c.waiters = nil
 		readRepairPending := c.readRepairPending
@@ -293,7 +352,7 @@ func (c *repositoryMutationCoordinator) drain() {
 		c.sourceEditPending = false
 		executor := c.executor
 		observedExecutor := c.observedExecutor
-		stoppableExecutor := c.stoppableExecutor
+		modeExecutor := c.modeExecutor
 		logger := c.logger
 		outputGeneration := c.outputGeneration
 		authorityRequired := c.authorityRequired
@@ -313,20 +372,52 @@ func (c *repositoryMutationCoordinator) drain() {
 			observation.started = time.Now()
 			observation.beginPhaseAccounting()
 		}
-		if observedExecutor != nil && (observation != nil || sourceEdits.reads != nil) {
+		stopped := stoppedByAllWaiters(waiters)
+		relationsOnly := stopped != nil && !slices.ContainsFunc(waiters, func(w *repositoryMutationWaiter) bool { return !w.relations })
+		var publication *reconcilePublication
+		if modeExecutor != nil {
+			publication = beginReconcilePublication(waiters)
+		}
+		force := len(forcedFiles.paths) != 0 || forcedFiles.overflow
+		widened := explicit.full && (len(explicit.paths) != 0 || explicit.overflow)
+		if modeExecutor != nil && (stopped != nil || force || widened || publication != nil) {
+			mode := reconcilePathMode(observation, sourceEdits.reads)
+			mode.stopped = stopped
+			mode.relationsOnly = relationsOnly
+			mode.forceExplicitFiles = force
+			mode.forceOnly = forcedFiles.paths
+			mode.forceWalk = forcedFiles.overflow
+			if widened {
+				mode.explicitDeletes = explicit
+			}
+			if publication != nil {
+				mode.reconcilePublication = publication
+				mode.onRepairedFiles = publication.watcher.markRepairedFailedPaths
+			}
+			executor = func(paths []string) (*IndexResult, error) {
+				if mode.discoveryStopped() {
+					return nil, errRelationDiscoveryStopped
+				}
+				result, err := modeExecutor(paths, mode)
+				// Only accepted files announce a change, even on a partial pass.
+				publication.publish()
+				return result, err
+			}
+		} else if observedExecutor != nil && (observation != nil || sourceEdits.reads != nil) {
 			executor = func(paths []string) (*IndexResult, error) {
 				return observedExecutor(paths, observation, sourceEdits.reads)
 			}
 		}
-		if stopped := stoppedByAllWaiters(waiters); stopped != nil && stoppableExecutor != nil {
-			executor = func(paths []string) (*IndexResult, error) {
-				return stoppableExecutor(paths, stopped)
-			}
+		var outcome repositoryMutationOutcome
+		if relationsOnly && stopped() {
+			// No output admission for a request that expired in the queue.
+			outcome.err = context.Canceled
+		} else {
+			endStopReport := reportStopsWaitingForPass(waiters, logger)
+			outcome = executeRepositoryMutationUnderAuthority(
+				outputGeneration, authorityRequired, executor, paths)
+			endStopReport()
 		}
-		endStopReport := reportStopsWaitingForPass(waiters, logger)
-		outcome := executeRepositoryMutationUnderAuthority(
-			outputGeneration, authorityRequired, executor, paths)
-		endStopReport()
 		if outcome.err == nil && outcome.result != nil && outcome.result.leftUnread {
 			outcome.err = errReindexStopped
 		}
@@ -350,7 +441,16 @@ func (c *repositoryMutationCoordinator) drain() {
 		if generation > c.completedGeneration {
 			c.completedGeneration = generation
 		}
+		// A symbol callback may synchronously submit another reconcile. Give
+		// up the drain as well as the lane before invoking it, while keeping
+		// this unit of work counted through callback delivery.
+		retire := publication != nil && len(publication.pending) != 0
+		if retire {
+			c.running = false
+			c.startDrainLocked()
+		}
 		c.mu.Unlock()
+		publication.finish()
 		completeRepositoryReadRepair(observation, waiters)
 		for _, waiter := range waiters {
 			if edit := waiter.sourceEdit; edit != nil {
@@ -359,6 +459,9 @@ func (c *repositoryMutationCoordinator) drain() {
 			} else {
 				waiter.done <- outcome
 			}
+		}
+		if retire {
+			return
 		}
 	}
 }
@@ -658,6 +761,14 @@ func (c *repositoryMutationCoordinator) stats() repositoryMutationCoordinatorSta
 	}
 }
 
+func reconcilePathMode(observation *ReadRepairObservation, edits *repositorySourceEditReads) incrementalPathMode {
+	mode := incrementalPathMode{detectDeletions: true, readRepair: observation, sourceEditReads: edits}
+	if observation != nil {
+		mode.publication = observation.collector
+	}
+	return mode
+}
+
 func (mi *MultiIndexer) repositoryMutationCoordinator(repoPrefix string) *repositoryMutationCoordinator {
 	mi.repositoryMutationMu.Lock()
 	defer mi.repositoryMutationMu.Unlock()
@@ -677,17 +788,13 @@ func (mi *MultiIndexer) repositoryMutationCoordinator(repoPrefix string) *reposi
 			return mi.incrementalReindexRepoRaw(repoPrefix, paths)
 		})
 		coordinator.observedExecutor = func(paths []string, observation *ReadRepairObservation, edits *repositorySourceEditReads) (*IndexResult, error) {
-			mode := incrementalPathMode{detectDeletions: true, readRepair: observation, sourceEditReads: edits}
-			if observation != nil {
-				mode.publication = observation.collector
-			}
-			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, mode)
+			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, reconcilePathMode(observation, edits))
 		}
 		if mi.logger != nil {
 			coordinator.logger = mi.logger.With(zap.String("repo", repoPrefix))
 		}
-		coordinator.stoppableExecutor = func(paths []string, stopped func() bool) (*IndexResult, error) {
-			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, incrementalPathMode{detectDeletions: true, stopped: stopped})
+		coordinator.modeExecutor = func(paths []string, mode incrementalPathMode) (*IndexResult, error) {
+			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, mode)
 		}
 		// Attach before publishing the slot: every execution through this stable
 		// lane must participate in the owning MultiIndexer's batch transition.
@@ -1126,8 +1233,8 @@ func (idx *Indexer) repositoryMutations() *repositoryMutationCoordinator {
 			if idx.logger != nil {
 				idx.repositoryMutation.logger = idx.logger.With(zap.String("repo", idx.repoPrefix))
 			}
-			idx.repositoryMutation.stoppableExecutor = func(paths []string, stopped func() bool) (*IndexResult, error) {
-				return idx.incrementalWatcherPaths(idx.rootPath, paths, incrementalPathMode{detectDeletions: true, stopped: stopped})
+			idx.repositoryMutation.modeExecutor = func(paths []string, mode incrementalPathMode) (*IndexResult, error) {
+				return idx.incrementalWatcherPaths(idx.rootPath, paths, mode)
 			}
 		}
 		// Both lanes — the MultiIndexer-owned one and the orphan one a
@@ -1584,6 +1691,8 @@ type OutputMutationReceipt struct {
 // failed) leaves this nil, and the fingerprint stays revision-derived — the
 // conservative direction: it can only over-report movement.
 type OutputSourceContent struct {
+	// Only a successful watcher point can extend that watcher's proof.
+	relationJournal *relationJournal
 	// Root is the repository root Paths are relative to, or absolute under.
 	Root string
 	// Paths is the path set the mutation wrote. Nil means "a whole-repository
@@ -1875,6 +1984,11 @@ func (r *OutputMutationReceipt) Complete() error {
 	}
 	if source != nil {
 		unchanged, completeErr := source.CompleteUnchanged(gen0SourceFingerprint(source, r.content))
+		if !unchanged && completeErr == nil && r.content != nil && r.content.relationJournal != nil {
+			if from, to, ok := source.AcceptedBaseTransition(); ok {
+				r.content.relationJournal.advance(from, to, r.content.Paths[0])
+			}
+		}
 		source.Release()
 		if completeErr != nil {
 			return completeErr
@@ -2418,6 +2532,20 @@ func runUnderOutputReceipt(receipt *OutputMutationReceipt, fn func() error) erro
 			ErrOutputMutationReceiptSuperseded, receipt.Entry(), receipt.Target().OwnerKey, receipt.Target().Generation)
 	}
 	if err := fn(); err != nil {
+		if errors.Is(err, errRelationDiscoveryStopped) {
+			// Nothing was written. Restore only an accepted observation;
+			// completing empty content without one would certify a failed
+			// predecessor. Leave that lease to the deferred Abandon.
+			receipt.mu.Lock()
+			prior := receipt.source.PriorFingerprint()
+			receipt.mu.Unlock()
+			if prior != "" {
+				receipt.ObserveSourceContent(&OutputSourceContent{})
+				if restoreErr := receipt.Complete(); restoreErr != nil {
+					return errors.Join(err, restoreErr)
+				}
+			}
+		}
 		return err
 	}
 	return receipt.Complete()

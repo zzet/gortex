@@ -126,6 +126,8 @@ func TestWatcherProbeFileIsNoUncommittedChange(t *testing.T) {
 		{name: "file of that name in a subdirectory", files: map[string]string{"sub/" + probe: ""}, changed: true},
 		{name: "directory of that name", files: map[string]string{probe + "/new.go": "package fixture\n"}, changed: true},
 		{name: "longer name", files: map[string]string{"notes" + probe: ""}, changed: true},
+		{name: "source suffix", files: map[string]string{probe + ".go": "package fixture\n"}, changed: true},
+		{name: "unissued marker", files: map[string]string{probeMarker + "123-456-789-0": "user data"}, changed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := probeFileCheckout(t)

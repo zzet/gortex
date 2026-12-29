@@ -38,7 +38,7 @@ func TestWatcherStartCompletesOnCanonicalGitRoot(t *testing.T) {
 
 // TestWatcherExcludeFilterAdmitsHandshakeProbes pins the asymmetry the fix
 // depends on: ignored trees stay filtered at the backend, but the watcher's
-// own handshake probe is never filtered, wherever it is written. Both the
+// own handshake probe is never filtered at either supported location. Both the
 // Darwin startup barrier and the Linux confirmWatchActive probe rely on
 // observing their own marker, so filtering it is always a self-inflicted hang.
 func TestWatcherExcludeFilterAdmitsHandshakeProbes(t *testing.T) {
@@ -48,16 +48,15 @@ func TestWatcherExcludeFilterAdmitsHandshakeProbes(t *testing.T) {
 	filter := &watcherExcludeFilter{w: w}
 
 	for _, rel := range []string{
-		filepath.Join(".git", probeMarker+"1234-5678-0"),
-		probeMarker + "1234-5678-0",
-		filepath.Join("node_modules", probeMarker+"1234-5678-0"),
+		filepath.Join(".git", nextProbeBase(0)),
+		nextProbeBase(1),
 	} {
 		require.True(t, filter.ShouldInclude(filepath.Join(root, rel)),
 			"%s is the watcher's own handshake and must reach the barrier", rel)
 	}
 
 	// The optimisation the filter exists for is unchanged.
-	for _, rel := range []string{".git/objects/ab/cdef", "node_modules/pkg/index.js"} {
+	for _, rel := range []string{".git/objects/ab/cdef", "node_modules/pkg/index.js", filepath.Join("node_modules", nextProbeBase(0))} {
 		require.False(t, filter.ShouldInclude(filepath.Join(root, rel)),
 			"%s must still be filtered at the backend", rel)
 	}
