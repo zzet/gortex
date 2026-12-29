@@ -110,3 +110,28 @@ instance Show B where
 		"a.hs::instance:Show_L7": {"unresolved::Show"},
 	}, implements)
 }
+
+func TestHaskellExtractor_TypeArrowsAreNoFunctions(t *testing.T) {
+	src := []byte(`module Shapes where
+
+class Shape a where
+  area :: a -> Double
+  name :: a -> String
+  name _ = "shape"
+
+sq :: Int -> Int
+sq x = x * x
+
+safeHead :: Eq a => [a] -> Maybe a
+safeHead [] = Nothing
+safeHead (x:_) = Just x
+`)
+	result, err := NewHaskellExtractor().Extract("Shapes.hs", src)
+	require.NoError(t, err)
+
+	var names []string
+	for _, f := range nodesOfKind(result.Nodes, graph.KindFunction) {
+		names = append(names, f.Name)
+	}
+	assert.ElementsMatch(t, []string{"area", "name", "sq", "safeHead"}, names)
+}

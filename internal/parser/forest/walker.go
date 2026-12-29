@@ -266,6 +266,12 @@ func hasAnySuffix(s string, suffixes ...string) bool {
 
 // walkerName is nodeName for the declarations that do not lead with their name.
 func walkerName(language string, n *sitter.Node, src []byte) string {
+	// Haskell uses the node type `function` for the arrow of a type as well as
+	// for a binding. An arrow has a result and no name: `a -> b` is no function
+	// called a.
+	if language == "haskell" && n.Type() == "function" && n.ChildByFieldName("result") != nil {
+		return ""
+	}
 	if language == "fsharp" && (n.Type() == "type_definition" || n.Type() == "record_type_defn") {
 		return fsharpTypeName(n, src)
 	}
