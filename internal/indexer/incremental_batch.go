@@ -68,6 +68,9 @@ type incrementalBatchStage struct {
 	// for the batch hazard guard and the structural commit.
 	jsExportDelta         jsModuleDelta
 	jsExportDeltaComputed bool
+	// addedDeclarations are what the reparse declares more often than the
+	// prior body did (rebindIntroducedNames).
+	addedDeclarations []declarationKey
 }
 
 // jsModuleExportDelta is the stage's exact export delta, computed once.
@@ -362,7 +365,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		zap.Int("deleted_files", len(deletedFiles)))
 	defer deleteTiming.abort()
 	deletion := markerBatch.publicationStamps().beginPatchLap(patchApply)
-	_, _, parked, deletedRenamedCallers, err := idx.evictDeletedFilesBatchedWithCallers(deletedFiles, &invalidation, markerBatch)
+	_, _, parked, deletedRenamedCallers, err := idx.evictFilesBatchedWithCallers(deletedFiles, &invalidation, markerBatch, evictForDeletion)
 	if err != nil {
 		idx.bindingWriteErr = err
 		return invalidation, nil, deletedFiles, nil
@@ -1143,7 +1146,7 @@ func (idx *Indexer) commitIncrementalStages(
 		added.addStored(idx.addedNodes)
 	}
 	for _, stage := range stages {
-		added.addFile(stage.graphPath, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result))
+		stage.addedDeclarations = added.addFile(stage.graphPath, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result))
 		stagedFiles = append(stagedFiles, stage.graphPath)
 	}
 	markerBatch.reopenAddedNames(stagedFiles, added.owners)
@@ -1863,6 +1866,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			changedDeltas = append(changedDeltas, delta)
 		}
 		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
+		bindingCallers = append(bindingCallers, idx.filesOverridingAdded(stage.graphPath, stage.priorNodes, stage.result.Nodes)...)
 	}
 	// A forwarding module reparsed in this mutation has lost its bound
 	// forwarding edges until the catch-up re-resolves it. Keep the evicted
@@ -1971,10 +1975,14 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.persistRefFactsForFiles(factFiles)
 		if !idx.deferGlobalPasses.Load() {
 			markerBatch.recordResolveStats(idx.reresolveAffectedByStages(stages))
+			added, saved := stageAddedDeclarations(stages)
+			markerBatch.recordResolveStats(idx.rebindIntroducedNamesNow(added, saved, markerBatch))
 		}
 	} else if !idx.deferGlobalPasses.Load() {
 		idx.applyLap("structural_tail")
 		markerBatch.mergeDeferredAffected(idx.planAffectedByStages(stages))
+		added, _ := stageAddedDeclarations(stages)
+		markerBatch.recordAddedDeclarations(added)
 		idx.applyLap("affected_plan")
 	}
 	idx.enrichAndMarkIncrementalStages(stages, markerBatch)
@@ -2838,6 +2846,20 @@ func planIncomingRestub(
 						} else {
 							carried = append(carried, valueFlowToName(edge, node))
 						}
+					}
+					continue
+				}
+				if rustOverride(edge) {
+					if !callerSurvives(edge) {
+						continue
+					}
+					if _, survives := frontier.survivingIDs[node.ID]; survives {
+						if _, duplicate := carriedSeen[edge]; !duplicate {
+							carriedSeen[edge] = struct{}{}
+							carried = append(carried, edge)
+						}
+					} else if move := openRustOverride(g, edge, node); move != nil {
+						reindexes = append(reindexes, *move)
 					}
 					continue
 				}
@@ -3860,6 +3882,13 @@ func (idx *Indexer) reresolveAffectedByStages(stages []*incrementalBatchStage) *
 	return stats
 }
 
+type fileEvictionReason uint8
+
+const (
+	evictForDeletion fileEvictionReason = iota
+	evictForFailureEnvelope
+)
+
 type forcedFileEviction struct {
 	result       *IndexResult
 	batch        *reparsePendingEnrichmentBatch
@@ -3873,6 +3902,10 @@ type forcedFileEviction struct {
 // sidecar and mtime is removed and returns the exact invalidation frontier for
 // the resolver/semantic/derived tail.
 func (idx *Indexer) evictFileIncrementalRaw(relPath string) forcedFileEviction {
+	return idx.evictFileIncrementalRawMode(relPath, evictForDeletion)
+}
+
+func (idx *Indexer) evictFileIncrementalRawMode(relPath string, reason fileEvictionReason) forcedFileEviction {
 	batch := &reparsePendingEnrichmentBatch{deferResolverCatchup: true}
 	result := &IndexResult{}
 	if idx == nil || relPath == "" {
@@ -3910,7 +3943,7 @@ func (idx *Indexer) evictFileIncrementalRaw(relPath string) forcedFileEviction {
 	// recover this file's records from a sibling's canonical scalar payload.
 	idx.ensureIncrementalContractRegistry()
 	var invalidation DerivedInvalidationPlan
-	nodesRemoved, edgesRemoved, parked, _, err := idx.evictDeletedFilesBatchedWithCallers([]string{relPath}, &invalidation, batch)
+	nodesRemoved, edgesRemoved, parked, _, err := idx.evictFilesBatchedWithCallers([]string{relPath}, &invalidation, batch, reason)
 	if err != nil {
 		idx.unpinResolution() // an overtaken warmup stays held, as above
 		result.mutationErr = err
@@ -3967,14 +4000,15 @@ func (idx *Indexer) removeIncrementalContractsForFile(graphPath string, plan *De
 }
 
 func (idx *Indexer) evictDeletedFilesBatched(deleted []string, plan *DerivedInvalidationPlan, markerBatch *reparsePendingEnrichmentBatch) (nodesRemoved, edgesRemoved int, parked []string, err error) {
-	nodesRemoved, edgesRemoved, parked, _, err = idx.evictDeletedFilesBatchedWithCallers(deleted, plan, markerBatch)
+	nodesRemoved, edgesRemoved, parked, _, err = idx.evictFilesBatchedWithCallers(deleted, plan, markerBatch, evictForDeletion)
 	return nodesRemoved, edgesRemoved, parked, err
 }
 
-func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
+func (idx *Indexer) evictFilesBatchedWithCallers(
 	deleted []string,
 	plan *DerivedInvalidationPlan,
 	markerBatch *reparsePendingEnrichmentBatch,
+	reason fileEvictionReason,
 ) (nodesRemoved, edgesRemoved int, parked, renamedCallers []string, err error) {
 	if len(deleted) == 0 {
 		return 0, 0, nil, nil, nil
@@ -3994,8 +4028,12 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		delete(idx.goModuleSourceCache, path)
 	}
 	idx.goModuleSourceMu.Unlock()
-	for _, path := range deleted {
-		idx.noteFileIndexFailure(filepath.Join(idx.rootPath, filepath.FromSlash(path)), nil)
+	// A failure envelope evicts stale graph rows, not the file's diagnostics.
+	// Only a deletion or a later successful save clears the failure.
+	if reason == evictForDeletion {
+		for _, path := range deleted {
+			idx.noteFileIndexFailure(filepath.Join(idx.rootPath, filepath.FromSlash(path)), nil)
+		}
 	}
 	for start := 0; start < len(deleted); start += deletedBatchFiles {
 		end := min(start+deletedBatchFiles, len(deleted))
@@ -4127,7 +4165,9 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		delete(idx.fileMtimes, relPath)
 	}
 	idx.mtimeMu.Unlock()
-	idx.clearRecoveredParseErrors(nil, nil, deleted)
+	if reason == evictForDeletion {
+		idx.clearRecoveredParseErrors(nil, nil, deleted)
+	}
 	return nodesRemoved, edgesRemoved, appendUniqueSorted(nil, parked...), renamedCallers, nil
 }
 
