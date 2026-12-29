@@ -467,6 +467,21 @@ func TestStaleLangsDetection(t *testing.T) {
 	})
 }
 
+func TestShaderExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewShaderExtractor().Extensions() {
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "shader" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|shader@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "shader")); !reflect.DeepEqual(got, []string{"shader"}) {
+		t.Fatalf("an index without a shader version must restage shader only: got %v", got)
+	}
+}
+
 func TestDelphiFormExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for path, lang := range map[string]string{
 		"dir/file.dfm": "dfm",
