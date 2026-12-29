@@ -28,7 +28,6 @@ var allEdgesWrappers = map[string]int{
 var allEdgesDocumentedSites = map[string]int{
 	"contract_core_composition.go|(*contractAnalysisContext).composedReader": 1,
 	"tools_analyze_edge_audit.go|(*Server).handleAnalyzeEdgeAudit":           1,
-	"tools_architecture.go|architectureCrossRepo":                            1,
 	"tools_outline.go|(*Server).buildRepoOutline":                            1,
 	"tools_outline.go|mostImportedFiles":                                     1,
 	"tools_surprising.go|(*Server).collectSurprisingEdges":                   2,

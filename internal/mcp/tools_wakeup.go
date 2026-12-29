@@ -192,17 +192,8 @@ func BuildWakeup(g graph.Reader, communities *analysis.CommunityResult, opts Wak
 // wakeupEntryPoints returns functions/methods with zero incoming
 // edges and at least one outgoing edge, ranked by out-degree.
 //
-// Uses NodeDegreeAggregator when the backend implements it (one
-// batched in/out count instead of up to 3N GetInEdges/GetOutEdges
-// round-trips on a disk backend — the sort path called GetOutEdges
-// twice per candidate, the worst single hot spot in this file). We
-// stash the fan-out alongside each node so the sort never has to
-// re-query.
+// rankEntryPoints counts the edges of the pool.
 func wakeupEntryPoints(g graph.Reader, top int) []*graph.Node {
-	type entry struct {
-		node   *graph.Node
-		fanOut int
-	}
 	// Pull only the callable subset via NodesByKindsScanner so disk
 	// backends never materialise the whole node table for an entry-
 	// point candidate set that only ranges across function + method.
@@ -218,45 +209,7 @@ func wakeupEntryPoints(g graph.Reader, top int) []*graph.Node {
 			}
 		}
 	}
-	entries := make([]entry, 0, len(pool))
-	if agg, ok := g.(graph.NodeDegreeAggregator); ok && len(pool) > 0 {
-		ids := make([]string, 0, len(pool))
-		byID := make(map[string]*graph.Node, len(pool))
-		for _, n := range pool {
-			ids = append(ids, n.ID)
-			byID[n.ID] = n
-		}
-		for _, r := range agg.NodeDegreeCounts(ids, nil) {
-			if r.InCount > 0 || r.OutCount == 0 {
-				continue
-			}
-			n := byID[r.NodeID]
-			if n == nil {
-				continue
-			}
-			entries = append(entries, entry{node: n, fanOut: r.OutCount})
-		}
-	} else {
-		for _, n := range pool {
-			if len(g.GetInEdges(n.ID)) > 0 {
-				continue
-			}
-			out := len(g.GetOutEdges(n.ID))
-			if out == 0 {
-				continue
-			}
-			entries = append(entries, entry{node: n, fanOut: out})
-		}
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].fanOut != entries[j].fanOut {
-			return entries[i].fanOut > entries[j].fanOut
-		}
-		return entries[i].node.ID < entries[j].node.ID
-	})
-	if len(entries) > top {
-		entries = entries[:top]
-	}
+	entries := rankEntryPoints(g, pool, top)
 	out := make([]*graph.Node, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, e.node)
