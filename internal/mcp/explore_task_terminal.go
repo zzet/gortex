@@ -94,16 +94,31 @@ func (s *Server) renderExploreTask(
 	return withOutline
 }
 
-// exploreTaskViewReserveBytes pre-funds only the view rider (known before
-// rendering); other post-handler additions are handled at delivery.
-func exploreTaskViewReserveBytes(ctx context.Context, asJSON bool) int {
+// exploreTaskReserveBytes pre-funds post-handler additions that stay visible
+// in content: the view rider and bare-owner exclusions (Markdown note, or
+// the JSON incomplete/excluded_repositories keys). Warming, arg-guard, and
+// momentum notes go to meta/diagnostics for marked tasks instead.
+func exploreTaskReserveBytes(ctx context.Context, asJSON bool) int {
+	reserve := 0
 	if asJSON {
-		return routedViewJSONReserve(ctx, false)
+		reserve += routedViewJSONReserve(ctx, false)
+	} else if view := requestViewFromContext(ctx); view != nil && view.rider != nil && view.textReadResponse {
+		reserve += viewRiderReserveBytes(ctx)
 	}
-	if view := requestViewFromContext(ctx); view != nil && view.rider != nil && view.textReadResponse {
-		return viewRiderReserveBytes(ctx)
+	if excluded := bareOwnerExclusions(ctx); len(excluded) > 0 {
+		if asJSON {
+			probe := map[string]any{}
+			applyBareOwnerExclusionsJSON(probe, excluded)
+			if encoded, err := json.Marshal(probe); err == nil {
+				// Strip both braces, add back one comma for the nonempty task object.
+				reserve += len(encoded) - 1
+			}
+		} else {
+			note, _ := bareOwnerExclusionNote(excluded)
+			reserve += len(note)
+		}
 	}
-	return 0
+	return reserve
 }
 
 // renderExploreTaskCapped tries the full Markdown first under the explicit
@@ -118,7 +133,7 @@ func (s *Server) renderExploreTaskCapped(
 	outlineProvider exploreTaskOutlineProvider,
 	emptyText string,
 ) (text string, minimum int, ok bool) {
-	reserve := exploreTaskViewReserveBytes(ctx, false)
+	reserve := exploreTaskReserveBytes(ctx, false)
 	handlerBudget := maxBytes - reserve
 	full := emptyText
 	if len(targets) > 0 {

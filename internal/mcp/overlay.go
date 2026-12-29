@@ -980,18 +980,7 @@ func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *
 			}
 		}
 	}
-	if len(excluded) > 0 {
-		prefixes := make([]string, 0, len(excluded))
-		for _, fence := range excluded {
-			prefixes = append(prefixes, fence.Graph.RepoPrefix)
-		}
-		if _, taken := obj["incomplete"]; !taken {
-			obj["incomplete"] = true
-		}
-		if _, taken := obj["excluded_repositories"]; !taken {
-			obj["excluded_repositories"] = prefixes
-		}
-	}
+	applyBareOwnerExclusionsJSON(obj, excluded)
 	body, err := json.Marshal(obj)
 	if err != nil {
 		return res

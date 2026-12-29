@@ -391,6 +391,17 @@ func TestGuardExploreTaskExplicitBudget(t *testing.T) {
 	})
 }
 
+func quotedRetryBytes(t *testing.T, res *mcp.CallToolResult) int {
+	t.Helper()
+	require.True(t, res.IsError, toolResultText(res))
+	_, after, found := strings.Cut(resultText(res), "at least ")
+	require.True(t, found)
+	var quoted int
+	_, err := fmt.Sscanf(after, "%d", &quoted)
+	require.NoError(t, err)
+	return quoted
+}
+
 func TestExploreTaskCappedStaysBoundedWhileWarming(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	srv.readinessBroadcaster = newReadinessBroadcaster(&fakeSpecificSender{}, zap.NewNop())
@@ -435,13 +446,8 @@ func TestExploreTaskCappedStaysBoundedWhileWarming(t *testing.T) {
 		"output":    map[string]any{"max_bytes": 200},
 	})
 	require.True(t, tiny.IsError, toolResultText(tiny))
-	msg := resultText(tiny)
-	require.Contains(t, msg, "does not fit the output budget of 200 bytes")
-	_, after, found := strings.Cut(msg, "at least ")
-	require.True(t, found)
-	var retryBytes int
-	_, err := fmt.Sscanf(after, "%d", &retryBytes)
-	require.NoError(t, err)
+	require.Contains(t, resultText(tiny), "does not fit the output budget of 200 bytes")
+	retryBytes := quotedRetryBytes(t, tiny)
 	require.Greater(t, retryBytes, 200)
 	retry := call(map[string]any{
 		"operation": "task",
@@ -488,6 +494,53 @@ func TestExploreTaskCappedArgGuardRiderStaysOutOfContent(t *testing.T) {
 	diagnostics, ok = jsonRes.Meta.AdditionalFields["diagnostics"].([]string)
 	require.True(t, ok)
 	require.Contains(t, diagnostics, "Note: ignored unknown option: bogus_opt")
+}
+
+func TestExploreTaskCappedExclusionsStayVisibleAndRetryConverges(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	prefix := `pending<repo>&"x"`
+	fences := []store_sqlite.BareOwnerTransition{{
+		BareOwnerObservation: store_sqlite.BareOwnerObservation{
+			Graph: store_sqlite.DedicatedGraph{GraphID: "g1", RepoPrefix: prefix, FamilyID: "fam1"},
+		},
+		Phase: store_sqlite.BareOwnerRebuilding,
+	}}
+	ctx := withBareOwnerExclusions(t.Context(), fences)
+	call := func(output map[string]any) *mcp.CallToolResult {
+		return callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+			"operation": "task",
+			"task":      "how does main call helper",
+			"output":    output,
+		})
+	}
+	quoted := quotedRetryBytes(t, call(map[string]any{"max_bytes": 200}))
+	markdown := call(map[string]any{"max_bytes": quoted})
+	require.False(t, markdown.IsError, toolResultText(markdown))
+	require.LessOrEqual(t, len(resultText(markdown)), quoted,
+		"total bytes including the appended exclusion block must fit the quoted retry size")
+	require.Contains(t, resultText(markdown), "Incomplete: this answer leaves out "+prefix,
+		"exclusion note stays visible in Markdown content")
+	require.Contains(t, resultText(markdown), "main.go::")
+
+	// Cap below the reserve itself: the quote must be the true final size
+	// (floor body + exact exclusion fragment), not an uncapped body.
+	quoted = quotedRetryBytes(t, call(map[string]any{"format": "json", "max_bytes": 10}))
+	jsonRes := call(map[string]any{"format": "json", "max_bytes": quoted})
+	require.False(t, jsonRes.IsError, toolResultText(jsonRes))
+	jsonText, ok := singleTextContent(jsonRes)
+	require.True(t, ok)
+	require.Equal(t, quoted, len(jsonText),
+		"final delivered length must equal the size quoted at the sub-reserve cap")
+	require.True(t, json.Valid([]byte(jsonText)))
+	var obj map[string]any
+	require.NoError(t, json.Unmarshal([]byte(jsonText), &obj))
+	require.Equal(t, true, obj["incomplete"], "incomplete stays visible in capped JSON")
+	require.Equal(t, []any{prefix}, obj["excluded_repositories"])
+	require.NotEmpty(t, obj["symbols"], "nonempty targets survive the tight cap")
+	encodedPrefixes, err := json.Marshal([]string{prefix})
+	require.NoError(t, err)
+	require.Contains(t, jsonText, `"excluded_repositories":`+string(encodedPrefixes),
+		"exclusion prefixes are counted with exact JSON escaping")
 }
 
 func TestExploreTaskExplicitJSONEmptyResult(t *testing.T) {

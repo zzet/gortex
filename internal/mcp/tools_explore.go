@@ -3513,8 +3513,10 @@ func (s *Server) exploreTaskJSONResult(
 ) *mcp.CallToolResult {
 	reserve, envMaxBytes := 0, maxBytes
 	if maxBytes > 0 {
-		reserve = exploreTaskViewReserveBytes(ctx, true)
-		envMaxBytes = max(maxBytes-reserve, 0)
+		reserve = exploreTaskReserveBytes(ctx, true)
+		// Never pass 0: the envelope builder reads it as uncapped. A floor
+		// of 1 surfaces the true mandatory minimum for the refusal.
+		envMaxBytes = max(maxBytes-reserve, 1)
 	}
 	payload := s.buildExploreTaskEnvelope(task, targets, budget, envMaxBytes, fields, outlineProvider)
 	body, err := json.Marshal(payload)
