@@ -2062,6 +2062,26 @@ func (s *Server) validateFacadeInput(spec facadeOperationSpec, input map[string]
 	if invalid := s.validateFacadeRequestFields(spec, input); invalid != nil {
 		return invalid
 	}
+	// search.text takes its needle as query and scopes it with options.path,
+	// so a target combining exactly file and query gets that shape pointed
+	// out, with placeholder values only -- never the caller's selectors.
+	if spec.Facade == "search" && spec.Operation == "text" {
+		if target, ok := input["target"].(map[string]any); ok && len(target) == 2 &&
+			facadeSelectorPresent(target["file"]) && facadeSelectorPresent(target["query"]) {
+			return NewStructuredErrorResult(StructuredError{
+				ErrorCode: ErrCodeInvalidArgument,
+				Message:   "target must contain exactly one selector; for search.text, send the needle as query and the file as options.path",
+				Data: map[string]any{
+					"field":     "target",
+					"selectors": []string{"file", "query"},
+					"example": map[string]any{
+						"operation": "text", "query": "needle",
+						"options": map[string]any{"path": "src/a.go"},
+					},
+				},
+			})
+		}
+	}
 	for _, field := range []string{"target", "to"} {
 		if raw, present := input[field]; present && (raw != nil || spec.Facade == "change") {
 			if invalid := validateFacadeSelector(field, raw); invalid != nil {
@@ -2160,10 +2180,14 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 				// implement different subsets of the presentation hints.
 				presentation := containerName == "output" && facadeFallbackPublicPath(spec, field).container == "output"
 				if !declared && !shaping && !freshness && !presentation {
+					message := fmt.Sprintf(`unknown field %q for search.%s; see capabilities(domain:"search",operation:%q,detail:"schema")`, path, spec.Operation, spec.Operation)
+					data := map[string]any{"field": path}
+					if spec.Legacy == "search_text" && field == "file" {
+						message += "; use options.path to scope search.text to a file"
+						data["suggested_field"] = "options.path"
+					}
 					return NewStructuredErrorResult(StructuredError{
-						ErrorCode: ErrCodeInvalidArgument,
-						Message:   fmt.Sprintf(`unknown field %q for search.%s; see capabilities(domain:"search",operation:%q,detail:"schema")`, path, spec.Operation, spec.Operation),
-						Data:      map[string]any{"field": path},
+						ErrorCode: ErrCodeInvalidArgument, Message: message, Data: data,
 					})
 				}
 			}

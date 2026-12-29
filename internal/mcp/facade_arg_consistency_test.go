@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,89 @@ func TestSearchAcceptsTargetQuery(t *testing.T) {
 	// A selector search cannot use is still refused, not dropped.
 	symbol := call(map[string]any{"operation": "symbols", "query": "Target", "target": map[string]any{"symbol": "x"}})
 	require.True(t, symbol.IsError)
+}
+
+// search.text takes its needle as query and its file scope as options.path.
+// A target combining exactly file and query is refused with that shape
+// pointed out (placeholder values only, never the caller's), and a stray
+// file field gets the short options.path hint. The suggested retry must
+// work, scoped to the file it named: "Target" also occurs in caller.go,
+// which a scoped search must not return.
+func TestSearchTextFileQueryTargetPointsAtQueryAndPath(t *testing.T) {
+	s, root := newRelationFixture(t)
+	const session = "search-text-file-query-hint"
+	s.NoteSessionToolPolicy(session, FacadeSurfaceVersion, "hide")
+	ctx := WithSessionCWD(WithSessionID(t.Context(), session), root)
+	call := func(args map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		args["output"] = map[string]any{"format": "json"}
+		res, err := s.mcpServer.GetTool("search").Handler(ctx, makeReq("search", args))
+		require.NoError(t, err)
+		return res
+	}
+	decodeErr := func(res *mcplib.CallToolResult) StructuredError {
+		t.Helper()
+		require.True(t, res.IsError, toolResultText(res))
+		var refused StructuredError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &refused))
+		return refused
+	}
+	const (
+		needle = "secret-needle-value"
+		file   = "secret-dir/secret.go"
+	)
+
+	refused := decodeErr(call(map[string]any{
+		"operation": "text",
+		"target":    map[string]any{"file": file, "query": needle},
+	}))
+	require.Equal(t, ErrCodeInvalidArgument, refused.ErrorCode)
+	require.Contains(t, refused.Message, "target must contain exactly one selector")
+	require.Contains(t, refused.Message, "query")
+	require.Contains(t, refused.Message, "options.path")
+	require.NotContains(t, refused.Message, needle)
+	require.NotContains(t, refused.Message, file)
+	require.Equal(t, map[string]any{
+		"operation": "text", "query": "needle",
+		"options": map[string]any{"path": "src/a.go"},
+	}, refused.Data["example"])
+
+	for name, args := range map[string]map[string]any{
+		"stray file field": {
+			"operation": "text", "query": needle, "file": file,
+		},
+		"file in options": {
+			"operation": "text", "query": needle,
+			"options": map[string]any{"file": file},
+		},
+	} {
+		stale := decodeErr(call(args))
+		require.Equal(t, ErrCodeInvalidArgument, stale.ErrorCode, name)
+		require.Contains(t, stale.Message, "options.path", name)
+		require.Equal(t, "options.path", stale.Data["suggested_field"], name)
+		require.NotContains(t, stale.Message, needle, name)
+		require.NotContains(t, stale.Message, file, name)
+	}
+
+	// The suggested retry searches the needle in the named file only.
+	paths := searchTextMatchPaths(t, call(map[string]any{
+		"operation": "text", "query": "Target",
+		"options": map[string]any{"path": "target.go"},
+	}))
+	require.NotEmpty(t, paths)
+	for _, path := range paths {
+		require.Equal(t, "target.go", path)
+	}
+
+	// The supported top-level query with a file target is unchanged.
+	paths = searchTextMatchPaths(t, call(map[string]any{
+		"operation": "text", "query": "Target",
+		"target": map[string]any{"file": "target.go"},
+	}))
+	require.NotEmpty(t, paths)
+	for _, path := range paths {
+		require.Equal(t, "target.go", path)
+	}
 }
 
 func TestViewCarriesFreshnessKnobs(t *testing.T) {
