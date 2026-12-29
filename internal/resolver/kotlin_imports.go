@@ -110,12 +110,73 @@ func kotlinCallerHasMember(g graph.Store, caller *graph.Node, candidates []*grap
 	if start == nil {
 		return false
 	}
+	return jvmMember(g, start, candidates, jvmParents{near: near}) != nil
+}
+
+// jvmMember returns the one of candidates that a Java or Kotlin type has as a
+// member, its own or the first one it inherits from a superclass or an interface.
+func jvmMember(g graph.Store, start *graph.Node, candidates []*graph.Node, parents jvmParents) *graph.Node {
+	declaredBy := func(t *graph.Node, inherited bool) *graph.Node {
+		for _, c := range candidates {
+			if kotlinMember(c) && c.FilePath == t.FilePath && nodeReceiverType(c) == t.Name && (!inherited || c.Meta["visibility"] != "private") {
+				return c
+			}
+		}
+		return nil
+	}
+	if own := declaredBy(start, false); own != nil {
+		return own
+	}
+	var member *graph.Node
+	jvmMemberWalk(g, start, parents, func(parent *graph.Node) bool {
+		member = declaredBy(parent, true)
+		return member != nil
+	})
+	return member
+}
+
+// jvmParents finds the supertypes of a type. near returns the type that a name
+// means in the file of a node. named, if set, returns the one that a Java type
+// means by one of these names in full, which the type's node lists.
+type jvmParents struct {
+	near  func(name string, from *graph.Node) *graph.Node
+	named func(full string, from *graph.Node) *graph.Node
+}
+
+// jvmMemberWalk visits the superclasses and interfaces of a Java or Kotlin type,
+// the nearest ones first, until visit returns true. A class goes before all
+// interfaces in Java, however far up it is.
+func jvmMemberWalk(g graph.Store, start *graph.Node, find jvmParents, visit func(parent *graph.Node) bool) {
 	seen := map[string]bool{start.ID: true}
-	for types := []*graph.Node{start}; len(types) > 0; types = types[1:] {
+	for types := []*graph.Node{start}; len(types) > 0; {
 		child := types[0]
-		var parents []*graph.Node
+		types = types[1:]
+		if child != start && visit(child) {
+			return
+		}
+		add := func(parent *graph.Node, first bool) {
+			if parent == nil || seen[parent.ID] {
+				return
+			}
+			seen[parent.ID] = true
+			if first {
+				types = slices.Insert(types, 0, parent)
+			} else {
+				types = append(types, parent)
+			}
+		}
+		if find.named != nil && child.Language == "java" {
+			supertypes, _ := child.Meta["java_supers"].(string)
+			for full := range strings.SplitSeq(supertypes, "\n\n") {
+				if full != "" {
+					parent := find.named(full, child)
+					add(parent, parent != nil && parent.Kind == graph.KindType)
+				}
+			}
+			continue
+		}
 		if name := scopeMetaString(child.Meta, MetaScopeParentClass); name != "" {
-			parents = append(parents, near(javaBaseTypeName(name), child)) // a Java class
+			add(find.near(javaBaseTypeName(name), child), false) // a Java class
 		}
 		for _, edge := range g.GetOutEdges(child.ID) {
 			if edge == nil {
@@ -132,23 +193,10 @@ func kotlinCallerHasMember(g graph.Store, caller *graph.Node, candidates []*grap
 			}
 			// The edge may not be resolved yet in this pass.
 			if name := graph.UnresolvedName(edge.To); name != "" {
-				parents = append(parents, near(name[strings.LastIndexAny(name, ".:")+1:], child))
+				add(find.near(name[strings.LastIndexAny(name, ".:")+1:], child), false)
 			} else {
-				parents = append(parents, g.GetNode(edge.To))
+				add(g.GetNode(edge.To), false)
 			}
-		}
-		for _, parent := range parents {
-			if parent == nil || seen[parent.ID] {
-				continue
-			}
-			seen[parent.ID] = true
-			if slices.ContainsFunc(candidates, func(c *graph.Node) bool {
-				return kotlinMember(c) && c.FilePath == parent.FilePath && nodeReceiverType(c) == parent.Name && c.Meta["visibility"] != "private"
-			}) {
-				return true
-			}
-			types = append(types, parent)
 		}
 	}
-	return false
 }

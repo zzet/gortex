@@ -51,7 +51,7 @@ import (
 // EdgeInstantiates is not a call-like edge and is never policed, so the
 // instantiation forms use OriginASTInferred like the other type-use
 // edges.
-func emitJavaReferenceForms(root *sitter.Node, src []byte, filePath, fileID string, funcRanges []funcRange, result *parser.ExtractionResult) {
+func emitJavaReferenceForms(root *sitter.Node, src []byte, filePath, fileID string, funcRanges []funcRange, scope *javaScope, result *parser.ExtractionResult) {
 	if root == nil {
 		return
 	}
@@ -150,14 +150,20 @@ func emitJavaReferenceForms(root *sitter.Node, src []byte, filePath, fileID stri
 						ckey := ownerID + "|ctorcall|" + cn + "|" + strconv.Itoa(line)
 						if !seen[ckey] {
 							seen[ckey] = true
-							result.Edges = append(result.Edges, &graph.Edge{
+							call := &graph.Edge{
 								From:     ownerID,
 								To:       "unresolved::*." + cn + ".<init>",
 								Kind:     graph.EdgeCalls,
 								FilePath: filePath,
 								Line:     line,
-								Meta:     map[string]any{"receiver_type": cn, "via": "constructor"},
-							})
+								Meta:     map[string]any{"via": "constructor"},
+							}
+							written := javaWrittenType(ty)
+							if _, name := javaSplitName(written); name != cn {
+								written = cn
+							}
+							scope.stamp(call, "receiver_type", cn, written)
+							result.Edges = append(result.Edges, call)
 						}
 					}
 				}
@@ -202,6 +208,14 @@ func emitJavaReferenceForms(root *sitter.Node, src []byte, filePath, fileID stri
 				emit(ty, line, "static_access", graph.EdgeReferences, graph.OriginASTResolved)
 			}
 
+		case "constant_declaration":
+			scope.addConstants(n)
+
+		case "type_parameter":
+			if name := firstChildOfType(n, "type_identifier"); name != nil {
+				scope.generics[name.Content(src)] = true
+			}
+
 		case "marker_annotation", "annotation":
 			// `@Foo` / `@Foo(...)` — reference the annotation type. This
 			// is complementary to the EdgeAnnotated edge the declaration
@@ -212,18 +226,20 @@ func emitJavaReferenceForms(root *sitter.Node, src []byte, filePath, fileID stri
 				emit(nameNode.Content(src), line, "static_access", graph.EdgeReferences, graph.OriginASTResolved)
 			}
 
-		case "superclass", "super_interfaces":
-			// An extends/implements clause belongs to the class or record,
+		case "superclass", "super_interfaces", "extends_interfaces":
+			// An extends/implements clause belongs to the class, record or interface,
 			// even when its first method starts on the same line.
 			declID := fileID
-			if decl := n.Parent(); decl != nil && (decl.Type() == "class_declaration" || decl.Type() == "record_declaration") {
+			if decl := n.Parent(); decl != nil && (decl.Type() == "class_declaration" || decl.Type() == "record_declaration" || decl.Type() == "interface_declaration") {
 				if name := decl.ChildByFieldName("name"); name != nil {
 					declID = filePath + "::" + name.Content(src)
 				}
 			}
+			owner := n.Parent()
 			if list := findChildByType(n, "type_list"); list != nil {
 				n = list
 			}
+			scope.addSupertypes(owner, n)
 			emitJavaTypeChildRefs(n, src, line, "inherit", graph.EdgeReferences, graph.OriginASTResolved,
 				func(rawType string, line int, useKind string, kind graph.EdgeKind, origin string) {
 					emitFrom(declID, rawType, line, useKind, kind, origin)

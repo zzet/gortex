@@ -418,7 +418,7 @@ func (r *Resolver) vanishedDeclarationKeys(paths []string, nodesByFile map[strin
 			trackGlob(path, prior[rustGlobSurfaceKey], "")
 		}
 	}
-	var out []string
+	out := r.javaInheritedKeys(paths, nodesByFile)
 	for _, names := range RustGlobOwnerNames(r.graph, changedGlobs) {
 		for _, name := range names {
 			out = append(out, graph.UnresolvedMarker+name)

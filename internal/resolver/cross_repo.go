@@ -2969,6 +2969,10 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		}
 		candidates = named
 	}
+	candidates, target := cr.javaNamesFor(e).candidates(e, candidates)
+	if target != nil {
+		candidates = []*graph.Node{target}
+	}
 	callerWS := cr.callerWorkspaceID(e)
 	receiverType := edgeReceiverType(e)
 	reachable := cr.reachabilityChecker(e)
