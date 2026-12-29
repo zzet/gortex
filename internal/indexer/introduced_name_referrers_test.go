@@ -23,6 +23,25 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
+// TestAddedDeclarationsReturnsWhatTheSaveAdded pins what addFile hands this
+// step: a method added once comes back once, a declaration that stays is not
+// returned, and one that only changes language comes back as added.
+func TestAddedDeclarationsReturnsWhatTheSaveAdded(t *testing.T) {
+	noModules := func() map[string]string { return nil }
+	kept := introducedNameMethod("repo/a.py::State.keep", "repo/a.py", "keep", "python")
+	helper := introducedNameMethod("repo/a.py::State.helper", "repo/a.py", "helper", "python")
+
+	added := newAddedDeclarations(graph.New(), "repo", noModules)
+	got := added.addFile("repo/a.py", []*graph.Node{kept}, []*graph.Node{kept, helper}, nil)
+	assert.Equal(t, []declarationKey{{kind: graph.KindMethod, receiver: "State", name: "helper", language: "python"}}, got)
+
+	asC := &graph.Node{ID: "repo/h.h::run", Kind: graph.KindFunction, Name: "run", FilePath: "repo/h.h", Language: "c"}
+	asCpp := &graph.Node{ID: "repo/h.h::run", Kind: graph.KindFunction, Name: "run", FilePath: "repo/h.h", Language: "cpp"}
+	added = newAddedDeclarations(graph.New(), "repo", noModules)
+	got = added.addFile("repo/h.h", []*graph.Node{asC}, []*graph.Node{asCpp}, nil)
+	assert.Equal(t, []declarationKey{{kind: graph.KindFunction, name: "run", language: "cpp"}}, got)
+}
+
 // introducedNameMethod is a method node of the unit tests: its receiver is read
 // from the ID.
 func introducedNameMethod(id, file, name, language string) *graph.Node {

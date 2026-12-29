@@ -63,6 +63,11 @@ type declarationKey struct {
 // Rust, the store has only the last one, so only that one counts in fresh.
 // graphPath is the file's path in the store; the fresh nodes and edges may
 // still lack the repository prefix.
+//
+// A declaration whose language changes counts as added, such as one in a header
+// detected as C before an edit and as C++ after it, or in a script block or code
+// fence whose language changes. That save reads its references again once,
+// which costs time but loses nothing: they may bind differently now.
 func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node, freshEdges []*graph.Edge) []declarationKey {
 	type declaration struct {
 		kind                            graph.NodeKind
@@ -81,11 +86,15 @@ func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node
 	count(stored, 1)
 	isGo := strings.HasSuffix(graphPath, ".go")
 	var added []declarationKey
+	seen := make(map[declarationKey]struct{})
 	for d, n := range counts {
 		if n <= 0 {
 			continue
 		}
-		if key := (declarationKey{d.kind, d.receiver, d.name, d.language}); !slices.Contains(added, key) {
+		// Two places give one key only for Rust and Swift types.
+		key := declarationKey{d.kind, d.receiver, d.name, d.language}
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
 			added = append(added, key)
 		}
 		owners := a.owners[d.name]
