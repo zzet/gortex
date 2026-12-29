@@ -125,9 +125,10 @@ type Provider struct {
 	// concurrent callers (LSP push notifications + MCP request goroutines) can
 	// share one client safely.
 	docMu       sync.RWMutex
-	docVersions map[string]int          // absPath → most-recent didOpen / didChange version
-	openDocs    map[string]bool         // absPath → already opened
-	lastDiag    map[string][]Diagnostic // absPath → most recent diagnostics from publishDiagnostics
+	docVersions map[string]int             // absPath → most-recent didOpen / didChange version
+	openDocs    map[string]bool            // absPath → already opened or being opened
+	docFlights  map[string]*documentFlight // absPath → active open or close on one client
+	lastDiag    map[string][]Diagnostic    // absPath → most recent diagnostics from publishDiagnostics
 
 	// diagWaitersMu guards diagWaiters which lets sync code wait for
 	// the next publishDiagnostics for a given file (e.g. fix-all
@@ -2259,6 +2260,7 @@ func (p *Provider) resetForReconnect() {
 	p.docMu.Lock()
 	p.docVersions = map[string]int{}
 	p.openDocs = map[string]bool{}
+	p.docFlights = nil
 	p.lastDiag = map[string][]Diagnostic{}
 	// sourceCache rides the same reset under docMu (every access is
 	// docMu-guarded); drop it on reconnect so a long-lived provider
@@ -3068,69 +3070,153 @@ func uriToAbsPath(uri string) string {
 	return lspuri.URIToAbsPath(uri)
 }
 
-// openDocument sends textDocument/didOpen for a file. Tracks version
-// 1 in docVersions so a later didChange can monotonically bump it.
-// Idempotent — a second call to openDocument with the same path is a
-// no-op. Concurrent calls on the same path are funnelled into one
-// didOpen: the first claimant marks the path open before its disk
-// read, so every later caller (including one that raced the initial
-// check-then-act) sees the open in progress and returns immediately.
-// The claim is released if the read or the didOpen fails, so a retry
-// starts clean.
+// documentFlight serializes open and close for a single document on one
+// client. The result is published by closing done; waiters never hold docMu
+// or the transport writer while waiting.
+type documentFlight struct {
+	client  *Client
+	closing bool
+	done    chan struct{}
+	err     error
+	joined  int // total callers admitted to wait for this flight, guarded by docMu
+}
+
+func (p *Provider) finishDocumentFlight(path string, flight *documentFlight, err error) {
+	p.docMu.Lock()
+	if p.docFlights[path] == flight {
+		delete(p.docFlights, path)
+		if !flight.closing && err != nil && p.docVersions[path] == 0 {
+			delete(p.openDocs, path)
+			delete(p.sourceCache, path)
+		}
+	}
+	flight.err = err
+	close(flight.done)
+	p.docMu.Unlock()
+}
+
+func waitDocumentFlight(ctx context.Context, flight *documentFlight) error {
+	select {
+	case <-flight.done:
+		return flight.err
+	case <-ctx.Done():
+		return errProviderClosed
+	}
+}
+
+// openDocument opens a document exactly once on the published client. A
+// concurrent caller waits for the same didOpen outcome, rather than treating
+// an optimistic claim as success. Retry once when a reconnect invalidates
+// the publication during the write; ordinary I/O failures stay visible.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
 	absPath := filepath.Join(repoRoot, relPath)
 	if err := p.documentBuildServerRefusal(p.trustRoot(absPath), absPath, nil); err != nil {
 		return err
 	}
-	p.docMu.Lock()
-	if p.openDocs[absPath] {
-		p.docMu.Unlock()
-		return nil
-	}
-	p.openDocs[absPath] = true
-	p.docMu.Unlock()
-
-	content, err := os.ReadFile(absPath)
-	if err != nil {
-		p.releaseOpenClaim(absPath)
+	err := p.openDocumentOnce(absPath)
+	if !errors.Is(err, errDocumentChangedWhileSending) {
 		return err
 	}
-	p.docMu.Lock()
-	if p.sourceCache == nil {
-		p.sourceCache = map[string][]byte{}
+	// EnsureFileOpen callers may pass the document's directory. A retry
+	// must restart the server at its previously bound workspace root.
+	workspaceRoot := repoRoot
+	if bound := p.boundRoot.Load(); bound != nil {
+		workspaceRoot = *bound
 	}
-	p.sourceCache[absPath] = content
-	p.docMu.Unlock()
-
-	langID := p.languageIDFor(absPath)
-
-	if err := p.notifyCurrentClient("textDocument/didOpen", DidOpenTextDocumentParams{
-		TextDocument: TextDocumentItem{
-			URI:        pathToURI(absPath),
-			LanguageID: langID,
-			Version:    1,
-			Text:       string(content),
-		},
-	}); err != nil {
-		p.releaseOpenClaim(absPath)
+	if err := p.ensureClient(workspaceRoot); err != nil {
 		return err
 	}
-	p.docMu.Lock()
-	p.docVersions[absPath] = 1
-	p.docMu.Unlock()
-	return nil
+	return p.openDocumentOnce(absPath)
 }
 
-// releaseOpenClaim reverts openDocument's optimistic openDocs claim
-// after a failed read or didOpen: the file is not open on the server
-// and must not stay marked, or a retry would silently skip its
-// didOpen. The sourceCache entry written between claim and failure is
-// dropped too — the bytes may never have reached the server.
-func (p *Provider) releaseOpenClaim(absPath string) {
-	p.docMu.Lock()
-	delete(p.openDocs, absPath)
-	delete(p.sourceCache, absPath)
-	p.docMu.Unlock()
+func (p *Provider) openDocumentOnce(absPath string) (err error) {
+	for {
+		p.lifetimeMu.Lock()
+		if p.closed {
+			p.lifetimeMu.Unlock()
+			return errProviderClosed
+		}
+		client := p.client
+		ctx := p.contextLocked()
+		if client == nil {
+			start := p.starting
+			p.lifetimeMu.Unlock()
+			if start == nil {
+				return errClientNotInitialized
+			}
+			select {
+			case <-start.done:
+				if start.err != nil {
+					return start.err
+				}
+				continue
+			case <-ctx.Done():
+				return errProviderClosed
+			}
+		}
+		p.docMu.Lock()
+		flight := p.docFlights[absPath]
+		if flight != nil && flight.client == client {
+			flight.joined++
+			p.docMu.Unlock()
+			p.lifetimeMu.Unlock()
+			err := waitDocumentFlight(ctx, flight)
+			if !flight.closing || err != nil {
+				return err
+			}
+			continue
+		}
+		select {
+		case <-client.Done():
+			p.docMu.Unlock()
+			p.lifetimeMu.Unlock()
+			return fmt.Errorf("%s: %w", absPath, errDocumentChangedWhileSending)
+		default:
+		}
+		if p.openDocs[absPath] && (flight == nil || p.docVersions[absPath] != 0) {
+			p.docMu.Unlock()
+			p.lifetimeMu.Unlock()
+			return nil
+		}
+		flight = &documentFlight{client: client, done: make(chan struct{})}
+		if p.docFlights == nil {
+			p.docFlights = map[string]*documentFlight{}
+		}
+		p.docFlights[absPath] = flight
+		p.openDocs[absPath] = true
+		p.docMu.Unlock()
+		p.lifetimeMu.Unlock()
+		defer func() { p.finishDocumentFlight(absPath, flight, err) }()
+
+		content, err := os.ReadFile(absPath)
+		if err != nil {
+			return err
+		}
+		langID := p.languageIDFor(absPath)
+		err = client.notifyPrepared("textDocument/didOpen", func() (any, func() error, error) {
+			p.lifetimeMu.Lock()
+			p.docMu.RLock()
+			current := !p.closed && p.client == client && p.docFlights[absPath] == flight
+			p.docMu.RUnlock()
+			p.lifetimeMu.Unlock()
+			if !current {
+				return nil, nil, fmt.Errorf("%s: %w", absPath, errDocumentChangedWhileSending)
+			}
+			params := DidOpenTextDocumentParams{
+				TextDocument: TextDocumentItem{URI: pathToURI(absPath), LanguageID: langID, Version: 1, Text: string(content)},
+			}
+			return params, func() error { return p.commitSentDocument(client, absPath, 0, content) }, nil
+		})
+		if err != nil && !errors.Is(err, errDocumentChangedWhileSending) {
+			p.lifetimeMu.Lock()
+			replaced := !p.closed && p.client != client
+			p.lifetimeMu.Unlock()
+			if replaced {
+				return fmt.Errorf("%s: %w: %w", absPath, errDocumentChangedWhileSending, err)
+			}
+		}
+		return err
+	}
 }
 
 // languageIDFor picks the LSP `languageId` to send in didOpen. When
@@ -3156,41 +3242,103 @@ func (p *Provider) languageIDFor(absPath string) string {
 // changeDocument sends textDocument/didChange with a full-text replace
 // and bumps the document's version monotonically.
 func (p *Provider) changeDocument(absPath, newText string) error {
-	p.docMu.Lock()
-	v := p.docVersions[absPath] + 1
-	p.docVersions[absPath] = v
-	if p.sourceCache == nil {
-		p.sourceCache = map[string][]byte{}
+	client, err := p.requestClient()
+	if err != nil {
+		return err
 	}
-	p.sourceCache[absPath] = []byte(newText)
-	p.docMu.Unlock()
-	return p.notifyCurrentClient("textDocument/didChange", DidChangeTextDocumentParams{
-		TextDocument: VersionedTextDocumentIdentifier{
-			URI:     pathToURI(absPath),
-			Version: v,
-		},
-		ContentChanges: []TextDocumentContentChangeEvent{{Text: newText}},
+	// Allocate versions in wire order, then expose the version and text only
+	// after writing the notification. A request that sampled the old version
+	// and sends after this change will see the new version at its final check.
+	// Do not hold docMu during I/O: the message pump needs it for diagnostics.
+	return client.notifyPrepared("textDocument/didChange", func() (any, func() error, error) {
+		p.docMu.RLock()
+		previous := p.docVersions[absPath]
+		p.docMu.RUnlock()
+		if previous == 0 {
+			return nil, nil, fmt.Errorf("document not open: %s", absPath)
+		}
+		v := previous + 1
+		params := DidChangeTextDocumentParams{
+			TextDocument: VersionedTextDocumentIdentifier{
+				URI:     pathToURI(absPath),
+				Version: v,
+			},
+			ContentChanges: []TextDocumentContentChangeEvent{{Text: newText}},
+		}
+		return params, func() error {
+			return p.commitSentDocument(client, absPath, previous, []byte(newText))
+		}, nil
 	})
 }
 
-// closeDocument sends textDocument/didClose. Idempotent.
-func (p *Provider) closeDocument(absPath string) error {
+var errDocumentChangedWhileSending = errors.New("document changed while sending notification")
+
+// commitSentDocument publishes the successful didOpen/didChange while still
+// holding the transport writer. A concurrent close or reconnect can clear
+// the local record; do not revive it or report success to the old caller.
+func (p *Provider) commitSentDocument(client *Client, absPath string, previous int, text []byte) error {
+	p.lifetimeMu.Lock()
+	defer p.lifetimeMu.Unlock()
 	p.docMu.Lock()
-	if !p.openDocs[absPath] {
-		p.docMu.Unlock()
-		return nil
+	defer p.docMu.Unlock()
+	if p.closed || p.client != client || p.docVersions[absPath] != previous ||
+		(previous == 0 && !p.openDocs[absPath]) {
+		return fmt.Errorf("%s: %w", absPath, errDocumentChangedWhileSending)
 	}
-	delete(p.openDocs, absPath)
-	delete(p.docVersions, absPath)
-	// Drop this file's cached bytes too. getSource tolerates a miss
-	// (falls back to col=0) and the next openDocument repopulates, so
-	// without this an interactive session that navigates thousands of
-	// files would pin every one's contents until the daemon exits.
-	delete(p.sourceCache, absPath)
-	p.docMu.Unlock()
-	return p.notifyCurrentClient("textDocument/didClose", DidCloseTextDocumentParams{
-		TextDocument: TextDocumentIdentifier{URI: pathToURI(absPath)},
-	})
+	p.docVersions[absPath] = previous + 1
+	if p.sourceCache == nil {
+		p.sourceCache = map[string][]byte{}
+	}
+	p.sourceCache[absPath] = text
+	return nil
+}
+
+// closeDocument is idempotent. It waits for an in-flight open before
+// sending didClose, and prevents another open overtaking that close.
+func (p *Provider) closeDocument(absPath string) (err error) {
+	for {
+		p.lifetimeMu.Lock()
+		client := p.client
+		ctx := p.contextLocked()
+		p.docMu.Lock()
+		flight := p.docFlights[absPath]
+		if flight != nil && flight.client == client {
+			flight.joined++
+			p.docMu.Unlock()
+			p.lifetimeMu.Unlock()
+			err := waitDocumentFlight(ctx, flight)
+			if flight.closing || errors.Is(err, errProviderClosed) {
+				return err
+			}
+			continue
+		}
+		if !p.openDocs[absPath] {
+			p.docMu.Unlock()
+			p.lifetimeMu.Unlock()
+			return nil
+		}
+		flight = &documentFlight{client: client, closing: true, done: make(chan struct{})}
+		if p.docFlights == nil {
+			p.docFlights = map[string]*documentFlight{}
+		}
+		p.docFlights[absPath] = flight
+		delete(p.openDocs, absPath)
+		delete(p.docVersions, absPath)
+		delete(p.sourceCache, absPath)
+		closed := p.closed
+		p.docMu.Unlock()
+		p.lifetimeMu.Unlock()
+		defer func() { p.finishDocumentFlight(absPath, flight, err) }()
+		if closed {
+			return errProviderClosed
+		}
+		if client == nil {
+			return errClientNotInitialized
+		}
+		return client.Notify("textDocument/didClose", DidCloseTextDocumentParams{
+			TextDocument: TextDocumentIdentifier{URI: pathToURI(absPath)},
+		})
+	}
 }
 
 // PushSimulatedContent sends a textDocument/didChange carrying

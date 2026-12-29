@@ -906,7 +906,7 @@ type VectorItem struct {
 	Vec    []float32
 }
 
-// VectorHit is a single ANN search result: the matched node ID
+// VectorHit is a single vector search result: the matched node ID
 // plus its distance to the query vector under the backend's
 // metric (cosine by default). LOWER distance = more
 // similar. Callers that need a similarity score in [0,1] should
@@ -918,20 +918,20 @@ type VectorHit struct {
 }
 
 // VectorSearcher is an optional interface backends MAY implement to
-// expose engine-native HNSW vector indexing over per-symbol
+// expose engine-native vector search over per-symbol
 // embedding vectors. When the backing store implements it, the
-// daemon's semantic-search path routes through the backend's
-// native ANN index instead of holding a parallel in-process
-// HNSW — saving roughly `dim × 4 × N` bytes of heap (≈ 1 GB for
+// daemon's semantic-search path routes through the backend
+// instead of holding a parallel in-process copy of the
+// vectors — saving roughly `dim × 4 × N` bytes of heap (≈ 1 GB for
 // 384-dim × 663k symbols on a Vscode-scale repo).
 //
 // The bigger win is that vector neighbours and graph traversal can
-// be combined in a single server-side round-trip: an ANN seed
+// be combined in a single server-side round-trip: a vector seed
 // lookup feeding straight into an adjacency match (e.g. "callers
 // of the nearest symbols, scoped to one repo and excluding tests").
 //
-// Today this is three round-trips on the in-process HNSW
-// path (ANN → IDs → graph fetch → Go-side filter); with
+// Today this is three round-trips on the in-process
+// path (vector search → IDs → graph fetch → Go-side filter); with
 // VectorSearcher it's one engine-side pipeline.
 //
 // Contract:
@@ -945,13 +945,13 @@ type VectorHit struct {
 //     doesn't pay per-row query parse cost. Idempotent on NodeID
 //     — re-running with an overlapping set replaces in place.
 //
-//   - BuildVectorIndex finalises the HNSW index after the bulk
+//   - BuildVectorIndex finalises the vector index after the bulk
 //     populate. The dim parameter declares the embedding
 //     width; backends with fixed-width columns lazily create
 //     the storage schema on the first BuildVectorIndex call.
 //     Idempotent — safe to call multiple times with the same dim.
 //
-//   - SimilarTo runs an ANN query: given a vector, return the k
+//   - SimilarTo runs a nearest-neighbour query: given a vector, return the k
 //     closest stored vectors ordered by ascending distance.
 //
 //   - GetEmbeddings reads back the stored vectors for an explicit

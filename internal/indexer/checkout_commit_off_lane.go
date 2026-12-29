@@ -11,6 +11,8 @@ import "context"
 // A build stays in the lane when an ancestor can change in place, when it goes on
 // from a parked or refused one, when an edit's type check could not run beside its
 // own, and when its last pass outside the lane had to make room for another one.
+// So does a type-check repair: it never queues, and its own checkout's edits end
+// it through the lane it holds.
 
 // offLanePass is the way back into the lane. A nil one is already there.
 type offLanePass struct {
@@ -42,7 +44,7 @@ func (c *CheckoutCoordinator) leaveLaneForCommitPass(ctx context.Context, base p
 	stay := func() {}
 	lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
 	yield, _ := ctx.Value(buildCommitPointKey{}).(*backgroundLaneYield)
-	if lane == nil || lane.detached || yield == nil || c.commitPassInLane || !c.builder.Semantic.CommittedPassLeavesRoom() {
+	if lane == nil || lane.detached || yield == nil || c.commitPassInLane || typecheckRepairFrom(ctx) != nil || !c.builder.Semantic.CommittedPassLeavesRoom() {
 		return nil, stay, nil
 	}
 	ancestry, immutable := captureCommitAncestry(c.store, reader)

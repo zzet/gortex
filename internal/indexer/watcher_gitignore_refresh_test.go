@@ -7,7 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -16,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/excludes"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -47,7 +52,7 @@ func TestMultiWatcherRefreshesGitignoreBeforeNewSourceAdmission(t *testing.T) {
 			// file. An ancestor edit need not emit any event inside tracked.
 			require.NoError(t, os.WriteFile(filepath.Join(ignoreDir, ".gitignore"), []byte("ignored.go\n"), 0o644))
 			writeFile(t, path, "package app\n\nfunc MustStayIgnored() {}\n")
-			require.False(t, filter.ShouldInclude(path), "raw backend admission must observe the new policy")
+			awaitBackendExclusion(t, filter, path, "raw backend admission must observe the new policy")
 			require.True(t, w.isExcluded(path), "semantic admission must agree with the backend")
 			ticket, err := w.EnqueueFileMutation(context.Background(), path)
 			require.NoError(t, err)
@@ -82,7 +87,7 @@ func TestMultiWatcherRefreshesGitignoreMembershipWithoutSourceEdits(t *testing.T
 	// event; any ordinary admission check inside tracked must notice the new
 	// chain snapshot and coalesce one real policy reconcile.
 	require.NoError(t, os.WriteFile(filepath.Join(root, ".gitignore"), []byte("drop.go\n"), 0o644))
-	require.False(t, filter.ShouldInclude(dropped), "new policy must reach backend admission")
+	awaitBackendExclusion(t, filter, dropped, "new policy must reach backend admission")
 	require.True(t, filter.ShouldInclude(restored), "the stale backend must not hide re-included source")
 	require.True(t, w.isExcluded(dropped))
 	require.False(t, w.isExcluded(restored))
@@ -97,6 +102,118 @@ func TestMultiWatcherRefreshesGitignoreMembershipWithoutSourceEdits(t *testing.T
 	require.NoError(t, w.patchGraphAfterReceiptCheck(restored, ChangeModified))
 	require.NotEmpty(t, mi.graph.FindNodesByName("RestoredNow"))
 	require.Empty(t, mi.graph.FindNodesByName("Restored"))
+}
+
+// The backend filter hides an event under a policy it checked just before the
+// change, and nothing happens afterwards. The scheduled check alone must find
+// the change and bring the file in.
+func TestMultiWatcherFindsPolicyChangeAfterLastEventOfBurst(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
+	tracked := filepath.Join(root, "projects", "app")
+	require.NoError(t, os.MkdirAll(tracked, 0o755))
+	mi, w, reconciled := newGitignoreRefreshWatcher(t, tracked, root, "restored.go\n")
+	filter := &watcherExcludeFilter{w: w}
+	restored := filepath.Join(tracked, "restored.go")
+	require.False(t, filter.ShouldInclude(restored), "precondition: ancestor policy excludes the file")
+
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".gitignore"), []byte("# open now\n"), 0o644))
+	writeFile(t, restored, "package app\n\nfunc Restored() {}\n")
+	filter.ShouldInclude(restored) // The file's only event; hidden while the old check is reused.
+	awaitGitignoreReconcile(t, reconciled)
+	require.NotEmpty(t, mi.graph.FindNodesByName("Restored"))
+	require.True(t, filter.ShouldInclude(restored))
+}
+
+// Fake time makes the reuse window exact: one check per window however many
+// events arrive, a change in the window found at its end, and no check left
+// scheduled once the tree is quiet.
+func TestWatcherExcludePolicyChangeDuringBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		var mu sync.Mutex
+		policy, checks := []string{"gen/"}, 0
+		reconciles := make(chan struct{}, 8)
+		w := &Watcher{
+			indexer: &Indexer{rootPath: root},
+			currentExcludePatterns: func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				checks++
+				return policy
+			},
+			currentIncludePatterns: func() []string { return nil },
+			reconcileFn:            func() { reconciles <- struct{}{} },
+		}
+		w.excludePolicyPatterns = policy
+		w.excludePolicyMatcher = excludes.New(policy)
+		filter := &watcherExcludeFilter{w: w}
+		hidden := filepath.Join(root, "gen", "a.go")
+		burst := func(want bool) {
+			t.Helper()
+			for range 1000 {
+				require.Equal(t, want, filter.ShouldInclude(hidden))
+			}
+		}
+		checked := func() int {
+			mu.Lock()
+			defer mu.Unlock()
+			return checks
+		}
+
+		burst(false)
+		require.Equal(t, 1, checked(), "a burst reuses one check")
+
+		mu.Lock()
+		policy = []string{"other/"}
+		mu.Unlock()
+		burst(false)
+		require.Empty(t, reconciles)
+
+		time.Sleep(excludePolicyReuse)
+		synctest.Wait()
+		require.Equal(t, 2, checked())
+		require.Len(t, reconciles, 1, "the scheduled check finds the change without another event")
+		burst(true)
+		require.False(t, filter.ShouldInclude(filepath.Join(root, "other", "a.go")))
+
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		require.Len(t, reconciles, 1, "an unchanged policy does not reconcile again")
+		require.Equal(t, 4, checked(), "a quiet tree is not checked")
+	})
+}
+
+// Stop cancels the scheduled policy check instead of waiting for it, and
+// nothing reads the policy after Stop returned.
+func TestWatcherStopCancelsExcludePolicyCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		policy := []string{"gen/"}
+		var checks atomic.Int64
+		w := &Watcher{
+			indexer: &Indexer{rootPath: root},
+			currentExcludePatterns: func() []string {
+				checks.Add(1)
+				return policy
+			},
+			currentIncludePatterns: func() []string { return nil },
+			degradedNoFsnotify:     true,
+			done:                   make(chan struct{}),
+		}
+		w.excludePolicyPatterns = policy
+		w.excludePolicyMatcher = excludes.New(policy)
+		filter := &watcherExcludeFilter{w: w}
+		filter.ShouldInclude(filepath.Join(root, "a.go"))
+
+		start := time.Now()
+		require.NoError(t, w.Stop())
+		require.Zero(t, time.Since(start), "Stop must not wait for the reuse window")
+		filter.ShouldInclude(filepath.Join(root, "a.go")) // The backend's last event.
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		require.EqualValues(t, 1, checks.Load())
+	})
 }
 
 // Callers of the original constructor retain their explicit static policy,
@@ -151,7 +268,7 @@ func TestMultiWatcherRefreshPreservesNegationIncludesAndWarnings(t *testing.T) {
 	for _, rules := range []string{"dir/\n!/dir/keep.go\n", "dir/\n!/dir/keep.go\n# second refresh\n"} {
 		require.NoError(t, os.WriteFile(filepath.Join(root, ".gitignore"), []byte(rules), 0o644))
 		t.Run(fmt.Sprintf("refresh_%d", len(rules)), func(t *testing.T) {
-			require.False(t, filter.ShouldInclude(negated), "negation cannot reopen an excluded parent")
+			awaitBackendExclusion(t, filter, negated, "negation cannot reopen an excluded parent")
 			require.True(t, filter.ShouldInclude(included), "refresh must rebuild includes too")
 			require.False(t, w.isExcluded(included))
 			awaitGitignoreReconcile(t, reconciled)

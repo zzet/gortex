@@ -929,6 +929,7 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 	if len(jobs) == 0 {
 		return 0
 	}
+	r.cppIncludeMemo, r.cppFileMemo = nil, nil
 	var liveJobs resolveJobLiveness
 	if r.validateLiveness {
 		edges := make([]*graph.Edge, 0, len(jobs))
@@ -1041,6 +1042,9 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		// The import of a root package in a repository without a go.mod
 		// stays external, so it proves nothing here. Ask the rule again.
 		if r.goRootPackageGuardKeep(j.edge, target) {
+			continue
+		}
+		if r.cppQualifierGuardKeep(j.edge, target) {
 			continue
 		}
 		// Not reachable — revert to the unresolved placeholder and

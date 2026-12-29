@@ -316,3 +316,16 @@ func TestAddEdges_BoundedChunking(t *testing.T) {
 		t.Fatalf("batch sizes after duplicate insert = %v, want %v", store.batchSizes, want)
 	}
 }
+
+func TestMine_NonASCIIFileNames(t *testing.T) {
+	dir := gitRepo(t)
+	run(t, dir, "git", "config", "core.quotePath", "true")
+	commit(t, dir, "c1", map[string]string{"café.go": "1", "über.go": "1"})
+	commit(t, dir, "c2", map[string]string{"café.go": "2", "über.go": "2"})
+
+	res := Mine(context.Background(), dir, Options{})
+	want := map[string]int{"café.go": 2, "über.go": 2}
+	if !reflect.DeepEqual(res.FileChanges, want) {
+		t.Errorf("FileChanges = %v, want %v", res.FileChanges, want)
+	}
+}

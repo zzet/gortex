@@ -524,6 +524,15 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 				return label.requireFreshError(), nil
 			}
 		}
+		if freshness.requireFresh {
+			// The witnesses taken before the handler predate this wait: an edit
+			// published during it would void them, although the read below
+			// starts from the graph that holds it.
+			var release func()
+			if ctx, release = s.captureExplicitFreshness(ctx, req); release != nil {
+				defer release()
+			}
+		}
 	}
 	if diff == nil {
 		diff, err = s.detectGitDiff(ctx, budget, target, scope, baseRef)
@@ -571,6 +580,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			res, err = s.respondJSONOrTOON(ctx, req, result)
 		}
 		res = label.decorate(res)
+		if err == nil && !checkoutScoped && freshness.requireFresh && !isCompact(req) && label.state == "" && result["complete"] == true {
+			res = s.proveConsumerFreshness(ctx, req, freshness, symbolIDs, keys, label.waited, res)
+		}
 		s.logDetect(repoPrefix, scope, result, budget)
 		return res, err
 	}

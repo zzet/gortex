@@ -38,6 +38,12 @@ type ViewRider struct {
 	FallbackReason string `json:"fallback_reason,omitempty"`
 	// BuildToken identifies an in-progress build the caller can poll.
 	BuildToken string `json:"build_token,omitempty"`
+	// BuildPhase says what that build does: it waits for warmup, it is queued,
+	// or it runs. BuildSince is when that wait or run began (RFC 3339), and
+	// BuildPlace its place in line while it is queued, 1 being next.
+	BuildPhase string `json:"build_phase,omitempty"`
+	BuildSince string `json:"build_since,omitempty"`
+	BuildPlace int    `json:"build_place,omitempty"`
 	// RetryAfter is a hint in whole seconds; 0 means no hint.
 	RetryAfter int64 `json:"retry_after,omitempty"`
 }

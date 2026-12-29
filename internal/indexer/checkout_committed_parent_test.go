@@ -1311,18 +1311,18 @@ func TestCommittedParentDeclinesTruncationAndFallbackGuards(t *testing.T) {
 	})
 
 	t.Run("pinned_after_primary_advance_authoritative_anchor_cap", func(t *testing.T) {
-		tree := closureBudgetDependentTree(220, false)
+		tree := closureBudgetDependentTree(560, false)
 		tree["go.mod"] = "module example.invalid/anchorcap\n\ngo 1.24\n"
 		f := newParityFixture(t, tree, config.Default().Index)
 		anchorCommit := builderGit(t, f.primary, "rev-parse", "HEAD")
 
 		p1, p1Root := f.addCheckout(t, "p1")
-		for i := range 40 {
+		for i := range 20 {
 			builderWriteFile(t, p1Root, fmt.Sprintf("pb%02d.go", i), fmt.Sprintf("package dedicated\n\nfunc PB%02d() int { return %d }\n", i, i))
 		}
 		builderWriteFile(t, p1Root, "hub.go", "package dedicated\n\nfunc Hub(x, y int) int { return x + y }\n")
 		builderGit(t, p1Root, "add", "-A")
-		builderGit(t, p1Root, "commit", "-m", "p1-41-changes")
+		builderGit(t, p1Root, "commit", "-m", "p1-21-changes")
 		if out := p1.reconcile(ctx); out.Err != nil || !out.CommitBuilt {
 			t.Fatalf("p1 reconcile: %+v", out)
 		}
@@ -1335,7 +1335,7 @@ func TestCommittedParentDeclinesTruncationAndFallbackGuards(t *testing.T) {
 			c          *CheckoutCoordinator
 			root       string
 		}
-		children := []*childSpec{{name: "diff0", anchorDiff: 0}, {name: "diff1", anchorDiff: 1}}
+		children := []*childSpec{{name: "diff0", anchorDiff: 0}, {name: "diff1", anchorDiff: 1}, {name: "diff16", anchorDiff: 16}}
 		for _, ch := range children {
 			ch.c, ch.root = f.addCheckout(t, ch.name)
 			builderGit(t, ch.root, "reset", "--hard", p1Head)
@@ -1350,36 +1350,53 @@ func TestCommittedParentDeclinesTruncationAndFallbackGuards(t *testing.T) {
 			}
 		}
 
-		// Advance primary by 90 files, so P1 stays less than half as far from both
-		// children's next commit as the primary is, and they keep it.
+		// Every child's next commit is much closer to the replaced base than to
+		// this one, so none of them moves here.
 		for i := range 90 {
 			builderWriteFile(t, f.primary, fmt.Sprintf("adv%02d.go", i), fmt.Sprintf("package dedicated\n\nfunc Adv%02d() int { return %d }\n", i, i))
 		}
 		builderGit(t, f.primary, "add", "-A")
 		builderGit(t, f.primary, "commit", "-m", "advance-90")
-		advanced := f.publishBase(t)
+		if advanced := f.publishBase(t); advanced == f.anchor {
+			t.Fatal("the primary's advance published no new base")
+		}
 
 		for _, ch := range children {
 			builderGit(t, ch.root, "reset", "--hard", anchorCommit)
-			if ch.anchorDiff == 1 {
-				builderWriteFile(t, ch.root, "only1.go", "package dedicated\n\nfunc Only1() int { return 1 }\n")
-				builderGit(t, ch.root, "add", "-A")
-				builderGit(t, ch.root, "commit", "-m", "anchor-plus-1")
+			// Files that P1 has too, but not its change to the hub. With 16 of them
+			// P1 is close enough to be tried. Undoing its change reaches all 560
+			// callers: more than the 512 files that 16 changes from the anchor allow,
+			// but fewer than the 106 from the advanced primary would.
+			for i := range ch.anchorDiff {
+				name := fmt.Sprintf("pb%02d.go", i)
+				builderGit(t, ch.root, "checkout", p1Head, "--", name)
+			}
+			if ch.anchorDiff > 0 {
+				builderGit(t, ch.root, "commit", "-m", "part of p1")
+			}
+			core, logs := observer.New(zapcore.InfoLevel)
+			ch.c.logger = zap.New(core)
+			declined := 0
+			if ch.anchorDiff >= minCommittedParentChanges {
+				declined = 1
 			}
 			t1Tree := builderGit(t, ch.root, "rev-parse", "HEAD^{tree}")
 			beforeLeases := f.leases.Held()
-			if out := ch.c.reconcile(ctx); out.Err != nil || !out.CommitBuilt || out.BasePinned {
+			if out := ch.c.reconcile(ctx); out.Err != nil || !out.CommitBuilt || !out.BasePinned {
 				t.Fatalf("%s post-advance reconcile: %+v", ch.name, out)
+			}
+			if got := logs.FilterMessageSnippet("due to truncated closure").Len(); got != declined {
+				t.Fatalf("%s declined P1 for its closure %d times, want %d: %+v", ch.name, got, declined, logs.All())
 			}
 			if got := countGenerationsWithBase(t, f, p1ID, t1Tree); got != 0 {
 				t.Fatalf("%s authoritative anchor cap failed to decline P1 pre-write: allocated %d", ch.name, got)
 			}
 			if got := countAllCommitGenerations(t, f, ch.c.checkoutID, t1Tree); got != 1 {
-				t.Fatalf("%s allocated %d commit generations for %s, want 1 single rebuild over advanced primary", ch.name, got, t1Tree)
+				t.Fatalf("%s allocated %d commit generations for %s, want 1 single rebuild over the anchor", ch.name, got, t1Tree)
 			}
 			row, _ := f.generation(f.routeOf(t, ch.c.checkoutID).CommitGenerationID)
-			if row.BaseGenerationID != advanced || ch.c.PinnedBaseGeneration() != 0 {
-				t.Fatalf("%s fallback row = %+v pin=%d, want advanced %d", ch.name, row, ch.c.PinnedBaseGeneration(), advanced)
+			if row.BaseGenerationID != f.anchor || ch.c.PinnedBaseGeneration() != f.anchor {
+				t.Fatalf("%s fallback row = %+v pin=%d, want the anchor %d", ch.name, row, ch.c.PinnedBaseGeneration(), f.anchor)
 			}
 			assertCompleteCommitProducers(t, f.store, row.GenerationID)
 			if f.leases.Held() != beforeLeases {
