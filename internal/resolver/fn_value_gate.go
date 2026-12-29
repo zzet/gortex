@@ -163,6 +163,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	// pass-wide FindNodesByNames prefetch decodes and retains a much larger node
 	// set than the gate uses. The memo still collapses repeated positive and
 	// negative lookups to one bounded store query per distinct global name.
+	var examples rustExampleCache
 	nameMemo := make(map[string][]*graph.Node)
 	prefetchCertainFnValueNames(g, candidates, nameMemo)
 	for _, edge := range candidates {
@@ -197,7 +198,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 			if targets = resolveMembersByTypeMemo(g, recvHint, name, nameMemo); len(targets) > 0 {
 				conf, origin = 0.85, graph.OriginASTResolved
 			} else if ungated {
-				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, edge, name, nameMemo))
+				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, edge, name, nameMemo, &examples))
 				conf = 0.45
 			}
 		default:
@@ -206,7 +207,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				if isGoFnValue(edge) {
 					targets = appendTarget(nil, goPackages.resolve(edge, name, nameMemo))
 				} else {
-					targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, edge, name, nameMemo))
+					targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, edge, name, nameMemo, &examples))
 				}
 				conf = 0.45
 			}
@@ -407,12 +408,13 @@ func resolveUniqueFnValueMemo(g graph.Store, name string, memo map[string][]*gra
 // the name look ambiguous. The same-file path is preferred by the caller; this
 // is the cross-module fallback. A shared per-pass FindNodesByName memo collapses
 // repeated lookups of the same name (nil disables memoization).
-func resolveFnValueCrossModuleMemo(g graph.Store, edge *graph.Edge, name string, memo map[string][]*graph.Node) string {
+func resolveFnValueCrossModuleMemo(g graph.Store, edge *graph.Edge, name string, memo map[string][]*graph.Node, examples *rustExampleCache) string {
 	// The callback capture keeps only the last segment of a Rust path.
 	// Uniqueness in the store cannot prove a dependency on another crate
 	// or make a private integration target visible to other test binaries.
 	rust := strings.HasSuffix(edge.FilePath, ".rs")
 	var root string
+	evidence := rustExampleEvidence{get: g.GetNode, out: g.GetOutEdges}
 	if rust {
 		root = rustCrateRootDir(edge.FilePath)
 	}
@@ -427,7 +429,13 @@ func resolveFnValueCrossModuleMemo(g graph.Store, edge *graph.Edge, name string,
 			return true
 		}
 		_, test := rustIntegrationTestRoot(n.FilePath)
-		return test || rustNamedTypeInBinary(rustCrateOf(n.FilePath), n.FilePath)
+		if test || rustNamedTypeInBinary(rustCrateOf(n.FilePath), n.FilePath) {
+			return true
+		}
+		// An example-area candidate binds only from its own target or a
+		// file that mounts it (demo.rs `mod common;` passing
+		// common::helper_cb is the mount case a stem comparison loses).
+		return rustExampleMismatch(examples, evidence, n.RepoPrefix, edge.FilePath, n.FilePath)
 	}, memo)
 }
 

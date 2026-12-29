@@ -130,8 +130,7 @@ the cases above, they do not select macOS on their own. A path is macOS-sensitiv
   `internal/mcp/view_paths.go` (path identity, case folding and the macOS
   `/tmp` and `/var` canonicalisation),
   the file watcher (watcher, storm, realtime and poller sources in
-  `internal/indexer` and the vendored backends under
-  `internal/thirdparty/fswatcher` and `internal/thirdparty/fsnotify`), and the
+  `internal/indexer`), and the
   daemon start, launch, lifecycle, socket and process-identity sources in
   `internal/daemon` and `cmd/gortex` (including `ensure_daemon*`, `cli_daemon*`,
   `daemon_stop_target*` and `runtime_state*`);
@@ -219,7 +218,7 @@ empty comparisons, mixed changes, incomplete PR metadata, Dependabot updates,
 For `docs-only`, the plan still runs the selector, runner and result-gate
 fixtures and publishes the manifest. **CI result** requires that plan to
 succeed and the product jobs to be explicitly skipped: package tests, runtime
-smoke, native, static and tagged builds, lint (including edit-loop seeds), and
+smoke, native, static and tagged builds, lint, edit-loop seeds, and
 microbenchmarks. Independent security and performance workflows keep their
 own triggers. For standard changes the product jobs wait for the plan, then run
 under the usual event and test-selection rules.
@@ -330,8 +329,8 @@ own policies.
   linter's own cache uses its action's refresh interval and the same trusted
   runs; the PR formatting pass does not manage a second cache.
 
-The race smoke and manual parser stress jobs read the Linux `go-test-`
-cache without refreshing it.
+The race smoke, edit-loop seed and manual parser stress jobs read the Linux
+`go-test-` cache without refreshing it.
 
 Test jobs restore one Go build and module cache per OS. Only `main` saves it:
 the `mcp` job, which compiles the most test code on every OS, saves a new entry
@@ -346,9 +345,10 @@ their policy check. A full test selection does not change cache behavior.
 ## Test partitions
 
 Linux and Windows run `indexer:1/4` to `indexer:4/4`, `mcp:1/2`, `mcp:2/2`,
-`store` and `rest`. macOS runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and
+`store`, `tstypes` (`internal/semantic/tstypes`) and `rest`. macOS runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and
 `rest`: an account runs at most five macOS jobs at a time, so more of them would
-only wait for each other. `internal/citest/policy.json` holds both lists.
+only wait for each other. A package group without a job on a target runs in that
+target's `rest` job, as `tstypes` does on macOS. `internal/citest/policy.json` holds both lists.
 The default is a 45-minute internal test budget inside a 55-minute job limit. On
 GitHub's slower Linux machines an indexer shard alone takes up to 35 minutes.
 The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
@@ -364,8 +364,8 @@ directories, so the CLI's check for writes outside its sandbox still holds.
 The `TestFailedRepoRetry` tests fail beside other test processes, so the runner
 runs them last, in a batch of their own with nothing beside it.
 macOS `indexer-race` has its own budget for watcher race tests. The deep
-layout is 25 test jobs; a plain push to `main` runs 24 (no `indexer-race`),
-and a pull request without `ci:macos` or `ci:full` runs at most 18.
+layout is 27 test jobs; a plain push to `main` runs 26 (no `indexer-race`),
+and a pull request without `ci:macos` or `ci:full` runs at most 20.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 

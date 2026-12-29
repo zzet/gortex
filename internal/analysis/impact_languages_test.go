@@ -30,7 +30,9 @@ func indexImpactFiles(t *testing.T, reg *parser.Registry, files map[string]strin
 	t.Helper()
 	root := t.TempDir()
 	for file, source := range files {
-		require.NoError(t, os.WriteFile(filepath.Join(root, file), []byte(source), 0o600))
+		path := filepath.Join(root, file)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
 	}
 	g := graph.New()
 	idx := indexer.New(g, reg, config.IndexConfig{Workers: 1}, zap.NewNop())

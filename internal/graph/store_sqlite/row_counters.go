@@ -146,17 +146,31 @@ func (s *Store) rowCountersInstalled(ctx context.Context) (bool, error) {
 	if seeded != 1 {
 		return false, nil
 	}
+	return hasRowCounterSchema(ctx, s.db, "", symbolFTSCountsReady)
+}
+
+// hasRowCounterSchema reports whether every counter trigger whose name starts
+// with prefix is on its own table, and every one of tables exists. A name alone
+// proves nothing: a trigger follows its table through a rename.
+func hasRowCounterSchema(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, prefix string, tables ...string) (bool, error) {
+	var want []any
+	for name, ddl := range rowCounterTriggers {
+		if strings.HasPrefix(name, prefix) {
+			// The first " ON " of the statement names the trigger's table.
+			_, rest, _ := strings.Cut(ddl, " ON ")
+			table, _, _ := strings.Cut(rest, " ")
+			want = append(want, "trigger "+name+" "+table)
+		}
+	}
+	for _, table := range tables {
+		want = append(want, "table "+table+" "+table)
+	}
 	var n int
-	names := make([]any, 0, len(rowCounterTriggers)+1)
-	names = append(names, symbolFTSCountsReady)
-	for name := range rowCounterTriggers {
-		names = append(names, name)
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type IN ('trigger', 'table') AND name IN (`+
-		strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")+`)`, names...).Scan(&n); err != nil {
-		return false, err
-	}
-	return n == len(names), nil
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type || ' ' || name || ' ' || tbl_name IN (`+
+		strings.TrimSuffix(strings.Repeat("?,", len(want)), ",")+`)`, want...).Scan(&n)
+	return n == len(want), err
 }
 
 func isNoSuchTableErr(err error) bool {
@@ -174,16 +188,7 @@ func nodeEdgeCountersSeeded(ctx context.Context, tx *sql.Tx) (bool, error) {
 	if err != nil || seeded != 1 {
 		return false, err
 	}
-	var names []any
-	for name := range rowCounterTriggers {
-		if strings.HasPrefix(name, rowCountsTable+"_") {
-			names = append(names, name)
-		}
-	}
-	var n int
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('nodes', 'edges') AND name IN (`+
-		strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")+`)`, names...).Scan(&n)
-	return n == len(names), err
+	return hasRowCounterSchema(ctx, tx, rowCountsTable+"_")
 }
 
 // RowCountersReady reports whether NodeCount, EdgeCount and SymbolFTSCount read

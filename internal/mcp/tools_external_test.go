@@ -305,3 +305,23 @@ func TestEditPathsRefuseExternalSymbols(t *testing.T) {
 	require.True(t, editRes.IsError)
 	assert.Contains(t, resultText(editRes), "symbol has no line range: "+bare)
 }
+
+func TestExternalSourceWithholdsPrivateKeys(t *testing.T) {
+	srv, _, _ := newIsolationServer(t)
+	root := t.TempDir()
+	confineToTestRoot(t, root)
+	file := filepath.Join(root, "keys.go")
+	require.NoError(t, os.WriteFile(file, []byte("package keys\n\nconst Key = `-----BEGIN RSA PRIVATE KEY-----\ninertFixtureKeyLine\n-----END RSA PRIVATE KEY-----`\n\nfunc After() {}\n"), 0o600))
+	const ext = "ext::go:example.com/keys::After"
+	srv.graph.AddNode(&graph.Node{
+		ID: ext, Kind: graph.KindFunction, Name: "After", FilePath: "external::go:example.com/keys", Language: "go",
+		Meta: map[string]any{"external": true, "source_file": file, "source_line": 7},
+	})
+	for _, contextLines := range []int{0, 3, 6} {
+		res, err := srv.handleGetSymbolSource(t.Context(), makeReq("get_symbol_source", map[string]any{"id": ext, "context_lines": contextLines, "format": "json"}))
+		require.NoError(t, err)
+		source, _ := extractTextResult(t, res)["source"].(string)
+		require.Contains(t, source, "func After()")
+		require.NotContains(t, source, "inertFixture")
+	}
+}

@@ -3,7 +3,7 @@ package languages
 import (
 	"regexp"
 
-	rescriptforest "github.com/alexaandru/go-sitter-forest/rescript"
+	rescript "github.com/gortexhq/tree-sitter-rescript/bindings/go"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -21,7 +21,7 @@ type ReScriptExtractor struct {
 
 func NewReScriptExtractor() *ReScriptExtractor {
 	return &ReScriptExtractor{
-		forest: forest.New("rescript", []string{".res", ".resi"}, rescriptforest.GetLanguage, rescriptforest.GetQuery),
+		forest: forest.New("rescript", []string{".res", ".resi"}, rescript.Language, nil),
 	}
 }
 

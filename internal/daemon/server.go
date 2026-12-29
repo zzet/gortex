@@ -1026,6 +1026,25 @@ func (s *Server) handleControl(ctx context.Context, _ *Session, req ControlReque
 		}
 		return ControlResponse{OK: true, Result: buf}
 
+	case ControlSymbolCallers:
+		callers, ok := controller.(SymbolCallersController)
+		if !ok {
+			return controlErr(ErrInternal, "this daemon cannot resolve a path to the view that serves it")
+		}
+		var p SymbolCallersParams
+		if err := unmarshalParams(req.Params, &p); err != nil {
+			return controlErr(ErrInternal, err.Error())
+		}
+		result, err := callers.SymbolCallers(ctx, p)
+		if err != nil {
+			return controlErr(ErrInternal, err.Error())
+		}
+		buf, err := json.Marshal(result)
+		if err != nil {
+			return controlErr(ErrInternal, "marshal symbol_callers result: "+err.Error())
+		}
+		return ControlResponse{OK: true, Result: buf}
+
 	case ControlShutdown:
 		resp := ControlResponse{OK: true}
 		if err := controller.Shutdown(ctx); err != nil {
@@ -1296,6 +1315,13 @@ type FileCoverageController interface {
 // and the caller degrades as it does for a daemon that is not running.
 type DirCoverageController interface {
 	DirCoverage(ctx context.Context, params DirCoverageParams) (DirCoverageResult, error)
+}
+
+// SymbolCallersController is the opt-in caller lookup behind
+// ControlSymbolCallers, implemented on the same terms as
+// FileCoverageController.
+type SymbolCallersController interface {
+	SymbolCallers(ctx context.Context, params SymbolCallersParams) (SymbolCallersResult, error)
 }
 
 // StatusExactController is the opt-in audit half of ControlStatus. A

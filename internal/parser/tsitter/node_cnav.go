@@ -42,13 +42,52 @@ extern GxTSNode ts_node_next_named_sibling(GxTSNode);
 extern GxTSNode ts_node_prev_named_sibling(GxTSNode);
 extern GxTSNode ts_node_child_by_field_name(GxTSNode, const char *, uint32_t);
 extern GxTSNode ts_tree_cursor_current_node(const GxTSTreeCursor *);
+extern _Bool ts_tree_cursor_goto_first_child(GxTSTreeCursor *);
+extern _Bool ts_tree_cursor_goto_next_sibling(GxTSTreeCursor *);
+extern _Bool ts_tree_cursor_goto_parent(GxTSTreeCursor *);
+extern _Bool ts_node_is_named(GxTSNode);
+extern uint16_t ts_node_symbol(GxTSNode);
+
+typedef struct { GxTSNode node; uint32_t depth; uint16_t kind; } GxNamedNode;
+
+#define GX_WALK_DONE UINT32_MAX
+
+// gx_next_named copies the next named nodes of a walk in source order, a node
+// before its children, and returns how many. *depth is the depth below the node
+// the cursor was made for; it becomes GX_WALK_DONE with the last block. Like a
+// walk over ts_node_named_child, this one does not look below unnamed nodes.
+static uint32_t gx_next_named(GxTSTreeCursor *cursor, uint32_t *depth, GxNamedNode *out, uint32_t cap) {
+	uint32_t n = 0;
+	while (n < cap) {
+		GxTSNode node = ts_tree_cursor_current_node(cursor);
+		_Bool named = ts_node_is_named(node);
+		if (named) {
+			out[n].node = node;
+			out[n].depth = *depth;
+			out[n].kind = ts_node_symbol(node);
+			n++;
+			if (ts_tree_cursor_goto_first_child(cursor)) {
+				(*depth)++;
+				continue;
+			}
+		}
+		while (!ts_tree_cursor_goto_next_sibling(cursor)) {
+			if (*depth == 0 || !ts_tree_cursor_goto_parent(cursor)) {
+				*depth = GX_WALK_DONE;
+				return n;
+			}
+			(*depth)--;
+		}
+	}
+	return n;
+}
 */
 import "C"
 
 import (
 	"unsafe"
 
-	ts "github.com/tree-sitter/go-tree-sitter"
+	ts "github.com/gortexhq/go-tree-sitter"
 )
 
 // init fails fast if a tree-sitter upgrade ever changes the TSNode layout
@@ -136,6 +175,32 @@ func prevNamedSiblingDirect(n ts.Node) (ts.Node, bool) {
 // / GotoNextSibling) stays O(total children); only the node read is changed.
 func cursorCurrentNode(cursor *ts.TreeCursor) ts.Node {
 	return asGo(C.ts_tree_cursor_current_node((*C.GxTSTreeCursor)(unsafe.Pointer(cursor))))
+}
+
+// startOf and startPointOf read where a node starts. A TSNode carries it in its
+// first three context words, which is all that ts_node_start_byte and
+// ts_node_start_point return.
+func startOf(n *ts.Node) uint32 {
+	return uint32((*C.GxTSNode)(unsafe.Pointer(n)).context[0])
+}
+
+func startPointOf(n *ts.Node) Point {
+	c := &(*C.GxTSNode)(unsafe.Pointer(n)).context
+	return Point{Row: uint32(c[1]), Column: uint32(c[2])}
+}
+
+// namedNodes calls add for the node root and its named descendants in source
+// order, with the depth of each below root and the id of its kind.
+func namedNodes(root ts.Node, add func(n ts.Node, depth int, kind uint16)) {
+	cursor := root.Walk()
+	defer cursor.Close()
+	var block [256]C.GxNamedNode
+	for depth := C.uint32_t(0); depth != C.GX_WALK_DONE; {
+		n := C.gx_next_named((*C.GxTSTreeCursor)(unsafe.Pointer(cursor)), &depth, &block[0], C.uint32_t(len(block)))
+		for i := range block[:n] {
+			add(asGo(block[i].node), int(block[i].depth), uint16(block[i].kind))
+		}
+	}
 }
 
 // childByFieldNameDirect returns parent's child for a grammar field name. The

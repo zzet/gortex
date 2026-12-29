@@ -46,9 +46,9 @@ func (s *Server) registerEnhancementTools() {
 	// verify_change
 	s.addTool(
 		mcp.NewTool("verify_change",
-			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage; checks Rust tuple/iterator consumers."),
+			mcp.WithDescription("Checks parameters at callers and implementors, Go receiver changes and Rust tuple, iterator and Boolean consumers. Reports return usage."),
 			mcp.WithString("changes", mcp.Required(), mcp.Description("JSON array of {symbol_id, new_signature} objects")),
-			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output")),
+			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output; batches and new Rust declarations add per-item lines")),
 		),
 		s.handleVerifyChange,
 	)
@@ -669,7 +669,7 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 			n := candidates[i].Node
 			if n.StartLine > 0 && n.EndLine > 0 {
 				if absPath, err := s.resolveNodePath(ctx, n); err == nil {
-					if source, _, _, err := s.readLinesForCtx(ctx, absPath, n.StartLine, n.EndLine, 0); err == nil {
+					if source, _, _, err := s.readServedNodeLines(ctx, n, absPath); err == nil {
 						candidates[i].Source = s.redactNodeForRead(n, source)
 					}
 				}
@@ -3940,7 +3940,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					node := window[wi].nodes[si]
 					if node != nil && node.StartLine > 0 && node.EndLine > 0 {
 						if absPath, err := s.resolveNodePath(ctx, node); err == nil {
-							if source, _, _, readErr := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0); readErr == nil {
+							if source, _, _, readErr := s.readServedNodeLines(ctx, node, absPath); readErr == nil {
 								window[wi].group.Symbols[si].Source = s.redactNodeForRead(node, source)
 							}
 						}

@@ -13,6 +13,10 @@ type overrideDispatchCandidates struct {
 	java  []graph.EdgeIdentity
 	php   []graph.EdgeIdentity
 	exact bool
+	// direct, when set, is the PHP edge list a file-scoped dispatch walks
+	// instead of the unresolved census. A deletion importer can leave a
+	// heuristic member bind that a fresh index fans out.
+	direct []*graph.Edge
 }
 
 // collectOverrideDispatchCandidates scans the Java/PHP unresolved-call census
@@ -61,6 +65,15 @@ func (c overrideDispatchCandidates) javaEdges(g graph.Store) iter.Seq[*graph.Edg
 }
 
 func (c overrideDispatchCandidates) phpEdges(g graph.Store) iter.Seq[*graph.Edge] {
+	if c.direct != nil {
+		return func(yield func(*graph.Edge) bool) {
+			for _, edge := range c.direct {
+				if edge != nil && !yield(edge) {
+					return
+				}
+			}
+		}
+	}
 	return c.edges(g, c.php)
 }
 

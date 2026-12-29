@@ -3285,6 +3285,56 @@ UPDATE ref_view_builds SET last_progress = ?
 		lastProgress, buildID, buildToken, string(ViewGenerationBuilding))
 }
 
+// interruptedRefViewBuildError is the cause recorded for work that ended with its
+// process.
+const interruptedRefViewBuildError = "interrupted: the process that was building this view ended"
+
+// FailInterruptedRefViewBuilds ends every build attempt still recorded as running,
+// and every ref view that still says it is being built, and returns the attempts.
+//
+// It takes all of them, however fresh, so the caller must know that no build runs:
+// it is the only process on this store and has not started one yet. last_progress
+// stays, as the last sign of life. A view keeps what it serves.
+func (c *Catalog) FailInterruptedRefViewBuilds(ctx context.Context) ([]RefViewBuild, error) {
+	// The state is written out: the partial index on running builds answers only
+	// a constant. Most starts find nothing and write nothing.
+	var found bool
+	if err := c.store.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM ref_view_builds WHERE state = 'building')
+    OR EXISTS(SELECT 1 FROM ref_views WHERE state = 'building')`).Scan(&found); err != nil || !found {
+		return nil, err
+	}
+	var ended []RefViewBuild
+	err := c.withTx(ctx, func(tx *sql.Tx) error {
+		ended = nil
+		rows, err := tx.QueryContext(ctx, `
+UPDATE ref_view_builds SET state = ?, error = ? WHERE state = 'building'
+RETURNING build_id, `+refViewBuildColumns,
+			string(ViewGenerationFailed), interruptedRefViewBuildError)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var build RefViewBuild
+			if err := scanRefViewBuild(rows.Scan, &build); err != nil {
+				return err
+			}
+			ended = append(ended, build)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE ref_views SET state = ?, last_error = ? WHERE state = 'building'`,
+			string(RefViewFailed), interruptedRefViewBuildError)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ended, nil
+}
+
 // ListRefViewBuilds returns every attempt recorded for one ref view, oldest
 // first. A view's build history is otherwise reachable only through a build id
 // somebody is still holding, which the process that claimed the attempt stops

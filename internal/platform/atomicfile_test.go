@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,58 @@ func TestReplaceFileReplacesAnExistingDestination(t *testing.T) {
 	}
 	if err := ReplaceFile(src, dst); err == nil {
 		t.Fatal("replacing from a missing source succeeded")
+	}
+}
+
+func TestWriteFileAtomicReplacesContentAndMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	for _, step := range []struct {
+		data string
+		perm os.FileMode
+	}{{"first", 0o644}, {"second", 0o600}} {
+		if err := WriteFileAtomic(path, []byte(step.data), step.perm); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != step.data {
+			t.Fatalf("content = %q, %v, want %q", got, err, step.data)
+		}
+		// Windows has no permission bits beyond read-only.
+		if runtime.GOOS == "windows" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != step.perm {
+			t.Fatalf("mode = %v, %v, want %v", info.Mode().Perm(), err, step.perm)
+		}
+	}
+	requireOnlyEntry(t, dir, "config.yaml")
+}
+
+func TestWriteFileAtomicLeavesNothingBehindWhenItFails(t *testing.T) {
+	dir := t.TempDir()
+	// A file cannot be moved over a directory.
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(path, []byte("data"), 0o600); err == nil {
+		t.Fatal("expected an error")
+	}
+	requireOnlyEntry(t, dir, "config.yaml")
+}
+
+// requireOnlyEntry fails if dir holds anything besides name, such as a
+// temporary file that was left behind.
+func requireOnlyEntry(t *testing.T, dir, name string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != name {
+		t.Fatalf("entries of %s = %v, want only %s", dir, entries, name)
 	}
 }
 

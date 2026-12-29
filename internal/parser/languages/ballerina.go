@@ -13,12 +13,15 @@ import (
 // on ...` is a top-level service we also model as a function node;
 // `type NAME record { ... }`, `type NAME T;`, and `class NAME`
 // define types; `import ORG/PKG[ as ALIAS];` is the import.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	ballerinaFunctionRe = regexp.MustCompile(`(?m)^\s*(?:public\s+|private\s+|isolated\s+|remote\s+|transactional\s+)*function\s+([A-Za-z_]\w*)`)
-	ballerinaServiceRe  = regexp.MustCompile(`(?m)^\s*(?:public\s+|isolated\s+)*service\s+([A-Za-z_/][\w./-]*)\s+on\b`)
-	ballerinaTypeRe     = regexp.MustCompile(`(?m)^\s*(?:public\s+)?type\s+([A-Za-z_]\w*)\b`)
-	ballerinaClassRe    = regexp.MustCompile(`(?m)^\s*(?:public\s+|isolated\s+|readonly\s+|service\s+|client\s+|distinct\s+)*class\s+([A-Za-z_]\w*)`)
-	ballerinaImportRe   = regexp.MustCompile(`(?m)^\s*import\s+([A-Za-z_][\w./-]*)`)
+	ballerinaFunctionRe = regexp.MustCompile(`(?m)^[ \t]*(?:public\s+|private\s+|isolated\s+|remote\s+|transactional\s+)*function\s+([A-Za-z_]\w*)`)
+	ballerinaServiceRe  = regexp.MustCompile(`(?m)^[ \t]*(?:public\s+|isolated\s+)*service\s+([A-Za-z_/][\w./-]*)\s+on\b`)
+	ballerinaTypeRe     = regexp.MustCompile(`(?m)^[ \t]*(?:public\s+)?type\s+([A-Za-z_]\w*)\b`)
+	ballerinaClassRe    = regexp.MustCompile(`(?m)^[ \t]*(?:public\s+|isolated\s+|readonly\s+|service\s+|client\s+|distinct\s+)*class\s+([A-Za-z_]\w*)`)
+	ballerinaImportRe   = regexp.MustCompile(`(?m)^[ \t]*import\s+([A-Za-z_][\w./-]*)`)
 )
 
 // BallerinaExtractor extracts Ballerina source using regex.

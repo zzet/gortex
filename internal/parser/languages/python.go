@@ -183,6 +183,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	var bareDecorators []pyDeferredCall
 	var typeUses []deferredTypeUse
 	var topLevelVars []pyDeferredVar
+	parents := make(map[uintptr][]*graph.Edge)
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
@@ -192,7 +193,9 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 
 		case m.Captures["class.def"] != nil:
 			types.record(m.Captures["class.name"])
+			start := len(result.Edges)
 			e.emitClass(m, filePath, fileID, src, result, seen, annotationSeen)
+			parents[m.Captures["class.def"].Node.Id()] = result.Edges[start:]
 
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, src, result, imports)
@@ -340,7 +343,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// access, and decorator references to Capitalized type names.
 	emitPythonReferenceForms(root, src, filePath, fileID, funcRanges, result)
 
-	scopes := buildPyScopes(root, src)
+	scopes := buildPyScopes(root, src, parents)
 
 	methods := map[string]bool{}
 	for _, n := range result.Nodes {
@@ -466,6 +469,8 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 					stampFactoryChainReceiver(edge, c.receiver,
 						resolveChainType(c.receiver, scoped.flatten(ownerFunc), result))
+				} else if c.receiver != "" && isUpperASCII(c.receiver[0]) && c.recvNode.Type() == "identifier" {
+					edge.Meta = map[string]any{"receiver_name": c.receiver}
 				}
 			}
 			// Absolute module calls took the extern path above, and a
@@ -579,12 +584,10 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		node := &graph.Node{
 			ID: id, Kind: graph.KindMethod, Name: name,
 			FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-			Language: "python", Meta: map[string]any{
-				"receiver":   className,
-				"signature":  "def " + name + "(...)",
-				"visibility": visibility,
-			},
+			Language: "python", Meta: headerMeta("python", pyFunctionHeader(def.Node, src), def.Node, src),
 		}
+		node.Meta["receiver"] = className
+		node.Meta["visibility"] = visibility
 		if doc != "" {
 			node.Meta["doc"] = doc
 		}
@@ -616,10 +619,8 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	if !ok {
 		return
 	}
-	meta := map[string]any{
-		"signature":  "def " + name + "(...)",
-		"visibility": visibility,
-	}
+	meta := headerMeta("python", pyFunctionHeader(def.Node, src), def.Node, src)
+	meta["visibility"] = visibility
 	if doc != "" {
 		meta["doc"] = doc
 	}
@@ -759,6 +760,70 @@ func (e *PythonExtractor) emitClass(m parser.QueryResult, filePath, fileID strin
 	// ORM model attribution: emit EdgeModelsTable when the class
 	// inherits from a known ORM base (SQLAlchemy / Django).
 	detectPythonORMModel(def.Node, src, id, name, filePath, result)
+}
+
+// The scope walk visits the class before its body or later rebindings.
+// A function-local import must not affect another scope's base class.
+func stampPythonParentImports(edges []*graph.Edge, scope *pyScope) {
+	for _, edge := range edges {
+		if edge.Kind != graph.EdgeExtends {
+			continue
+		}
+		name := graph.UnresolvedName(edge.To)
+		qualified, _ := edge.Meta["base_path"].(string)
+		var module string
+		if prefix, ok := strings.CutSuffix(qualified, "."+name); ok {
+			// import b2 as b; class Sub(b.Base)
+			module, _ = scope.lookupImport(prefix)
+			if strings.Contains(prefix, ".") && module != prefix {
+				continue
+			}
+			if n := scope.lookup(prefix); n != nil && n.relative != nil {
+				// from . import b2; class Sub(b2.Base)
+				if module = n.relative.source(edge.FilePath); module != "" {
+					module += "/" + n.relative.name
+				}
+			}
+		} else if n := scope.lookup(name); n != nil {
+			switch path, imported := scope.lookupImport(name); {
+			case n.isClassOfFile():
+				// class Base: ...; class Sub(Base), but all classes of the
+				// file with one name share a node, which is not its own parent.
+				if edge.From != edge.FilePath+"::"+name {
+					module = graph.ParentInOwnFile
+				}
+			case n.classAfterImport:
+			case n.relative != nil:
+				// from .b2 import Base; class Sub(Base)
+				if n.relative.name == name {
+					module = n.relative.source(edge.FilePath)
+				}
+			case imported:
+				// from b2 import Base; class Sub(Base)
+				module, _ = strings.CutSuffix(path, "."+name)
+				if module == path {
+					continue
+				}
+			}
+		}
+		if module != "" {
+			if edge.Meta == nil {
+				edge.Meta = make(map[string]any)
+			}
+			edge.Meta[graph.ParentImportMeta] = module
+		}
+	}
+}
+
+// source is the module of a relative import, in the form
+// graph.PyRelativeReexportSource describes.
+func (b *pyRelativeBinding) source(filePath string) string {
+	module := strings.TrimLeft(b.module, ".")
+	stem := pyResolveRelativeStem(filePath, len(b.module)-len(module), module)
+	if stem == "" {
+		return ""
+	}
+	return graph.PyRelativeReexportSource + stem
 }
 
 // pyEmitBaseClassEdges emits one EdgeExtends per declared base class.

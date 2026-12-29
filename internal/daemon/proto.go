@@ -236,6 +236,12 @@ const (
 	// any sample small enough for a hook's budget is decided by what it
 	// happened to pick.
 	ControlDirCoverage = "dir_coverage"
+	// ControlSymbolCallers answers which files call the named functions of one
+	// file. The PostToolUse hook asks it after an edit changed how many
+	// arguments a function takes, then counts the arguments at each call
+	// itself. It lives here for the reasons ControlFileCoverage does, and it
+	// reads only the graph, never the caller files.
+	ControlSymbolCallers = "symbol_callers"
 )
 
 // DefaultControlTimeout bounds the control kinds that are supposed to answer
@@ -1406,6 +1412,38 @@ type DirCoverageResult struct {
 	RepoState    string `json:"repo_state,omitempty"`
 	Repo         string `json:"repo,omitempty"`
 	RetryStopped bool   `json:"retry_stopped,omitempty"`
+}
+
+// SymbolCallersParams is the payload for ControlSymbolCallers. Path is the
+// absolute path of the file that declares Symbols.
+type SymbolCallersParams struct {
+	Path    string         `json:"path"`
+	Symbols []CalledSymbol `json:"symbols"`
+}
+
+// CalledSymbol names a function, or a method by its bare receiver type.
+type CalledSymbol struct {
+	Receiver string `json:"receiver,omitempty"`
+	Name     string `json:"name"`
+}
+
+// SymbolCallersResult is the payload returned under Result for a successful
+// ControlSymbolCallers call.
+type SymbolCallersResult struct {
+	// Answered reports that the graph describing Path's own working copy was
+	// read. False means Files is unknown, not empty.
+	Answered bool `json:"answered,omitempty"`
+	// Files holds one row per symbol and calling file, ordered by symbol and
+	// then by path. Only files of Path's own repository are listed.
+	Files []CallingFile `json:"files,omitempty"`
+}
+
+// CallingFile is one file that calls Symbol. Verified lists the call lines a
+// language server resolved, as last indexed, so they lag a file edited since.
+type CallingFile struct {
+	Symbol   CalledSymbol `json:"symbol"`
+	Path     string       `json:"path"`
+	Verified []int        `json:"verified,omitempty"`
 }
 
 // EnrichChurnParams is the payload for ControlEnrichChurn.

@@ -2,9 +2,11 @@ package languages
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
-	rforest "github.com/alexaandru/go-sitter-forest/r"
+	rgrammar "github.com/gortexhq/tree-sitter-r/bindings/go"
+	rqueries "github.com/gortexhq/tree-sitter-r/queries"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -12,7 +14,7 @@ import (
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
-// R extractor uses forest's tree-sitter grammar (with bundled
+// R extractor uses the upstream tree-sitter grammar (with its
 // tags.scm) for definitions and call edges, then layers regex passes
 // for the R-specific idioms tags.scm doesn't categorize: `library()`
 // / `require()` / `source()` calls become EdgeImports rather than
@@ -34,8 +36,8 @@ type RExtractor struct {
 
 func NewRExtractor() *RExtractor {
 	return &RExtractor{
-		forest: forest.New("r", []string{".R", ".r", ".Rmd"}, rforest.GetLanguage, rforest.GetQuery),
-		lang:   sitter.NewLanguage(rforest.GetLanguage()),
+		forest: forest.New("r", []string{".R", ".r", ".Rmd"}, rgrammar.Language, rqueries.GetQuery),
+		lang:   sitter.NewLanguage(rgrammar.Language()),
 	}
 }
 
@@ -226,7 +228,7 @@ func (e *RExtractor) extractRClassSystems(src []byte, filePath string, res *pars
 			case "R6Class", "setRefClass":
 				cls := rFirstPositional(args)
 				if cls == "" {
-					cls = rBindingName(n, src) // fall back to the LHS binding
+					cls = rAssignedName(n, src) // fall back to the name it is assigned to
 				}
 				emitType(cls, line, rClassSystemName(callee))
 			}
@@ -265,6 +267,12 @@ func (e *RExtractor) extractRNamespaceCalls(src []byte, filePath string, res *pa
 		return
 	}
 	defer tree.Close()
+
+	// To this grammar `return(x)` is a call like any other; it is control flow,
+	// not a link to a function.
+	res.Edges = slices.DeleteFunc(res.Edges, func(ed *graph.Edge) bool {
+		return ed.Kind == graph.EdgeCalls && ed.To == "unresolved::return" && ed.Meta == nil
+	})
 
 	// Index the tag pass's bare call edges by (callee, line) so a namespace
 	// call can claim and rewrite the matching edge in place rather than
@@ -457,6 +465,27 @@ func rBindingName(bin *sitter.Node, src []byte) string {
 		return lhs.Content(src)
 	}
 	return ""
+}
+
+// rAssignedName returns the identifier that value is assigned to, as in
+// `x <- value`, `x = value` or `value -> x`, or "" when value is not the whole
+// assigned expression.
+func rAssignedName(value *sitter.Node, src []byte) string {
+	bin := value.Parent()
+	if bin == nil || bin.Type() != "binary_operator" || bin.ChildCount() != 3 {
+		return ""
+	}
+	var target *sitter.Node
+	switch bin.Child(1).Type() {
+	case "<-", "<<-", "=":
+		target = bin.Child(0)
+	case "->", "->>":
+		target = bin.Child(2)
+	}
+	if target == nil || target.Type() != "identifier" {
+		return ""
+	}
+	return target.Content(src)
 }
 
 // rBindingValueType returns the type of the RHS value of an assignment.

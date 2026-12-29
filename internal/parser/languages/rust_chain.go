@@ -2,55 +2,288 @@ package languages
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
-// rustScopedCallChain keeps the syntax of a qualified constructor receiver
-// without the arguments, e.g. Settings::default.named. Treating the arguments
-// as text could mistake a path inside an argument for the receiver's type.
+// Record only receiver operations, never paths inside call arguments.
+// A fluent builder may have dozens of setters. Bound the total syntax we
+// revisit per selector while retaining the entire chain or none of it.
 func rustScopedCallChain(node *sitter.Node, src []byte) string {
 	var hops []string
-	for node != nil && node.Type() == "call_expression" && len(hops) < 16 {
-		fn := node.ChildByFieldName("function")
-		if fn == nil {
-			return ""
-		}
-		switch fn.Type() {
+	tryNext := false
+	for node != nil && len(hops) < 64 {
+		switch node.Type() {
+		case "identifier", "self":
+			if len(hops) == 0 {
+				return ""
+			}
+			term := node.Content(src)
+			if tryNext {
+				term += "?"
+			}
+			hops = append(hops, term)
+		case "try_expression":
+			tryNext = true
+			node = rustInnerExpr(node)
+			continue
+		case "pointer_expression", "reference_expression", "parenthesized_expression":
+			node = rustInnerExpr(node)
+			continue
+		case "unary_expression":
+			if !rustHasToken(node, "*") {
+				return ""
+			}
+			node = rustInnerExpr(node)
+			continue
 		case "field_expression":
-			field := fn.ChildByFieldName("field")
+			field := node.ChildByFieldName("field")
 			if field == nil || field.Type() != "field_identifier" {
 				return ""
 			}
-			hops = append(hops, field.Content(src))
-			node = fn.ChildByFieldName("value")
-		case "scoped_identifier":
-			path, name := fn.ChildByFieldName("path"), fn.ChildByFieldName("name")
-			if path == nil || name == nil {
+			term := field.Content(src) + "#field"
+			if tryNext {
+				term += "?"
+				tryNext = false
+			}
+			hops = append(hops, term)
+			node = node.ChildByFieldName("value")
+			continue
+		case "call_expression":
+			fn := node.ChildByFieldName("function")
+			if fn != nil && fn.Type() == "generic_function" {
+				fn = fn.ChildByFieldName("function")
+			}
+			if fn == nil {
 				return ""
 			}
-			factory := name.Content(src)
-			if factory != "default" && factory != "new" {
+			switch fn.Type() {
+			case "field_expression":
+				field := fn.ChildByFieldName("field")
+				if field == nil || field.Type() != "field_identifier" {
+					return ""
+				}
+				term := field.Content(src)
+				if tryNext {
+					term += "?"
+					tryNext = false
+				}
+				hops = append(hops, term)
+				node = fn.ChildByFieldName("value")
+				continue
+			case "scoped_identifier":
+				path, name := fn.ChildByFieldName("path"), fn.ChildByFieldName("name")
+				if path == nil || name == nil {
+					return ""
+				}
+				owner := strings.Join(strings.Fields(path.Content(src)), "")
+				term := owner + "::" + name.Content(src)
+				if !plainRustTypeName(rustLastPathSegment(owner)) {
+					// An anchored module path names a free factory, not an impl.
+					switch head, _, _ := strings.Cut(owner, "::"); head {
+					case "crate", "self", "super":
+						term += "()"
+					default:
+						return ""
+					}
+				}
+				if tryNext {
+					term += "?"
+				}
+				hops = append(hops, term)
+			case "identifier":
+				if rustCallHasLocalBinding(node, fn.Content(src), src) {
+					return ""
+				}
+				term := fn.Content(src) + "()"
+				if tryNext {
+					term += "?"
+				}
+				hops = append(hops, term)
+			default:
 				return ""
 			}
-			owner := strings.Join(strings.Fields(path.Content(src)), "")
-			base := owner
-			if i := strings.LastIndex(owner, "::"); i >= 0 {
-				base = owner[i+2:]
-			}
-			if !plainRustTypeName(base) {
-				return ""
-			}
-			hops = append(hops, owner+"::"+factory)
-			slices.Reverse(hops)
-			return strings.Join(hops, ".")
 		default:
 			return ""
 		}
+		slices.Reverse(hops)
+		return strings.Join(hops, ".")
 	}
 	return ""
+}
+
+// Keep the full owner path and trait bounds for dispatch. The ordinary
+// type-use canonicalizer intentionally discards this information.
+func rustReceiverType(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if rest, ref := strings.CutPrefix(raw, "&"); ref {
+		raw = strings.TrimSpace(rest)
+		if strings.HasPrefix(raw, "'") {
+			if i := strings.IndexAny(raw, " \t\n"); i >= 0 {
+				raw = strings.TrimSpace(raw[i:])
+			}
+		}
+		raw = strings.TrimSpace(strings.TrimPrefix(raw, "mut "))
+	}
+	if strings.HasPrefix(raw, "dyn ") || strings.HasPrefix(raw, "impl ") {
+		return raw
+	}
+	base, _, _ := strings.Cut(raw, "<")
+	base = strings.TrimSpace(base)
+	if normalizeRustTypeName(base) == "" || !plainRustTypeName(rustLastPathSegment(base)) {
+		return ""
+	}
+	return base
+}
+
+type rustReceiverKey struct {
+	block uint32
+	name  string
+}
+
+type rustReceiverBindings struct {
+	params   map[string]string
+	fallible map[string]string
+	locals   map[rustReceiverKey][]*rustDeferredLet
+	src      []byte
+}
+
+// A pattern shadows an outer binding only in the successful branch or
+// loop body. In particular, following a field back to the scrutinee in
+// `if let Value::Record { val: row, .. } = row` must find the outer row.
+func rustPatternBodyContains(owner, site *sitter.Node) bool {
+	field := "body"
+	if owner.Type() == "if_expression" {
+		field = "consequence"
+	}
+	body := owner.ChildByFieldName(field)
+	return body != nil && body.StartByte() <= site.StartByte() && site.EndByte() <= body.EndByte()
+}
+
+// lookup returns either the declared value type or the calls that produced
+// it. An untyped shadow must also stop the search for an outer binding.
+func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain string, at *sitter.Node) {
+	if name == "self" {
+		return b.params[name], "", site
+	}
+	// No early return on empty locals/params: pattern bindings (match
+	// arms, if-let, for loops) are a third source of receiver evidence.
+	for n := site; n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "block":
+			bindings := b.locals[rustReceiverKey{n.StartByte(), name}]
+			for i := len(bindings) - 1; i >= 0; i-- {
+				l := bindings[i]
+				if l.decl.EndByte() > site.StartByte() {
+					continue
+				}
+				if l.typeRaw != "" || l.value == nil {
+					return l.explicit, "", site
+				}
+				if l.part != "" {
+					if chain := rustScopedCallChain(l.value, b.src); chain != "" {
+						return "", chain + "." + l.part + "#field", l.value
+					}
+					return "", "", site
+				}
+				if t := b.fallible[name]; t != "" {
+					return t, "", site
+				}
+				return inferTypeFromRustExpr(l.value, b.src), rustScopedCallChain(l.value, b.src), l.value
+			}
+		case "closure_expression":
+			if params := n.ChildByFieldName("parameters"); params != nil && containsRustIdentifier(params.Content(b.src), name) {
+				return "", "", site
+			}
+		case "for_expression":
+			if !rustPatternBodyContains(n, site) {
+				continue
+			}
+			if p := n.ChildByFieldName("pattern"); p != nil && containsRustIdentifier(p.Content(b.src), name) {
+				if typ := b.forElementReceiverType(site, n, name); typ != "" {
+					return typ, "", site
+				}
+				return "", "", site
+			}
+		case "match_arm":
+			if p := n.ChildByFieldName("pattern"); p != nil && containsRustIdentifier(p.Content(b.src), name) {
+				if typ, chain, at, ok := b.patternBinding(site, p, rustMatchScrutinee(n), name); ok {
+					return typ, chain, at
+				}
+				return "", "", site
+			}
+		case "if_expression", "while_expression":
+			if cond := n.ChildByFieldName("condition"); cond != nil && cond.Type() == "let_condition" && rustPatternBodyContains(n, site) && rustPatternBinds(cond.ChildByFieldName("pattern"), name, b.src) {
+				if typ, chain, at, ok := b.patternBinding(site, cond.ChildByFieldName("pattern"), rustLetValue(cond, b.src), name); ok {
+					return typ, chain, at
+				}
+				return "", "", site
+			}
+		case "function_item":
+			return b.params[name], "", site
+		}
+	}
+	return "", "", site
+}
+
+func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
+	if c.macroReceiverChain != "" {
+		return map[string]any{"rust_recv_expr": c.macroReceiverChain, "rust_chain_root": c.macroChainRoot}
+	}
+	if c.macroReceiverType != "" {
+		return map[string]any{"receiver_type": c.macroReceiverType}
+	}
+	// A direct struct literal is as strong as an annotated binding.
+	// Preserve its module qualifier instead of guessing by the leaf name.
+	if c.site != nil && c.site.Type() == "struct_expression" {
+		if name := c.site.ChildByFieldName("name"); name != nil {
+			if typ := rustReceiverType(name.Content(b.src)); typ != "" {
+				return map[string]any{"receiver_type": typ}
+			}
+		}
+	}
+	chain, site := c.receiverChain, c.site
+	var typ string
+	if chain == "" {
+		typ, chain, site = b.lookup(site, c.receiver)
+		if chain == "" {
+			if typ == "" {
+				// A bare initializer may be a constant or variant. Only the
+				// declaration can prove that it constructs a unit struct.
+				if site != nil && site != c.site && site.Type() == "identifier" {
+					if name := site.Content(b.src); plainRustTypeName(name) && !rustCallHasLocalBinding(site, name, b.src) {
+						return map[string]any{"rust_recv_expr": name + "#unit"}
+					}
+				}
+				return nil
+			}
+			return map[string]any{"receiver_type": typ}
+		}
+	}
+	// Follow the root binding at its initializer, not at a later call that
+	// might see a new binding of the same name.
+	for depth := 0; depth < 64; depth++ {
+		root, tail, _ := strings.Cut(chain, ".")
+		if strings.Contains(root, "::") || strings.HasSuffix(strings.TrimSuffix(root, "?"), "()") {
+			meta := map[string]any{"rust_recv_expr": chain}
+			if typ != "" {
+				meta["receiver_type"] = typ
+			}
+			return meta
+		}
+		owner, previous, at := b.lookup(site, root)
+		if previous == "" {
+			if owner == "" {
+				return nil
+			}
+			return map[string]any{"rust_recv_expr": chain, "rust_chain_root": owner}
+		}
+		chain, site = previous+"."+tail, at
+	}
+	return nil
 }
 
 func plainRustTypeName(value string) bool {
@@ -66,4 +299,41 @@ func plainRustTypeName(value string) bool {
 		}
 	}
 	return true
+}
+
+// rustTupleLets returns one binding for each plain name of a tuple pattern:
+// `let (mut app, _) = open();`.
+func rustTupleLets(decl, pattern *sitter.Node, typ string, value *sitter.Node, src []byte) []rustDeferredLet {
+	types := rustTupleElems(typ)
+	if value != nil && value.Type() != "tuple_expression" {
+		value = rustStripExpr(value)
+	}
+	var lets []rustDeferredLet
+	place := 0
+	for i := range int(pattern.ChildCount()) {
+		name := pattern.Child(i)
+		if name.Type() == "," {
+			place++
+			continue
+		}
+		if name.Type() == "remaining_field_pattern" {
+			break // the places behind `..` are unknown
+		}
+		if name.Type() == "mut_pattern" {
+			name = name.NamedChild(int(name.NamedChildCount()) - 1)
+		}
+		if name == nil || name.Type() != "identifier" {
+			continue
+		}
+		let := rustDeferredLet{decl: decl, name: name.Content(src), value: value, part: strconv.Itoa(place)}
+		if place < len(types) {
+			let.typeRaw, let.explicit = types[place], rustReceiverType(types[place])
+		}
+		if value != nil && value.Type() == "tuple_expression" {
+			// `let (a, b) = (A::new(), B::new());`
+			let.value, let.part = value.NamedChild(place), ""
+		}
+		lets = append(lets, let)
+	}
+	return lets
 }

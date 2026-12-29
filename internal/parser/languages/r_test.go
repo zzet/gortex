@@ -148,3 +148,42 @@ func TestRPkgFnDispatchPreserved(t *testing.T) {
 	r, _ := dollar.Meta["r_receiver"].(string)
 	assert.Equal(t, "obj", r, "dollar dispatch must preserve the receiver")
 }
+
+func TestRClassWithoutClassNameTakesItsBinding(t *testing.T) {
+	src := []byte(`Counter <- R6Class(public = list(n = 0))
+Timer = R6Class(
+  public = list()
+)
+R6Class(public = list()) -> Queue
+Named <- R6Class("Stack", public = list())
+make <- function() R6Class(public = list())
+all <- list(R6Class(public = list()))
+`)
+	res, err := NewRExtractor().Extract("m.R", src)
+	require.NoError(t, err)
+
+	var classes []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindType {
+			classes = append(classes, n.Name)
+			assert.Equal(t, "R6", n.Meta["class_system"], n.Name)
+		}
+	}
+	assert.ElementsMatch(t, []string{"Counter", "Timer", "Queue", "Stack"}, classes)
+}
+
+// `return` reads like a call but is control flow, so it is not a link.
+func TestRExtractor_ReturnIsNotACall(t *testing.T) {
+	src := []byte(`area <- function(r) {
+  return(round(pi * r^2))
+}
+`)
+	result, err := NewRExtractor().Extract("a.R", src)
+	require.NoError(t, err)
+
+	var targets []string
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+		targets = append(targets, e.To)
+	}
+	assert.Equal(t, []string{"unresolved::round"}, targets)
+}

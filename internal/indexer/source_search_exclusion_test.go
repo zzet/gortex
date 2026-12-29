@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/excludes"
+	"github.com/zzet/gortex/internal/graphpath"
 )
 
 // search_text enumerates the current checkout with the index walk's own
@@ -90,5 +91,63 @@ func TestSourceSearchPreservesIncludesWithExplicitPatterns(t *testing.T) {
 	require.False(t, idx.SourceSearchPolicyExcludes(root, "vendor/blocked/keep.go", patterns), "a lexical hint cannot claim a per-folder ignore it did not read")
 	for rel, want := range map[string]bool{"vendor/keep.go": true, "vendor/blocked/keep.go": false, "dir/keep.go": false} {
 		require.Equal(t, want, idx.AdmitSourceSearchBuffer(context.Background(), root, filepath.Join(root, rel), []byte("package app\n"), patterns), rel)
+	}
+}
+
+// The scope is asked about every file of an open folder, excluded ones too:
+// that shows it runs before the exclusion rules, which cost far more per file.
+func TestSourceSearchChecksScopeBeforeExclusionRules(t *testing.T) {
+	root := t.TempDir()
+	idx := newAdmissionTestIndexer(t, root)
+	for _, rel := range []string{"pkg/a.go", "pkg/a_test.go", "pkg/b_test.go"} {
+		writeExcludeFixture(t, filepath.Join(root, filepath.FromSlash(rel)), "package pkg\n")
+	}
+	patterns := append(append([]string{}, excludes.Builtin...), "**/*_test.go")
+	var asked []string
+	files, err := idx.CurrentSourceSearchFiles(context.Background(), root, func(rel string) bool {
+		asked = append(asked, rel)
+		return rel == "pkg/a.go"
+	}, nil, 0, patterns)
+	require.NoError(t, err)
+	require.Equal(t, []string{"pkg/a.go"}, files)
+	require.ElementsMatch(t, []string{"pkg/a.go", "pkg/a_test.go", "pkg/b_test.go"}, asked)
+}
+
+// A path scope only narrows the listing: naming an excluded file or folder
+// never admits it.
+func TestSourceSearchScopeNeverAdmitsExcludedFiles(t *testing.T) {
+	root := t.TempDir()
+	idx := newAdmissionTestIndexer(t, root)
+	for rel, body := range map[string]string{
+		"main.go":               "package main\n",
+		"pkg/a.go":              "package pkg\n",
+		"pkg/a_test.go":         "package pkg\n",
+		"pkg/sub/.gortexignore": "ignored.go\n",
+		"pkg/sub/ignored.go":    "package sub\n",
+		"pkg/sub/kept.go":       "package sub\n",
+		"vendor/lib/lib.go":     "package lib\n",
+		".git/hooks/hook.go":    "package hooks\n",
+		".claude/state/s.go":    "package state\n",
+	} {
+		writeExcludeFixture(t, filepath.Join(root, filepath.FromSlash(rel)), body)
+	}
+	patterns := append(append([]string{}, excludes.Builtin...), "**/*_test.go")
+	for _, tc := range []struct {
+		scope string
+		want  []string
+	}{
+		{"pkg/a.go", []string{"pkg/a.go"}},
+		{"pkg", []string{"pkg/a.go", "pkg/sub/kept.go"}},
+		{"*.go", []string{"main.go", "pkg/a.go", "pkg/sub/kept.go"}},
+		{"pkg/a_test.go", nil},
+		{"pkg/sub/ignored.go", nil},
+		{"vendor", nil},
+		{".git/hooks/hook.go", nil},
+		{".claude/state/s.go", nil},
+	} {
+		filters := graphpath.CompileFilters([]string{tc.scope})
+		files, err := idx.CurrentSourceSearchFiles(context.Background(), root, filters.Match, filters.MayContain, 0, patterns)
+		require.NoError(t, err, tc.scope)
+		require.ElementsMatch(t, tc.want, files, tc.scope)
 	}
 }

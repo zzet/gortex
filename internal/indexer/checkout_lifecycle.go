@@ -614,6 +614,7 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	if l.store != nil {
 		l.store.OnGenerationRetired(l.logRetiredGeneration)
 	}
+	l.endInterruptedRefViewBuilds()
 
 	rcfg := cfg.Reconcile
 	if rcfg.AvailabilityGrace <= 0 || rcfg.RemovalGrace <= 0 {
@@ -1062,10 +1063,18 @@ func (l *CheckoutLifecycle) recordCheckout(
 	root = pathkey.CanonicalExistingRoot(root)
 	inv, err := gitstate.Inventory(ctx, root)
 	if err != nil {
-		// A directory git does not administer has no family to belong to.
-		// It is still indexed and served; it simply has no lifecycle
-		// identity, which is what the catalog says by holding no row.
-		return checkoutIdentity{}, nil
+		// A configured checkout can be offline at restart. Leave its
+		// existing identity for the lifecycle sweep to reconcile.
+		if seeding && ctx.Err() == nil {
+			if _, statErr := os.Stat(root); errors.Is(statErr, os.ErrNotExist) {
+				return checkoutIdentity{}, nil
+			}
+		}
+		// A plain directory has no checkout identity but is still indexed.
+		if gitcmd.RepositoryMissing(ctx, root, err) {
+			return checkoutIdentity{}, nil
+		}
+		return checkoutIdentity{}, err
 	}
 	record := recordForRoot(inv, root)
 	if record == nil || record.AdminName == "" {
@@ -2475,7 +2484,14 @@ func (l *CheckoutLifecycle) applyCoordinators(ctx context.Context, report reconc
 			continue
 		}
 		checkout, found, err := l.catalog.GetCheckout(ctx, entry.CheckoutID)
-		if err != nil || !found {
+		if err != nil {
+			// A read that failed says nothing about the checkout, so a running
+			// coordinator stays. The next report decides again.
+			l.logger.Warn("read checkout failed; leaving its coordinator as it is",
+				zap.String("checkout", entry.CheckoutID), zap.Error(err))
+			continue
+		}
+		if !found {
 			l.stopCoordinator(entry.CheckoutID, "", false)
 			continue
 		}
@@ -3113,6 +3129,10 @@ func (l *CheckoutLifecycle) buildCoordinator(
 	}
 	if parked != nil {
 		viewmetrics.Count(viewmetrics.CheckoutUnparkedTotal)
+	}
+	if !l.idle.used(checkout.CheckoutID).IsZero() {
+		// The question that started it came before it.
+		coordinator.used.Store(true)
 	}
 	if owners := ownerRead.Owners(); len(owners) == 1 {
 		if family, found, err := l.catalog.GetRepositoryFamily(ctx, checkout.FamilyID); err == nil && found {

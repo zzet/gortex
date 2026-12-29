@@ -1,5 +1,5 @@
 // Package tsitter is a thin compatibility shim over
-// github.com/tree-sitter/go-tree-sitter. Its surface intentionally
+// github.com/gortexhq/go-tree-sitter. Its surface intentionally
 // mirrors the smacker/go-tree-sitter API so that the ~90 language
 // extractors in gortex can be migrated by changing only import paths —
 // method names and signatures stay the same.
@@ -24,7 +24,7 @@ import (
 	"sync"
 	"unsafe"
 
-	ts "github.com/tree-sitter/go-tree-sitter"
+	ts "github.com/gortexhq/go-tree-sitter"
 )
 
 // Language is a parser language. Exposed as an alias so grammar
@@ -50,12 +50,6 @@ func fromTSPoint(p ts.Point) Point {
 // (single C struct field).
 type Node struct {
 	inner ts.Node
-	// langKey is the stable C-pointer identity of this node's language,
-	// propagated from the root through every navigation step so Type()
-	// can resolve the node kind from a per-language table with no CGO
-	// call and no allocation. Nil means "not stamped" — Type() then
-	// derives the language, which is slower but still correct.
-	langKey unsafe.Pointer
 	// arena bump-allocates Node wrappers in chunks so a deep tree walk
 	// produces a few large backing arrays instead of millions of tiny heap
 	// objects. The per-object GC mark cost dominated CPU when indexing a
@@ -65,6 +59,17 @@ type Node struct {
 	// GC once the tree's nodes are dropped. A nil arena falls back to a plain
 	// heap Node (zero-value and SetInner-pooled nodes have no arena).
 	arena *nodeArena
+	// parent is the node this one was reached from, or nil when it was not
+	// reached from its parent (a root, a query capture). tree-sitter keeps no
+	// parent links and finds a parent by walking down from the root, so a
+	// walk that asks for the parent of every node would pay for the depth of
+	// the tree each time. Only set while the wrapper is made: the parent's
+	// wrapper is then the older one and outlives it in every scratch scope.
+	parent *Node
+	// kind is the id of the node's kind plus one, 0 until Type() asked for it.
+	kind int32
+	// at is the node's position in the arena's named index plus one, or 0.
+	at int32
 }
 
 // nodeArena is a per-tree bump allocator for Node wrappers. It is not
@@ -80,9 +85,14 @@ type Node struct {
 // allocated, almost all of it per-file chunk garbage. Retaining the chunks
 // turns that churn into a bounded, reused working set.
 type nodeArena struct {
+	// kinds names the node kinds of the tree's language, so Type() is a slice
+	// index. Nil means "not stamped" — Type() then derives the language, which
+	// is slower but still correct.
+	kinds  []string
 	chunks [][]Node // backing arrays, retained across resets for reuse
 	ci     int      // index of the current chunk within chunks
 	used   int      // slots used in chunks[ci]
+	named  namedIndex
 }
 
 // nodeArenaMark identifies one allocation cursor within an arena. Marks are
@@ -155,6 +165,7 @@ func (a *nodeArena) rewind(mark nodeArenaMark) {
 	if a == nil || len(a.chunks) == 0 {
 		return
 	}
+	a.named.drop(mark)
 	for i := mark.ci; i <= a.ci && i < len(a.chunks); i++ {
 		start := 0
 		if i == mark.ci {
@@ -226,21 +237,28 @@ func putArena(a *nodeArena) {
 		return
 	}
 	a.reset()
+	a.kinds = nil
 	a.trimRetained(arenaPoolRetainBytes)
+	if uintptr(cap(a.named.nodes))*unsafe.Sizeof(Node{}) > arenaPoolRetainBytes {
+		a.named = namedIndex{}
+	}
 	arenaPool.Put(a)
 }
 
 // WrapVal wraps a ts.Node reached from n (e.g. a query capture),
-// carrying n's language key so Type() on the result and its descendants
-// needs neither CGO nor allocation.
-func (n *Node) WrapVal(c ts.Node) *Node {
+// carrying n's arena and with it the language key, so Type() on the result
+// and its descendants needs neither CGO nor allocation.
+func (n *Node) WrapVal(c ts.Node) *Node { return n.wrap(c, nil) }
+
+// wrap is WrapVal for a node whose parent is known (nil: unknown).
+func (n *Node) wrap(c ts.Node, parent *Node) *Node {
 	if n.arena == nil {
-		return &Node{inner: c, langKey: n.langKey}
+		return &Node{inner: c, parent: parent}
 	}
 	nn := n.arena.alloc()
 	nn.inner = c
-	nn.langKey = n.langKey
 	nn.arena = n.arena
+	nn.parent = parent
 	return nn
 }
 
@@ -275,6 +293,7 @@ func (n *Node) WithScratch(fn func()) {
 // (caller-owned), so SetInner cannot be used on a nil pointer.
 func (n *Node) SetInner(inner ts.Node) {
 	n.inner = inner
+	n.parent, n.kind, n.at = nil, 0, 0
 }
 
 // Inner returns the underlying ts.Node, or nil for a zero or cleared
@@ -288,7 +307,21 @@ func (n *Node) Inner() *ts.Node {
 }
 
 // Type returns the node kind string ("identifier", "function_declaration", …).
-func (n *Node) Type() string { return internedKind(n.inner, n.langKey) }
+func (n *Node) Type() string {
+	if n.arena == nil || n.arena.kinds == nil {
+		if id, kinds := int(n.inner.KindId()), kindNames(n.inner.Language()); id < len(kinds) {
+			return kinds[id]
+		}
+		return n.inner.Kind()
+	}
+	if n.kind == 0 {
+		n.kind = int32(n.inner.KindId()) + 1
+	}
+	if kinds := n.arena.kinds; int(n.kind) <= len(kinds) {
+		return kinds[n.kind-1]
+	}
+	return n.inner.Kind()
+}
 
 // kindTables memoises per-language node-kind name tables. tree-sitter
 // node kinds are a small fixed set (NodeKindCount — typically <300),
@@ -302,47 +335,31 @@ func (n *Node) Type() string { return internedKind(n.inner, n.langKey) }
 // sync.Map because indexing runs many languages concurrently.
 var kindTables sync.Map // unsafe.Pointer(*C.TSLanguage) -> []string
 
-// internedKind returns a node's type name from the per-language table,
-// building it on first use. Equivalent to ts.Node.Kind() because
-// ts_node_type is itself ts_language_symbol_name(language, symbol).
-// Falls back to the allocating Kind() only for an out-of-range symbol
-// id, which a well-formed grammar never produces.
-func internedKind(n ts.Node, key unsafe.Pointer) string {
-	// key is the node's language identity, stamped at wrap time. A nil
-	// key means the node was built on a path that didn't stamp it —
-	// derive it the slow way so Type() still returns the right answer.
-	if key == nil {
-		key = unsafe.Pointer(n.Language().Inner)
-	}
-	id := n.KindId()
+// kindNames returns the per-language table, building it on first use.
+func kindNames(lang *Language) []string {
+	key := unsafe.Pointer(lang.Inner)
 	v, ok := kindTables.Load(key)
 	if !ok {
-		lang := n.Language()
-		cnt := lang.NodeKindCount()
-		names := make([]string, cnt)
-		for i := uint32(0); i < cnt; i++ {
+		names := make([]string, lang.NodeKindCount())
+		for i := range names {
 			names[i] = lang.NodeKindForId(uint16(i))
 		}
 		v, _ = kindTables.LoadOrStore(key, names)
 	}
-	names := v.([]string)
-	if int(id) < len(names) {
-		return names[id]
-	}
-	return n.Kind()
+	return v.([]string)
 }
 
 // Content returns the UTF-8 text of the node as a slice of src.
 func (n *Node) Content(src []byte) string { return n.inner.Utf8Text(src) }
 
 // StartPoint returns the (row, column) position of the node start.
-func (n *Node) StartPoint() Point { return fromTSPoint(n.inner.StartPosition()) }
+func (n *Node) StartPoint() Point { return startPointOf(&n.inner) }
 
 // EndPoint returns the (row, column) position one past the node end.
 func (n *Node) EndPoint() Point { return fromTSPoint(n.inner.EndPosition()) }
 
 // StartByte returns the byte offset of the node start.
-func (n *Node) StartByte() uint32 { return uint32(n.inner.StartByte()) }
+func (n *Node) StartByte() uint32 { return startOf(&n.inner) }
 
 // EndByte returns the byte offset one past the node end.
 func (n *Node) EndByte() uint32 { return uint32(n.inner.EndByte()) }
@@ -364,7 +381,7 @@ func (n *Node) Child(i int) *Node {
 	if !ok {
 		return nil
 	}
-	return n.WrapVal(c)
+	return n.wrap(c, n)
 }
 
 // NamedChild returns the i-th named child or nil. Like Child, it avoids
@@ -377,7 +394,7 @@ func (n *Node) NamedChild(i int) *Node {
 	if !ok {
 		return nil
 	}
-	return n.WrapVal(c)
+	return n.wrap(c, n)
 }
 
 // NamedChildren yields n's named children, in order, walking the sibling
@@ -395,6 +412,15 @@ func (n *Node) NamedChildren() iter.Seq[*Node] {
 		if n.Inner() == nil {
 			return
 		}
+		if i := n.indexed(); i >= 0 {
+			ix := &n.arena.named
+			for c, end := i+1, int(ix.after[i]); c < end; c = int(ix.after[c]) {
+				if !yield(ix.nodes[c]) {
+					return
+				}
+			}
+			return
+		}
 		cursor := n.inner.Walk()
 		defer cursor.Close()
 		if !cursor.GotoFirstChild() {
@@ -403,7 +429,7 @@ func (n *Node) NamedChildren() iter.Seq[*Node] {
 		for {
 			c := cursorCurrentNode(cursor)
 			if c.IsNamed() {
-				if !yield(n.WrapVal(c)) {
+				if !yield(n.wrap(c, n)) {
 					return
 				}
 			}
@@ -421,7 +447,7 @@ func (n *Node) ChildByFieldName(name string) *Node {
 	if !ok {
 		return nil
 	}
-	return n.WrapVal(c)
+	return n.wrap(c, n)
 }
 
 // FieldNameForChild returns the field name of the i-th child, or "" if none.
@@ -432,9 +458,16 @@ func (n *Node) FieldNameForChild(i int) string {
 	return n.inner.FieldNameForChild(uint32(i))
 }
 
-// Parent returns the parent node or nil for the root. Avoids
-// go-tree-sitter's per-node heap allocation via a direct C call.
+// Parent returns the parent node or nil for the root. A node that was reached
+// from its parent answers from there; any other one asks tree-sitter through a
+// direct C call, without go-tree-sitter's per-node heap allocation.
 func (n *Node) Parent() *Node {
+	if n.parent != nil {
+		return n.parent
+	}
+	if i := n.indexed(); i >= 0 {
+		return n.arena.named.nodes[i].parent
+	}
 	c, ok := parentDirect(n.inner)
 	if !ok {
 		return nil
@@ -449,7 +482,7 @@ func (n *Node) NextSibling() *Node {
 	if !ok {
 		return nil
 	}
-	return n.WrapVal(c)
+	return n.wrap(c, n.parent)
 }
 
 // PrevSibling returns the previous sibling (named or anonymous) or nil.
@@ -458,7 +491,7 @@ func (n *Node) PrevSibling() *Node {
 	if !ok {
 		return nil
 	}
-	return n.WrapVal(c)
+	return n.wrap(c, n.parent)
 }
 
 // NextNamedSibling returns the next named sibling or nil.
@@ -467,7 +500,7 @@ func (n *Node) NextNamedSibling() *Node {
 	if !ok {
 		return nil
 	}
-	return n.WrapVal(c)
+	return n.wrap(c, n.parent)
 }
 
 // PrevNamedSibling returns the previous named sibling or nil.
@@ -476,7 +509,7 @@ func (n *Node) PrevNamedSibling() *Node {
 	if !ok {
 		return nil
 	}
-	return n.WrapVal(c)
+	return n.wrap(c, n.parent)
 }
 
 // IsNamed reports whether the node corresponds to a named grammar rule.
@@ -540,7 +573,7 @@ func (t *Tree) RootNode() *Node {
 	a := t.arena
 	nn := a.alloc()
 	nn.inner = *root
-	nn.langKey = unsafe.Pointer(root.Language().Inner)
+	a.kinds = kindNames(root.Language())
 	nn.arena = a
 	return nn
 }
@@ -603,6 +636,22 @@ func (p *Parser) Reset() {
 	}
 }
 
+// maxReadBytes is the most that one read hands to the parser. The binding
+// copies every read and keeps the copies until the parse returns, and the lexer
+// reads again after jumping back, so handing over the whole rest of the source
+// made memory and time grow with the square of the file size.
+const maxReadBytes = 4 << 10
+
+// sourceReader serves src to the parser at most maxReadBytes at a time.
+func sourceReader(src []byte) func(int, ts.Point) []byte {
+	return func(offset int, _ ts.Point) []byte {
+		if offset >= len(src) {
+			return nil
+		}
+		return src[offset:min(offset+maxReadBytes, len(src))]
+	}
+}
+
 // ParseCtx parses src under ctx's deadline, returning a *Tree the
 // caller must Close. Cancellation is polled via a ProgressCallback;
 // exact-to-the-byte interruption isn't guaranteed — tree-sitter calls
@@ -622,12 +671,7 @@ func (p *Parser) ParseCtx(ctx context.Context, old *Tree, src []byte) (*Tree, er
 			return false
 		},
 	}
-	tree := p.inner.ParseWithOptions(func(offset int, _ ts.Point) []byte {
-		if offset >= len(src) {
-			return nil
-		}
-		return src[offset:]
-	}, oldTree, opts)
+	tree := p.inner.ParseWithOptions(sourceReader(src), oldTree, opts)
 	if tree == nil {
 		if cancelled {
 			if err := ctx.Err(); err != nil {

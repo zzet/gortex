@@ -77,9 +77,9 @@ func TestReuseCaptureKeepsOneBindPerKeyOnlyWhenEverySiteAgrees(t *testing.T) {
 			for _, n := range nodes {
 				byID[n.ID], existing[n.ID] = n, struct{}{}
 			}
-			viewReuse, _ := captureIncrementalStateFromView(nodes[:1], map[string][]*graph.Edge{from: {&first, &second}}, byID)
+			viewReuse, _ := captureIncrementalStateFromView(nodes[:1], map[string][]*graph.Edge{from: {&first, &second}}, byID, nil)
 			edges = fresh()
-			require.Equal(t, tc.reusedFromStaging, applyResolvedOutEdgesFromView(edges, viewReuse, existing), "captureIncrementalStateFromView")
+			require.Equal(t, tc.reusedFromStaging, applyResolvedOutEdgesFromView(edges, viewReuse, existing, nil), "captureIncrementalStateFromView")
 			if tc.reusedFromStaging > 0 {
 				assertHeuristic(edges)
 			}

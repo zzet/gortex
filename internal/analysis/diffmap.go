@@ -40,70 +40,13 @@ func GitDiffRoot(ctx context.Context, dir string) (string, error) {
 // gitDiffFailure classifies a failed diff only when Git positively reports
 // that discovery found no repository under the same directory and environment.
 func gitDiffFailure(ctx context.Context, dir string, diffErr error) error {
-	var exitErr *exec.ExitError
-	if ctx.Err() == nil && !errors.Is(diffErr, context.Canceled) && !errors.Is(diffErr, context.DeadlineExceeded) &&
-		errors.As(diffErr, &exitErr) && (exitErr.ExitCode() == 128 || exitErr.ExitCode() == 129) {
-		if gitRepositoryMissing(ctx, dir) && ctx.Err() == nil {
-			return fmt.Errorf("%w: %s", ErrNotInWorkTree, dir)
-		}
+	if gitcmd.RepositoryMissing(gitcmd.WithClass(ctx, gitcmd.Interactive), dir, diffErr) {
+		return fmt.Errorf("%w: %s", ErrNotInWorkTree, dir)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(diffErr, ctxErr) {
 		return fmt.Errorf("git diff failed: %w (%w)", diffErr, ctxErr)
 	}
 	return fmt.Errorf("git diff failed: %w", diffErr)
-}
-
-func gitRepositoryMissing(ctx context.Context, dir string) bool {
-	var stderr bytes.Buffer
-	err := gitcmd.RunCommand(gitcmd.WithClass(ctx, gitcmd.Interactive), dir, []string{"rev-parse", "--git-dir"}, func(cmd *exec.Cmd) {
-		cmd.Stderr = &stderr
-		// Stabilize the private probe's diagnostic. The original diff keeps
-		// the user's locale, and any unrecognized probe leaves that error intact.
-		cmd.Env = append(cmd.Env, "LC_ALL=C")
-	})
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 128 {
-		return false
-	}
-	first, tail, _ := strings.Cut(strings.TrimSpace(stderr.String()), "\n")
-	first = strings.TrimSuffix(first, "\r")
-	missing := first == "fatal: not a git repository (or any of the parent directories): .git" ||
-		(strings.HasPrefix(first, "fatal: not a git repository (or any parent up to mount point ") &&
-			strings.TrimSpace(tail) == "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).")
-	return missing && noGitMarker(ctx, dir)
-}
-
-// Git can report no repository when it cannot read an existing .git entry.
-// Check for those markers only after Git's negative discovery result.
-func noGitMarker(ctx context.Context, dir string) bool {
-	if dir == "" {
-		dir = "."
-	}
-	root, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return false
-	}
-	if !filepath.IsAbs(root) {
-		root, err = filepath.Abs(root)
-		if err != nil {
-			return false
-		}
-		root, err = filepath.EvalSymlinks(root)
-		if err != nil {
-			return false
-		}
-	}
-	for ctx.Err() == nil {
-		if _, err := os.Lstat(filepath.Join(root, ".git")); !errors.Is(err, os.ErrNotExist) {
-			return false
-		}
-		parent := filepath.Dir(root)
-		if parent == root {
-			return true
-		}
-		root = parent
-	}
-	return false
 }
 
 // DiffHunk represents a changed range in a file.
@@ -170,7 +113,10 @@ type DiffResult struct {
 	// collapsed directory contributes 1 (git --no-empty-directory guarantees
 	// at least one non-ignored file inside it).
 	UntrackedAtLeast int `json:"untracked_at_least,omitempty"`
-	matchSpans       []MatchSpan
+	// PartialFiles have an indexed file node but incomplete declarations.
+	// Keep them separate from a cancelled join and from unindexed files.
+	PartialFiles []string `json:"partial_files,omitempty"`
+	matchSpans   []MatchSpan
 }
 
 // WriteIdentity writes everything the symbol join reads from the diff. Two
@@ -1085,6 +1031,16 @@ func mapDiffSpans(
 			return nil, err
 		}
 		nodes := joinFileNodesContext(ctx, g, repoPrefix, file)
+		if strings.HasSuffix(file, ".rs") {
+			for _, node := range nodes {
+				if node.Kind == graph.KindFile {
+					if node.Meta["rust_verus_incomplete"] == true {
+						result.PartialFiles = append(result.PartialFiles, file)
+					}
+					break
+				}
+			}
+		}
 		nodesByFile[file] = nodes
 		lookedUpIndexed[file] = len(nodes) > 0
 		if err := ctx.Err(); err != nil {

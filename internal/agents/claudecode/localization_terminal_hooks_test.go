@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -105,6 +106,10 @@ func TestDesiredPostToolUseMatcherIsModeSpecific(t *testing.T) {
 	assert.Equal(t, localizationPostToolUseMatcher, desiredPostToolUseMatcher(HookModeDeny))
 	enrich := desiredPostToolUseMatcher(HookModeEnrich)
 	assert.Contains(t, enrich, CurrentPostToolUseMatcher)
+	for _, mode := range []string{HookModeDeny, HookModeEnrich, HookModeConsultUnlock, HookModeAdaptiveNudge} {
+		tools := strings.Split(desiredPostToolUseMatcher(mode), "|")
+		assert.Subset(t, tools, []string{"Edit", "Write", "MultiEdit"}, mode)
+	}
 	for _, tool := range []string{"explore", "search", "read", "relations", "trace", "analyze"} {
 		assert.Contains(t, enrich, "mcp__gortex__"+tool)
 		assert.Contains(t, enrich, "mcp__plugin_gortex_gortex__"+tool)

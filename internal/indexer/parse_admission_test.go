@@ -389,7 +389,7 @@ func TestIncrementalChunkFlushesBeforeWaitingForSharedAdmission(t *testing.T) {
 	writeFile(t, firstPath, "package p\n\nfunc FirstFinal() {}\n")
 	writeFile(t, secondPath, "package p\n\nfunc SecondFinal() {}\n")
 	_, reparsed, failed, _ := idx.reindexIncrementalStalePass(
-		[]string{firstPath, secondPath}, nil, false,
+		[]string{firstPath, secondPath}, nil, false, nil,
 	)
 	require.Empty(t, failed)
 	assert.ElementsMatch(t, []string{firstPath, secondPath}, reparsed)

@@ -58,6 +58,16 @@ type RepoMetadata struct {
 	// needs this remembered flag to know a vanished root was a
 	// worktree and may be garbage-collected.
 	IsWorktree bool
+	// fullIndex is the LastIndexTime of the last pass over the whole
+	// repository. Zero if that was this one.
+	fullIndex time.Time
+}
+
+func (m *RepoMetadata) fullIndexTime() time.Time {
+	if m.fullIndex.IsZero() {
+		return m.LastIndexTime
+	}
+	return m.fullIndex
 }
 
 // repositoryUntrackState is the process-local continuation for one
@@ -144,6 +154,7 @@ type MultiIndexer struct {
 	goModuleReplacements          map[string][]resolver.GoModuleReplacement
 	goModuleFiles                 map[string]goModuleFileStamp
 	goModuleRoots                 map[string]string
+	goModuleNested                map[string]*goNestedModules
 	goModuleReplacementGeneration uint64
 	goModuleStampedAt             time.Time
 	goModuleRules                 map[string][]resolver.CrossWorkspaceDepRule
@@ -169,6 +180,9 @@ type MultiIndexer struct {
 	backlogGrowthEvents       atomic.Uint64
 	backlogDrainEvents        atomic.Uint64
 	beforeMasterResolveLock   func()
+	// incomingBacklog has the parked references that the short-lived resolvers
+	// left to a later pass.
+	incomingBacklog resolver.IncomingBacklog
 
 	// pendingRepositoryUntracks is guarded by mu. Entries are installed before
 	// a live repo is hidden and removed only after payload, vector, config, and
@@ -481,6 +495,7 @@ func (mi *MultiIndexer) newPerRepoIndexerGuardedWithMode(
 		if mi.logger != nil && mi.logger.Core().Enabled(zap.DebugLevel) {
 			idx.SetResolverLogger(mi.logger)
 		}
+		idx.resolver.SetIncomingBacklog(&mi.incomingBacklog)
 		idx.resolver.SetRetryStateBridge(
 			mi.takePendingMasterRetry,
 			mi.savePendingMasterRetry,
@@ -1266,6 +1281,7 @@ func (mi *MultiIndexer) clearPendingRetryForRepo(repoPrefix string) {
 	mi.refreshHasPendingCrossRepoLocked()
 	mi.retryClearEpoch.Store(newEpoch)
 	mi.pendingResolveRetryMu.Unlock()
+	mi.incomingBacklog.Drop(repoPrefix)
 }
 
 // PendingRetryBacklogStats snapshots the retained refused-write retry backlog
@@ -2073,6 +2089,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 		return nil
 	}
 	master := resolver.New(mi.graph)
+	master.SetIncomingBacklog(&mi.incomingBacklog)
 	master.SetSinglePass(true)
 	master.SetLogger(mi.logger)
 	// The master resolve is the only pass with whole-graph evidence, so it is
@@ -2214,8 +2231,26 @@ func (mi *MultiIndexer) runMasterResolveFilesForRepoObservedWithTimeout(repoPref
 		master.SetRetryBridgeRepoPrefix(repoPrefix)
 	}
 	master.InheritIncrementalEvidence(evidence)
+	return mi.runMasterFilePass(master, files, useLSP, maxWait, func() *resolver.ResolveStats {
+		return master.ResolveFilesAndIncomingObservedWithTimeout(files, observe, maxWait)
+	})
+}
+
+// runMasterResolveFilesBounded reports a refused incoming leg instead of
+// resolving it in pages, for the start, which then runs the whole-graph pass.
+func (mi *MultiIndexer) runMasterResolveFilesBounded(files []string, useLSP bool) *resolver.ResolveStats {
+	master := mi.newMasterResolver(useLSP)
+	if len(files) == 0 || master == nil {
+		return nil
+	}
+	return mi.runMasterFilePass(master, files, useLSP, 0, func() *resolver.ResolveStats {
+		return master.ResolveFilesAndIncomingBounded(files)
+	})
+}
+
+func (mi *MultiIndexer) runMasterFilePass(master *resolver.Resolver, files []string, useLSP bool, maxWait time.Duration, resolve func() *resolver.ResolveStats) *resolver.ResolveStats {
 	mt := time.Now()
-	stats := master.ResolveFilesAndIncomingObservedWithTimeout(files, observe, maxWait)
+	stats := resolve()
 	mi.logger.Info("DEFERRED-TIMING master.ResolveFilesAndIncoming",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.Bool("lsp_enabled", useLSP && mi.resolverLSPHelper != nil),
@@ -2267,6 +2302,7 @@ func (mi *MultiIndexer) runMasterResolveNamesForRepo(repoPrefix string, names []
 	master.SetRetryBridgeRepoPrefix(repoPrefix)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, []string{repoPrefix})
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.String("repo", repoPrefix),
@@ -2304,6 +2340,7 @@ func (mi *MultiIndexer) runMasterResolveNames(names []string) *resolver.ResolveS
 	sort.Strings(prefixes)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, prefixes)
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.Int("names", len(names)),
@@ -2437,7 +2474,10 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		}
 		incomingRefused = admission.Refused
 		if !incomingRefused {
-			if stats := mi.runMasterResolveFiles(files, true); stats != nil {
+			record := func(stats *resolver.ResolveStats) error {
+				if stats == nil {
+					return nil
+				}
 				incomingRefused = stats.IncomingAdmissionRefused
 				// Kept if a later step fails: the pass that repeats this one
 				// finds these calls bound already.
@@ -2447,6 +2487,18 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 				maps.Copy(mi.startReboundFiles, stats.ReboundFiles)
 				if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
 					return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+				}
+				return nil
+			}
+			if err := record(mi.runMasterResolveFilesBounded(files, true)); err != nil {
+				return err
+			}
+			for idx, work := range pending {
+				if incomingRefused {
+					break
+				}
+				if err := record(mi.runMasterResolveNamesForRepo(idx.repoPrefix, work.vanished)); err != nil {
+					return err
 				}
 			}
 		}
@@ -3251,21 +3303,6 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		zap.Int("added", overAdded),
 		zap.Bool("scoped", scope != nil),
 		zap.Duration("elapsed", time.Since(overStart)))
-	passStart("test_edges")
-	testStart := time.Now()
-	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
-	mi.logger.Info("global pass: test edges",
-		zap.Int("test_symbols", marked),
-		zap.Int("edges", emitted),
-		zap.Duration("elapsed", time.Since(testStart)))
-	// This projection covers every test caller in scanPrefixes (nil =
-	// whole graph), so the retarget frontiers the per-repo ResolveAll
-	// calls parked for those repos are already served - discard them, or
-	// the first later incremental save drains the entire test corpus into
-	// a scoped re-projection under ResolveMutex.
-	if scanPrefixes == nil {
-		mi.discardRetargetedTestCallFiles(nil)
-	}
 	passStart("entrypoint_hierarchy")
 	ctrlStart := time.Now()
 	// Seeds from already-stamped entry points, so cost is O(seed
@@ -3393,6 +3430,23 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		zap.Int64("claim_ms", fwRep.ClaimMillis),
 		zap.Int64("demote_ms", fwRep.DemoteMillis),
 		zap.Duration("elapsed", time.Since(fwStart)))
+	// As on a single-repository index, project test calls after the
+	// framework passes bind them and before external placeholders.
+	passStart("test_edges")
+	testStart := time.Now()
+	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
+	mi.logger.Info("global pass: test edges",
+		zap.Int("test_symbols", marked),
+		zap.Int("edges", emitted),
+		zap.Duration("elapsed", time.Since(testStart)))
+	// This projection covers every test caller in scanPrefixes (nil =
+	// whole graph), so the retarget frontiers the per-repo ResolveAll
+	// calls parked for those repos are already served - discard them, or
+	// the first later incremental save drains the entire test corpus into
+	// a scoped re-projection under ResolveMutex.
+	if scanPrefixes == nil {
+		mi.discardRetargetedTestCallFiles(nil)
+	}
 	// External-call placeholder synthesis (opt-in). Runs after the
 	// stub passes so only genuinely un-indexed external targets are
 	// left to materialise into call-chain terminals.
@@ -3484,7 +3538,7 @@ func (idx *Indexer) installGoResolverContext() {
 		// so read them at callback time. The cold cache uses the shared
 		// tracked snapshot once this repository owns its identity and avoids
 		// rereading/cloning the manifest on every resolution.
-		return cold.lookupModules(mi, idx.repoPrefix, idx.rootPath)
+		return mi.withUnpublishedGoModules(idx, cold.lookupModules(mi, idx.repoPrefix, idx.rootPath))
 	})
 	idx.resolver.SetGoModuleReplacementLookup(func() map[string][]resolver.GoModuleReplacement {
 		// Cold resolution precedes publication of this caller's root; the
@@ -3512,8 +3566,9 @@ func (idx *Indexer) installGoResolverContext() {
 	})
 }
 
-// trackedGoModules caches root identities by config revision and root go.mod
-// stat. Configured roots keep cold-shadow imports recognizable before publish.
+// trackedGoModules caches module identities by config revision and go.mod stat,
+// keyed by the go.mod's folder in the graph. Configured roots keep cold-shadow
+// imports recognizable before publish.
 func (mi *MultiIndexer) trackedGoModules() map[string]string {
 	view := mi.goModuleSnapshotView()
 	return view.modules
@@ -3570,19 +3625,21 @@ func (mi *MultiIndexer) goModuleSnapshotView() goModuleSnapshotView {
 			roots[config.ResolvePrefix(entry)] = entry.Path
 		}
 	}
-	for prefix, meta := range mi.AllMetadata() {
+	metadata := mi.AllMetadata()
+	for prefix, meta := range metadata {
 		if meta != nil && meta.RootPath != "" {
 			roots[prefix] = meta.RootPath
 		}
 	}
-	files := make(map[string]goModuleFileStamp, len(roots))
-	for prefix, root := range roots {
-		files[prefix] = goModuleRootStamp(root)
+	folders := mi.goModuleFoldersLocked(roots, metadata)
+	files := make(map[string]goModuleFileStamp, len(folders))
+	for folder, dir := range folders {
+		files[folder] = goModuleRootStamp(dir)
 	}
 	if mi.goModuleCache != nil && mi.goModuleRevision == revision && mi.goModuleRepoCount == count && maps.Equal(mi.goModuleFiles, files) && !goModuleStampsRacy(mi.goModuleFiles, mi.goModuleStampedAt) {
 		return mi.currentGoModuleSnapshotViewLocked()
 	}
-	modules := readTrackedGoModules(roots)
+	modules := readTrackedGoModules(folders)
 	replacements := mi.readGoModuleReplacements(roots)
 	sameReplacements := maps.EqualFunc(replacements, mi.goModuleReplacements, slices.Equal[[]resolver.GoModuleReplacement])
 	if !goModuleRootsEqual(files, mi.goModuleFiles) {
@@ -3632,13 +3689,14 @@ func goModuleStampsRacy(files map[string]goModuleFileStamp, stampedAt time.Time)
 	return false
 }
 
-func readTrackedGoModules(roots map[string]string) map[string]string {
-	modules := make(map[string]string, len(roots))
-	for prefix, root := range roots {
-		if module := readGoModModule(root); module != "" {
-			modules[prefix] = module
+func readTrackedGoModules(folders map[string]string) map[string]string {
+	modules := make(map[string]string, len(folders))
+	for folder, dir := range folders {
+		if name := readGoModModule(dir); name != "" {
+			modules[folder] = name
 		}
 	}
+	dropUnusableGoModules(modules)
 	return modules
 }
 
@@ -4008,6 +4066,10 @@ func (mi *MultiIndexer) incrementalPointRepoRawObserved(repoPrefix, path string,
 // the shared resolver, metadata, and derived tails inside the same topology
 // transaction.
 func (mi *MultiIndexer) incrementalEvictRepoRaw(repoPrefix, path string) (nodesRemoved, edgesRemoved int, err error) {
+	return mi.incrementalEvictRepoRawMode(repoPrefix, path, evictForDeletion)
+}
+
+func (mi *MultiIndexer) incrementalEvictRepoRawMode(repoPrefix, path string, reason fileEvictionReason) (nodesRemoved, edgesRemoved int, err error) {
 	mi.mu.RLock()
 	meta, ok := mi.repos[repoPrefix]
 	idx := mi.indexers[repoPrefix]
@@ -4030,7 +4092,7 @@ func (mi *MultiIndexer) incrementalEvictRepoRaw(repoPrefix, path string) (nodesR
 		finishTopologyMutation(topologyChanged, topologyFrontier)
 	}()
 
-	eviction := idx.evictFileIncrementalRaw(path)
+	eviction := idx.evictFileIncrementalRawMode(path, reason)
 	result := eviction.result
 	if result == nil {
 		return eviction.nodesRemoved, eviction.edgesRemoved, fmt.Errorf(
@@ -4051,6 +4113,7 @@ func (mi *MultiIndexer) incrementalEvictRepoRaw(repoPrefix, path string) (nodesR
 	fileMtimes := idx.publishFileMtimes()
 	mi.mu.Lock()
 	mi.repos[repoPrefix] = &RepoMetadata{
+		fullIndex:     meta.fullIndexTime(),
 		RepoPrefix:    repoPrefix,
 		RootPath:      meta.RootPath,
 		Identity:      meta.Identity,
@@ -4108,11 +4171,7 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 		finishTopologyMutation(topology.changed || topology.unknown, topology.repoFrontier())
 	}()
 
-	if touchesGoModule(paths) {
-		mi.goModuleMu.Lock()
-		mi.goModuleChecked = time.Time{}
-		mi.goModuleMu.Unlock()
-	}
+	mi.noteSavedGoModules(idx, repoPrefix, meta, paths)
 	var own *catchupWork
 	result, err := idx.applyAndRunCatchup(meta.RootPath, paths, mode, topology, func(work *catchupWork) *catchupRun {
 		own = work
@@ -4126,7 +4185,7 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 	}
 	if result.catchupParked {
 		// The parked tail publishes the metadata again with its own counts.
-		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result)
+		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result, len(paths) == 0)
 	}
 	if edits := mode.sourceEditReads; edits != nil && own != nil {
 		edits.tailErr = own.batch.resolution.catchupErr
@@ -4141,8 +4200,9 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 }
 
 // publishIncrementalRepoMetadata records one incremental pass's counts and
-// file mtimes as the repository's live metadata.
-func (mi *MultiIndexer) publishIncrementalRepoMetadata(repoPrefix string, idx *Indexer, result *IndexResult) {
+// file mtimes as the repository's live metadata. wholeRepo is set for a pass
+// that walked the repository instead of naming its files.
+func (mi *MultiIndexer) publishIncrementalRepoMetadata(repoPrefix string, idx *Indexer, result *IndexResult, wholeRepo bool) {
 	fileMtimes := idx.publishFileMtimes()
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
@@ -4150,7 +4210,12 @@ func (mi *MultiIndexer) publishIncrementalRepoMetadata(repoPrefix string, idx *I
 	if meta == nil {
 		return
 	}
+	var fullIndex time.Time
+	if !wholeRepo {
+		fullIndex = meta.fullIndexTime()
+	}
 	mi.repos[repoPrefix] = &RepoMetadata{
+		fullIndex:     fullIndex,
 		RepoPrefix:    repoPrefix,
 		RootPath:      meta.RootPath,
 		Identity:      meta.Identity,
@@ -4186,7 +4251,7 @@ func (mi *MultiIndexer) startRepoCatchup(repoPrefix string, idx *Indexer, work *
 			run.frontier = tail.crossRepoFrontier
 		}
 		mtimes := work.batch.publicationStamps().beginPatchLap(patchMtimes)
-		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result)
+		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result, work.wholeRepo)
 		mtimes.end()
 
 		work.batch.includeParentRebinds(&result.DerivedInvalidation)
@@ -5070,6 +5135,11 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		}
 		if batch != nil {
 			batch.resolution.warm = batchMode.deferResolve && (result.StaleFileCount > 0 || result.DeletedFileCount > 0)
+			if batch.resolution.warm && receipt != nil && receipt.Complete {
+				// Parallel warmup skips the normal receipt tail. A file that now
+				// re-exports a type no longer declares its methods' names.
+				batch.resolution.vanished = vanishedReceiptNames(mi.graph, receipt)
+			}
 			if err := idx.finishResolutionPass(batch.resolution); err != nil {
 				return err
 			}

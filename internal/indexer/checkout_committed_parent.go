@@ -130,10 +130,22 @@ func (c *CheckoutCoordinator) chooseCommitBase(
 	switch {
 	case routed.pinAnchor > 0:
 		search.held = routed
+		// The held parent may itself stand on a replaced base. The checkout is on
+		// that base too then, and leaves it by the same rule.
+		replaced, ok, err := c.validatedPinnedCommitBaseFor(ctx, primary, routed.generationID)
+		if err != nil {
+			return stay
+		}
+		if ok {
+			search.anchor = replaced
+			search.mayLeave = c.answersNoLess(ctx, primary, replaced, targetTree)
+		}
 	case routed.pinned:
 		// A replaced dedicated base keeps its retention policy: the choice is
-		// made among the layers standing on it.
+		// made among the layers standing on it, unless the branch has caught up
+		// with the base that replaced it.
 		search.anchor = routed
+		search.mayLeave = c.answersNoLess(ctx, primary, routed, targetTree)
 	}
 	return c.searchCommitBase(ctx, search)
 }
@@ -146,6 +158,8 @@ type committedParentSearch struct {
 	// answer when no parent is worth it: primary, or the replaced base the
 	// checkout is pinned to.
 	anchor primaryBase
+	// mayLeave says that anchor is a replaced base and primary answers no less.
+	mayLeave bool
 	// held is the committed parent the routed layer stands on, if any.
 	held primaryBase
 	// leaving is the commit layer the checkout's tree has just moved off: the
@@ -167,7 +181,8 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 
 // searchCommitBase decides in this order: a whole layer that already describes
 // the target, whatever it was built over; the parent a parked build of the
-// target stands on; the parent the checkout already holds, while it is close
+// target stands on; the family's current base, once a checkout on a replaced one
+// has caught up with it; the parent the checkout already holds, while it is close
 // enough; the closest other layer; the dedicated base. Neither parent may
 // differ from the target in its Go modules (changesGoModules). Over that base an
 // incomplete layer of the target is adopted too, so nothing builds it twice,
@@ -194,7 +209,15 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 		return direct
 	}
 	lacksConfig := sync.OnceValues(func() (bool, error) { return treeLacksExtendedConfig(ctx, c.root, targetTree) })
-	base, ok, err := c.exactCommitLayer(ctx, search.primary, targetTree, lacksConfig, anchor.generationID, held.pinAnchor)
+	dedicated := []int64{anchor.generationID, held.pinAnchor}
+	if search.mayLeave {
+		dedicated = append(dedicated, search.primary.generationID)
+	}
+	left, err := c.leftBases(ctx, search.primary, targetTree)
+	if err != nil {
+		return undecided
+	}
+	base, ok, err := c.exactCommitLayer(ctx, search.primary, targetTree, lacksConfig, append(dedicated, left...)...)
 	if err != nil {
 		return undecided
 	}
@@ -239,12 +262,15 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 			c.noteParentRefused(ctx, row.GenerationID, parentRefusedInputs)
 		}
 	}
-	if len(candidates) == 0 && held.pinAnchor <= 0 {
+	if len(candidates) == 0 && held.pinAnchor <= 0 && anchor.generationID == search.primary.generationID {
 		return direct
 	}
 	directChanges, err := diffTreeChanges(ctx, c.root, anchor.treeOID, targetTree)
 	if err != nil {
 		return undecided
+	}
+	if c.currentBaseIsCloser(ctx, search, len(directChanges)) {
+		return c.searchCommitBase(ctx, committedParentSearch{primary: search.primary, anchor: search.primary, targetTree: targetTree})
 	}
 	overAnchor, err := c.completenessOver(ctx, anchor.generationID)
 	if err != nil {
@@ -331,6 +357,65 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 	return best
 }
 
+// currentBaseIsCloser reports whether a checkout on a replaced base builds its
+// next commit over the base that replaced it. A branch that has merged or been
+// rebased onto the new main differs from the old base by everything main gained,
+// so staying makes every later commit pay for changes that are not its own, and
+// keeps the checkout's own pin on the old base.
+//
+// The parent the checkout holds, or else its own last layer, still wins while it
+// is much closer and the commit can be built over it. A current base that answers
+// less never replaces the old one (mayLeave).
+func (c *CheckoutCoordinator) currentBaseIsCloser(ctx context.Context, search committedParentSearch, anchorChanges int) bool {
+	if !search.mayLeave || !validGitOID(search.primary.treeOID) {
+		return false
+	}
+	current, err := diffTreeChanges(ctx, c.root, search.primary.treeOID, search.targetTree)
+	if err != nil || len(current) > anchorChanges {
+		return false
+	}
+	parent := search.held.treeOID
+	if search.leaving.BaseGenerationID == search.anchor.generationID {
+		parent = search.leaving.TreeOID
+	}
+	if validGitOID(parent) {
+		changes, err := diffTreeChanges(ctx, c.root, parent, search.targetTree)
+		if ctx.Err() != nil {
+			return false
+		}
+		// Git may no longer have the parent's tree: nothing is built over it then.
+		if err == nil && closeCommittedParent(len(changes), len(current)) && !changesGoModules(changes) {
+			return false
+		}
+	}
+	c.logger.Info("checkout coordinator: commit layer leaves a replaced base",
+		zap.String("checkout", c.checkoutID),
+		zap.Int64("replaced_base", search.anchor.generationID),
+		zap.Int64("current_base", search.primary.generationID),
+		zap.Int("replaced_changed_paths", anchorChanges),
+		zap.Int("current_changed_paths", len(current)))
+	return true
+}
+
+// answersNoLess reports whether a layer for targetTree over current could answer
+// everything that one over replaced can. A gap in any generation beneath a base
+// reaches every layer over it, so both are judged by their whole ancestry. When
+// that is unknown for either, the checkout keeps the base it has.
+func (c *CheckoutCoordinator) answersNoLess(ctx context.Context, current, replaced primaryBase, targetTree string) bool {
+	overReplaced, err := c.completenessOver(ctx, replaced.generationID)
+	if err != nil {
+		return false
+	}
+	overCurrent, err := c.completenessOver(ctx, current.generationID)
+	if err != nil || overCurrent.worseThan(overReplaced) {
+		return false
+	}
+	marked, err := overCurrent.keepsOutlivedMark(overReplaced, func() (bool, error) {
+		return treeLacksExtendedConfig(ctx, c.root, targetTree)
+	})
+	return err == nil && !marked
+}
+
 // exactCommitLayer finds a whole layer that already describes targetTree and
 // returns the base it was built over, which is what the layer is filed under.
 // Without it, returning to an earlier commit of a branch would index it again.
@@ -384,6 +469,26 @@ func (c *CheckoutCoordinator) exactCommitLayer(
 		found, best = base, rank
 	}
 	return found, best < 2*len(dedicated), nil
+}
+
+// leftBases lists the replaced dedicated bases beneath this checkout's own stored
+// layers of targetTree, so that a commit from before a merge of main is not
+// indexed again once the merge has moved the checkout to the current base. They
+// come from the catalog: a coordinator only remembers the base it is on now. A
+// base that a sweep has asked for back is not among them.
+func (c *CheckoutCoordinator) leftBases(ctx context.Context, primary primaryBase, targetTree string) ([]int64, error) {
+	rows, err := c.commitLayersOfTree(ctx, primary.graphID, targetTree)
+	var left []int64
+	for _, row := range rows {
+		if row.CheckoutID != c.checkoutID {
+			continue
+		}
+		base, ok, err := c.validatedPinnedCommitBaseFor(ctx, primary, row.GenerationID)
+		if err == nil && ok && base.retirementAnchor() != primary.generationID {
+			left = append(left, base.retirementAnchor())
+		}
+	}
+	return left, err
 }
 
 // commitLayersOfTree lists the stored commit layers of one tree, newest first,
@@ -638,6 +743,9 @@ func (c *CheckoutCoordinator) completeCommittedLayer(ctx context.Context, genera
 			zap.String("checkout", c.checkoutID),
 			zap.Int64("generation", generationID),
 			zap.Error(err))
+		return false
+	}
+	if typecheckRepairFrom(ctx) != nil && !typeChecked(states) {
 		return false
 	}
 	return completeCommittedParentProducers(states)

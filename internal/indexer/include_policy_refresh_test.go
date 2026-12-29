@@ -173,7 +173,7 @@ func TestWildcardIncludeFolderSurfaces(t *testing.T) {
 			}))
 			require.Equal(t, tc.want, len(walked) == 1)
 			require.Equal(t, !tc.want, idx.shouldExclude(path, root, false))
-			filter := &checkoutWatchFilter{excludes: idx.excludeMatcher(), roots: []string{root}}
+			filter := &checkoutWatchFilter{excludes: idx.excludeMatcher(), root: newWatchRoot(root, "")}
 			// The backend conservatively admits folder events when the file form
 			// of a contents glob matches; semantic admission still rejects it.
 			require.True(t, filter.ShouldInclude(filepath.Dir(path)))

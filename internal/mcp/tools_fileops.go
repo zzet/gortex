@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/zeebo/blake3"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -230,6 +231,14 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	return "", "", fmt.Errorf("%w: no indexer is attached and path %q is not absolute", errPathUnresolved, rawPath)
 }
 
+type existingReadKey struct{}
+
+// resolveReadPath is resolveFilePath for a call that only reads the file. A folder of the same name in another
+// repository can't redirect a read, so it makes the path ambiguous only if the file is there too, or may be.
+func (s *Server) resolveReadPath(ctx context.Context, rawPath string) (absPath, relPath string, err error) {
+	return s.resolveFilePath(context.WithValue(ctx, existingReadKey{}, true), rawPath)
+}
+
 // workspaceFolderPath reads an unprefixed path from the session directory, where a folder can differ from its graph name (.config, app-config).
 func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup, rawPath string) (abs, rel string, ok bool, err error) {
 	cwd := SessionCWDFromContext(ctx)
@@ -267,11 +276,9 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 	if !found || !pathContainedIn(root, folder) || !pathContainedIn(literal, root) {
 		return "", "", false, nil
 	}
-	exists := func(p string) bool {
-		_, err := os.Lstat(p)
-		return err == nil
-	}
-	literalExists := exists(literal)
+	_, literalErr := os.Lstat(literal)
+	literalExists := literalErr == nil
+	reading, _ := ctx.Value(existingReadKey{}).(bool)
 	ambiguous := ""
 	for _, prefix := range repos.RepoPrefixes() {
 		otherRoot, found := repos.RepoRoot(prefix)
@@ -279,9 +286,13 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 		if !found || other == literal {
 			continue
 		}
-		otherExists := exists(other)
+		_, otherErr := os.Lstat(other)
+		otherExists := otherErr == nil
 		if otherExists && !literalExists {
 			return "", "", false, nil
+		}
+		if reading && literalExists && errors.Is(otherErr, fs.ErrNotExist) {
+			continue
 		}
 		// An existing alias file must never turn a package write into an overwrite.
 		if otherExists || isDir(filepath.Join(otherRoot, first)) {
@@ -1706,9 +1717,10 @@ func (s *Server) attachFileDependents(ctx context.Context, result map[string]any
 }
 
 // maxReadFileWholeFileRedactionBytes bounds whole-file secret redaction on
-// windowed read_file calls so multi-MB lockfiles or state files fall back to
-// per-window redaction instead of rescanning the entire file on every page.
-var maxReadFileWholeFileRedactionBytes int64 = 1 << 20
+// read_file calls that serve only a part of the file. Such a read costs about
+// 150 ms per MiB, and only for files whose secrets can span lines. Above the
+// bound these reads are refused; every other file is redacted per part.
+var maxReadFileWholeFileRedactionBytes int64 = 8 << 20
 
 func readFileWholeFileRedactionLimit() int64 {
 	limit := maxReadFileWholeFileRedactionBytes
@@ -2010,7 +2022,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		content = diskContent
 	} else {
 		var resolveErr error
-		absPath, relPath, resolveErr = s.resolveFilePath(ctx, rawPath)
+		absPath, relPath, resolveErr = s.resolveReadPath(ctx, rawPath)
 		if resolveErr != nil {
 			return mcp.NewToolResultError(resolveErr.Error()), nil
 		}
@@ -2143,6 +2155,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		language = s.detectLanguageForPath(ctx, absPath, relPath)
 	}
 	compressBodies := req.GetBool("compress_bodies", false)
+	compress := func(src []byte) ([]byte, bool) { return src, false }
 	keepSpec := req.GetString("keep", "")
 	fidelityGlobsSpec := req.GetString("fidelity_globs", "")
 	textMode := s.useTextReadFormat(ctx, req)
@@ -2192,9 +2205,14 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		}
 		keepPred, resolved := resolveKeepPredicate(keepSpec, symbols)
 		decide := fidelityDecideForPath(fidelityRules, relPath)
-		if out, eerr := elide.CompressWith(content, language, elide.Options{Keep: keepPred, Decide: decide}); eerr == nil && len(out) != len(content) {
-			content = out
-			bodiesElided = true
+		compress = func(src []byte) ([]byte, bool) {
+			out, eerr := elide.CompressWith(src, language, elide.Options{Keep: keepPred, Decide: decide})
+			if eerr != nil || len(out) == len(src) {
+				return src, false
+			}
+			return out, true
+		}
+		if content, bodiesElided = compress(content); bodiesElided {
 			keptSymbols = resolved
 		}
 	}
@@ -2229,32 +2247,36 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// caller explicitly opts out. Keys stay readable; only secret-shaped values
 	// are replaced.
 	//
-	// For windowed reads within the whole-file redaction size bound (and whose
-	// full buffer is non-binary and may carry multi-line secret context), redact
-	// on the full buffer first so context above the window (e.g. a Kubernetes
-	// `kind: Secret` header, a PEM BEGIN marker, or a multi-line YAML/JSON
-	// credential key) still applies, then slice the exact same line window.
-	// Ordinary source and config files without multi-line markers stay on the
-	// per-window path with zero full-file string copy or regex scan. Binary
-	// detection (isBinary) stays per-window, so a text window after an early NUL
-	// byte still falls back to per-window redaction instead of being skipped,
-	// and multi-MB files stay O(window) instead of rescanning every page.
+	// A window, elided bodies and a line budget can all cut away the line that
+	// marks the ones below it as secret: a Kubernetes `kind: Secret` header, a PEM
+	// BEGIN marker, or a YAML/JSON credential key above its value. When the file
+	// may hold such a secret, redact the whole file first and make the same cuts
+	// in the result. Redaction keeps the line count, so the window stays the same.
+	// Every other file is redacted after the cuts, without a full-file scan.
+	// Only a file that is binary as a whole is left alone: a NUL byte far down in a
+	// text file must not switch redaction off for the window around it.
 	//
 	// !allowSecrets and redactConfigSecretsEnabled are intentional short-circuits
 	// before scanning or copying rawFull (maybeRedactConfigLeaf enforces both too).
-	if !granted && !isBinary && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
+	if !granted && (!isBinary || !looksBinary(rawFull)) && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
 		configLeaf := isConfigLeafContent(language, relPath, "")
-		wholeFileWindow := windowed && !bodiesElided && !salienceTruncated &&
-			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() && !looksBinary(rawFull)
-		if configLeaf && (windowed || bodiesElided || salienceTruncated) && !wholeFileWindow &&
-			secretredact.MayContainMultilineConfig(relPath, rawFull) {
-			return mcp.NewToolResultError("cannot safely redact multiline credentials in this partial file read"), nil
-		}
-		if wholeFileWindow && secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
+		if (windowed || bodiesElided || salienceTruncated) && secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
+			if int64(len(rawFull)) > readFileWholeFileRedactionLimit() {
+				return mcp.NewToolResultError("cannot safely redact multiline credentials in a partial read of a file this large; read the whole file instead"), nil
+			}
 			if redFull, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(rawFull)); did {
-				redWin, _, _, _, _ := windowFileLines([]byte(redFull), requestedOffset, requestedLimit)
-				if !bytes.Equal(redWin, content) {
-					content = redWin
+				red := []byte(redFull)
+				if windowed {
+					red, _, _, _, _ = windowFileLines(red, requestedOffset, requestedLimit)
+				}
+				if bodiesElided {
+					red, _ = compress(red)
+				}
+				if salienceTruncated {
+					red, _, _ = elide.SalienceTruncate(red, language, maxLines)
+				}
+				if !bytes.Equal(red, content) {
+					content = red
 					secretsRedacted = true
 				}
 			}

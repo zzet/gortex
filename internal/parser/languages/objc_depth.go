@@ -8,9 +8,9 @@ import (
 var (
 	// objcPropertyRe captures the declared name of an @property (the last
 	// identifier before the terminating semicolon).
-	objcPropertyRe = regexp.MustCompile(`(?m)^\s*@property\b[^;\n]*?\b([A-Za-z_]\w*)\s*;`)
+	objcPropertyRe = regexp.MustCompile(`(?m)^[ \t]*@property\b[^;\n]*?\b([A-Za-z_]\w*)\s*;`)
 	// objcTypedefRe captures the type name of a typedef NS_ENUM / NS_OPTIONS.
-	objcTypedefRe = regexp.MustCompile(`(?m)^\s*typedef\s+NS_(?:ENUM|OPTIONS)\s*\(\s*\w+\s*,\s*([A-Za-z_]\w*)\s*\)`)
+	objcTypedefRe = regexp.MustCompile(`(?m)^[ \t]*typedef\s+NS_(?:ENUM|OPTIONS)\s*\(\s*\w+\s*,\s*([A-Za-z_]\w*)\s*\)`)
 
 	objcMsgKeywordRe = regexp.MustCompile(`([A-Za-z_]\w*)\s*:`)
 	objcMsgUnaryRe   = regexp.MustCompile(`^\s*([A-Za-z_]\w*)\s*$`)
