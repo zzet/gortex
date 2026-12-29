@@ -151,6 +151,18 @@ type rustReceiverBindings struct {
 	src      []byte
 }
 
+// A pattern shadows an outer binding only in the successful branch or
+// loop body. In particular, following a field back to the scrutinee in
+// `if let Value::Record { val: row, .. } = row` must find the outer row.
+func rustPatternBodyContains(owner, site *sitter.Node) bool {
+	field := "body"
+	if owner.Type() == "if_expression" {
+		field = "consequence"
+	}
+	body := owner.ChildByFieldName(field)
+	return body != nil && body.StartByte() <= site.StartByte() && site.EndByte() <= body.EndByte()
+}
+
 // lookup returns either the declared value type or the calls that produced
 // it. An untyped shadow must also stop the search for an outer binding.
 func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain string, at *sitter.Node) {
@@ -187,6 +199,9 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 				return "", "", site
 			}
 		case "for_expression":
+			if !rustPatternBodyContains(n, site) {
+				continue
+			}
 			if p := n.ChildByFieldName("pattern"); p != nil && containsRustIdentifier(p.Content(b.src), name) {
 				if typ := b.forElementReceiverType(site, n, name); typ != "" {
 					return typ, "", site
@@ -201,7 +216,7 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 				return "", "", site
 			}
 		case "if_expression", "while_expression":
-			if cond := n.ChildByFieldName("condition"); cond != nil && cond.Type() == "let_condition" && rustPatternBinds(cond.ChildByFieldName("pattern"), name, b.src) {
+			if cond := n.ChildByFieldName("condition"); cond != nil && cond.Type() == "let_condition" && rustPatternBodyContains(n, site) && rustPatternBinds(cond.ChildByFieldName("pattern"), name, b.src) {
 				if typ, chain, at, ok := b.patternBinding(site, cond.ChildByFieldName("pattern"), rustLetValue(cond, b.src), name); ok {
 					return typ, chain, at
 				}
