@@ -439,6 +439,10 @@ func collectRustTraitImpls(g graph.Reader, trait *graph.Node, indexed map[string
 			if isRustTraitOverride(e) {
 				implIDs = append(implIDs, e.From)
 				declOf[e.From] = name
+			} else if graph.RustOverrideOpenTarget(e) != "" {
+				// An incoming fallback is evidence of a possible impl, not
+				// a proved contract for this trait's declaration.
+				signals.ambiguous = true
 			}
 		}
 	}
@@ -453,8 +457,8 @@ func collectRustTraitImpls(g graph.Reader, trait *graph.Node, indexed map[string
 			if e.Kind == graph.EdgeMemberOf && ownerID == "" {
 				ownerID = e.To
 			}
-			if e.Kind == graph.EdgeOverrides && graph.IsUnresolvedTarget(e.To) {
-				if head, _, found := strings.Cut(graph.UnresolvedName(e.To), "."); found && head == trait.Name {
+			if target := graph.RustOverrideOpenTarget(e); target != "" {
+				if head, _, found := strings.Cut(graph.UnresolvedName(target), "."); found && head == trait.Name {
 					signals.ambiguous = true
 				}
 			}

@@ -2421,8 +2421,9 @@ type MemberMethodsByType interface {
 // StructuralParentEdgeRow is one tuple returned by StructuralParentEdges.
 // FromID / ToID are the child / parent node IDs verbatim. FromKind /
 // ToKind let the consumer apply the (Type | Interface) gate without a
-// follow-up GetNode. FromLanguage identifies the child's language. Origin is the edge's resolution-tier label, which
-// drives override-edge origin selection in InferOverrides.
+// follow-up GetNode. FromLanguage identifies the child's language.
+// Origin is the edge's resolution-tier label, which drives override-edge
+// origin selection in InferOverrides.
 type StructuralParentEdgeRow struct {
 	FromID       string
 	ToID         string
