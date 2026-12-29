@@ -72,26 +72,69 @@ const (
 
 var _ graph.FileNameNodeFinder = (*Store)(nil)
 
-// FindNodesByFileAndName matches the exact pairs on the name index before
-// reading wide node rows. Keep file_path a filter on that covering index,
-// not a separate scan of the same file for each requested name.
+// FindNodesByFileAndName seeks each distinct name once, even when the same
+// name is requested by more than a chunk of files. Filter the covering rows
+// by the exact pair before fetching any full node payloads.
 func (s *Store) FindNodesByFileAndName(pairs []graph.FileSymbolNameRow) []*graph.Node {
-	var out []*graph.Node
-	for chunk := range slices.Chunk(pairs, lookupChunkSize/2) {
-		args := make([]any, 0, 2*len(chunk)+2)
-		for _, key := range chunk {
-			args = append(args, key.FilePath, key.Name)
+	wanted := make(map[graph.FileSymbolNameRow]bool, len(pairs))
+	seen := make(map[string]bool)
+	var names []string
+	for _, key := range pairs {
+		wanted[key] = true
+		if !seen[key.Name] {
+			seen[key.Name] = true
+			names = append(names, key.Name)
 		}
-		args = append(args, s.viewGen, s.viewGen)
-		q := `WITH wanted(path, symbol) AS (VALUES (?,?)` + strings.Repeat(",(?,?)", len(chunk)-1) + `)
-SELECT ` + lookupNodeCols + ` FROM ` + nodesByIDSource + `
-WHERE view_gen = ? AND id IN (
-    SELECT n.id FROM wanted CROSS JOIN nodes n
-    WHERE n.view_gen = ? AND n.name = wanted.symbol AND +n.file_path = wanted.path
-) ORDER BY id`
-		out = append(out, s.queryNodesSQL(q, args...)...)
 	}
-	return out
+
+	var ids []string
+	for chunk := range slices.Chunk(names, lookupChunkSize) {
+		args := append(toAnyArgs(chunk), s.viewGen)
+		rows, err := s.db.Query(fileNameNodeIDsQuery(len(chunk)), args...)
+		if isNoSuchIndexErr(err) {
+			// A bulk load can drop nodes_by_name. Scan once per chunk, not
+			// once per name, when the covering index is unavailable.
+			rows, err = s.db.Query(`SELECT name, file_path, id FROM nodes WHERE name IN (`+
+				inPlaceholders(len(chunk))+`) AND view_gen = ?`, args...)
+		}
+		if err != nil {
+			panicOnFatal(err)
+			return nil
+		}
+		for rows.Next() {
+			var key graph.FileSymbolNameRow
+			var id string
+			if err := rows.Scan(&key.Name, &key.FilePath, &id); err != nil {
+				_ = rows.Close()
+				panicOnFatal(err)
+				return nil
+			}
+			if wanted[key] {
+				ids = append(ids, id)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			panicOnFatal(err)
+			return nil
+		}
+	}
+	// Keep same-line declarations in file lookup order. A node may have
+	// moved or been renamed between the index read and hydration.
+	slices.Sort(ids)
+	nodes, err := s.nodesByIDsOrdered(context.Background(), ids)
+	if err != nil {
+		panicOnFatal(err)
+		return nil
+	}
+	return slices.DeleteFunc(nodes, func(n *graph.Node) bool {
+		return !wanted[graph.FileSymbolNameRow{FilePath: n.FilePath, Name: n.Name}]
+	})
+}
+
+func fileNameNodeIDsQuery(count int) string {
+	return `WITH wanted(symbol) AS (VALUES (?)` + strings.Repeat(",(?)", count-1) + `)
+SELECT n.name, n.file_path, n.id FROM wanted CROSS JOIN nodes n INDEXED BY nodes_by_name
+WHERE n.name = wanted.symbol AND n.view_gen = ?`
 }
 
 // The guard excludes ordinary flat/gob metadata; legacy JSON is also readable.

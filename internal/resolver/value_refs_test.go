@@ -160,8 +160,7 @@ func TestValueRefConditionalDef(t *testing.T) {
 	assert.Equal(t, true, e.Meta["conditional_def"])
 }
 
-func TestValueRefExactPairsKeepShadowsAndConditionalDefinitions(t *testing.T) {
-	g := openFnValueProjectionSQLite(t, "value-refs")
+func populateValueRefExactPairs(g graph.Store) {
 	g.AddBatch([]*graph.Node{
 		{ID: "a.go::Limit@2", Kind: graph.KindConstant, Name: "Limit", FilePath: "a.go", StartLine: 2},
 		{ID: "a.go::Limit@9", Kind: graph.KindVariable, Name: "Limit", FilePath: "a.go", StartLine: 9},
@@ -178,6 +177,18 @@ func TestValueRefExactPairsKeepShadowsAndConditionalDefinitions(t *testing.T) {
 	valueRefCandidate(g, "a.go::shadow", "Limit", "a.go", 11)
 	valueRefCandidate(g, "b.go::read", "Other", "b.go", 4)
 	valueRefCandidate(g, "b.go::generated", "Other", "b.go", 5)
+}
+
+func TestValueRefExactPairsKeepShadowsAndConditionalDefinitions(t *testing.T) {
+	g := openFnValueProjectionSQLite(t, "value-refs")
+	populateValueRefExactPairs(g)
+	// Keep the same SQLite candidate scan but hide FileNameNodeFinder.
+	legacy := openFnValueProjectionSQLite(t, "per-file")
+	fallback := struct {
+		graph.Store
+		graph.ValueRefPlaceholderScanner
+	}{legacy, legacy}
+	populateValueRefExactPairs(fallback)
 
 	// A cross-product query would also return b.go's Limit.
 	rows := g.FindNodesByFileAndName([]graph.FileSymbolNameRow{
@@ -189,6 +200,8 @@ func TestValueRefExactPairsKeepShadowsAndConditionalDefinitions(t *testing.T) {
 	}
 	require.ElementsMatch(t, []string{"a.go::Limit@2", "a.go::Limit@9", "a.go::shadow.Limit", "b.go::Other"}, ids)
 	require.Equal(t, 3, runLegacyFrameworkSynth(g, ResolveValueRefs))
+	require.Equal(t, 3, runLegacyFrameworkSynth(fallback, ResolveValueRefs))
+	require.ElementsMatch(t, fallback.AllEdges(), g.AllEdges(), "bindings, placeholders and metadata must agree")
 	for _, target := range []string{"a.go::Limit@2", "a.go::Limit@9"} {
 		e := readsEdge(g, "a.go::read", target)
 		require.NotNil(t, e)
