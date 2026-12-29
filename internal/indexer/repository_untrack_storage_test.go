@@ -299,6 +299,7 @@ func TestDrainCancelBeforeUntrackFinalizesParkedGoCalls(t *testing.T) {
 // reconcile_availability) does not pre-drain base rows before the atomic purge.
 // If that cleanup is interrupted before the purge commits and later refused on
 // restart, all base nodes, outgoing edges, and file_mtimes remain whole.
+// The contract rows can be rebuilt, so their drain does run.
 func TestAutomaticCleanupSkipsBaseDrainWhenConfigKept(t *testing.T) {
 	f := newLifecycleFixture(t)
 	t.Cleanup(func() { f.close() })
@@ -338,6 +339,11 @@ func TestAutomaticCleanupSkipsBaseDrainWhenConfigKept(t *testing.T) {
 	require.GreaterOrEqual(t, nodesBefore, extraNodes)
 	mtimesBefore := f.store.LoadFileMtimes("auto-kept")
 	require.Equal(t, int64(42), mtimesBefore["pkg_0000.go"])
+	receipt := graph.ContractBoundaryReceipt{
+		RepoPrefix: "auto-kept", FilePath: "auto-kept/pkg_0000.go", Version: contractBoundaryReceiptVersion,
+		Fingerprint: "receipt", SourceFingerprint: "source", Payload: []byte("{}"),
+	}
+	require.NoError(t, f.store.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{receipt}))
 
 	finish, err := (cleanupHooks{l: f.lc}).BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
 	require.NoError(t, err)
@@ -368,9 +374,13 @@ func TestAutomaticCleanupSkipsBaseDrainWhenConfigKept(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'simulated interruption before atomic purge'); END`)
 	require.NoError(t, err)
 
-	var drainChunks atomic.Int32
+	var drainChunks, contractChunks atomic.Int32
 	restore := store_sqlite.SetBaseDrainChunkHookForTest(func(prefix, phase string, count int) {
-		if prefix == "auto-kept" {
+		switch {
+		case prefix != "auto-kept":
+		case phase == "contract_rows":
+			contractChunks.Add(1)
+		default:
 			drainChunks.Add(1)
 		}
 	})
@@ -382,6 +392,10 @@ func TestAutomaticCleanupSkipsBaseDrainWhenConfigKept(t *testing.T) {
 
 	require.Zero(t, drainChunks.Load(),
 		"automatic cleanup that keeps configuration must not pre-drain base rows")
+	require.Positive(t, contractChunks.Load(), "the contract rows must not wait for the single purge transaction")
+	row, _, err := f.store.ContractBoundaryReceiptContext(ctx, "auto-kept", "", receipt.FilePath)
+	require.NoError(t, err)
+	require.Nil(t, row)
 	require.Equal(t, nodesBefore, len(f.store.GetRepoNodes("auto-kept")),
 		"all base nodes must remain intact when atomic purge rolls back")
 	require.Len(t, f.store.GetOutEdges(nodes[0].ID), 1,

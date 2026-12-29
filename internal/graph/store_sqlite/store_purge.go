@@ -41,6 +41,7 @@ import (
 // delete is a full scan — acceptable for a purge (a rare, whole-repo op),
 // unlike the per-edit hot path. Vectors are repo-keyed too; deleting them by
 // repo_prefix is essential because synthetic chunk IDs are not graph node IDs.
+// The contract tables are purged with them, from contractGenerationTables.
 var purgeSidecarTables = []string{
 	"file_index_failures",
 	"file_mtimes",
@@ -97,6 +98,7 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 		return err
 	}
 	defer s.writeMu.Unlock()
+	defer s.beginContractReceiptRemoval(prefix)()
 
 	owner, err := s.beginOwnedWrite(ctx)
 	if err != nil {
@@ -162,6 +164,12 @@ func purgeRepositoryRowsTx(ctx context.Context, tx *sql.Tx, prefix string, ids [
 		}
 	}
 
+	contractChanged, err := purgeRepoContractRowsTx(ctx, tx, prefix)
+	if err != nil {
+		return false, false, fmt.Errorf("store_sqlite: PurgeRepo %w", err)
+	}
+	changed = changed || contractChanged
+
 	res, err := countNodeWrite(tx.ExecContext(ctx, `DELETE FROM nodes WHERE repo_prefix = ?`, prefix))
 	if err != nil {
 		return false, false, fmt.Errorf("store_sqlite: PurgeRepo nodes: %w", err)
@@ -191,7 +199,9 @@ func (s *Store) noteRepositoryPurgeCommitLocked(prefix string, graphChanged, cha
 // and durable vectors. Vector coverage matters because a failed legacy
 // untrack can leave only synthetic chunk rows after graph nodes are gone.
 // A prefix whose nodes are gone but whose sidecars remain is invisible to a
-// nodes-only scan, which is why the sidecar tables are unioned in.
+// nodes-only scan, which is why the sidecar tables are unioned in. The contract
+// tables are scanned as well: they outlived every untrack that predates their
+// purge.
 var orphanScanTables = []string{
 	"file_index_failures",
 	"nodes",
@@ -227,12 +237,19 @@ func (s *Store) OrphanRepoPrefixes(known []string) []string {
 
 	seen := make(map[string]struct{})
 	var out []string
+	scans := make([]string, 0, len(orphanScanTables)+len(contractGenerationTables))
 	for _, table := range orphanScanTables {
 		// WHERE repo_prefix <> '' both excludes the protected empty prefix
 		// and lets the nodes scan ride the partial nodes_by_repo index
 		// (defined WHERE repo_prefix <> ''). A table absent on an older
 		// schema simply contributes nothing.
-		rows, err := s.db.Query(`SELECT DISTINCT repo_prefix FROM ` + table + ` WHERE repo_prefix <> ''`)
+		scans = append(scans, `SELECT DISTINCT repo_prefix FROM `+table+` WHERE repo_prefix <> ''`)
+	}
+	for _, table := range contractGenerationTables {
+		scans = append(scans, contractRepoPrefixesSQL(table))
+	}
+	for _, scan := range scans {
+		rows, err := s.db.Query(scan)
 		if err != nil {
 			continue
 		}
