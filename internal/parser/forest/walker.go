@@ -267,8 +267,9 @@ func hasAnySuffix(s string, suffixes ...string) bool {
 // walkerName is nodeName for the declarations that do not lead with their name.
 func walkerName(language string, n *sitter.Node, src []byte) string {
 	// Groovy puts a method's name in the field `function`, after the return
-	// type, so `List<String> names()` is not a function called List.
-	if language == "groovy" && n.Type() == "function_definition" {
+	// type, so `List<String> names()` is not a function called List. A method
+	// without a body, or with a `throws` clause, is a function_declaration.
+	if language == "groovy" && (n.Type() == "function_definition" || n.Type() == "function_declaration") {
 		if name := n.ChildByFieldName("function"); name != nil {
 			return strings.TrimSpace(name.Content(src))
 		}
