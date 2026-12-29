@@ -22,8 +22,9 @@ func (m rustCallModule) key(repo, name string) rustAliasKey {
 }
 
 type rustCallChild struct {
-	module rustCallModule
-	decl   *graph.Node
+	module    rustCallModule
+	decl      *graph.Node
+	competing bool
 }
 
 // Cache module links (including misses) for just this resolution pass. Exact
@@ -33,7 +34,12 @@ type rustModuleCalls struct {
 	children map[rustAliasKey]rustCallChild
 	// decls indexes one file's module declarations by scope and name; a nil
 	// node marks a name declared more than once in that scope.
-	decls     map[rustAliasKey]map[rustModuleUseKey]*graph.Node
+	decls map[rustAliasKey]map[rustModuleUseKey]*graph.Node
+	// misses records (repo, file, probe) exact-ID misses so absent
+	// candidates and absent names probe the store once per pass, not
+	// once per lookup. It is distinct from decls: a miss for one name
+	// must never hide another name's declarations in the same file.
+	misses    map[rustAliasKey]struct{}
 	libraries rustLibraryNames
 	providers rustCargoProviders
 	uses      map[string]rustModuleFileUses
@@ -421,9 +427,17 @@ func (c *rustModuleCalls) declIndex(repo, file, probe string) map[rustModuleUseK
 	if decls != nil {
 		return decls
 	}
+	missKey := rustAliasKey{repo: repo, file: file, name: probe}
+	if _, miss := c.misses[missKey]; miss {
+		return nil
+	}
 	// The exact ID is the first declaration of the name in the file,
 	// in whatever scope: a miss means no such module, with no scan.
 	if c.g.GetNode(file+"::"+probe) == nil {
+		if c.misses == nil {
+			c.misses = make(map[rustAliasKey]struct{})
+		}
+		c.misses[missKey] = struct{}{}
 		return nil
 	}
 	decls = c.fileModuleDecls(repo, file, c.g.GetFileNodes(file))
@@ -531,6 +545,7 @@ func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rus
 		// module (as for a mount-blocked redirect) so callers fail
 		// closed here instead of falling back to a crate or glob of
 		// the same name; the empty module is never followed to a file.
+		child.competing = true
 		child.decl = c.g.GetNode(at.file + "::" + name)
 	case declared:
 		child.decl = decl
@@ -561,7 +576,8 @@ func (c *rustModuleCalls) parent(repo string, at rustCallModule) rustCallModule 
 	var parent rustCallModule
 	for _, file := range parents {
 		candidate := rustCallModule{file: file}
-		if c.child(repo, candidate, name).module != at && !c.mountsModule(repo, candidate, name, at) {
+		child := c.child(repo, candidate, name)
+		if child.module != at && !(child.competing && c.mountsModule(repo, candidate, name, at)) {
 			continue
 		}
 		if parent.file != "" {
@@ -578,10 +594,6 @@ func (c *rustModuleCalls) parent(repo string, at rustCallModule) rustCallModule 
 // stays competing for outward walks: child() still fails closed there,
 // so no looser binding is possible through the preserved parent.
 func (c *rustModuleCalls) mountsModule(repo string, at rustCallModule, name string, target rustCallModule) bool {
-	decl, declared := c.moduleDecl(repo, at, name)
-	if !declared || decl != nil {
-		return false
-	}
 	for _, n := range c.g.GetFileNodes(at.file) {
 		if n.Kind != graph.KindPackage || n.Name != name || n.Language != "rust" || n.RepoPrefix != repo || n.Meta["rust_block_local"] == true {
 			continue
