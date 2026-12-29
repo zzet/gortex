@@ -496,3 +496,40 @@ func TestRustMountReexportAndDependencySaves(t *testing.T) {
 	require.Empty(t, rustMountScopeTypedTargets(t, s.idx.graph, alias))
 	s.checkTypedParity(alias)
 }
+
+// A glob re-export of a workspace dependency: removing the glob leaves
+// the consumer's crate::Row open, restoring it binds again — for a plain
+// dependency name and for a renamed (alias) one alike.
+func TestRustMountGlobDependencyRebindsConsumer(t *testing.T) {
+	const lib = "app/src/lib.rs"
+	const manifest = "app/Cargo.toml"
+	const field = "app/src/consumer.rs::Holder.row"
+	const pkg = rustMountParityManifest + "[dependencies]\n"
+	for _, tc := range []struct{ name, dep, glob string }{
+		{name: "plain dependency", dep: "shared = {path='../shared'}\n", glob: "shared"},
+		{name: "renamed dependency", dep: "shared_alias = {package='shared',path='../shared'}\n", glob: "shared_alias"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRustMountSaveParity(t, map[string]string{
+				manifest:              pkg + tc.dep,
+				lib:                   "pub use " + tc.glob + "::*;\nmod consumer;\n",
+				"app/src/consumer.rs": "pub struct Holder {\n    pub row: crate::Row,\n}\n",
+				"shared/Cargo.toml":   "[package]\nname='shared'\n",
+				"shared/src/lib.rs":   "pub struct Row;\n",
+			})
+			require.Equal(t, []string{"shared/src/lib.rs::Row"}, rustMountScopeTypedTargets(t, s.idx.graph, field),
+				"glob re-export binds crate::Row through the dependency")
+			s.checkTypedParity(field)
+
+			s.save(lib, "mod consumer;\n")
+			require.Empty(t, rustMountScopeTypedTargets(t, s.idx.graph, field),
+				"removing the glob leaves crate::Row open")
+			s.checkTypedParity(field)
+
+			s.save(lib, "pub use "+tc.glob+"::*;\nmod consumer;\n")
+			require.Equal(t, []string{"shared/src/lib.rs::Row"}, rustMountScopeTypedTargets(t, s.idx.graph, field),
+				"restoring the glob binds crate::Row again")
+			s.checkTypedParity(field)
+		})
+	}
+}

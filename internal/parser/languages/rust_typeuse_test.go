@@ -1,7 +1,6 @@
 package languages
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -172,17 +171,11 @@ fn measure(shape: Shape) -> f64 {
 }
 `
 	_, edges := runRustExtract(t, "src/lib.rs", src)
-	found := false
-	for _, e := range edges {
-		if e.From == "src/lib.rs::measure" && strings.Contains(e.To, "Shape") {
-			found = true
+	refs := edgesByKind(edges, graph.EdgeReferences)
+	for _, e := range refs {
+		if e.From == "src/lib.rs::measure" && e.To == "unresolved::rust_variant::Shape::Circle" {
+			return
 		}
 	}
-	if !found {
-		var all []string
-		for _, e := range edges {
-			all = append(all, e.From+" -> "+e.To)
-		}
-		t.Errorf("struct pattern must keep a Shape reference from measure; edges=%v", all)
-	}
+	t.Errorf("missing Shape::Circle variant reference from measure; targets: %v", edgeTargets(refs))
 }

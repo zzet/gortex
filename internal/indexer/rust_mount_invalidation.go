@@ -196,13 +196,32 @@ func (idx *Indexer) appendRustExportChanges(changes []rustMountChange, file stri
 	if old == nil || now == nil || stringMeta(old.Meta, "rust_reexports") == stringMeta(now.Meta, "rust_reexports") {
 		return changes
 	}
-	if resolver.RustGlobReexportSignature(old) != resolver.RustGlobReexportSignature(now) {
+	oldGlob, newGlob := resolver.RustGlobReexportSignature(old), resolver.RustGlobReexportSignature(now)
+	if oldGlob != newGlob {
 		// The set of names behind a glob isn't in its declaration. Walk
-		// the indexed mounts of this crate, not every file in the repo.
+		// the indexed mounts of this crate, not every file in the repo —
+		// plus the roots of any dependency crates the old or new glob
+		// names, whose types live outside this crate's mounts. Each
+		// external head resolves once across both signatures.
 		root := rustCrateRoot(file)
-		return append(changes, rustMountChange{exports: map[string]bool{"*": true}, paths: []string{
-			file, path.Join(root, "lib.rs"), path.Join(root, "main.rs"),
-		}})
+		paths := []string{file, path.Join(root, "lib.rs"), path.Join(root, "main.rs")}
+		seenHeads := make(map[string]struct{})
+		for _, sig := range []string{oldGlob, newGlob} {
+			for source := range strings.Lines(sig) {
+				head, _, _ := strings.Cut(strings.TrimSpace(source), "::")
+				if head == "" || head == "crate" || head == "self" || head == "super" {
+					continue
+				}
+				if _, done := seenHeads[head]; done {
+					continue
+				}
+				seenHeads[head] = struct{}{}
+				if entry := resolver.RustCargoLibraryForFile(idx.graph, idx.repoPrefix, file, head); entry != "" {
+					paths = append(paths, entry)
+				}
+			}
+		}
+		return append(changes, rustMountChange{exports: map[string]bool{"*": true}, paths: paths})
 	}
 	before, after := resolver.RustReexportedNames(old), resolver.RustReexportedNames(now)
 	names := make(map[string]bool)

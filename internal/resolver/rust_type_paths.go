@@ -122,11 +122,19 @@ type rustGlobVisit struct {
 type rustGlobWalk struct {
 	seen      map[rustGlobVisit]bool
 	ambiguous bool
+	// capped marks a search that ran out of visit budget before
+	// exhausting the globs: incomplete, so it must never bind and
+	// never settle — the generic pass keeps its fallback. Genuine
+	// conflicts found before the cap remain ambiguous/settled.
+	capped bool
 }
 
 func (c *rustModuleCalls) typePath(repo string, from rustCallModule, raw string) (*graph.Node, bool) {
 	var walk rustGlobWalk
 	target, settled := c.typePathSeen(repo, from, raw, &walk)
+	if walk.capped && !walk.ambiguous {
+		return nil, false
+	}
 	if walk.ambiguous {
 		return nil, true
 	}
@@ -236,8 +244,8 @@ func (c *rustModuleCalls) globTypeTarget(repo string, from, at rustCallModule, n
 		return nil, true
 	}
 	if len(walk.seen) >= rustAliasDepthLimit {
-		walk.ambiguous = true
-		return nil, true
+		walk.capped = true
+		return nil, false
 	}
 	if walk.seen == nil {
 		walk.seen = make(map[rustGlobVisit]bool)
@@ -249,6 +257,10 @@ func (c *rustModuleCalls) globTypeTarget(repo string, from, at rustCallModule, n
 			continue
 		}
 		n, _ := c.typePathSeen(repo, at, entry.source+"::"+name, walk)
+		if walk.capped {
+			// Incomplete search: discard any hit found so far.
+			return nil, false
+		}
 		if walk.ambiguous || (n != nil && hit != nil && hit.ID != n.ID) {
 			walk.ambiguous = true
 			return nil, true

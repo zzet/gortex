@@ -795,6 +795,44 @@ pub use crate::exit::*;
 		rustTypePathTarget(t, g, "src/lib.rs::f#param:x@0", graph.EdgeTypedAs))
 }
 
+// rustRingFiles builds n modules in a glob ring: each re-exports the
+// next, the last re-exports the first. declareRow puts the only Row
+// in the last module.
+func rustRingFiles(n int, declareRow bool) map[string]string {
+	files := map[string]string{}
+	var lib strings.Builder
+	for i := range n {
+		fmt.Fprintf(&lib, "mod m%d;\n", i)
+	}
+	lib.WriteString("pub use m0::*;\npub fn f(x: crate::Row) {}\n")
+	files["src/lib.rs"] = lib.String()
+	for i := range n {
+		next := (i + 1) % n
+		src := fmt.Sprintf("pub use crate::m%d::*;\n", next)
+		if declareRow && i == n-1 {
+			src += "pub struct Row;\n"
+		}
+		files[fmt.Sprintf("src/m%d.rs", i)] = src
+	}
+	return files
+}
+
+// A 64-module glob ring with no Row anywhere terminates at the
+// visit cap and leaves the edge open.
+func TestRustGlobRingNoRowStaysOpen(t *testing.T) {
+	g := rustTypePathGraph(t, rustRingFiles(64, false))
+	require.Equal(t, "unresolved::Row",
+		rustTypePathTarget(t, g, "src/lib.rs::f#param:x@0", graph.EdgeTypedAs))
+}
+
+// Past the visit cap the search is incomplete and must not settle:
+// the generic fallback still binds the unique Row beyond the cap.
+func TestRustGlobCapLeavesFallbackLink(t *testing.T) {
+	g := rustTypePathGraph(t, rustRingFiles(40, true))
+	require.Equal(t, "src/m39.rs::Row",
+		rustTypePathTarget(t, g, "src/lib.rs::f#param:x@0", graph.EdgeTypedAs))
+}
+
 // Two glob prefixes supplying different Rows fail closed.
 func TestRustAmbiguousGlobReexportStaysUnresolved(t *testing.T) {
 	g := rustTypePathGraph(t, map[string]string{

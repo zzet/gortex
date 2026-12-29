@@ -110,6 +110,13 @@ func (c *rustCargoProviders) packageFor(get func(string) *graph.Node, repo, dir 
 	return load.(func() *graph.Node)()
 }
 
+// RustCargoLibraryForFile resolves an external glob's head against the
+// exporting file's own Cargo package, just as a fresh type lookup does.
+func RustCargoLibraryForFile(g graph.Reader, repo, file, name string) string {
+	modules := rustModuleCalls{g: g, typeProviders: &rustCargoProviders{}}
+	return modules.libraryEntry(repo, file, name)
+}
+
 // A scoped miss is authoritative: a dependency not listed by Cargo must
 // not be replaced by a guess based on a sibling directory's name.
 func (c *rustCargoProviders) lookup(get func(string) *graph.Node, repo, file, name string) (string, bool) {
