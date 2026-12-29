@@ -2278,6 +2278,7 @@ func (mi *MultiIndexer) runMasterResolveNamesForRepo(repoPrefix string, names []
 	master.SetRetryBridgeRepoPrefix(repoPrefix)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, []string{repoPrefix})
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.String("repo", repoPrefix),
@@ -2315,6 +2316,7 @@ func (mi *MultiIndexer) runMasterResolveNames(names []string) *resolver.ResolveS
 	sort.Strings(prefixes)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, prefixes)
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.Int("names", len(names)),
@@ -2448,7 +2450,10 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		}
 		incomingRefused = admission.Refused
 		if !incomingRefused {
-			if stats := mi.runMasterResolveFiles(files, true); stats != nil {
+			record := func(stats *resolver.ResolveStats) error {
+				if stats == nil {
+					return nil
+				}
 				incomingRefused = stats.IncomingAdmissionRefused
 				// Kept if a later step fails: the pass that repeats this one
 				// finds these calls bound already.
@@ -2458,6 +2463,18 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 				maps.Copy(mi.startReboundFiles, stats.ReboundFiles)
 				if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
 					return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+				}
+				return nil
+			}
+			if err := record(mi.runMasterResolveFiles(files, true)); err != nil {
+				return err
+			}
+			for idx, work := range pending {
+				if incomingRefused {
+					break
+				}
+				if err := record(mi.runMasterResolveNamesForRepo(idx.repoPrefix, work.vanished)); err != nil {
+					return err
 				}
 			}
 		}
@@ -3262,21 +3279,6 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		zap.Int("added", overAdded),
 		zap.Bool("scoped", scope != nil),
 		zap.Duration("elapsed", time.Since(overStart)))
-	passStart("test_edges")
-	testStart := time.Now()
-	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
-	mi.logger.Info("global pass: test edges",
-		zap.Int("test_symbols", marked),
-		zap.Int("edges", emitted),
-		zap.Duration("elapsed", time.Since(testStart)))
-	// This projection covers every test caller in scanPrefixes (nil =
-	// whole graph), so the retarget frontiers the per-repo ResolveAll
-	// calls parked for those repos are already served - discard them, or
-	// the first later incremental save drains the entire test corpus into
-	// a scoped re-projection under ResolveMutex.
-	if scanPrefixes == nil {
-		mi.discardRetargetedTestCallFiles(nil)
-	}
 	passStart("entrypoint_hierarchy")
 	ctrlStart := time.Now()
 	// Seeds from already-stamped entry points, so cost is O(seed
@@ -3404,6 +3406,23 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		zap.Int64("claim_ms", fwRep.ClaimMillis),
 		zap.Int64("demote_ms", fwRep.DemoteMillis),
 		zap.Duration("elapsed", time.Since(fwStart)))
+	// As on a single-repository index, project test calls after the
+	// framework passes bind them and before external placeholders.
+	passStart("test_edges")
+	testStart := time.Now()
+	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
+	mi.logger.Info("global pass: test edges",
+		zap.Int("test_symbols", marked),
+		zap.Int("edges", emitted),
+		zap.Duration("elapsed", time.Since(testStart)))
+	// This projection covers every test caller in scanPrefixes (nil =
+	// whole graph), so the retarget frontiers the per-repo ResolveAll
+	// calls parked for those repos are already served - discard them, or
+	// the first later incremental save drains the entire test corpus into
+	// a scoped re-projection under ResolveMutex.
+	if scanPrefixes == nil {
+		mi.discardRetargetedTestCallFiles(nil)
+	}
 	// External-call placeholder synthesis (opt-in). Runs after the
 	// stub passes so only genuinely un-indexed external targets are
 	// left to materialise into call-chain terminals.
@@ -5088,6 +5107,11 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		}
 		if batch != nil {
 			batch.resolution.warm = batchMode.deferResolve && (result.StaleFileCount > 0 || result.DeletedFileCount > 0)
+			if batch.resolution.warm && receipt != nil && receipt.Complete {
+				// Parallel warmup skips the normal receipt tail. A file that now
+				// re-exports a type no longer declares its methods' names.
+				batch.resolution.vanished = vanishedReceiptNames(mi.graph, receipt)
+			}
 			if err := idx.finishResolutionPass(batch.resolution); err != nil {
 				return err
 			}

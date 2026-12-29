@@ -418,6 +418,7 @@ type resolutionCompletion struct {
 	catchupErr            error    // interrupted whole-pass or refused-write catch-up error
 	warm                  bool
 	frontier              []string // nil means a deferred full build
+	vanished              []string // removed names that the file frontier cannot enumerate
 	// The fields below are guarded by resolutionMu. A mutation that overtook
 	// this pending warmup holds its certificate until it finishes. claimed
 	// records that a shared resolve picked the warmup up and is running;
@@ -1120,6 +1121,7 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 				work.frontier = nil
 			} else {
 				work.frontier = appendUniqueSorted(work.frontier, prev.frontier...)
+				work.vanished = appendUniqueSorted(work.vanished, prev.vanished...)
 			}
 		}
 		idx.warmResolution = &work

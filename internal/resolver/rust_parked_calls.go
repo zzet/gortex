@@ -54,6 +54,9 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 			continue
 		}
 		added = added || guess && n.ID != prev && r.addedBySave(n)
+		if r.rustExampleMismatch(caller.RepoPrefix, caller.FilePath, n.FilePath) {
+			continue // an example target is not a crate the call can follow into
+		}
 		if rustBaseTypeName(nodeReceiverType(n)) != owner {
 			continue
 		}
@@ -94,6 +97,20 @@ func (r *Resolver) rustHome(owner, file, repo string, last graph.FormerTarget, e
 	}
 	named := r.cachedFindNodesByNameInRepoForEdge(owner, repo, e)
 	types := rustTypesInCrate(named, file)
+	// A structural copy in a sibling module is not a move when the caller
+	// explicitly imported the original owner. Its old module must still
+	// declare the type or forward the name to the new declaration.
+	if last.Waits && len(types) != 0 && (e.Meta["rust_resolution"] == "impl_owner_alias" || e.Meta["rust_resolution"] == "receiver_type_alias" || r.rustOwnerFromGlob(e, owner, file)) {
+		if from := r.rustUsePlace(file); from.ok && r.cachedGetNode(file) != nil {
+			types = slices.DeleteFunc(types, func(t *graph.Node) bool {
+				return !r.rustPathReaches([]string{"self"}, from, t, 4)
+			})
+			if len(types) == 1 {
+				return types[0].FilePath, false
+			}
+			return "", false
+		}
+	}
 	if len(types) == 0 {
 		types = r.rustTypesFrom(file, owner, rustTypes(named))
 	}
@@ -102,10 +119,15 @@ func (r *Resolver) rustHome(owner, file, repo string, last graph.FormerTarget, e
 	}
 	types = slices.DeleteFunc(types, func(t *graph.Node) bool { return slices.Contains(others, t.FilePath) })
 	if only = len(types) == 1; !only {
-		if path, _ := openRustPathCall(e); len(path) == 1 {
-			return "", false // the name of the type was all that led it to file
-		}
 		module := rustModuleFile(file)
+		if path, _ := openRustPathCall(e); len(path) == 1 {
+			// A previously imported owner can keep its module across
+			// foo.rs <-> foo/mod.rs. A bare name alone cannot pick a twin.
+			if e.Meta["rust_resolution"] != "impl_owner_alias" {
+				return "", false
+			}
+			types = slices.DeleteFunc(types, func(t *graph.Node) bool { return rustModuleFile(t.FilePath) != module })
+		}
 		types = slices.DeleteFunc(types, func(t *graph.Node) bool {
 			return rustModuleFile(t.FilePath) != module && !strings.HasPrefix(t.FilePath, strings.TrimSuffix(module, ".rs")+"/")
 		})
@@ -114,6 +136,16 @@ func (r *Resolver) rustHome(owner, file, repo string, last graph.FormerTarget, e
 		return "", false
 	}
 	return types[0].FilePath, only
+}
+
+// An unchanged glob that led to the old declaration cannot follow a
+// structural copy outside that module when the original disappears.
+func (r *Resolver) rustOwnerFromGlob(e *graph.Edge, owner, file string) bool {
+	if path, _ := openRustPathCall(e); len(path) != 1 || path[0] != owner || e.FilePath == file {
+		return false
+	}
+	use := r.rustUsePath(e, owner)
+	return !use.explicit && len(use.globs) != 0
 }
 
 // rustTypesFrom returns which of types, all of the name owner and in other crates, the one

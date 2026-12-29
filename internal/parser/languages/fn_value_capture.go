@@ -194,6 +194,9 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 			return n.Parent()
 		}()
 		if p := parent; p != nil {
+			if lang == "rust" && (p.Type() == "scoped_identifier" || p.Type() == "scoped_type_identifier") {
+				return // in api::model::Item, neither api nor model is a callback
+			}
 			if _, _, ok := normalize(p, src); ok {
 				return
 			}

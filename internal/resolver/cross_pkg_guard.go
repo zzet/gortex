@@ -1000,6 +1000,9 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if !isBareNameCallTarget(j.oldTo) {
 			continue
 		}
+		if j.edge.Meta["rust_value_path"] != nil {
+			continue // found along the written path, never by name alone
+		}
 		callerFile := r.edgeCallerFile(j.edge)
 		callerNode := r.cachedGetNode(j.edge.From)
 		target := r.cachedGetNode(j.newTo)
@@ -1035,6 +1038,11 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		// Same shape for a receiverless call bound through `using static`:
 		// the directive is the scope evidence, never an import edge.
 		if r.csharpUsingStaticGuardKeep(j.edge, callerFile, target) {
+			continue
+		}
+		// The import of a root package in a repository without a go.mod
+		// stays external, so it proves nothing here. Ask the rule again.
+		if r.goRootPackageGuardKeep(j.edge, target) {
 			continue
 		}
 		if r.cppQualifierGuardKeep(j.edge, target) {

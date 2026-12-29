@@ -58,7 +58,11 @@ func (r *linkRepo) open() {
 	registry := parser.NewRegistry()
 	registry.Register(languages.NewGoExtractor())
 	registry.Register(languages.NewTypeScriptExtractor())
+	registry.Register(languages.NewJavaScriptExtractor())
+	registry.Register(languages.NewPythonExtractor())
 	registry.Register(languages.NewCSharpExtractor())
+	registry.Register(languages.NewRustExtractor())
+	registry.Register(languages.NewSwiftExtractor())
 	r.mi = NewMultiIndexer(r.store, registry, search.NewNull(), r.cm, zap.NewNop())
 }
 

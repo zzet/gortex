@@ -183,6 +183,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	var bareDecorators []pyDeferredCall
 	var typeUses []deferredTypeUse
 	var topLevelVars []pyDeferredVar
+	parents := make(map[uintptr][]*graph.Edge)
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
@@ -192,7 +193,9 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 
 		case m.Captures["class.def"] != nil:
 			types.record(m.Captures["class.name"])
+			start := len(result.Edges)
 			e.emitClass(m, filePath, fileID, src, result, seen, annotationSeen)
+			parents[m.Captures["class.def"].Node.Id()] = result.Edges[start:]
 
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, src, result, imports)
@@ -340,7 +343,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// access, and decorator references to Capitalized type names.
 	emitPythonReferenceForms(root, src, filePath, fileID, funcRanges, result)
 
-	scopes := buildPyScopes(root, src)
+	scopes := buildPyScopes(root, src, parents)
 
 	methods := map[string]bool{}
 	for _, n := range result.Nodes {
@@ -757,6 +760,38 @@ func (e *PythonExtractor) emitClass(m parser.QueryResult, filePath, fileID strin
 	// ORM model attribution: emit EdgeModelsTable when the class
 	// inherits from a known ORM base (SQLAlchemy / Django).
 	detectPythonORMModel(def.Node, src, id, name, filePath, result)
+}
+
+// The scope walk visits the class before its body or later rebindings.
+// A function-local import must not affect another scope's base class.
+func stampPythonParentImports(edges []*graph.Edge, scope *pyScope) {
+	for _, edge := range edges {
+		if edge.Kind != graph.EdgeExtends {
+			continue
+		}
+		name := graph.UnresolvedName(edge.To)
+		qualified, _ := edge.Meta["base_path"].(string)
+		var module string
+		if prefix, ok := strings.CutSuffix(qualified, "."+name); ok {
+			// import b2 as b; class Sub(b.Base)
+			module, _ = scope.lookupImport(prefix)
+			if strings.Contains(prefix, ".") && module != prefix {
+				continue
+			}
+		} else if path, ok := scope.lookupImport(name); ok {
+			// from b2 import Base; class Sub(Base)
+			module, ok = strings.CutSuffix(path, "."+name)
+			if !ok {
+				continue
+			}
+		}
+		if module != "" {
+			if edge.Meta == nil {
+				edge.Meta = make(map[string]any)
+			}
+			edge.Meta[graph.ParentImportMeta] = module
+		}
+	}
 }
 
 // pyEmitBaseClassEdges emits one EdgeExtends per declared base class.

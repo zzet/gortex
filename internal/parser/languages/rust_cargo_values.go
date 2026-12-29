@@ -1,6 +1,10 @@
 package languages
 
 import (
+	"path"
+	"sort"
+	"strings"
+
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -11,8 +15,13 @@ import (
 func stampRustCargoTables(src []byte, nodes []*graph.Node) {
 	var manifest struct {
 		Package struct {
-			Name string `toml:"name"`
+			Name         string `toml:"name"`
+			AutoExamples *bool  `toml:"autoexamples"`
 		} `toml:"package"`
+		Example []struct {
+			Name string `toml:"name"`
+			Path string `toml:"path"`
+		} `toml:"example"`
 		Lib struct {
 			Path string `toml:"path"`
 		} `toml:"lib"`
@@ -35,6 +44,17 @@ func stampRustCargoTables(src []byte, nodes []*graph.Node) {
 				"cargo_package_name": manifest.Package.Name,
 				"cargo_library_name": nodes[0].Meta["cargo_library_name"],
 			}
+			// Example target evidence for the resolver's Cargo target
+			// identity: auto-discovery state and declared [[example]]
+			// roots, from this same parse.
+			auto := manifest.Package.AutoExamples == nil || *manifest.Package.AutoExamples
+			paths := cargoExamplePaths(manifest.Example)
+			if !auto || len(paths) > 0 {
+				n.Meta["cargo_autoexamples"] = auto
+				if len(paths) > 0 {
+					n.Meta["cargo_example_paths"] = paths
+				}
+			}
 			if manifest.Lib.Path != "" {
 				n.Meta["cargo_library_path"] = manifest.Lib.Path
 			}
@@ -45,6 +65,31 @@ func stampRustCargoTables(src []byte, nodes []*graph.Node) {
 			storeRustPathDeps(n.Meta, "cargo_dependencies", manifest.Workspace.Dependencies)
 		}
 	}
+}
+
+// cargoExamplePaths lists declared [[example]] roots relative to the
+// manifest. A name without a path names the conventional roots; either may
+// be the file. Absolute paths and paths escaping the package are dropped.
+func cargoExamplePaths(examples []struct {
+	Name string `toml:"name"`
+	Path string `toml:"path"`
+}) []string {
+	var paths []string
+	for _, ex := range examples {
+		if ex.Path != "" {
+			p := path.Clean(strings.ReplaceAll(strings.TrimSpace(ex.Path), "\\", "/"))
+			if p == "." || strings.HasPrefix(p, "/") || p == ".." || strings.HasPrefix(p, "../") {
+				continue // cannot name a target of this package
+			}
+			paths = append(paths, p)
+			continue
+		}
+		if ex.Name != "" {
+			paths = append(paths, "examples/"+ex.Name+".rs", "examples/"+ex.Name+"/main.rs")
+		}
+	}
+	sort.Strings(paths)
+	return paths
 }
 
 // A registry version (even one matching a local package) is not evidence

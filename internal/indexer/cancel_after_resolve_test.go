@@ -118,9 +118,9 @@ func TestIndexCtxStopsAfterResolveWhenCancelled(t *testing.T) {
 		"inferring interfaces",
 		"building search index",
 		"extracting contracts",
-		"test edge pass",
 		"clone detection pass",
 		"framework dispatch synthesis",
+		"test edge pass",
 		"external-call synthesis",
 	}
 	reference := openCancelAfterResolveStore(t)
