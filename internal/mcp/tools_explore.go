@@ -83,7 +83,7 @@ func (s *Server) registerExploreTool() {
 		mcp.NewTool("explore",
 			mcp.WithDescription(exploreToolDescription),
 			mcp.WithString("task", mcp.Required(), mcp.Description("Natural-language description of the task, bug report, or question to localize (e.g. paste an issue body, or 'the retry backoff never triggers on a 429').")),
-			mcp.WithNumber("max_symbols", mcp.Description("Max ranked candidate symbols (default 10).")),
+			mcp.WithNumber("max_symbols", mcp.Description(fmt.Sprintf("Max ranked candidate symbols (default %d).", exploreDefaultMaxSymbols))),
 			mcp.WithNumber("token_budget", mcp.Description("Approximate source-packing budget in tokens (default 1600). Candidate locations and signatures are always listed and may exceed it; full source is reserved for the highest-ranked targets.")),
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
 			mcp.WithString("path", mcp.Description("Restrict the neighborhood to one or more sub-paths (comma-separated), anchored at the repo root — a monorepo-service slice.")),
