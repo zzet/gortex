@@ -276,6 +276,7 @@ func (c *composedMutationReader) FindNodesByNamesInRepo(names []string, repoPref
 		if n == nil || n.Kind != graph.KindField || c.isSuperseded(n) {
 			return true
 		}
+		// Relies on receiverFieldsByName running after the forward walk so methodDirs is complete.
 		if len(c.methodDirs) > 0 {
 			if _, ok := c.methodDirs[nodePackageDir(n.ID)]; !ok {
 				return true
@@ -304,6 +305,11 @@ func (c *composedMutationReader) FindNodesByNamesInRepo(names []string, repoPref
 		out[node.Name] = append(out[node.Name], node)
 	}
 	return out
+}
+
+func (c *composedMutationReader) GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	// Layer pass never expands backwards (expandFrom is always empty); delegate to layer.
+	return c.layer.GetInEdgesByNodeIDs(ids)
 }
 
 func indirectMutationEdgesWithLower(g graph.Store, lower *lowerLayerMutations) []indirectMutSpec {

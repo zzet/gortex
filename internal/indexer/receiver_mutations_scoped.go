@@ -18,11 +18,11 @@ func indirectMutationEdgesForMethods(
 }
 
 // receiverMutationReader is the minimal read contract needed by
-// indirectMutationEdgesForRoots; callers passing a nil or non-empty expandFrom
-// must also implement GetInEdgesByNodeIDs.
+// indirectMutationEdgesForRoots.
 type receiverMutationReader interface {
 	GetNodesByIDs(ids []string) map[string]*graph.Node
 	GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge
+	GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge
 	FindNodesByNames(names []string) map[string][]*graph.Node
 }
 
@@ -79,13 +79,7 @@ func indirectMutationEdgesForRoots(
 	// Receiver-call dependants are the only unchanged sources whose mutation
 	// summary can change when a seed method changes.
 	for len(frontier) > 0 {
-		inReader, ok := g.(interface {
-			GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge
-		})
-		if !ok {
-			panic("indexer: receiverMutationReader must implement GetInEdgesByNodeIDs for backward expansion")
-		}
-		incoming := inReader.GetInEdgesByNodeIDs(frontier)
+		incoming := g.GetInEdgesByNodeIDs(frontier)
 		candidateIDs := make([]string, 0)
 		seenCandidates := make(map[string]struct{})
 		for _, target := range frontier {
