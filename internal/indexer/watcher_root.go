@@ -37,9 +37,19 @@ func (r watchRoot) below(path string) (string, bool) {
 // A path outside the root is returned as it is.
 func (r watchRoot) registeredPath(path string) string {
 	if rest, ok := r.below(path); ok {
-		return filepath.Clean(r.registered + rest)
+		return r.join(rest)
 	}
 	return path
+}
+
+// join returns the path of rest, a part returned by below, in the registered
+// spelling of the root.
+func (r watchRoot) join(rest string) string {
+	if rest == "" {
+		return r.registered
+	}
+	// Two separators in front would be a network path on Windows.
+	return filepath.Clean(strings.TrimSuffix(r.registered, string(filepath.Separator)) + rest)
 }
 
 // backendWatchPath returns the form of root to register with the file watcher.

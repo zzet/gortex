@@ -4993,7 +4993,7 @@ func (w *Watcher) eventPath(path string) string {
 	if roots := w.watchRoots.Load(); roots != nil {
 		for _, root := range *roots {
 			if rest, ok := root.below(path); ok {
-				return filepath.Clean(root.registered + pathkey.Normalize(rest))
+				return root.join(pathkey.Normalize(rest))
 			}
 		}
 	}
