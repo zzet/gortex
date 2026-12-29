@@ -20,6 +20,11 @@ const (
 	// union or a.b().c() has one level per term, and each starts where the
 	// whole chain starts. Generated files hold chains of thousands of terms.
 	maxDepth = 50_000
+
+	// indexNesting is the depth from which a tree is indexed when it is read.
+	// Tree-sitter finds a parent and the next sibling by searching down from
+	// the root, so without the index a climb costs the square of the depth.
+	indexNesting = 1_000
 )
 
 // ErrTooDeep is returned for a source whose tree is over maxNesting or maxDepth.

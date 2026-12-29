@@ -94,6 +94,7 @@ type nodeArena struct {
 	used   int      // slots used in chunks[ci]
 	named  namedIndex
 	wide   map[uintptr]*wideNode // by node id, for nodes with many children
+	deep   bool                  // the tree has more than indexNesting levels
 }
 
 // nodeArenaMark identifies one allocation cursor within an arena. Marks are
@@ -238,7 +239,7 @@ func putArena(a *nodeArena) {
 		return
 	}
 	a.reset()
-	a.kinds, a.wide = nil, nil
+	a.kinds, a.wide, a.deep = nil, nil, false
 	a.trimRetained(arenaPoolRetainBytes)
 	if uintptr(cap(a.named.nodes))*unsafe.Sizeof(Node{}) > arenaPoolRetainBytes {
 		a.named = namedIndex{}
@@ -479,7 +480,10 @@ func (n *Node) Parent() *Node {
 // NextSibling returns the next sibling (named or anonymous) or nil. Direct C
 // call, arena-allocated result, no heap node.
 func (n *Node) NextSibling() *Node {
-	c, ok := nextSiblingDirect(n.inner)
+	c, ok, known := n.next(false)
+	if !known {
+		c, ok = nextSiblingDirect(n.inner)
+	}
 	if !ok {
 		return nil
 	}
@@ -497,7 +501,10 @@ func (n *Node) PrevSibling() *Node {
 
 // NextNamedSibling returns the next named sibling or nil.
 func (n *Node) NextNamedSibling() *Node {
-	c, ok := nextNamedSiblingDirect(n.inner)
+	c, ok, known := n.next(true)
+	if !known {
+		c, ok = nextNamedSiblingDirect(n.inner)
+	}
 	if !ok {
 		return nil
 	}
@@ -553,6 +560,7 @@ func (n *Node) Equal(other *Node) bool {
 type Tree struct {
 	inner *ts.Tree
 	arena *nodeArena // pooled; taken lazily on first RootNode, returned on Close
+	deep  bool       // more than indexNesting levels: RootNode indexes it
 }
 
 // Inner exposes the underlying *ts.Tree for internal use.
@@ -576,6 +584,10 @@ func (t *Tree) RootNode() *Node {
 	nn.inner = *root
 	a.kinds = kindNames(root.Language())
 	nn.arena = a
+	if t.deep {
+		a.deep = true
+		nn.IndexNamed()
+	}
 	return nn
 }
 
@@ -683,11 +695,12 @@ func (p *Parser) ParseCtx(ctx context.Context, old *Tree, src []byte) (*Tree, er
 		}
 		return nil, fmt.Errorf("tree-sitter: parse returned nil")
 	}
-	if tooDeep(tree) {
+	deep := deeperThan(tree, indexNesting)
+	if deep && tooDeep(tree) {
 		tree.Close()
 		return nil, ErrTooDeep
 	}
-	return &Tree{inner: tree}, nil
+	return &Tree{inner: tree, deep: deep}, nil
 }
 
 // Query is a compiled tree-sitter query. It caches CaptureNames so

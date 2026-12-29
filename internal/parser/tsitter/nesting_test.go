@@ -50,3 +50,21 @@ func TestParseCtxLimitsNesting(t *testing.T) {
 		})
 	}
 }
+
+// TestDeepTreeIsIndexed pins that climbing from a deep node does not search
+// down from the root at every step.
+func TestDeepTreeIsIndexed(t *testing.T) {
+	for n, want := range map[int]bool{100: false, 2_000: true} {
+		p := tsitter.NewParser()
+		defer p.Close()
+		p.SetLanguage(golang.GetLanguage())
+		tree, err := p.ParseCtx(context.Background(), nil, []byte("package p\nvar x = "+parens(n)+"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tree.Close()
+		if got := tsitter.Indexed(tree.RootNode()); got != want {
+			t.Errorf("%d levels: indexed = %v, want %v", n, got, want)
+		}
+	}
+}

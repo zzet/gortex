@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	ts "github.com/gortexhq/go-tree-sitter"
+
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/golang"
@@ -15,10 +17,11 @@ import (
 	"github.com/zzet/gortex/internal/parser/tsitter/ruby"
 )
 
-// TestWideTreesAgreeWithTreeSitter compares every node reached through Child,
-// NamedChild, ChildByFieldName and Parent with what tree-sitter answers, on
-// files of this repository and on sources with a node that has many children.
-func TestWideTreesAgreeWithTreeSitter(t *testing.T) {
+// TestDeepAndWideTreesAgreeWithTreeSitter compares every node reached through
+// Child, NamedChild, ChildByFieldName, Parent and the sibling calls with what
+// tree-sitter answers, on files of this repository and on sources with a node
+// that has many children. Each is read as an ordinary and as a deep tree.
+func TestDeepAndWideTreesAgreeWithTreeSitter(t *testing.T) {
 	const many = 2 * tsitter.WideFrom
 	file := func(path string) string {
 		src, err := os.ReadFile(filepath.Join("../../..", path))
@@ -41,19 +44,24 @@ func TestWideTreesAgreeWithTreeSitter(t *testing.T) {
 		{"ruby", "x = [" + strings.Repeat("a, :b, ", many) + "]\ndef f(a, b: 1)\n  a.b\nend\n", ruby.GetLanguage()},
 		{"kotlin", "val x = listOf(" + strings.Repeat("a, \"b\", ", many) + ")\nclass C { fun f() = 1 }\n", kotlin.GetLanguage()},
 	} {
-		tree, err := parser.ParseFile([]byte(tc.src), tc.lang)
-		if err != nil {
-			t.Fatal(err)
+		for _, deep := range []bool{false, true} {
+			tree, err := parser.ParseFile([]byte(tc.src), tc.lang)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if deep {
+				tsitter.TreatAsDeep(tree)
+			}
+			root := tree.RootNode()
+			widest := compareWithTreeSitter(t, tc.name, root)
+			if generated := !strings.Contains(tc.name, "."); generated && widest < many {
+				t.Errorf("%s: widest node has %d children, want at least %d", tc.name, widest, many)
+			}
+			if got, want := tsitter.ChildLists(root) > 0, deep || widest > tsitter.WideFrom; got != want {
+				t.Errorf("%s: children read from a list = %v, want %v", tc.name, got, want)
+			}
+			tree.Close()
 		}
-		root := tree.RootNode()
-		widest := compareWithTreeSitter(t, tc.name, root)
-		if generated := !strings.Contains(tc.name, "."); generated && widest < many {
-			t.Errorf("%s: widest node has %d children, want at least %d", tc.name, widest, many)
-		}
-		if got, want := tsitter.ChildLists(root) > 0, widest > tsitter.WideFrom; got != want {
-			t.Errorf("%s: children read from a list = %v, want %v", tc.name, got, want)
-		}
-		tree.Close()
 	}
 }
 
@@ -80,6 +88,19 @@ func compareWithTreeSitter(t *testing.T, name string, n *tsitter.Node) int {
 		// A wrapper made for a capture does not know its parent and asks.
 		if p := n.WrapVal(*got.Inner()).Parent(); !p.Equal(n) {
 			t.Fatalf("%s: Parent of child %d of %s differs", name, i, n.Type())
+		}
+		for _, s := range []struct {
+			want *ts.Node
+			got  *tsitter.Node
+		}{
+			{got.Inner().NextSibling(), got.NextSibling()},
+			{got.Inner().PrevSibling(), got.PrevSibling()},
+			{got.Inner().NextNamedSibling(), got.NextNamedSibling()},
+			{got.Inner().PrevNamedSibling(), got.PrevNamedSibling()},
+		} {
+			if (s.want == nil) != (s.got == nil) || s.want != nil && !s.want.Equals(*s.got.Inner()) {
+				t.Fatalf("%s: a sibling of child %d of %s differs", name, i, n.Type())
+			}
 		}
 		if field := n.FieldNameForChild(i); field != "" {
 			want, got := inner.ChildByFieldName(field), n.ChildByFieldName(field)

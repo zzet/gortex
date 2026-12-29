@@ -1,6 +1,10 @@
 package tsitter
 
-import ts "github.com/gortexhq/go-tree-sitter"
+import (
+	"sort"
+
+	ts "github.com/gortexhq/go-tree-sitter"
+)
 
 // wideFrom is the child position from which Child and NamedChild answer from a
 // list. Tree-sitter counts children from the first one on every call, so a loop
@@ -55,4 +59,38 @@ func (n *Node) children() *wideNode {
 		w.all = append(w.all, c)
 	}
 	return w
+}
+
+// next returns the node after n under the same parent, or the next named one.
+// Tree-sitter looks for it from the root, so in a deep tree the children of n's
+// parent answer. known is false where tree-sitter has to be asked. Like
+// tree-sitter, next passes over empty nodes that directly follow n.
+func (n *Node) next(named bool) (c ts.Node, ok, known bool) {
+	if n.arena == nil || !n.arena.deep || n.inner.Id() == 0 {
+		return c, false, false
+	}
+	p := n.Parent()
+	if p == nil {
+		return c, false, true
+	}
+	all, start := p.children().all, startOf(&n.inner)
+	i := sort.Search(len(all), func(i int) bool { return startOf(&all[i]) >= start })
+	for i < len(all) && all[i].Id() != n.inner.Id() {
+		i++
+	}
+	if i == len(all) {
+		return c, false, false
+	}
+	for _, s := range all[i+1:] {
+		if s.EndByte() <= n.inner.EndByte() {
+			continue
+		}
+		if !named || s.IsNamed() {
+			return s, true, true
+		}
+		if s.NamedChildCount() > 0 {
+			return c, false, false // tree-sitter answers from inside this node
+		}
+	}
+	return c, false, true
 }
