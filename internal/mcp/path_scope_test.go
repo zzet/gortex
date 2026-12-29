@@ -5,6 +5,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -184,7 +186,27 @@ func TestResolvePathFilter_BraceSources(t *testing.T) {
 	}))
 	scopeReq := mcplib.CallToolRequest{}
 	scopeReq.Params.Arguments = map[string]any{"scope": "broken"}
-	require.Error(t, srv.resolvePathFilter(context.Background(), scopeReq, fieldQuery{}).err)
+	pf = srv.resolvePathFilter(context.Background(), scopeReq, fieldQuery{})
+	require.Error(t, pf.err)
+	require.Contains(t, pf.err.Error(), `scope "broken"`)
+	require.NotContains(t, pf.err.Error(), "fewer paths")
+
+	// A legacy saved scope already over the total cap gets the
+	// scope-aware wording; a malformed one (above) does not.
+	manyPaths := make([]string, 257)
+	for i := range manyPaths {
+		manyPaths[i] = fmt.Sprintf("legacy/%d", i)
+	}
+	require.NoError(t, srv.scopeStoreOrInit().put(SavedScope{
+		Name: "billing", Repos: []string{"r"}, Paths: manyPaths,
+	}))
+	legacyReq := mcplib.CallToolRequest{}
+	legacyReq.Params.Arguments = map[string]any{"scope": "billing"}
+	pf = srv.resolvePathFilter(context.Background(), legacyReq, fieldQuery{})
+	require.Error(t, pf.err)
+	require.ErrorIs(t, pf.err, graphpath.ErrTooManyPaths)
+	require.Contains(t, pf.err.Error(), `scope "billing"`)
+	require.Contains(t, pf.err.Error(), "fewer paths")
 
 	// The 256 cap binds the union of sources: 192 explicit + 64 inline
 	// expansions pass; one more explicit entry refuses.
@@ -206,6 +228,11 @@ func TestResolvePathFilter_BraceSources(t *testing.T) {
 	pf = srv.resolvePathFilter(context.Background(), scopedReq, fieldQuery{Path: strings.Repeat("{a,b}", 6)})
 	require.Error(t, pf.err)
 	require.Contains(t, pf.err.Error(), "256")
+	// The scope alone is within the cap; only the combination exceeds,
+	// so the error must not send the caller to re-save the scope.
+	require.Contains(t, pf.err.Error(), "combined")
+	require.NotContains(t, pf.err.Error(), "fewer paths")
+	require.ErrorIs(t, pf.err, graphpath.ErrTooManyPaths)
 }
 
 // pathScopeServer builds a single-repo server with symbols spread

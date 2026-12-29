@@ -1,9 +1,14 @@
 package graphpath
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
+
+// ErrTooManyPaths marks a total-expanded-paths refusal (as opposed to a
+// malformed pattern), so callers can phrase it without string matching.
+var ErrTooManyPaths = errors.New("too many expanded paths")
 
 // MaxBraceExpansions bounds the combinations one pattern expands to.
 const MaxBraceExpansions = 64
@@ -133,7 +138,7 @@ func ExpandCSV(s string) ([]string, error) {
 		alts, err := ExpandBraces(piece)
 		out = append(out, alts...)
 		if err == nil && len(out) > MaxExpandedPaths {
-			err = fmt.Errorf("too many expanded paths: exceeds %d", MaxExpandedPaths)
+			err = fmt.Errorf("%w: exceeds %d", ErrTooManyPaths, MaxExpandedPaths)
 		}
 		return err
 	}
@@ -178,7 +183,7 @@ func ExpandPaths(paths []string) ([]string, error) {
 		}
 		out = append(out, alts...)
 		if len(out) > MaxExpandedPaths {
-			return nil, fmt.Errorf("too many expanded paths: exceeds %d", MaxExpandedPaths)
+			return nil, fmt.Errorf("%w: exceeds %d", ErrTooManyPaths, MaxExpandedPaths)
 		}
 	}
 	return out, nil

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -426,7 +427,10 @@ func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest,
 		if sc, ok := s.lookupScope(scopeArg); ok {
 			pieces, err := graphpath.ExpandPaths(sc.Paths)
 			if err != nil {
-				return pathFilterResult{fq: fq, err: err}
+				if errors.Is(err, graphpath.ErrTooManyPaths) {
+					return pathFilterResult{fq: fq, err: fmt.Errorf("scope %q: %w; save it again with fewer paths", scopeArg, err)}
+				}
+				return pathFilterResult{fq: fq, err: fmt.Errorf("scope %q: %w", scopeArg, err)}
 			}
 			rawPaths = append(rawPaths, pieces...)
 		}
@@ -434,7 +438,7 @@ func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest,
 	// Each source is individually bounded above (256/64/256); this one
 	// check binds their union to the same total before any matching.
 	if len(rawPaths) > graphpath.MaxExpandedPaths {
-		return pathFilterResult{fq: fq, err: fmt.Errorf("too many expanded paths: exceeds %d across path, inline path: and scope", graphpath.MaxExpandedPaths)}
+		return pathFilterResult{fq: fq, err: fmt.Errorf("%w: exceeds %d across path, inline path: and scope combined", graphpath.ErrTooManyPaths, graphpath.MaxExpandedPaths)}
 	}
 	view := requestViewPathRoot(ctx)
 	absRepos, err := s.mapAbsolutePathFilters(ctx, view, rawPaths)

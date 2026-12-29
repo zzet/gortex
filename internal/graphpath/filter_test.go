@@ -109,7 +109,12 @@ func TestExpandCSVAndPaths(t *testing.T) {
 	require.Len(t, got, 256)
 	_, err = ExpandCSV(strings.Repeat("a,", 256) + "a")
 	require.Error(t, err)
+	require.ErrorIs(t, err, ErrTooManyPaths)
 	require.Contains(t, err.Error(), "exceeds 256")
+	// A per-pattern refusal is a different fault from the total cap.
+	_, perPattern := ExpandBraces(strings.Repeat("{a,b}", 7))
+	require.Error(t, perPattern)
+	require.NotErrorIs(t, perPattern, ErrTooManyPaths)
 	many := make([]string, 257)
 	for i := range many {
 		many[i] = "a"
