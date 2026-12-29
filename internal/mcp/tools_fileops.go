@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/zeebo/blake3"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -230,6 +231,14 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	return "", "", fmt.Errorf("%w: no indexer is attached and path %q is not absolute", errPathUnresolved, rawPath)
 }
 
+type existingReadKey struct{}
+
+// resolveReadPath is resolveFilePath for a call that only reads the file. A folder of the same name in another
+// repository can't redirect a read, so it makes the path ambiguous only if the file is there too, or may be.
+func (s *Server) resolveReadPath(ctx context.Context, rawPath string) (absPath, relPath string, err error) {
+	return s.resolveFilePath(context.WithValue(ctx, existingReadKey{}, true), rawPath)
+}
+
 // workspaceFolderPath reads an unprefixed path from the session directory, where a folder can differ from its graph name (.config, app-config).
 func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup, rawPath string) (abs, rel string, ok bool, err error) {
 	cwd := SessionCWDFromContext(ctx)
@@ -267,11 +276,9 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 	if !found || !pathContainedIn(root, folder) || !pathContainedIn(literal, root) {
 		return "", "", false, nil
 	}
-	exists := func(p string) bool {
-		_, err := os.Lstat(p)
-		return err == nil
-	}
-	literalExists := exists(literal)
+	_, literalErr := os.Lstat(literal)
+	literalExists := literalErr == nil
+	reading, _ := ctx.Value(existingReadKey{}).(bool)
 	ambiguous := ""
 	for _, prefix := range repos.RepoPrefixes() {
 		otherRoot, found := repos.RepoRoot(prefix)
@@ -279,9 +286,13 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 		if !found || other == literal {
 			continue
 		}
-		otherExists := exists(other)
+		_, otherErr := os.Lstat(other)
+		otherExists := otherErr == nil
 		if otherExists && !literalExists {
 			return "", "", false, nil
+		}
+		if reading && literalExists && errors.Is(otherErr, fs.ErrNotExist) {
+			continue
 		}
 		// An existing alias file must never turn a package write into an overwrite.
 		if otherExists || isDir(filepath.Join(otherRoot, first)) {
@@ -2011,7 +2022,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		content = diskContent
 	} else {
 		var resolveErr error
-		absPath, relPath, resolveErr = s.resolveFilePath(ctx, rawPath)
+		absPath, relPath, resolveErr = s.resolveReadPath(ctx, rawPath)
 		if resolveErr != nil {
 			return mcp.NewToolResultError(resolveErr.Error()), nil
 		}

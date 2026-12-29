@@ -49,6 +49,10 @@ type preparedFileProjection struct {
 	entry         *projectionEntry
 	expected      *projectionEntry
 	refusal       string
+	late          <-chan *indexer.Projection
+	latePath      string
+	lateOwnerPath string
+	lateIndexer   *indexer.Indexer
 }
 
 func (s *Server) buildFileProjection(ctx context.Context, absPath string, raw []byte) (*preparedFileProjection, *indexer.Projection) {
@@ -69,7 +73,18 @@ func (s *Server) buildFileProjection(ctx context.Context, absPath string, raw []
 		prepared.refusal = "parser_unavailable"
 		return prepared, nil
 	}
-	projection, err := idx.ProjectWrite(ctx, ownerPath, raw)
+	var (
+		projection *indexer.Projection
+		late       <-chan *indexer.Projection
+		err        error
+	)
+	// Linked single-file writes can publish independently after commit.
+	// Keep primary and cohort preparation on their existing bounded path.
+	if state := checkoutMutationFromContext(ctx); state != nil && state.singleFile {
+		projection, late, err = idx.ProjectWriteWithLate(ctx, ownerPath, raw)
+	} else {
+		projection, err = idx.ProjectWrite(ctx, ownerPath, raw)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, indexer.ErrProjectionTooLarge):
@@ -82,6 +97,10 @@ func (s *Server) buildFileProjection(ctx context.Context, absPath string, raw []
 			prepared.refusal = "parse_slot_deadline"
 		case errors.Is(err, indexer.ErrProjectionDeadline):
 			prepared.refusal = "build_deadline"
+			prepared.late = late
+			prepared.latePath = absPath
+			prepared.lateOwnerPath = ownerPath
+			prepared.lateIndexer = idx
 		default:
 			prepared.refusal = "extraction_refused"
 		}

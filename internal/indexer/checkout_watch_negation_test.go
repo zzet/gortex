@@ -14,7 +14,7 @@ import (
 func TestCheckoutWatchPreservesDirectoryNegation(t *testing.T) {
 	root := t.TempDir()
 	filter := &checkoutWatchFilter{
-		roots:    []string{root},
+		root:     newWatchRoot(root, ""),
 		excludes: excludes.New([]string{"gen/*", "!gen/keep/"}),
 	}
 	require.True(t, filter.ShouldInclude(filepath.Join(root, "gen/keep")), "backend must admit a reopened directory without knowing its type")
@@ -25,7 +25,7 @@ func TestCheckoutWatchPreservesDirectoryNegation(t *testing.T) {
 func TestCheckoutWatchPreservesIncludes(t *testing.T) {
 	root := t.TempDir()
 	filter := &checkoutWatchFilter{
-		roots:    []string{root},
+		root:     newWatchRoot(root, ""),
 		excludes: excludes.NewWithIncludes(excludes.Builtin, []string{"vendor/acme/keep.go"}),
 	}
 	for rel, want := range map[string]bool{

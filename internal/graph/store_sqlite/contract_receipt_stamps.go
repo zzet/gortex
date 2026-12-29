@@ -327,6 +327,32 @@ func (s *Store) beginContractReceiptWrites(rows []graph.ContractBoundaryReceipt,
 	}
 }
 
+// beginContractReceiptRemoval bumps repo's begun counter ahead of a removal of
+// all its receipts and returns the matching done bump, so a scan does not
+// reuse stamps of rows that are gone. The paths keep their seqs: a repository
+// tracked again continues them.
+func (s *Store) beginContractReceiptRemoval(repo string) (end func()) {
+	w := &s.contractReceiptWrites
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.seq == nil {
+		w.seq = make(map[contractReceiptWriteKey]uint64)
+		w.repos = make(map[string]*contractReceiptWriteBracket)
+	}
+	bracket := w.repos[repo]
+	if bracket == nil {
+		bracket = &contractReceiptWriteBracket{}
+		w.repos[repo] = bracket
+	}
+	bracket.begun++
+	return func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		bracket.done++
+		w.notifyLocked()
+	}
+}
+
 // EndContractCoreWrites closes the core-write windows one repository and
 // actor's mutation opened at the given write seqs: its body ended every core
 // write of those paths. A path written again since keeps its newer window.

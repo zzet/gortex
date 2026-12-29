@@ -39,6 +39,9 @@ func captureValueRefCandidatesWithGoWork(result *parser.ExtractionResult, root *
 			if n.Kind != graph.KindConstant && n.Kind != graph.KindVariable {
 				continue
 			}
+			if n.Meta["rust_block_local"] == true {
+				continue
+			}
 			if isDistinctiveConstName(n.Name) {
 				consts[n.Name] = true
 			}
@@ -55,9 +58,31 @@ func captureValueRefCandidatesWithGoWork(result *parser.ExtractionResult, root *
 		return
 	}
 	seen := map[string]bool{}
+	var rustBlockConsts map[rustVariantByteRange]map[string]*sitter.Node // allocated on first Rust read
 	visit := func(n *sitter.Node, name string) {
 		if !consts[name] {
 			return
+		}
+		// A Rust path names a value in the selected module, not a local
+		// constant that happens to share a segment of that path.
+		if goWork == nil && result.Nodes[0].Language == "rust" {
+			if p := n.Parent(); p != nil && p.Type() == "scoped_identifier" {
+				return
+			}
+			// A parameter or let binding of the innermost fn shadows the
+			// name: the read can never mean the file-scope constant, so
+			// no candidate (the resolver has no local node to drop it by).
+			if rustCallHasLocalBinding(n, name, src) {
+				return
+			}
+			// A block-local const owns this read; the value-uses pass
+			// already emitted its link, so no file-scope candidate.
+			if rustBlockConsts == nil {
+				rustBlockConsts = make(map[rustVariantByteRange]map[string]*sitter.Node)
+			}
+			if rustBlockLocalConstDecl(n, name, src, rustBlockConsts) != nil {
+				return
+			}
 		}
 		line := int(n.StartPoint().Row) + 1
 		fromID := findEnclosingFunc(funcRanges, line)

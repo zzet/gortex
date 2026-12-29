@@ -4,6 +4,16 @@ import "slices"
 
 type EdgeKind string
 
+// ParentImportMeta records the module named by a parent type's binding. The
+// module of a relative Python import is written as in PyReexportsMeta, and
+// ParentInOwnFile says that a Python class of the same file has the name there.
+// It belongs to the hierarchy edge so changing just that binding also
+// changes the hierarchy fingerprint used by incremental indexing.
+const (
+	ParentImportMeta = "parent_import"
+	ParentInOwnFile  = "."
+)
+
 const (
 	EdgeImports EdgeKind = "imports"
 	// EdgeReExports links a file to a binding it forwards from another

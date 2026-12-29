@@ -68,6 +68,23 @@ func setPendingFile(s *Server, file string, failed bool) (settle func()) {
 	}
 }
 
+// freshnessPollMS is the shortest wait a call can have: it looks again only
+// after a 25 ms tick.
+const freshnessPollMS = 25
+
+// onFreshnessWait runs the next of steps each time a call to s is about to
+// wait, so nothing is published before the wait has begun.
+func onFreshnessWait(s *Server, steps ...func()) {
+	s.freshnessWaitHook = func() {
+		if len(steps) == 0 {
+			return
+		}
+		step := steps[0]
+		steps = steps[1:]
+		step()
+	}
+}
+
 // requireFreshLabels returns the answer's freshness after checking that the
 // body and _meta agree.
 func requireFreshLabels(t *testing.T, res *mcp.CallToolResult) map[string]any {
@@ -92,19 +109,15 @@ func TestGraphReadsReportTheFreshnessTheyWaitedFor(t *testing.T) {
 			// The edit the call waits for changes the graph. That must neither
 			// leave its old pending state on the answer nor void the proof.
 			settle := setPendingTarget(s, false)
-			published := make(chan struct{})
-			go func() {
-				defer close(published)
-				time.Sleep(200 * time.Millisecond)
+			onFreshnessWait(s, func() {
 				mutate()
 				settle()
-			}()
+			})
 			res := callFacadeThroughMiddleware(t, s, t.Context(), call.facade, freshLabelArgs(call.args, 20*time.Second))
-			<-published
 			fields = requireFreshLabels(t, res)
 			require.Equal(t, true, fields["fresh"], "%v", fields)
 			require.Equal(t, "fresh", fields["graph_freshness"])
-			require.GreaterOrEqual(t, fields["waited_ms"], float64(100), "the label must carry the wait")
+			require.GreaterOrEqual(t, fields["waited_ms"], float64(freshnessPollMS), "the label must carry the wait")
 			require.NotContains(t, resultJSON(t, res), "pending_files")
 		})
 	}
@@ -206,7 +219,7 @@ func TestVerifyWaitRecordsItsCancellation(t *testing.T) {
 	s, viewCtx, _ := explicitFreshnessFixture(t)
 	setPendingTarget(s, false)
 	ctx, cancel := context.WithCancel(viewCtx)
-	time.AfterFunc(100*time.Millisecond, cancel)
+	onFreshnessWait(s, func() {}, cancel) // cancelled after one poll
 	req := mcp.CallToolRequest{}
 	req.Params.Name = "verify_change"
 	req.Params.Arguments = map[string]any{"changes": `[{"symbol_id":"` + freshLabelTarget + `","new_signature":"func Target()"}]`, "require_fresh": true}
@@ -215,5 +228,5 @@ func TestVerifyWaitRecordsItsCancellation(t *testing.T) {
 	require.NotNil(t, outcome)
 	require.False(t, outcome.fresh)
 	require.Equal(t, freshReasonInterrupted, outcome.reason)
-	require.GreaterOrEqual(t, outcome.waited, 50*time.Millisecond)
+	require.GreaterOrEqual(t, outcome.waited, freshnessPollMS*time.Millisecond)
 }

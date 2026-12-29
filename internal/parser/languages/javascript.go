@@ -174,9 +174,9 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// post-pass can disambiguate generic pub/sub method names (emit / on
 	// / send) and infer the broker transport.
 	var importPaths []string
-	// namedImports maps local named-import bindings to their module path
+	// namedImports maps local named-import bindings to their module and export
 	// so bare static receivers (`Buffer.from`) can carry import evidence.
-	namedImports := map[string]string{}
+	namedImports := map[string]jsNamedImport{}
 	// seenIDs: per-file node-ID collision set so two declarations sharing a
 	// base ID (a redefined function, a class method redeclared) both survive
 	// as distinct nodes instead of one overwriting the other.
@@ -563,7 +563,27 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	captureExpressInlineHandlers(result, root, filePath, src)
 	captureReactContextRefs(result, root, filePath, src)
 	captureVueSFCImportRefs(result, root, filePath, fileID, src)
+	stampJSParentImports(result.Edges, namedImports)
 	return result, nil
+}
+
+// Imports can follow the class in the source. Wait until both the bindings
+// and the heritage edges have been collected before pairing them up.
+func stampJSParentImports(edges []*graph.Edge, namedImports map[string]jsNamedImport) {
+	if len(namedImports) == 0 {
+		return
+	}
+	for _, edge := range edges {
+		if edge.Meta == nil || (edge.Kind != graph.EdgeExtends && edge.Kind != graph.EdgeImplements) {
+			continue
+		}
+		// A binding for Base says nothing about ns.Base or a different
+		// export imported as Base. Keep normal ranking for those cases.
+		name := graph.UnresolvedName(edge.To)
+		if binding, ok := namedImports[name]; ok && binding.original == name && edge.Meta["base_path"] == nil {
+			edge.Meta[graph.ParentImportMeta] = binding.path
+		}
+	}
 }
 
 // --- Per-match emit helpers -----------------------------------------
@@ -669,11 +689,16 @@ func (e *JavaScriptExtractor) emitClass(name, id string, def *parser.CapturedNod
 	// Class component: a React-family base (Component / PureComponent) or
 	// a Web-Components base (HTMLElement / LitElement) makes this a
 	// component — heritage is the signal, so no JSX walk is needed.
-	if ext := jsxClassExtendsName(def.Node, src); ext != "" {
+	base := jsxClassExtendsPath(def.Node, src)
+	if ext := lastDottedSegment(base); ext != "" {
+		evidence := map[string]any{"ref_context": graph.RefContextInherit}
+		if ext != base {
+			evidence["base_path"] = base
+		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: id, To: "unresolved::" + ext, Kind: graph.EdgeExtends,
 			FilePath: filePath, Line: def.StartLine + 1, Origin: graph.OriginASTResolved,
-			Meta: map[string]any{"ref_context": graph.RefContextInherit},
+			Meta: evidence,
 		})
 		if ui, ck := classHeritageComponentUI(ext, def.Node, src); ui != "" {
 			meta["ui_component"] = ui

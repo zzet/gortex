@@ -69,3 +69,29 @@ func TestErlangExtractor_Imports(t *testing.T) {
 	imports := edgesOfKind(result.Edges, graph.EdgeImports)
 	assert.Len(t, imports, 2)
 }
+
+// A native record declaration (`-record #name{...}`, OTP 29) must not take
+// the functions that follow it with it.
+func TestErlangExtractor_NativeRecordKeepsFunctions(t *testing.T) {
+	src := []byte(`-module(r).
+
+-record #r{
+    f :: missing_mod:referenced_type()
+}.
+
+-export_record([r]).
+-export([make/0]).
+
+make() -> #r{f = any_value}.
+`)
+	res, err := NewErlangExtractor().Extract("r.erl", src)
+	require.NoError(t, err)
+
+	var names []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindFunction {
+			names = append(names, n.Name)
+		}
+	}
+	assert.Equal(t, []string{"make"}, names)
+}

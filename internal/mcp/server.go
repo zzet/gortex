@@ -448,6 +448,10 @@ type Server struct {
 	// mutationRouteWaitEntered observes a real pending source-mutation route
 	// after selection and before polling. Nil outside deterministic tests.
 	mutationRouteWaitEntered func(context.Context)
+	// freshnessWaitHook runs each time a freshness wait found its scope still
+	// pending, just before it waits for the next poll. Tests publish the change
+	// there, once the call is waiting. Nil in production.
+	freshnessWaitHook func()
 	// viewRouteGatePassed runs after materializeRequestView's readiness gate
 	// passes and before MaterializeCheckout reads the route again, with the
 	// checkout id. A writer that moves the route inside that window is a race

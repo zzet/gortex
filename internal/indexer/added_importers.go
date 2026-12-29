@@ -31,6 +31,43 @@ type addedFileNames struct {
 	names map[string]string   // names of paths (see add) and an added file with each
 }
 
+// Keep the old package nodes until all manifest writes in the pass land.
+// A previously absent package is evidence too.
+func (idx *Indexer) cargoPackagesBefore(changed, deleted []string) map[string]*graph.Node {
+	var before map[string]*graph.Node
+	for _, files := range [][]string{changed, deleted} {
+		for _, file := range files {
+			if filepath.Base(file) != "Cargo.toml" {
+				continue
+			}
+			if before == nil {
+				before = make(map[string]*graph.Node)
+			}
+			id := idx.prefixPath(idx.relKey(file)) + "::[package]"
+			before[id] = idx.graph.GetNode(id)
+		}
+	}
+	return before
+}
+
+func (idx *Indexer) cargoExampleImporters(before map[string]*graph.Node) []string {
+	importers := make(map[string]struct{})
+	for file := range resolver.RustExampleDependents(idx.graph, idx.repoPrefix, before) {
+		rel, own := strings.CutPrefix(file, idx.prefixPath(""))
+		if !own {
+			continue
+		}
+		abs := filepath.Join(idx.rootPath, filepath.FromSlash(rel))
+		if idx.importerOnDisk(abs) {
+			importers[abs] = struct{}{}
+		}
+	}
+	if len(importers) == 0 {
+		return nil
+	}
+	return idx.forceImporterReads(importers)
+}
+
 // importersOfAddedFiles returns the absolute paths of the files with an import that led nowhere
 // and that means a file which the batch has added by now, and has them read again whatever their
 // fingerprints say. The files that the batch has read already are left out: their imports are
@@ -39,18 +76,25 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	added := idx.addedFiles
 	idx.addedFiles = nil
 	names := addedFileNames{map[string]struct{}{}, map[string]string{}}
+	rustModules := make(map[string]struct{})
 	for _, file := range added {
-		// Rust has rules of its own for calls whose target is away.
-		if !strings.HasSuffix(file, ".rs") {
-			names.add(file, strings.TrimPrefix(file, idx.prefixPath("")))
+		if strings.HasSuffix(file, ".rs") {
+			// Revisit explicit module imports only, never a guess by file name.
+			names.files[file] = struct{}{}
+			module := strings.TrimPrefix(file, rustCrateRoot(file)+"/")
+			rustModules[strings.TrimSuffix(strings.TrimSuffix(module, ".rs"), "/mod")] = struct{}{}
+			continue
 		}
+		names.add(file, strings.TrimPrefix(file, idx.prefixPath("")))
 	}
 	if len(names.files) == 0 {
 		return nil
 	}
+	root := idx.addedGoRootPackage(added)
 	var targets []string
 	for _, target := range graph.ExternalImportTargets(idx.graph) {
-		if names.canMean(externalSpecifier(target)) {
+		specifier := externalSpecifier(target)
+		if len(names.names) != 0 && names.canMean(specifier) || len(rustModules) != 0 && rustSpecifierMeansModule(rustModules, specifier) || root.canMean(specifier) {
 			targets = append(targets, target)
 		}
 	}
@@ -64,13 +108,18 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	}
 	found := map[string]map[string]struct{}{} // by the name that importMeans returns
 	for specifier, files := range imports {
+		meansRoot := root.canMean(specifier) && idx.showsGoRootPath(specifier)
 		for _, file := range files {
 			rel, own := strings.CutPrefix(file, idx.prefixPath(""))
 			abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(rel)))
 			if !own {
 				continue
 			}
-			if name, ok := idx.importMeans(names, file, specifier); ok {
+			name, ok := "", meansRoot && strings.HasSuffix(file, ".go")
+			if !ok {
+				name, ok = idx.importMeans(names, file, specifier)
+			}
+			if ok {
 				if found[name] == nil {
 					found[name] = map[string]struct{}{}
 				}
@@ -93,6 +142,11 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			}
 		}
 	}
+	idx.markAddedImporters(importers, names.files)
+	return idx.forceImporterReads(importers)
+}
+
+func (idx *Indexer) forceImporterReads(importers map[string]struct{}) []string {
 	forced := maps.Clone(importers)
 	maps.Copy(forced, idx.forcedReparse)
 	idx.forcedReparse = forced
@@ -101,6 +155,68 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	maps.Copy(required, idx.passMustRead)
 	idx.passMustRead = required
 	return slices.Sorted(maps.Keys(importers))
+}
+
+// Filter before reading importer edges. Only an added module or an
+// item below it can match; crate/net must not select crate/network.
+func rustSpecifierMeansModule(modules map[string]struct{}, specifier string) bool {
+	name, ok := strings.CutPrefix(specifier, "crate/")
+	if !ok {
+		return false
+	}
+	for {
+		if _, added := modules[name]; added {
+			return true
+		}
+		i := strings.LastIndexByte(name, '/')
+		if i < 0 {
+			return false
+		}
+		name = name[:i]
+	}
+}
+
+// markAddedImporters notes the importers of the added files that the batch reads for no other
+// reason. Rust has rules of its own for calls whose target was away.
+func (idx *Indexer) markAddedImporters(importers, added map[string]struct{}) {
+	for abs := range importers {
+		if _, other := idx.forcedReparse[abs]; other || strings.HasSuffix(abs, ".rs") {
+			continue
+		}
+		if idx.addedImporters == nil {
+			idx.addedImporters, idx.addedNodes = map[string]struct{}{}, map[string][]*graph.Node{}
+		}
+		idx.addedImporters[abs] = struct{}{}
+	}
+	if len(idx.addedImporters) > 0 {
+		maps.Copy(idx.addedNodes, idx.graph.GetFileNodesByPaths(slices.Collect(maps.Keys(added))))
+	}
+}
+
+func (idx *Indexer) isAddedImporter(filePath string) bool {
+	_, ok := idx.addedImporters[filepath.Clean(filePath)]
+	return ok
+}
+
+// poisonAddedImporterReuse makes the resolver decide the references of an importer that the
+// added files can move, besides the names that they declare (addedDeclarations.dropReuse): those
+// on a type of theirs, and those that only a rule for names has linked, because it did not know
+// the type or had other declarations to choose from. A JavaScript or TypeScript import binds its
+// names again anyway.
+func (idx *Indexer) poisonAddedImporterReuse(filePath string, reuse map[reuseKey]*reuseVal, added *addedDeclarations) {
+	if !idx.isAddedImporter(filePath) {
+		return
+	}
+	for key, val := range reuse {
+		if val == nil {
+			continue
+		}
+		_, ofAdded := added.owners[goReceiverBaseName(key.recv)]
+		if ofAdded || key.jsScope != jsScopeNone || val.origin == graph.OriginLSPDispatch ||
+			graph.OriginRank(val.origin) < graph.OriginRank(graph.OriginASTResolved) {
+			poisonReuse(reuse, key)
+		}
+	}
 }
 
 // pythonImports returns the files with an import that leads to a module outside the repository and
@@ -156,6 +272,24 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		return "", means
 	}
 	ext := path.Ext(importer)
+	if ext == ".rs" {
+		// The method can predate the save that restores its receiver's field.
+		// Match the longest module prefix of crate::module::item, in this crate.
+		module, ok := strings.CutPrefix(specifier, "crate/")
+		if !ok {
+			return "", false
+		}
+		root := rustCrateRoot(importer)
+		for ; module != "." && module != "/" && module != ""; module = path.Dir(module) {
+			stem := path.Join(root, module)
+			_, file := names.files[stem+".rs"]
+			_, dir := names.files[stem+"/mod.rs"]
+			if file || dir {
+				return "", file != dir
+			}
+		}
+		return "", false
+	}
 	if ext == ".py" && strings.Contains(specifier, "/") {
 		// A relative import: the resolver has made it the path of the module in the repository.
 		_, module := names.files[idx.prefixPath(specifier)+".py"]
@@ -178,6 +312,54 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		name = ext + ":/" + last
 	}
 	return name, names.names[name] != ""
+}
+
+// goRootPackage is the name in the package clause of a package at the root of the repository.
+// No file or folder there has that name.
+type goRootPackage string
+
+// addedGoRootPackage returns the package at the root of a repository without a go.mod if the
+// batch has added a file of it. A repository with a go.mod links its root by the module path.
+func (idx *Indexer) addedGoRootPackage(added []string) goRootPackage {
+	for _, file := range added {
+		rel := strings.TrimPrefix(file, idx.prefixPath(""))
+		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") || strings.Contains(rel, "/") {
+			continue
+		}
+		if len(idx.ownGoModules()) > 0 {
+			return ""
+		}
+		if node := idx.graph.GetNode(file); node != nil {
+			if name, _ := node.Meta[graph.MetaGoPackage].(string); name != "" && name != "main" {
+				return goRootPackage(name)
+			}
+		}
+	}
+	return ""
+}
+
+func (p goRootPackage) canMean(specifier string) bool {
+	return p != "" && strings.HasSuffix(specifier, "/"+string(p))
+}
+
+// showsGoRootPath reports whether the repository imports a folder of its own below the import
+// path, which is what the resolver asks for before it links the path to the root. Every import
+// that means the root is read again then, as when a file of it is deleted: this is no guess.
+func (idx *Indexer) showsGoRootPath(importPath string) bool {
+	folders := map[string]struct{}{}
+	for _, n := range graph.ReadRepoNodesByKindsWithMetaKey(idx.graph, idx.repoPrefix, "", []graph.NodeKind{graph.KindImport}, "path") {
+		imported, _ := n.Meta["path"].(string)
+		if folder, below := strings.CutPrefix(imported, importPath+"/"); below && n.Language == "go" {
+			folders[idx.prefixPath(folder)] = struct{}{}
+		}
+	}
+	if len(folders) == 0 {
+		return false
+	}
+	return slices.ContainsFunc(graph.ReadRepoFilePaths(idx.graph, idx.repoPrefix, "", []string{"go"}, nil), func(file string) bool {
+		_, ok := folders[path.Dir(file)]
+		return ok
+	})
 }
 
 // add takes the file with the given graph path, which is rel in its repository. The names are

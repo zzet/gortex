@@ -130,8 +130,7 @@ the cases above, they do not select macOS on their own. A path is macOS-sensitiv
   `internal/mcp/view_paths.go` (path identity, case folding and the macOS
   `/tmp` and `/var` canonicalisation),
   the file watcher (watcher, storm, realtime and poller sources in
-  `internal/indexer` and the vendored backend under
-  `internal/thirdparty/fswatcher`), and the
+  `internal/indexer`), and the
   daemon start, launch, lifecycle, socket and process-identity sources in
   `internal/daemon` and `cmd/gortex` (including `ensure_daemon*`, `cli_daemon*`,
   `daemon_stop_target*` and `runtime_state*`);

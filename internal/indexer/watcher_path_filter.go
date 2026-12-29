@@ -41,6 +41,7 @@ func (f *watcherExcludeFilter) ShouldInclude(path string) bool {
 	if m == nil {
 		return true
 	}
+	path = f.w.eventPath(path)
 	root := f.w.indexer.rootPath
 	if root == "" {
 		return !m.MatchRelEither(path)
@@ -77,7 +78,7 @@ func (f *watcherExcludeFilter) ShouldSkipDir(path string) bool {
 	if m == nil {
 		return false
 	}
-	path = filepath.Clean(path)
+	path = filepath.Clean(f.w.eventPath(path))
 	rel := path
 	if root := f.w.indexer.rootPath; root != "" {
 		var err error

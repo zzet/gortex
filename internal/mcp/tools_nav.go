@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -259,17 +260,22 @@ func navCallers(eng engineLike, id string) []*graph.Node {
 // reached via id's own EdgeMemberOf out-edge; the siblings are the
 // parent's EdgeMemberOf in-edges, with id itself removed.
 func navSiblings(eng engineLike, id string) []*graph.Node {
-	var parentID string
+	var parent *graph.Edge
 	for _, e := range eng.GetOutEdges(id) {
 		if e.Kind == graph.EdgeMemberOf {
-			parentID = e.To
+			parent = e
 			break
 		}
 	}
-	if parentID == "" {
+	if parent == nil || parent.To == "" {
 		return nil
 	}
-	all := navNeighbours(eng, eng.GetInEdges(parentID), graph.EdgeMemberOf, false)
+	members := eng.GetInEdges(parent.To)
+	if graph.IsUnresolvedTarget(parent.To) {
+		// Members in other files can mean another type of the name.
+		members = slices.DeleteFunc(slices.Clone(members), func(e *graph.Edge) bool { return e.FilePath != parent.FilePath })
+	}
+	all := navNeighbours(eng, members, graph.EdgeMemberOf, false)
 	out := all[:0]
 	for _, n := range all {
 		if n.ID != id {

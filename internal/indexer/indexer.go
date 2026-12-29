@@ -709,11 +709,30 @@ type Indexer struct {
 	// two claims distinct. A fresh Indexer per daemon run starts it false.
 	reparsedThisRun atomic.Bool
 
-	// forcedReparse names the files (absolute, cleaned) a per-save batch must
-	// re-derive from source even when their bytes are unchanged: the
-	// surviving importers of a deleted file (deletion_importers.go). Set and
-	// cleared by reindexIncrementalFilesBatched, under the repository lane.
+	// forcedReparse names the files (absolute, cleaned) a batch must re-derive
+	// from source while dropping their prior resolution snapshot (extractor
+	// restatements and per-file delta dependents).
 	forcedReparse map[string]struct{}
+	// deletionImporterKeys maps the surviving importers (absolute, cleaned) of a
+	// batch's deleted files to the reuse keys claimed by their prior edges into
+	// those deleted files (deletion_importers.go). Set and cleared by
+	// reindexIncrementalFilesBatched, under the repository lane.
+	deletionImporterKeys map[string]map[reuseKey]struct{}
+	// deletionImporterLines holds, for an unchanged deletion importer, the
+	// surviving call binds keyed by line and receiver evidence. A poisoned
+	// plain key can still restore the call that stayed on its line.
+	deletionImporterLines map[string]map[lineReuseKey]*reuseVal
+	// deletionBatchGraphPaths names the graph files this deletion batch
+	// rewrites or removes. A self-field call skips line reuse when the file
+	// that declares its struct is in this set, so the Rust scope pass can
+	// follow a field type that changed in the same batch.
+	deletionBatchGraphPaths map[string]struct{}
+	// phpDeletionDispatchOnce holds PHP override dispatch until the deletion
+	// batch has reparsed every importer. A chunk, and the single-file
+	// fallback, would otherwise rebuild the type hierarchy again.
+	phpDeletionDispatchOnce         bool
+	phpDeletionDispatchFiles        []string
+	phpDeletionDispatchWriteRefused bool
 	// deletionImporters are those of them that the batch reads for no other reason,
 	// by graph path.
 	deletionImporters map[string]struct{}
@@ -724,6 +743,11 @@ type Indexer struct {
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
 	addedFiles []string
+	// addedImporters are the unchanged files (absolute, cleaned) that the batch
+	// reads again because they import an added file, and addedNodes are the nodes
+	// of those added files by graph path (added_importers.go).
+	addedImporters map[string]struct{}
+	addedNodes     map[string][]*graph.Node
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -5435,29 +5459,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			coldManifests.contractsReady = true
 		}
 
-		// Test-edge pass — runs once the call graph is final. Skipped
-		// under deferGlobalPasses so a batch caller can fold this into
-		// one global pass after the per-repo loop.
 		if !idx.deferGlobalPasses.Load() {
-			reporter.Report("test edge pass", 0, 0)
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			marked, emitted, err := markTestSymbolsAndEmitEdgesContext(ctx, idx.graph)
-			if err != nil {
-				return nil, err
-			}
-			if marked > 0 || emitted > 0 {
-				idx.logger.Info("test edges emitted",
-					zap.Int("test_symbols", marked),
-					zap.Int("edges", emitted),
-				)
-			}
-			// The graph-wide projection above already covers every test
-			// caller ResolveAll noted on the retarget frontier; discard it
-			// so the first warm save does not re-project the whole test
-			// corpus under ResolveMutex for nothing.
-			idx.resolver.TakeRetargetedTestCallFiles()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -5523,6 +5525,27 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					zap.Any("per_synthesizer", rep.Per),
 				)
 			}
+			// Project tests after framework resolution: a qualified Rust call
+			// can still be unresolved until the Rust scope pass runs.
+			reporter.Report("test edge pass", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			marked, emitted, err := markTestSymbolsAndEmitEdgesContext(ctx, idx.graph)
+			if err != nil {
+				return nil, err
+			}
+			if marked > 0 || emitted > 0 {
+				idx.logger.Info("test edges emitted",
+					zap.Int("test_symbols", marked),
+					zap.Int("edges", emitted),
+				)
+			}
+			// The graph-wide projection above already covers every test
+			// caller ResolveAll noted on the retarget frontier; discard it
+			// so the first warm save does not re-project the whole test
+			// corpus under ResolveMutex for nothing.
+			idx.resolver.TakeRetargetedTestCallFiles()
 			// External-call placeholder synthesis (opt-in) — runs after
 			// the resolver and stub passes so only genuinely un-indexed
 			// external targets are left to materialise.
@@ -6237,6 +6260,9 @@ func (idx *Indexer) indexFile(
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
 	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.resolver.GoModules)
+	if idx.isAddedImporter(absPath) {
+		added.addStored(idx.addedNodes)
+	}
 	added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
 	visCaptured := false
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
@@ -6247,7 +6273,25 @@ func (idx *Indexer) indexFile(
 		// still unresolved so the forward pass can skip re-trying them
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
-		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
+		captureSrc := []byte(nil)
+		if was := storedExtractionGraphFingerprints(priorNodes); was.semantic != "" && was.metadata != "" {
+			if fresh, _, ok := extractionFingerprints(result); ok && fresh.semantic == was.semantic && fresh.metadata == was.metadata {
+				captureSrc = src
+			}
+		}
+		reuseIdx, priorUnresolved, priorVis = captureIncrementalStateSrc(idx.graph, graphPath, captureSrc)
+		if markerBatch != nil {
+			// The captured prior resolutions carry mount provenance for
+			// every mount edge reuse can represent; its presence is the
+			// trigger for re-deriving this file's mount rows in the
+			// derived tail, recorded here in the prior read itself.
+			for _, v := range reuseIdx {
+				if v != nil && v.semanticMeta["via"] == "rust_test_mount" {
+					markerBatch.rustMount = true
+					break
+				}
+			}
+		}
 		added.dropReuse(reuseIdx)
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
@@ -6255,8 +6299,13 @@ func (idx *Indexer) indexFile(
 		visCaptured = true
 		snapshotDuration = time.Since(snapshotStarted)
 	}
-	if idx.forceReparseDropsResolutions(absPath) {
+	if idx.forceReparseDropsResolutions(absPath) && !idx.importerKeepsLinks(absPath) {
 		reuseIdx, priorUnresolved = nil, nil
+	} else if idx.isDeletionImporter(absPath) || idx.isAddedImporter(absPath) {
+		idx.poisonDeletionImporterReuse(absPath, reuseIdx)
+		idx.poisonAddedImporterReuse(absPath, reuseIdx, added)
+		pruneBuiltinReuse(reuseIdx)
+		priorUnresolved = nil
 	}
 
 	// We hold a usable result: evict the old state now, then add the
@@ -6331,6 +6380,7 @@ func (idx *Indexer) indexFile(
 	}
 
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
+	carryRustTestMountFiles(graphPath, priorNodes, result.Nodes)
 	evictExisting(result.Nodes)
 
 	// Reuse prior resolutions for edges whose source-side shape is unchanged
@@ -6350,7 +6400,7 @@ func (idx *Indexer) indexFile(
 	// the file — the reuse key carries no visibility evidence, so both the
 	// captured resolutions and the prior-unresolved skip are stale.
 	freshVis := csharpVisibilityStampForNodes(result.Nodes)
-	changedImports := visCaptured && closureJSTSPath(relPath) &&
+	changedImports := visCaptured && importsAffectBinding(relPath) &&
 		importSurfaceChanged(storedDerivedFingerprints(priorNodes), storedDerivedFingerprints(result.Nodes))
 	resolutionStale := idx.inputsStaleForFile(relPath)
 	if resolutionStale || visCaptured && priorVis != freshVis || changedImports {
@@ -6359,14 +6409,19 @@ func (idx *Indexer) indexFile(
 	if len(legacyIDs) > 0 {
 		reuseIdx, priorUnresolved = nil, nil
 	}
-	if reuseIdx == nil {
+	if reuseIdx == nil || idx.forceReparseDropsResolutions(absPath) {
 		markerBatch.reopenFiles([]string{graphPath})
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
 	added.dropReuseOfMoreReferences(reuseIdx, result.Edges)
 	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, added.owners)
 	markerBatch.reopenAddedNames([]string{graphPath}, added.owners)
-	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
+	var lineReuse map[lineReuseKey]*reuseVal
+	if idx.isDeletionImporter(absPath) && len(reuseIdx) > 0 && fileLinesUnchanged(priorNodes, result.Nodes) {
+		lineReuse = idx.deletionImporterLines[filepath.Clean(absPath)]
+		added.dropLineReuse(lineReuse)
+	}
+	if reused := applyResolvedOutEdgesRestoring(idx.graph, result.Edges, reuseIdx, newNodeIDs, lineReuse); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
@@ -6463,6 +6518,9 @@ func (idx *Indexer) indexFile(
 		}
 		resolveStarted := time.Now()
 		resolveStats := idx.resolver.ResolveFileAndIncoming(graphPath)
+		if resolveStats != nil && resolveStats.WriteRefused {
+			idx.phpDeletionDispatchWriteRefused = true
+		}
 		markerBatch.recordResolveStats(resolveStats)
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
@@ -6470,6 +6528,9 @@ func (idx *Indexer) indexFile(
 		idx.resolver.SetPriorCSharpPartials(nil)
 		if resolveStats != nil && len(resolveStats.RebindPartialNames) > 0 {
 			markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(resolveStats.RebindPartialNames, []string{idx.repoPrefix}))
+		}
+		if idx.isDeletionImporter(absPath) && languages.IsPHPSourcePath(graphPath) {
+			idx.dispatchDeletionImporterPHPFiles([]string{graphPath})
 		}
 		// A global-using edit changes every dependent file's visibility
 		// without touching the files themselves — nothing above re-resolves
@@ -7028,8 +7089,9 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		// The fresh parse is not yet repository-prefixed; node IDs are.
 		fresh = newJSFreshImportIndex(extractionNodes(result), idx.prefixPath)
 	}
-	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
+	typeOwners := newGoTypeOwners(idx.graph, evicted, nodes, idx.prefixedTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
+	batch = append(batch, typeOwners.membersOfNamesakes()...)
 	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
 	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
@@ -7102,7 +7164,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				continue // already a pending stub
 			}
 			if graph.EdgeKeptByOtherFile(e.Kind) {
-				if _, survives := survivingIDs[n.ID]; survives {
+				if _, survives := survivingIDs[n.ID]; survives && !typeOwners.movedInFile(e, n) {
 					if _, dup := carriedSeen[e]; !dup {
 						carriedSeen[e] = struct{}{}
 						carried = append(carried, e)
@@ -11438,12 +11500,9 @@ func (idx *Indexer) extractOneModuleManifestSource(
 			manifestNode.Meta = map[string]any{"php_autoload_roots": encodeComposerAutoloadRoots(roots)}
 		}
 	}
-	// The TOML extractor stamps the same name on its own node for this file.
-	// This node replaces it, so carry the name the Rust resolver reads.
+	// Preserve the same Cargo targets as the TOML extractor on replacement.
 	if filepath.Base(relPath) == "Cargo.toml" {
-		if name := modules.CargoLibraryName(src); name != "" {
-			manifestNode.Meta = map[string]any{"cargo_library_name": name}
-		}
+		modules.ApplyCargoTargets(manifestNode, src)
 	}
 	allNodes := append([]*graph.Node{manifestNode}, nodes...)
 	idx.applyRepoPrefix(allNodes, edges)

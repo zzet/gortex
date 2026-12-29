@@ -3,9 +3,11 @@ package mcp
 import (
 	"context"
 	"path/filepath"
+	"time"
 	"weak"
 
 	"github.com/zeebo/blake3"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/pathkey"
 )
@@ -55,6 +57,97 @@ func (s *Server) publishCommittedFileProjection(ctx context.Context, record *mut
 	sequence := record.commitSeq
 	record.mu.Unlock()
 	pendingFileProjections.noteUnpublishedToolWrite(prepared.key, sequence)
+	if entry == nil && prepared.late != nil {
+		s.publishLateCommittedFileProjection(record, prepared)
+	}
+}
+
+// A late parse is useful only for the very same committed file bytes, with
+// the original checkout/index owner. Acquire the same path lease as writers;
+// never restore a prior save when the newest save has no projection.
+func (s *Server) publishLateCommittedFileProjection(record *mutationCommitRecord, prepared *preparedFileProjection) {
+	record.mu.RLock()
+	sequence, committed := record.commitSeq, record.disk == mutationDiskCommitted
+	checkoutID, incarnation := record.checkoutID, record.checkoutIncarnation
+	record.mu.RUnlock()
+	path, key := prepared.latePath, prepared.key
+	if !committed || pathkey.MutationKey(path) != key {
+		return
+	}
+	stamp, err := statDiskStamp(path)
+	if err != nil || stamp.info == nil || !stamp.info.Mode().IsRegular() {
+		return
+	}
+	retained := retainProjectionPathCommit(key, sequence)
+	if retained == nil {
+		return
+	}
+	registry := pendingFileProjections
+	go func() {
+		defer releaseProjectionPathCommit(key, retained)
+		projection := <-prepared.late
+		if projection == nil {
+			return
+		}
+		record.mu.RLock()
+		finished := record.graphRecorded && record.graph != mutationGraphPending
+		record.mu.RUnlock()
+		if finished {
+			return
+		}
+		// Build the immutable layer and name index before acquiring the
+		// writer's lease. The original hash is checked again under the lease.
+		entry := newProjectionEntryFromHash(path, prepared.lateIndexer.RepoPrefix(), projection, prepared.rawHash, 0, diskStamp{})
+		entry.contentSHA256 = prepared.contentSHA256
+		entry.size += 128
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if checkoutID != "" {
+			if s.materializer == nil || s.materializer.Catalog == nil {
+				return
+			}
+			checkout, found, err := s.materializer.Catalog.GetCheckout(ctx, checkoutID)
+			if err != nil || !found || checkout.State != store_sqlite.CheckoutStateReady || checkout.Incarnation != incarnation {
+				return
+			}
+			if _, inside := relativeWithinRoot(checkout.RootPath, path); !inside {
+				return
+			}
+		}
+		unlock, err := acquireMutationPathKey(ctx, key)
+		if err != nil {
+			return
+		}
+		defer unlock()
+		if !projectionPathCommitCurrent(key, retained, sequence) ||
+			entry.key != key || pathkey.MutationKey(path) != key ||
+			s.pickIndexerForPathForCtx(ctx, prepared.lateOwnerPath) != prepared.lateIndexer {
+			return
+		}
+		before, err := statDiskStamp(path)
+		if err != nil || !stamp.matches(before) {
+			return
+		}
+		files, err := source.NewFilesystemSource(filepath.Dir(path))
+		if err != nil {
+			return
+		}
+		raw, _, readErr := files.ReadRegularFile(ctx, filepath.Base(path), 1<<20)
+		files.Close()
+		after, statErr := statDiskStamp(path)
+		if readErr != nil || statErr != nil || !stamp.matches(after) ||
+			blake3.Sum256(raw) != prepared.rawHash || pathkey.MutationKey(path) != key {
+			return
+		}
+		record.mu.Lock()
+		defer record.mu.Unlock()
+		// Serialize with receipt completion as well as physical writers.
+		if (record.graphRecorded && record.graph != mutationGraphPending) ||
+			record.checkoutID != checkoutID || record.checkoutIncarnation != incarnation {
+			return
+		}
+		record.publishFileProjectionLocked(registry, entry.committedCopy(sequence, after))
+	}()
 }
 
 func (record *mutationCommitRecord) attachFileProjection(response map[string]any) {
@@ -159,27 +252,41 @@ func observeProjectionLiveness(entry *projectionEntry, diagnostic *acknowledgeme
 // Bind accepted file facts to exactly this physical execution. Tombstones
 // carry no syntax verdict because no candidate source bytes were parsed.
 func publishPhysicalProjection(record *mutationCommitRecord, entry *projectionEntry, stamp diskStamp, ack *projectionAcknowledgement) string {
+	return publishPhysicalProjectionIn(pendingFileProjections, record, entry, stamp, ack)
+}
+
+func publishPhysicalProjectionIn(registry *pendingProjections, record *mutationCommitRecord, entry *projectionEntry, stamp diskStamp, ack *projectionAcknowledgement) string {
 	record.mu.RLock()
 	sequence := record.commitSeq
 	record.mu.RUnlock()
 	entry = entry.committedCopy(sequence, stamp)
-	holdProjectionForAcknowledgement(ack, pendingFileProjections, entry)
-	if err := pendingFileProjections.publish(entry); err != nil {
-		if refusal, ok := err.(projectionRefusal); ok {
-			return string(refusal)
-		}
-		return "projection_refused"
-	}
+	holdProjectionForAcknowledgement(ack, registry, entry)
 	record.mu.Lock()
-	record.fileProjection = weak.Make(entry)
-	record.mu.Unlock()
-	if !entry.tombstone {
-		if !entry.parseChecked {
-			return "syntax_unknown"
+	defer record.mu.Unlock()
+	return record.publishFileProjectionLocked(registry, entry)
+}
+
+// The registry does not acquire receipt locks. Publish the immutable entry
+// and its receipt facts while holding record.mu, so readers cannot observe a
+// new pointer with the old refusal or read-back status.
+func (record *mutationCommitRecord) publishFileProjectionLocked(registry *pendingProjections, entry *projectionEntry) string {
+	reason := ""
+	if err := registry.publish(entry); err != nil {
+		reason = "projection_refused"
+		if refusal, ok := err.(projectionRefusal); ok {
+			reason = string(refusal)
 		}
-		if entry.parseErrors > 0 {
-			return "parse_errors"
+	} else {
+		record.fileProjection = weak.Make(entry)
+		if !entry.tombstone {
+			if !entry.parseChecked {
+				reason = "syntax_unknown"
+			} else if entry.parseErrors > 0 {
+				reason = "parse_errors"
+			}
 		}
 	}
-	return ""
+	record.fileReason = reason
+	record.readbackExact = true
+	return reason
 }

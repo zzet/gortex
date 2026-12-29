@@ -238,6 +238,9 @@ type MultiIndexer struct {
 	backlogGrowthEvents       atomic.Uint64
 	backlogDrainEvents        atomic.Uint64
 	beforeMasterResolveLock   func()
+	// incomingBacklog has the parked references that the short-lived resolvers
+	// left to a later pass.
+	incomingBacklog resolver.IncomingBacklog
 
 	// pendingRepositoryUntracks is guarded by mu. Entries are installed before
 	// a live repo is hidden and removed only after payload, vector, config, and
@@ -550,6 +553,7 @@ func (mi *MultiIndexer) newPerRepoIndexerGuardedWithMode(
 		if mi.logger != nil && mi.logger.Core().Enabled(zap.DebugLevel) {
 			idx.SetResolverLogger(mi.logger)
 		}
+		idx.resolver.SetIncomingBacklog(&mi.incomingBacklog)
 		idx.resolver.SetRetryStateBridge(
 			mi.takePendingMasterRetry,
 			mi.savePendingMasterRetry,
@@ -1335,6 +1339,7 @@ func (mi *MultiIndexer) clearPendingRetryForRepo(repoPrefix string) {
 	mi.refreshHasPendingCrossRepoLocked()
 	mi.retryClearEpoch.Store(newEpoch)
 	mi.pendingResolveRetryMu.Unlock()
+	mi.incomingBacklog.Drop(repoPrefix)
 }
 
 // PendingRetryBacklogStats snapshots the retained refused-write retry backlog
@@ -2142,6 +2147,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 		return nil
 	}
 	master := resolver.New(mi.graph)
+	master.SetIncomingBacklog(&mi.incomingBacklog)
 	master.SetSinglePass(true)
 	master.SetLogger(mi.logger)
 	// The master resolve is the only pass with whole-graph evidence, so it is
@@ -2283,8 +2289,26 @@ func (mi *MultiIndexer) runMasterResolveFilesForRepoObservedWithTimeout(repoPref
 		master.SetRetryBridgeRepoPrefix(repoPrefix)
 	}
 	master.InheritIncrementalEvidence(evidence)
+	return mi.runMasterFilePass(master, files, useLSP, maxWait, func() *resolver.ResolveStats {
+		return master.ResolveFilesAndIncomingObservedWithTimeout(files, observe, maxWait)
+	})
+}
+
+// runMasterResolveFilesBounded reports a refused incoming leg instead of
+// resolving it in pages, for the start, which then runs the whole-graph pass.
+func (mi *MultiIndexer) runMasterResolveFilesBounded(files []string, useLSP bool) *resolver.ResolveStats {
+	master := mi.newMasterResolver(useLSP)
+	if len(files) == 0 || master == nil {
+		return nil
+	}
+	return mi.runMasterFilePass(master, files, useLSP, 0, func() *resolver.ResolveStats {
+		return master.ResolveFilesAndIncomingBounded(files)
+	})
+}
+
+func (mi *MultiIndexer) runMasterFilePass(master *resolver.Resolver, files []string, useLSP bool, maxWait time.Duration, resolve func() *resolver.ResolveStats) *resolver.ResolveStats {
 	mt := time.Now()
-	stats := master.ResolveFilesAndIncomingObservedWithTimeout(files, observe, maxWait)
+	stats := resolve()
 	mi.logger.Info("DEFERRED-TIMING master.ResolveFilesAndIncoming",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.Bool("lsp_enabled", useLSP && mi.resolverLSPHelper != nil),
@@ -2336,6 +2360,7 @@ func (mi *MultiIndexer) runMasterResolveNamesForRepo(repoPrefix string, names []
 	master.SetRetryBridgeRepoPrefix(repoPrefix)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, []string{repoPrefix})
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.String("repo", repoPrefix),
@@ -2373,6 +2398,7 @@ func (mi *MultiIndexer) runMasterResolveNames(names []string) *resolver.ResolveS
 	sort.Strings(prefixes)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, prefixes)
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.Int("names", len(names)),
@@ -2506,7 +2532,10 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		}
 		incomingRefused = admission.Refused
 		if !incomingRefused {
-			if stats := mi.runMasterResolveFiles(files, true); stats != nil {
+			record := func(stats *resolver.ResolveStats) error {
+				if stats == nil {
+					return nil
+				}
 				incomingRefused = stats.IncomingAdmissionRefused
 				// Kept if a later step fails: the pass that repeats this one
 				// finds these calls bound already.
@@ -2516,6 +2545,18 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 				maps.Copy(mi.startReboundFiles, stats.ReboundFiles)
 				if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
 					return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+				}
+				return nil
+			}
+			if err := record(mi.runMasterResolveFilesBounded(files, true)); err != nil {
+				return err
+			}
+			for idx, work := range pending {
+				if incomingRefused {
+					break
+				}
+				if err := record(mi.runMasterResolveNamesForRepo(idx.repoPrefix, work.vanished)); err != nil {
+					return err
 				}
 			}
 		}
@@ -3320,21 +3361,6 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		zap.Int("added", overAdded),
 		zap.Bool("scoped", scope != nil),
 		zap.Duration("elapsed", time.Since(overStart)))
-	passStart("test_edges")
-	testStart := time.Now()
-	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
-	mi.logger.Info("global pass: test edges",
-		zap.Int("test_symbols", marked),
-		zap.Int("edges", emitted),
-		zap.Duration("elapsed", time.Since(testStart)))
-	// This projection covers every test caller in scanPrefixes (nil =
-	// whole graph), so the retarget frontiers the per-repo ResolveAll
-	// calls parked for those repos are already served - discard them, or
-	// the first later incremental save drains the entire test corpus into
-	// a scoped re-projection under ResolveMutex.
-	if scanPrefixes == nil {
-		mi.discardRetargetedTestCallFiles(nil)
-	}
 	passStart("entrypoint_hierarchy")
 	ctrlStart := time.Now()
 	// Seeds from already-stamped entry points, so cost is O(seed
@@ -3462,6 +3488,23 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		zap.Int64("claim_ms", fwRep.ClaimMillis),
 		zap.Int64("demote_ms", fwRep.DemoteMillis),
 		zap.Duration("elapsed", time.Since(fwStart)))
+	// As on a single-repository index, project test calls after the
+	// framework passes bind them and before external placeholders.
+	passStart("test_edges")
+	testStart := time.Now()
+	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
+	mi.logger.Info("global pass: test edges",
+		zap.Int("test_symbols", marked),
+		zap.Int("edges", emitted),
+		zap.Duration("elapsed", time.Since(testStart)))
+	// This projection covers every test caller in scanPrefixes (nil =
+	// whole graph), so the retarget frontiers the per-repo ResolveAll
+	// calls parked for those repos are already served - discard them, or
+	// the first later incremental save drains the entire test corpus into
+	// a scoped re-projection under ResolveMutex.
+	if scanPrefixes == nil {
+		mi.discardRetargetedTestCallFiles(nil)
+	}
 	// External-call placeholder synthesis (opt-in). Runs after the
 	// stub passes so only genuinely un-indexed external targets are
 	// left to materialise into call-chain terminals.
@@ -5146,6 +5189,11 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		}
 		if batch != nil {
 			batch.resolution.warm = batchMode.deferResolve && (result.StaleFileCount > 0 || result.DeletedFileCount > 0)
+			if batch.resolution.warm && receipt != nil && receipt.Complete {
+				// Parallel warmup skips the normal receipt tail. A file that now
+				// re-exports a type no longer declares its methods' names.
+				batch.resolution.vanished = vanishedReceiptNames(mi.graph, receipt)
+			}
 			if err := idx.finishResolutionPass(batch.resolution); err != nil {
 				return err
 			}

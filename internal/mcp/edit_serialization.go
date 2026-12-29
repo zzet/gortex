@@ -37,8 +37,10 @@ var mutationPathLocks = struct {
 }{byPath: make(map[string]*mutationPathLock)}
 
 type mutationPathLock struct {
-	token chan struct{}
-	refs  int
+	token      chan struct{}
+	refs       int // tool holders and waiters
+	retained   int // deferred publications preserving commit order
+	lastCommit uint64
 }
 
 // mutationReindexOutcome is the complete freshness state produced after a disk
@@ -276,20 +278,60 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 	}, nil
 }
 
+// The path lock already spans all sessions and remains registered while a
+// deferred projection retains a reference. Record physical commits even when
+// they have no projection, so an older parse can never replace a newer save.
+func noteProjectionPathCommit(path string, sequence uint64) {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	if entry := mutationPathLocks.byPath[path]; entry != nil && entry.lastCommit < sequence {
+		entry.lastCommit = sequence
+	}
+}
+
+func retainProjectionPathCommit(path string, sequence uint64) *mutationPathLock {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	entry := mutationPathLocks.byPath[path]
+	if entry == nil || entry.lastCommit != sequence {
+		return nil
+	}
+	entry.retained++
+	return entry
+}
+
+func projectionPathCommitCurrent(path string, entry *mutationPathLock, sequence uint64) bool {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	return mutationPathLocks.byPath[path] == entry && entry.lastCommit == sequence
+}
+
 // mutationPathBusy reports whether a tool holds or waits for the lock of an
 // already-captured path identity. A tool keeps the lock from its disk write
 // until the projection of the bytes is published or refused.
 func mutationPathBusy(path string) bool {
 	mutationPathLocks.Lock()
 	defer mutationPathLocks.Unlock()
-	return mutationPathLocks.byPath[path] != nil
+	entry := mutationPathLocks.byPath[path]
+	return entry != nil && entry.refs != 0
 }
 
 func releaseMutationPathRef(path string, entry *mutationPathLock) {
 	mutationPathLocks.Lock()
 	defer mutationPathLocks.Unlock()
 	entry.refs--
-	if entry.refs == 0 && mutationPathLocks.byPath[path] == entry {
+	deleteUnusedMutationPathLocked(path, entry)
+}
+
+func releaseProjectionPathCommit(path string, entry *mutationPathLock) {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	entry.retained--
+	deleteUnusedMutationPathLocked(path, entry)
+}
+
+func deleteUnusedMutationPathLocked(path string, entry *mutationPathLock) {
+	if entry.refs == 0 && entry.retained == 0 && mutationPathLocks.byPath[path] == entry {
 		delete(mutationPathLocks.byPath, path)
 	}
 }

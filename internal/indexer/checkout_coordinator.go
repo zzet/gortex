@@ -3790,6 +3790,25 @@ func (c *CheckoutCoordinator) resolveCommitLayer(ctx context.Context, base prima
 	return c.resolveCommitLayerWithBudget(ctx, base, targetTree, -1)
 }
 
+func (c *CheckoutCoordinator) findReusableCommitLayer(ctx context.Context, identity GenerationIdentity, onlyWhole bool) (int64, bool) {
+	// A dedicated base takes an incomplete layer too, but only when there is no
+	// whole one: this checkout's own must not hide a better one beside it.
+	for _, whole := range []bool{true, false} {
+		if onlyWhole && !whole {
+			break
+		}
+		if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
+			if !whole || c.completeCommittedLayer(ctx, cached) {
+				return cached, true
+			}
+		}
+		if stored, ok := c.storedCommitWithPolicy(ctx, identity, whole); ok {
+			return stored, true
+		}
+	}
+	return 0, false
+}
+
 func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	ctx context.Context, base primaryBase, targetTree string, canonicalChanges int,
 ) (generationID int64, reused bool, err error) {
@@ -3827,23 +3846,9 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	requireComplete := base.pinAnchor > 0
 	// A repair looks for a layer that has what the routed one lacks.
 	onlyWhole := requireComplete || repair != nil
-	// Otherwise a dedicated base takes an incomplete layer too, but only when
-	// there is no whole one: this checkout's own must not hide a better one
-	// beside it.
-	for _, whole := range []bool{true, false} {
-		if onlyWhole && !whole {
-			break
-		}
-		if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
-			if !whole || c.completeCommittedLayer(ctx, cached) {
-				c.abandonSuspendedCommit(ctx, "commit layer already reusable")
-				return cached, true, nil
-			}
-		}
-		if stored, ok := c.storedCommitWithPolicy(ctx, identity, whole); ok {
-			c.abandonSuspendedCommit(ctx, "commit layer already reusable")
-			return stored, true, nil
-		}
+	if reusedGen, ok := c.findReusableCommitLayer(ctx, identity, onlyWhole); ok {
+		c.abandonSuspendedCommit(ctx, "commit layer already reusable")
+		return reusedGen, true, nil
 	}
 	// A pass started without withdrawal headroom can be abandoned after
 	// indexing and repeated on every poll. Defer before taking a parked
@@ -3917,6 +3922,25 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 			return 0, false, err
 		}
 		defer finished()
+		if offLane != nil {
+			// Another worktree may have published this commit's layer while we
+			// waited for the commit-pass place. Re-enter the lane so HEAD, base
+			// and ancestors are re-checked, then look once more in case the
+			// layer was retired in between.
+			if _, ok := c.findReusableCommitLayer(ctx, identity, onlyWhole); ok {
+				if err := offLane.enter(ctx); err != nil {
+					return 0, false, err
+				}
+				if reusedGen, ok := c.findReusableCommitLayer(ctx, identity, onlyWhole); ok {
+					// This branch runs only with flight == nil, so there is no
+					// suspended commit flight to abandon.
+					return reusedGen, true, nil
+				}
+				// The layer was retired between the two looks. BuildCommitLayer
+				// runs already back in the lane (with yield.hold() active); that
+				// rare fallback is accepted to avoid restarting the wait.
+			}
+		}
 	}
 	// A refusal for want of log space throws the whole layer away, so one that a
 	// ticket waits for waits for the log as well. The layer for uncommitted

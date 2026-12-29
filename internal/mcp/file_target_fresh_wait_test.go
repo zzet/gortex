@@ -21,13 +21,14 @@ func TestFileTargetsIncludeAFunctionAddedDuringTheWait(t *testing.T) {
 	const added = "repo/target.go::Added"
 	for name, tc := range map[string]struct {
 		operation string
-		// callerLag is how long after the target file its caller is published.
-		callerLag time.Duration
-		found     func(payload map[string]any) any
+		// callerLater publishes the caller only once the call waits again, for
+		// the function that the target file brought.
+		callerLater bool
+		found       func(payload map[string]any) any
 	}{
-		"impact":                         {"impact", 0, func(p map[string]any) any { return p["total_affected"] }},
-		"guards":                         {"guards", 0, func(p map[string]any) any { return p["total"] }},
-		"impact, caller published later": {"impact", 250 * time.Millisecond, func(p map[string]any) any { return p["total_affected"] }},
+		"impact":                         {"impact", false, func(p map[string]any) any { return p["total_affected"] }},
+		"guards":                         {"guards", false, func(p map[string]any) any { return p["total"] }},
+		"impact, caller published later": {"impact", true, func(p map[string]any) any { return p["total_affected"] }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, _, mutate := explicitFreshnessFixture(t)
@@ -59,29 +60,29 @@ func TestFileTargetsIncludeAFunctionAddedDuringTheWait(t *testing.T) {
 			require.Zero(t, tc.found(resultJSON(t, callFacadeThroughMiddleware(t, s, t.Context(), "change", request()))))
 
 			report()
-			published := make(chan struct{})
-			go func() {
-				defer close(published)
-				time.Sleep(200 * time.Millisecond)
+			publishTarget := func() {
 				mutate()
 				s.graph.AddNode(viewRepoNode(added, "Added", graph.KindFunction, "repo/target.go", 5))
 				call(added, "repo/db.go::Query", "repo/target.go")
-				if tc.callerLag > 0 {
-					report(target)
-					time.Sleep(tc.callerLag)
-					mutate()
-				}
+				report(target)
+			}
+			publishCaller := func() {
+				mutate()
 				s.graph.AddNode(viewRepoNode("repo/late.go::LateCaller", "LateCaller", graph.KindFunction, "repo/late.go", 1))
 				call("repo/late.go::LateCaller", added, "repo/late.go")
 				report(target, caller)
-			}()
+			}
+			waits := []func(){func() { publishTarget(); publishCaller() }}
+			if tc.callerLater {
+				waits = []func(){publishTarget, publishCaller}
+			}
+			onFreshnessWait(s, waits...)
 			res := callFacadeThroughMiddleware(t, s, t.Context(), "change", request())
-			<-published
 			fields := requireFreshLabels(t, res)
 			payload := resultJSON(t, res)
 			require.Equal(t, float64(1), tc.found(payload), "the function added during the wait is missing: %v", payload)
 			require.Equal(t, true, fields["fresh"], "%v", fields)
-			require.GreaterOrEqual(t, fields["waited_ms"], float64(100)+float64(tc.callerLag.Milliseconds()), "the label must carry the whole wait")
+			require.GreaterOrEqual(t, fields["waited_ms"], float64(freshnessPollMS*len(waits)), "the label must carry the whole wait")
 		})
 	}
 }

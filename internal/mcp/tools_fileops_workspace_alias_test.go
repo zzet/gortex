@@ -143,6 +143,56 @@ func TestResolveFilePath_WorkspaceFolderAliasCollision(t *testing.T) {
 	})
 }
 
+// project also has a .config folder, without the file that is read.
+func TestReadFile_WorkspaceFolderAliasWithOnlyTheFolderElsewhere(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	config, project := filepath.Join(workspace, ".config"), filepath.Join(workspace, "project")
+	for prefix, root := range map[string]string{"app-config": config, "project": project} {
+		gitInitWorktreeRepo(t, root)
+		trackRepoPrefix(t, srv, map[string]any{"path": root, "name": prefix})
+	}
+	other := filepath.Join(project, ".config")
+	require.NoError(t, os.MkdirAll(other, 0o755))
+	for _, file := range []string{filepath.Join(config, "settings.md"), filepath.Join(config, "both.md"), filepath.Join(other, "both.md")} {
+		require.NoError(t, os.WriteFile(file, []byte("from "+filepath.Base(filepath.Dir(filepath.Dir(file)))), 0o644))
+	}
+	ctx := WithSessionCWD(context.Background(), workspace)
+	read := func(path string) (*mcplib.CallToolResult, error) {
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"path": path}
+		return srv.handleReadFile(ctx, req)
+	}
+
+	result, err := read(".config/settings.md")
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%+v", result.Content)
+	require.Contains(t, extractTextFromContent(t, result.Content), "app-config/settings.md")
+
+	for _, path := range []string{".config/both.md", ".config/missing.md"} {
+		result, err = read(path)
+		require.NoError(t, err)
+		require.True(t, result.IsError, path)
+		require.Contains(t, extractTextFromContent(t, result.Content), errPathUnresolved.Error())
+	}
+
+	// A write may be meant for a new file in project.
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"path": ".config/settings.md", "content": "replacement"}
+	result, err = srv.handleWriteFile(ctx, req)
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.NoFileExists(t, filepath.Join(other, "settings.md"))
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		require.NoError(t, os.Chmod(other, 0o600))
+		t.Cleanup(func() { _ = os.Chmod(other, 0o755) })
+		result, err = read(".config/settings.md")
+		require.NoError(t, err)
+		require.True(t, result.IsError, "a folder that can't be searched may hold the file")
+	}
+}
+
 func TestResolveFilePath_WorkspaceFolderAliasDoesNotSwitchCheckouts(t *testing.T) {
 	srv, _ := newWorktreeMCPServer(t)
 	workspace := t.TempDir()

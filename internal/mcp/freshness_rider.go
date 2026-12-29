@@ -2152,6 +2152,9 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 			// nothing pending, the handler's walk stays under the cap.
 			releaseDispatchSlot(ctx)
 		}
+		if hook := s.freshnessWaitHook; hook != nil {
+			hook()
+		}
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():

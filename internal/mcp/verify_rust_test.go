@@ -14,6 +14,29 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
+func TestFacadeVerifyRustConditionReturn(t *testing.T) {
+	file, err := languages.NewRustExtractor().Extract("lib.rs", []byte(`fn allowed() -> bool { true }
+fn run() { if crate::allowed() {} }`))
+	require.NoError(t, err)
+	defer file.Tree.Release()
+	g := graph.New()
+	g.AddBatch(file.Nodes, file.Edges)
+	resolver.ResolveRustScopeCalls(g)
+	req := makeReq("change", map[string]any{
+		"operation": "verify", "source": map[string]any{"changes": []map[string]any{{
+			"symbol_id": "lib.rs::allowed", "new_signature": "fn allowed() -> Result<bool, String>",
+		}}},
+		"output": map[string]any{"compact": true},
+	})
+	res, err := gateServer(t, g).handleFacade(t.Context(), "change", req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(res))
+	text := compactWitnessPayload(t, res)
+	require.Contains(t, text, "return_usage lib.rs::allowed call_sites:1 condition:1")
+	require.Contains(t, text, "verify_v1\tfalse\t1\t0\t1\t0\n")
+	require.Contains(t, text, "violation\t\"caller_mismatch\"\t\"lib.rs::run\"")
+}
+
 func TestFacadeVerifyRustCallerCoverage(t *testing.T) {
 	const known = "lib.rs::Book.decide"
 	const missing = "tests/common.rs::scenario"
@@ -110,6 +133,30 @@ impl serde::Serialize for X {
 	modified := check("fn fmt(&self, out: &fmt::Formatter<'_>) -> fmt::Result")
 	require.Equal(t, changeUnverified, modified.State)
 	require.Contains(t, modified.Detail, "unresolved Rust trait override Display.fmt")
+}
+
+func TestChangeSessionRustTraitMove(t *testing.T) {
+	const source = `trait Gate { fn ready(&self) -> bool; }
+struct Book;
+impl Book { fn ready(&self) -> u8 { 1 } }
+fn run(book: &Book) -> u8 { book.ready() }`
+	file, err := languages.NewRustExtractor().Extract("lib.rs", []byte(source))
+	require.NoError(t, err)
+	defer file.Tree.Release()
+	g := graph.New()
+	g.AddBatch(file.Nodes, file.Edges)
+	resolver.ResolveRustScopeCalls(g)
+
+	// The parameters still match. Only verification against the proposed
+	// trait can catch that the implementation returns the wrong type.
+	const id = "lib.rs::Book.ready"
+	const proposal = "impl Gate for Book { fn ready(&self) -> u8 { 1 } }"
+	match := analysis.CompareSignature(g, g.GetNode(id), proposal)
+	check := gateServer(t, g).changeCheckFor(t.Context(), g, id, proposal, match, changeWitness{}, true, nil, &changeWork{})
+	require.Equal(t, changeIncompatible, check.State, check.Detail)
+	require.Len(t, check.Sites, 1)
+	require.Equal(t, "interface_violation", check.Sites[0].Kind)
+	require.Equal(t, "lib.rs::Gate.ready", check.Sites[0].SymbolID)
 }
 
 func TestChangeSessionRustShape(t *testing.T) {

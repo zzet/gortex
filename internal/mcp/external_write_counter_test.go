@@ -113,6 +113,26 @@ func TestToolWriteInProgressIsNoExternalWrite(t *testing.T) {
 	require.Zero(t, pendingFileProjections.externalWrites.Load())
 }
 
+// A deferred parse retains commit ownership without holding the path lock.
+func TestRetainedProjectionDoesNotHideExternalWrite(t *testing.T) {
+	s, path, _, _ := eventProjectionFixture(t)
+	key := pathkey.MutationKey(path)
+	_, release, err := acquireMutationPath(t.Context(), path)
+	require.NoError(t, err)
+	noteProjectionPathCommit(key, 1)
+	retained := retainProjectionPathCommit(key, 1)
+	release()
+	require.NotNil(t, retained)
+	defer releaseProjectionPathCommit(key, retained)
+	require.False(t, mutationPathBusy(key))
+	require.True(t, projectionPathCommitCurrent(key, retained, 1))
+
+	require.NoError(t, os.WriteFile(path, []byte("package main\n\nfunc EventC() {}\n"), 0o600))
+	_, err = s.projectCurrentTrackedFile(t.Context(), t.Context(), path, "main.go", "main.go")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, pendingFileProjections.externalWrites.Load())
+}
+
 // A tool write whose projection is refused leaves the old projection on the
 // path. The next read finds the tool's own bytes there.
 func TestRefusedToolProjectionIsNoExternalWrite(t *testing.T) {

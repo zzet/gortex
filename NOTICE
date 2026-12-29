@@ -6,16 +6,6 @@ LICENSE.md). It includes software developed by third parties.
 
 ------------------------------------------------------------------------
 
-Bundled (vendored) dependencies:
-
-* internal/thirdparty/fswatcher/
-  A patched copy of github.com/sgtdi/fswatcher.
-  Copyright (c) 2025 sgtdi
-  Licensed under the MIT License.
-  License: internal/thirdparty/fswatcher/LICENSE
-
-------------------------------------------------------------------------
-
 External Go-module dependencies are fetched at build time via `go build`
 and not vendored in this repository. Their licenses are available in the
 module cache (`go env GOMODCACHE`) and listed in THIRD_PARTY_NOTICES.md.

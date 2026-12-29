@@ -346,32 +346,48 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@4"; got != want {
 			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
 		}
+		// Unchanged files also need the import binding on their parent edges.
+		previous := snapshotJSON(t, map[string]int{
+			"javascript": 14, "typescript": 23, "python": 16, "go": 23,
+			"vue": 10, "svelte": 9, "astro": 9,
+		})
+		wantStale := []string{"astro", "go", "javascript", "python", "svelte", "typescript", "vue"}
+		if got := ExtractorVersionStaleLangs(previous); !reflect.DeepEqual(got, wantStale) {
+			t.Errorf("snapshot without parent import bindings = %v, want %v", got, wantStale)
+		}
 		// Previous JS/TS rows lack evidence of directly named exports.
 		if got := ExtractorVersionStaleLangs(
 			snapshotJSON(t, map[string]int{"javascript": 2, "typescript": 3})); !reflect.DeepEqual(got, []string{"javascript", "typescript"}) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
 		for path, want := range map[string]string{
-			"model.js":     policySalt + "|javascript@15",
-			"model.ts":     policySalt + "|typescript@24",
-			"model.tsx":    policySalt + "|typescript@24",
-			"model.mts":    policySalt + "|typescript@24",
-			"model.cts":    policySalt + "|typescript@24",
-			"App.vue":      policySalt + "|vue@11",
-			"App.svelte":   policySalt + "|svelte@10",
-			"App.astro":    policySalt + "|astro@10",
-			"model.py":     policySalt + "|python@17",
-			"model.pyi":    policySalt + "|python@17",
+			"model.js":     policySalt + "|javascript@16",
+			"model.ts":     policySalt + "|typescript@25",
+			"model.tsx":    policySalt + "|typescript@25",
+			"model.mts":    policySalt + "|typescript@25",
+			"model.cts":    policySalt + "|typescript@25",
+			"App.vue":      policySalt + "|vue@12",
+			"App.svelte":   policySalt + "|svelte@11",
+			"App.astro":    policySalt + "|astro@11",
+			"model.py":     policySalt + "|python@19",
+			"model.pyi":    policySalt + "|python@19",
 			"Model.java":   policySalt + "|java@9",
-			"Client.kt":    policySalt + "|kotlin@6",
+			"Client.kt":    policySalt + "|kotlin@7",
 			"app.dart":     policySalt + "|dart@3",
-			"Client.swift": policySalt + "|swift@5",
+			"Client.swift": policySalt + "|swift@6",
 			"Client.scala": policySalt + "|scala@5",
 			"index.htm":    policySalt + "|html@5",
 			"_helpers.tpl": policySalt + "|helm@2",
 			"model.ml":     policySalt + "|ocaml@3",
 			"model.mli":    policySalt + "|ocaml@3",
 			"app.json5":    policySalt + "|json@3",
+			"app.res":      policySalt + "|rescript@2",
+			"app.resi":     policySalt + "|rescript@2",
+			"app.erl":      policySalt + "|erlang@2",
+			"app.hrl":      policySalt + "|erlang@2",
+			"app.fs":       policySalt + "|fsharp@2",
+			"app.fsi":      policySalt + "|fsharp@2",
+			"app.fsx":      policySalt + "|fsharp@2",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
@@ -399,12 +415,17 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@3"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@10"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@11"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
 		for _, path := range []string{"include/widget.H", "src/widget.C"} {
-			if got, want := merkleSaltFor(path), policySalt+"|cpp@10"; got != want {
+			if got, want := merkleSaltFor(path), policySalt+"|cpp@11"; got != want {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
+			}
+		}
+		for _, path := range []string{"Experts/Trend.mq4", "Experts/Trend.mq5", "Include/Trade.mqh"} {
+			if got, want := merkleSaltFor(path), policySalt+"|mql@2"; got != want {
+				t.Errorf("MQL extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
 		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@"+strconv.Itoa(extractorVersions["toml"]); got != want {
@@ -413,7 +434,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or
 		// Objective-C extractor bump must reach an unchanged header too.
-		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@10|objc@4"; got != want {
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@11|objc@4"; got != want {
 			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
@@ -456,6 +477,21 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("ExtractorLangForFile(unknown) = %q, want \"\"", got)
 		}
 	})
+}
+
+func TestShaderExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewShaderExtractor().Extensions() {
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "shader" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|shader@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "shader")); !reflect.DeepEqual(got, []string{"shader"}) {
+		t.Fatalf("an index without a shader version must restage shader only: got %v", got)
+	}
 }
 
 func TestDelphiFormExtractorVersionReachesUnchangedFiles(t *testing.T) {

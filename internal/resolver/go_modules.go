@@ -222,6 +222,41 @@ func goRootDir(repoPrefix string) string {
 	return repoPrefix
 }
 
+// bindGoRootPackage links e to the package that goRootPackageByClause finds. The
+// link keeps its import path: when the declaration moves to another file, the
+// name alone doesn't say which package it was.
+func (r *Resolver) bindGoRootPackage(e *graph.Edge, importPath, repo string, candidates []*graph.Node, gate goImportCandidateGate) bool {
+	if trackedGoImport(r.goModulePaths, importPath) {
+		return false
+	}
+	c := r.goRootPackageByClause(e, importPath, repo, candidates, gate)
+	if c == nil {
+		return false
+	}
+	e.Meta = maps.Clone(e.Meta)
+	if e.Meta == nil {
+		e.Meta = make(map[string]any)
+	}
+	e.Meta[goSelectorMeta] = importPath + "::" + c.Name
+	e.To = c.ID
+	e.CrossRepo = false
+	return true
+}
+
+// goRootPackageGuardKeep reports whether the import path that e has kept still
+// means the root package that target is in.
+func (r *Resolver) goRootPackageGuardKeep(e *graph.Edge, target *graph.Node) bool {
+	spec, _ := e.Meta[goSelectorMeta].(string)
+	importPath, ok := strings.CutSuffix(spec, "::"+target.Name)
+	if !ok || trackedGoImport(r.goModulePaths, importPath) {
+		return false
+	}
+	probe := *e
+	probe.To = graph.UnresolvedMarker + "extern::" + spec
+	gate := r.goImportGateForEdge(&probe, importPath)
+	return r.goRootPackageByClause(&probe, importPath, r.callerRepoPrefix(e), []*graph.Node{target}, gate) != nil
+}
+
 // goRootPackageByClause finds an imported name in the package at the root of a
 // repository without a go.mod. The package clause must match the import, and
 // the repository must show that it lives at that path (goRootPathProven).
@@ -244,7 +279,7 @@ func (r *Resolver) goRootPackageByClause(e *graph.Edge, importPath, repo string,
 	}
 	var match *graph.Node
 	for _, c := range candidates {
-		if c.RepoPrefix == repo && c.Language == "go" && goPackageLevelKind(c.Kind) && r.dirFor(c.FilePath) == root && r.goPackageForNode(c) == name {
+		if c.RepoPrefix == repo && c.Language == "go" && goPackageLevelKind(c.Kind) && r.dirFor(c.FilePath) == root && r.goPackageForNode(c) == name && !goExternalTestPackage(c.FilePath, name) {
 			match = pickGoModuleCandidate(match, c)
 		}
 	}
@@ -520,8 +555,18 @@ func (r *Resolver) tryResolvePreservedGoSelector(e *graph.Edge, funcName string,
 	probe := *e
 	probe.To = graph.UnresolvedMarker + "extern::" + spec
 	gate := r.goImportGateForEdge(&probe, importPath)
-	if !r.resolveGoModuleExtern(&probe, importPath, r.callerRepoPrefix(e), gate.filterNodes(candidates), stats) {
-		return false
+	caller := r.callerRepoPrefix(e)
+	if !r.resolveGoModuleExtern(&probe, importPath, caller, gate.filterNodes(candidates), stats) {
+		if !r.bindGoRootPackage(&probe, importPath, caller, candidates, gate) {
+			if r.goModules[caller] != "" || trackedGoImport(r.goModulePaths, importPath) {
+				return false
+			}
+			// No file of the root package has the name now. By its name alone, the
+			// use would go to another package and stay there.
+			stats.Unresolved++
+			return true
+		}
+		stats.Resolved++
 	}
 	*e = probe
 	return true

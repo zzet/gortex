@@ -291,6 +291,10 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 					out.refused = true
 				}
 			}
+			if batch != nil && len(batch.phpDeletionDispatchFiles) > 0 && (stats == nil || !stats.WriteRefused) {
+				idx.dispatchDeletionImporterPHPFiles(batch.phpDeletionDispatchFiles)
+				batch.phpDeletionDispatchFiles = nil
+			}
 		})
 		resolve.end()
 		resolveRefused = out.refused
@@ -823,6 +827,14 @@ func (idx *Indexer) hasPendingResolutionRetry() bool {
 	idx.pendingResolutionMu.Lock()
 	defer idx.pendingResolutionMu.Unlock()
 	return idx.pendingResolutionFull || len(idx.pendingResolutionFiles) > 0
+}
+
+// owesResolution reports whether the repository's resolution is not complete: a
+// retry is queued, or passes left parked references in the incoming backlog. The
+// backlog alone holds back only the certificate. Every catch-up goes on with it,
+// also one that was parked, so it needs no retry of its own.
+func (idx *Indexer) owesResolution() bool {
+	return idx.hasPendingResolutionRetry() || idx.resolver.OwesIncoming()
 }
 
 func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode incrementalPathMode) (*IndexResult, error) {
@@ -1622,6 +1634,10 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		}
 	}
 	afterCatchup := func() {}
+	// incomingEvidence spares the cross-repo pass the references that wait on
+	// names whose declarations did not change. It holds only if the pass over the
+	// mutated files was the first to attempt what this mutation unlinked.
+	var incomingEvidence *resolver.IncomingEvidence
 	if needed && !fallbackWholeRepo && len(files) > 0 && idx != nil {
 		// A single-repo workspace has no sibling for cross_repo to bind, so
 		// its ref facts are the last binding write and may certify.
@@ -1633,6 +1649,9 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				return idx.incrementalResolveFilesHook(frontier)
 			}
 			stats := mi.runMasterResolveFilesForRepoObserved(repoPrefix, frontier, false, idx.resolver, batch.publicationStamps().mutationResolveMutexObserver())
+			if exact && !hadCarriedRetry && len(vanished) == 0 && batch != nil && !batch.csharpDependentsResolved {
+				incomingEvidence = stats.IncomingEvidence()
+			}
 			noteBound(stats)
 			idx.observePointRebind(batch, stats)
 			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) && result != nil && result.resolutionErr == nil {
@@ -1744,7 +1763,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			}
 			cross := batch.publicationStamps().beginPatchLap(patchResolve)
 			if !retryWide && len(ownCrossRepoFiles) > 0 {
-				if stats := mi.runCrossRepoResolveMutationFrontiersObserved(ownCrossRepoFiles, ownCrossRepoFiles, ownCrossRepoFiles, batch.publicationStamps().mutationResolveMutexObserver()); stats != nil && stats.WriteRefused {
+				if stats := mi.runCrossRepoResolveForRepo(repoPrefix, incomingEvidence, ownCrossRepoFiles, batch.publicationStamps().mutationResolveMutexObserver(), 0); stats != nil && stats.WriteRefused {
 					recordErr(resolver.ErrReindexWriteRefused)
 				}
 			} else {
@@ -1858,7 +1877,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				otherSemanticFiles = idx.runIncrementalWatcherSemantic(selectedOther)
 				otherCrossFiles := appendUniqueSorted(selectedOther, otherSemanticFiles...)
 				idx.observeIncrementalCatchup("cross_repo", otherCrossFiles)
-				if stats := mi.runCrossRepoResolveMutationFrontiersObservedWithTimeout(otherCrossFiles, otherCrossFiles, otherCrossFiles, nil, opportunisticRetryResolveTimeout); stats != nil && stats.WriteRefused {
+				if stats := mi.runCrossRepoResolveForRepo(repoPrefix, nil, otherCrossFiles, nil, opportunisticRetryResolveTimeout); stats != nil && stats.WriteRefused {
 					otherRefused = true
 				}
 			}

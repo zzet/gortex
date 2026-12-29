@@ -44,10 +44,7 @@ func TestTestTargetsWaitForThePendingTest(t *testing.T) {
 			require.Zero(t, resultJSON(t, callFacadeThroughMiddleware(t, s, t.Context(), "change", freshLabelArgs(args, 20*time.Second)))["total_files"])
 
 			settle := setPendingFile(s, "repo/late_test.go", false)
-			published := make(chan struct{})
-			go func() {
-				defer close(published)
-				time.Sleep(200 * time.Millisecond)
+			onFreshnessWait(s, func() {
 				mutate()
 				s.graph.AddNode(viewRepoNode(added, "Added", graph.KindFunction, "repo/target.go", 5))
 				late := viewRepoNode("repo/late_test.go::TestLate", "TestLate", graph.KindFunction, "repo/late_test.go", 1)
@@ -55,15 +52,14 @@ func TestTestTargetsWaitForThePendingTest(t *testing.T) {
 				s.graph.AddNode(late)
 				call(late.ID, tc.calls, "repo/late_test.go")
 				settle()
-			}()
+			})
 			res := callFacadeThroughMiddleware(t, s, t.Context(), "change", freshLabelArgs(args, 20*time.Second))
-			<-published
 			fields := requireFreshLabels(t, res)
 			payload := resultJSON(t, res)
 			require.Equal(t, float64(1), payload["total_files"], "the test published during the wait is missing: %v", payload)
 			require.Equal(t, "repo/late_test.go", payload["test_targets"].([]any)[0].(map[string]any)["file"])
 			require.Equal(t, true, fields["fresh"], "%v", fields)
-			require.GreaterOrEqual(t, fields["waited_ms"], float64(100), "the label must carry the wait")
+			require.GreaterOrEqual(t, fields["waited_ms"], float64(freshnessPollMS), "the label must carry the wait")
 		})
 	}
 }
@@ -91,13 +87,18 @@ func TestTestTargetsLabelPendingEdits(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, _, _ := explicitFreshnessFixture(t)
 			setPendingTarget(s, tc.failed)
+			// How much of the budget is left once the wait begins depends on the
+			// runner, but the wait must last at least that long.
+			var left time.Duration
+			deadline := time.Now().Add(250 * time.Millisecond)
+			onFreshnessWait(s, func() { left = time.Until(deadline) })
 			res := callFacadeThroughMiddleware(t, s, t.Context(), "change", freshLabelArgs(args, 250*time.Millisecond))
 			fields := requireFreshLabels(t, res)
 			require.Equal(t, false, fields["fresh"], "%v", fields)
 			require.Equal(t, tc.reason, fields["fresh_reason"])
 			require.Equal(t, tc.state, fields["graph_freshness"])
 			if !tc.failed {
-				require.GreaterOrEqual(t, fields["waited_ms"], float64(200), "the label must carry the wait")
+				require.GreaterOrEqual(t, fields["waited_ms"], float64(left.Milliseconds()), "the label must carry the wait")
 			}
 			require.Contains(t, resultJSON(t, res), "coverage_note", "the call must still answer")
 		})

@@ -138,6 +138,8 @@ func TestRustScopeSaveReadsEveryDeclarationOfAName(t *testing.T) {
 		caller := function(file, "caller")
 		nodes := []*graph.Node{
 			caller, function("demo/src/a.rs", "channel"), function("demo/src/z.rs", "channel"), method("demo/src/z.rs", "Zone", "new"),
+			frameworkTestNode("demo", file, file, graph.KindFile, file, "rust", nil),
+			frameworkTestNode("demo", "demo/src/z.rs", "demo/src/z.rs::Zone", graph.KindType, "Zone", "rust", map[string]any{"visibility": "public"}),
 		}
 		for i := range others {
 			path := fmt.Sprintf("demo/src/m%05d.rs", i)
@@ -145,7 +147,7 @@ func TestRustScopeSaveReadsEveryDeclarationOfAName(t *testing.T) {
 		}
 		store := open(t)
 		store.AddBatch(nodes, []*graph.Edge{
-			{From: caller.ID, To: "unresolved::new", Kind: graph.EdgeCalls, FilePath: file, Line: 1, Meta: map[string]any{"rust_path": "Zone::new"}},
+			{From: caller.ID, To: "unresolved::new", Kind: graph.EdgeCalls, FilePath: file, Line: 1, Meta: map[string]any{"rust_path": "crate::z::Zone::new"}},
 			{From: caller.ID, To: "unresolved::channel", Kind: graph.EdgeCalls, FilePath: file, Line: 2, Meta: map[string]any{"rust_path": "a::channel"}},
 		})
 		rep := resolveRustAfterSave(store, file)

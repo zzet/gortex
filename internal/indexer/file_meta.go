@@ -334,6 +334,9 @@ type reparsePendingEnrichmentBatch struct {
 	overtaken     func() bool
 	bodyOvertaken bool
 	bodyRead      fileReadVersion // of the last single-file apply
+	// csharpDependentsResolved is set once reresolveCSharpGlobalUsingDependents
+	// ran a pass over the changed files too, before their catch-up.
+	csharpDependentsResolved bool
 	// endBookkeeping ends the open bookkeeping lap (openBookkeepingLap).
 	endBookkeeping func()
 
@@ -374,6 +377,10 @@ type reparsePendingEnrichmentBatch struct {
 	// JSLexicalRequire call edges were restubbed to their local name and need
 	// outgoing re-resolution plus dataflow/ref-facts refresh.
 	renamedRequireCallers []string
+	// rustMount records that the current indexFile fallback's prior
+	// capture held Rust #[path] mount edges. Consumed and cleared by
+	// reindexIncrementalFallback into its derived plan.
+	rustMount             bool
 	byFile                map[string]bool
 	deferResolverCatchup  bool
 	deferredAffectedFiles map[string]struct{}
@@ -391,6 +398,11 @@ type reparsePendingEnrichmentBatch struct {
 	// deferredPriorBindings are the forward leg's carried bindings
 	// (edit_delta_prior_bindings.go); dropped when the batch deletes files.
 	deferredPriorBindings map[string]resolver.PriorBinding
+	// phpDeletionDispatchFiles are PHP importers of a deleted file. The
+	// deferred catch-up resolves them, then override dispatch fans out the
+	// calls a fresh index would fan out. The batch drops deletionImporters
+	// before that catch-up runs.
+	phpDeletionDispatchFiles []string
 	// priorJSForwarders are forwarding edges (re-exports, forwarded CommonJS
 	// imports) of JS/TS modules evicted earlier in this deferred mutation,
 	// keyed by the module they forwarded. Their fresh copies are not bound

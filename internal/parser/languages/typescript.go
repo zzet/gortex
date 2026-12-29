@@ -255,9 +255,9 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	// post-pass can disambiguate generic pub/sub method names and infer
 	// the broker transport.
 	var importPaths []string
-	// namedImports maps local named-import bindings to their module path
+	// namedImports maps local named-import bindings to their module and export
 	// so bare static receivers (`Buffer.from`) can carry import evidence.
-	namedImports := map[string]string{}
+	namedImports := map[string]jsNamedImport{}
 	// classCarries accumulates (class_declaration node, classID) pairs
 	// as they're matched, so the post-pass can run a single
 	// walkClassMembers per class — covering @Inject consumer edges,
@@ -784,6 +784,7 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	captureExpressInlineHandlers(result, root, filePath, src)
 	captureReactContextRefs(result, root, filePath, src)
 	captureVueSFCImportRefs(result, root, filePath, fileID, src)
+	stampJSParentImports(result.Edges, namedImports)
 	return result, nil
 }
 

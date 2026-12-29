@@ -46,16 +46,10 @@ func TestPreviewEditSimulatesOnTheGraphItWaitedFor(t *testing.T) {
 	require.Empty(t, resultJSON(t, res)["broken_callers"])
 
 	pend()
-	published := make(chan struct{})
-	go func() {
-		defer close(published)
-		time.Sleep(200 * time.Millisecond)
-		publish()
-	}()
+	onFreshnessWait(s, publish)
 	res = callPreviewWait(t, s, args(20*time.Second))
-	<-published
 	meta := requireContractFresh(t, res)
-	require.GreaterOrEqual(t, meta["waited_ms"], int64(100), "the label must carry the wait")
+	require.GreaterOrEqual(t, meta["waited_ms"], int64(freshnessPollMS), "the label must carry the wait")
 	payload := resultJSON(t, res)
 	require.Equal(t, true, payload["freshness"].(map[string]any)["fresh"], "the body disagrees with _meta")
 	require.Len(t, payload["broken_callers"], 1, "the caller published during the wait is missing")

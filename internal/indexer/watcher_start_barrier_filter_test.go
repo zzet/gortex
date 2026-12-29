@@ -153,22 +153,14 @@ func TestStartupBarrierTimeoutHonoursEnvOverride(t *testing.T) {
 	}
 }
 
-// TestBackendWatchPathMatchesReportedEventForm pins that the root handed to the
-// backend is the form the OS reports events in. When the two disagree the
-// backend attaches no path-scoped options at all, so the exclude filter goes
-// silently inert and ignored-tree churn crosses the channel, the aggregator and
-// the storm counter unfiltered.
+// The root handed to the backend must be spelled as in the events it reports.
+// The backend drops an event that lies below none of its roots.
 func TestBackendWatchPathMatchesReportedEventForm(t *testing.T) {
 	raw := t.TempDir()
 	resolved, err := filepath.EvalSymlinks(raw)
 	require.NoError(t, err)
 
-	if runtime.GOOS == "darwin" {
-		require.Equal(t, resolved, backendWatchPath(raw))
-	} else {
-		require.Equal(t, raw, backendWatchPath(raw),
-			"inotify reports paths as registered — resolving would desync the daemon")
-	}
+	require.Equal(t, resolved, backendWatchPath(raw))
 
 	// A path that cannot be resolved is registered as given rather than dropped.
 	missing := filepath.Join(raw, "no-such-dir")

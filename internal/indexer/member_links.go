@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // A Go method's member_of link is recorded in the method's file and names a
@@ -32,13 +33,149 @@ type goTypeOwners struct {
 	added   map[goTypeKey]*graph.Node
 	// elsewhere caches lostTo.
 	elsewhere map[goTypeKey]string
+	// open are the types in fresh whose members in other files name them, and
+	// gained the names that a file declares more often than before.
+	open   map[string]*graph.Node
+	gained map[repoName]struct{}
 }
 
-func newGoTypeOwners(g graph.Store, evicted map[string]struct{}, fresh []*graph.Node) *goTypeOwners {
+type repoName struct{ repo, name string }
+
+// namesItsOwner reports the languages whose extractor names the type of a
+// member that the file does not declare, instead of placing it in the file.
+func namesItsOwner(n *graph.Node) bool {
+	return n != nil && (n.Language == "rust" || n.Language == "swift") && (n.Kind == graph.KindType || n.Kind == graph.KindInterface) &&
+		stringMeta(n.Meta, "receiver") == "" && n.Meta["rust_in_impl"] != true // associated types
+}
+
+// typePlace is what a name in another file needs to mean this type, besides its
+// file: the module or the type around it, and in Swift its access level.
+func typePlace(n *graph.Node) string {
+	if !namesItsOwner(n) {
+		return ""
+	}
+	access := ""
+	if n.Language == "swift" {
+		access = stringMeta(n.Meta, "visibility")
+	}
+	return stringMeta(n.Meta, "scope_mod") + "\x1f" + stringMeta(n.Meta, "swift_outer") + "\x1f" + access
+}
+
+func newGoTypeOwners(g graph.Store, evicted map[string]struct{}, prior, fresh []*graph.Node) *goTypeOwners {
+	// By count, not by ID: the ID of a second declaration has its line.
+	type declaration struct {
+		repoName
+		file, place string
+	}
+	counts := make(map[declaration]int)
+	count := func(n *graph.Node, step int) {
+		counts[declaration{repoName{n.RepoPrefix, n.Name}, n.FilePath, typePlace(n)}] += step
+	}
+	open := make(map[string]*graph.Node)
+	for _, n := range fresh {
+		if namesItsOwner(n) {
+			open[n.ID] = n
+			count(n, 1)
+		}
+	}
+	for _, n := range prior {
+		if namesItsOwner(n) {
+			count(n, -1)
+		}
+	}
+	gained := make(map[repoName]struct{})
+	for d, n := range counts {
+		if n > 0 {
+			gained[d.repoName] = struct{}{}
+		}
+	}
+	// A re-export that changes can lead to another type of the name, or to none.
+	reexports := make(map[declaration]int)
+	globs := make(map[declaration]int)
+	for step, nodes := range map[int][]*graph.Node{1: fresh, -1: prior} {
+		for _, n := range nodes {
+			for name, sources := range resolver.RustReexportedNames(n) {
+				reexports[declaration{repoName{n.RepoPrefix, name}, n.FilePath, sources}] += step
+			}
+			if signature := resolver.RustGlobReexportSignature(n); signature != "" {
+				globs[declaration{repoName{n.RepoPrefix, ""}, n.FilePath, signature}] += step
+			}
+		}
+	}
+	for d, n := range reexports {
+		if n != 0 {
+			gained[d.repoName] = struct{}{}
+		}
+	}
+	changedGlobs := make(map[string]string)
+	for d, n := range globs {
+		if n != 0 {
+			changedGlobs[d.file] = d.repo
+		}
+	}
+	// Open existing namesakes just as for an explicit re-export.
+	for repo, names := range resolver.RustGlobOwnerNames(g, changedGlobs) {
+		for _, name := range names {
+			gained[repoName{repo, name}] = struct{}{}
+		}
+	}
 	return &goTypeOwners{
 		g: g, evicted: evicted, added: addedGoTypes(evicted, fresh),
-		elsewhere: make(map[goTypeKey]string),
+		elsewhere: make(map[goTypeKey]string), open: open, gained: gained,
 	}
+}
+
+// movedInFile reports a type whose ID stays, but for another place or for
+// something else. Members in other files may no longer mean it.
+func (o *goTypeOwners) movedInFile(edge *graph.Edge, prior *graph.Node) bool {
+	if edge.Kind != graph.EdgeMemberOf || !namesItsOwner(prior) {
+		return false
+	}
+	now := o.open[prior.ID]
+	return now == nil || typePlace(now) != typePlace(prior)
+}
+
+// membersOfNamesakes opens the member_of links into the other types that have
+// the name of one the batch adds. The resolver then decides between them all,
+// as in a new index. It reads nothing for a batch that adds no such type.
+func (o *goTypeOwners) membersOfNamesakes() []graph.EdgeReindex {
+	names := make(map[string][]string) // by repository
+	for n := range o.gained {
+		names[n.repo] = append(names[n.repo], n.name)
+	}
+	others := make(map[string]*graph.Node)
+	for repo, wanted := range names {
+		for _, nodes := range nodesNamedInRepo(o.g, wanted, repo) {
+			for _, n := range nodes {
+				if _, replaced := o.evicted[n.ID]; !replaced && n.RepoPrefix == repo && namesItsOwner(n) {
+					others[n.ID] = n
+				}
+			}
+		}
+	}
+	if len(others) == 0 {
+		return nil
+	}
+	in := graph.InEdgesByNodeIDsOfKinds(o.g, slices.Sorted(maps.Keys(others)), []graph.EdgeKind{graph.EdgeMemberOf})
+	var moves []graph.EdgeReindex
+	for _, id := range slices.Sorted(maps.Keys(others)) {
+		for _, edge := range in[id] {
+			if edge == nil || edge.FilePath == others[id].FilePath {
+				continue
+			}
+			if _, reparsed := o.evicted[edge.From]; !reparsed {
+				moves = append(moves, openMember(edge, others[id]))
+			}
+		}
+	}
+	return moves
+}
+
+func openMember(edge *graph.Edge, owner *graph.Node) graph.EdgeReindex {
+	move := graph.EdgeReindex{Edge: edge, OldTo: edge.To}
+	graph.StashRestubProvenance(edge)
+	edge.To = graph.UnresolvedMarker + owner.Name
+	return move
 }
 
 // lostTo is the one declaration the package keeps of a type whose own does not
@@ -117,6 +254,10 @@ func linkOffLostTarget(edge *graph.Edge, target *graph.Node, owners *goTypeOwner
 	if edge.Kind != graph.EdgeMemberOf && edge.Kind != graph.EdgeDefines {
 		return nil, edge.Kind != graph.EdgeTests
 	}
+	if edge.Kind == graph.EdgeMemberOf && namesItsOwner(target) {
+		opened := openMember(edge, target)
+		return &opened, false
+	}
 	name, inFile := strings.CutPrefix(edge.To, target.FilePath+"::")
 	if !inFile || edge.FilePath == "" || edge.FilePath == target.FilePath {
 		return nil, false
@@ -138,7 +279,7 @@ func (b *reparsePendingEnrichmentBatch) recordMethodOwners(moves []graph.EdgeRei
 		return
 	}
 	for _, move := range moves {
-		if move.Edge != nil && move.Edge.Kind == graph.EdgeMemberOf {
+		if move.Edge != nil && move.Edge.Kind == graph.EdgeMemberOf && !graph.IsUnresolvedTarget(move.Edge.To) {
 			b.methodOwners = append(b.methodOwners, move.Edge.To)
 		}
 	}
@@ -173,12 +314,13 @@ func (b *reparsePendingEnrichmentBatch) recordRemovedMethodOwners(stages []*incr
 	}
 }
 
-// prefixedGoTypes copies the Go types of an extraction that has not had the
-// repository prefix applied yet, with it applied.
-func (idx *Indexer) prefixedGoTypes(nodes []*graph.Node) []*graph.Node {
+// prefixedTypes copies the types that goTypeOwners knows of an extraction that
+// has not had the repository prefix applied yet, with it applied, and the files
+// with re-exports.
+func (idx *Indexer) prefixedTypes(nodes []*graph.Node) []*graph.Node {
 	var out []*graph.Node
 	for _, n := range nodes {
-		if n == nil || n.Language != "go" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) {
+		if n == nil || !namesItsOwner(n) && stringMeta(n.Meta, "rust_reexports") == "" && (n.Language != "go" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface)) {
 			continue
 		}
 		c := *n
@@ -457,7 +599,8 @@ func keepMethodOwners(edges []*graph.Edge, reuse map[reuseKey]*reuseVal, known f
 	owners := make(map[*graph.Edge]*reuseVal)
 	var ids []string
 	for _, e := range edges {
-		if e == nil || e.Kind != graph.EdgeMemberOf || e.FilePath == "" {
+		// A Rust member that names no type of another file has none there.
+		if e == nil || e.Kind != graph.EdgeMemberOf || e.FilePath == "" || strings.HasSuffix(e.FilePath, ".rs") {
 			continue
 		}
 		name, own := strings.CutPrefix(e.To, e.FilePath+"::")

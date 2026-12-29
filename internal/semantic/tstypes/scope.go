@@ -1,6 +1,8 @@
 package tstypes
 
 import (
+	"strings"
+
 	"github.com/zzet/gortex/internal/graph"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
@@ -90,6 +92,7 @@ type superFact struct {
 	superName string
 	kind      graph.EdgeKind // empty: decide by resolved target kind
 	line      int
+	module    string // the imported module written before the name
 }
 
 // metaFact is one Node.Meta fill: stamp key=value on the symbol node
@@ -320,6 +323,7 @@ func (b *binder) walk(n *sitter.Node, env *scopeEnv) {
 					}
 					b.facts.supers = append(b.facts.supers, superFact{
 						typeName: name, superName: super, kind: s.Kind, line: s.Line,
+						module: importedModule(b.facts.imports, s.Name),
 					})
 				}
 			}
@@ -811,4 +815,16 @@ func isInferenceKeyword(t string) bool {
 		return true
 	}
 	return false
+}
+
+// importedModule is the path of the module that stands before the last part of
+// the written name, "" if an import doesn't bind it.
+func importedModule(imports []Import, written string) string {
+	qualifier := written[:strings.LastIndexByte(written, '.')+1]
+	for _, imp := range imports {
+		if rest, ok := strings.CutPrefix(qualifier, imp.Local+"."); ok && imp.Module != "" {
+			return strings.TrimSuffix(imp.Module+"/"+strings.ReplaceAll(rest, ".", "/"), "/")
+		}
+	}
+	return ""
 }

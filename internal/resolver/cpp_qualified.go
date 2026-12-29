@@ -53,12 +53,26 @@ func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, candidates []*graph.No
 	candidates = slices.DeleteFunc(slices.Clone(candidates), func(c *graph.Node) bool {
 		return c.Kind != graph.KindFunction && c.Kind != graph.KindMethod
 	})
-	fits, proven := r.cppQualifiedCandidates(e, cppScopeOfCall(e), candidates)
+	scope := cppScopeOfCall(e)
+	fits, proven := r.cppQualifiedCandidates(e, scope, candidates)
+	args := scopePositionalArgHints(e.Meta)
+	if len(fits) > 0 {
+		if fits = cppTakingArgs(args, fits); len(fits) == 0 {
+			// One elsewhere fits less well, but takes the arguments. Something
+			// has to tie it to the scope, as the right one may be in a library.
+			fits, _ = r.cppQualifiedCandidates(e, scope, cppTakingArgs(args, candidates))
+			fits = selectNodes(fits, func(c *graph.Node) bool { return r.cppSharesPartOf(scope.name, c) })
+			proven = false
+		}
+		if missed := cppTakingArgs(args, r.cppMissedMembers(e, scope.class, candidates, fits)); len(missed) > 0 {
+			fits = append(slices.Clone(fits), missed...)
+			proven = false
+		}
+	}
 	if len(fits) == 0 {
 		stats.Unresolved++
 		return
 	}
-	args := scopePositionalArgHints(e.Meta)
 	var pick *graph.Node
 	if proven {
 		pick = ResolveCppOverload(args, fits)
@@ -70,10 +84,7 @@ func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, candidates []*graph.No
 	}
 	if pick == nil {
 		proven = proven && len(fits) == 1
-		near := r.nearestCppCandidates(e, fits)
-		if pick = ResolveCppOverload(args, near); pick == nil {
-			pick = near[0]
-		}
+		pick = r.likeliestCppOverload(e, args, fits)
 	}
 	e.To = pick.ID
 	if proven {
@@ -82,6 +93,108 @@ func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, candidates []*graph.No
 		e.Meta["resolution"] = "scope"
 	}
 	stats.Resolved++
+}
+
+// likeliestCppOverload picks one of fits, which args don't tell apart for sure.
+func (r *Resolver) likeliestCppOverload(e *graph.Edge, args []string, fits []*graph.Node) *graph.Node {
+	prefer := func(keep func(c *graph.Node) bool) {
+		if kept := selectNodes(fits, keep); len(kept) > 0 {
+			fits = kept
+		}
+	}
+	prefer(func(c *graph.Node) bool { return r.cppTakesLiterals(e, args, c) })
+	prefer(func(c *graph.Node) bool { return c.FilePath == e.FilePath || r.cppIncludes(e.FilePath, c.FilePath) })
+	fits = r.nearestCppCandidates(e, fits)
+	if pick := ResolveCppOverload(args, fits); pick != nil {
+		return pick
+	}
+	// `f(format, args...)` is likelier than `f(style, format, args...)`.
+	fewest := -1
+	for _, c := range fits {
+		if sig, ok := parseCppCandidate(c); ok && sig.reqParams <= len(args) && (fewest < 0 || sig.reqParams < fewest) {
+			fewest = sig.reqParams
+		}
+	}
+	prefer(func(c *graph.Node) bool {
+		sig, ok := parseCppCandidate(c)
+		return ok && sig.reqParams == fewest
+	})
+	return fits[0]
+}
+
+// cppTakesLiterals reports whether the literals among args can be passed to n. A
+// class of the project only takes one that a constructor of it takes.
+func (r *Resolver) cppTakesLiterals(e *graph.Edge, args []string, n *graph.Node) bool {
+	sig, ok := parseCppCandidate(n)
+	if !ok {
+		return true
+	}
+	for i, arg := range args {
+		if i == len(sig.paramTypes) || arg == cppArgPack {
+			break
+		}
+		if arg != "string" && arg != "null" && !cppArithmetic[arg] {
+			continue
+		}
+		class, shape := cppParamAt(sig, i)
+		if shape.isPointer {
+			if !r.cppMayConvertLiteral(e, arg, class, shape) {
+				return false
+			}
+			continue
+		}
+		named := r.cachedFindNodesByNameInRepoForEdge(class, r.callerRepoPrefix(e), e)
+		if !slices.ContainsFunc(named, func(c *graph.Node) bool { return c.Kind == graph.KindType }) {
+			continue
+		}
+		constructors, takes := 0, false
+		for _, c := range named {
+			constructor, ok := parseCppCandidate(c)
+			if !ok || !cppArityCompatible(constructor, 1) || len(constructor.paramTypes) == 0 || constructor.paramTypes[0] == class {
+				continue
+			}
+			constructors++
+			paramType, param := cppParamAt(constructor, 0)
+			takes = takes || r.cppMayConvertLiteral(e, arg, paramType, param)
+		}
+		if constructors > 0 && !takes {
+			return false
+		}
+	}
+	return true
+}
+
+// cppMayConvertLiteral reports whether a literal can become a paramType without
+// a constructor.
+func (r *Resolver) cppMayConvertLiteral(e *graph.Edge, literal, paramType string, param cppShape) bool {
+	if param.isPointer {
+		// The character type can be wchar_t or a template's Char as well.
+		return literal == "null" || literal == "string" && strings.Contains(strings.ToLower(paramType), "char")
+	}
+	if cppArithmetic[paramType] {
+		return cppArithmetic[literal]
+	}
+	return !slices.ContainsFunc(r.cachedFindNodesByNameInRepoForEdge(paramType, r.callerRepoPrefix(e), e), func(c *graph.Node) bool {
+		return c.Kind == graph.KindType
+	})
+}
+
+// cppMissedMembers returns the candidates that are members of class, but read
+// like functions of its namespace, as a macro in `class API Name {` hides the
+// class from the parser. Its constructor then reads like one too.
+func (r *Resolver) cppMissedMembers(e *graph.Edge, class string, candidates, known []*graph.Node) []*graph.Node {
+	if class == "" {
+		return nil
+	}
+	constructors := selectNodes(r.cachedFindNodesByNameInRepoForEdge(class, r.callerRepoPrefix(e), e), func(n *graph.Node) bool {
+		return n.Kind == graph.KindFunction && n.Language == "cpp" && cppClassOf(n) == ""
+	})
+	return selectNodes(candidates, func(c *graph.Node) bool {
+		return cppClassOf(c) == "" && !slices.Contains(known, c) && slices.ContainsFunc(constructors, func(n *graph.Node) bool {
+			return n.FilePath == c.FilePath && n.StartLine < c.StartLine &&
+				scopeMetaString(n.Meta, MetaScopeNamespace) == scopeMetaString(c.Meta, MetaScopeNamespace)
+		})
+	})
 }
 
 // cppQualifiedCandidates returns the candidates that scope can mean. It reports
@@ -159,6 +272,18 @@ func (r *Resolver) cppLikeliest(e *graph.Edge, qualifier string, fits []*graph.N
 		return named, true
 	}
 	return fits, len(fits) == 1 && !missing(fits[0], r.cppProjectHeaders(fits[0])...)
+}
+
+// cppSharesPartOf reports whether a part of qualifier also names the namespace,
+// the class or the path of n, or the path of a project header n's file includes.
+func (r *Resolver) cppSharesPartOf(qualifier string, n *graph.Node) bool {
+	parts := strings.Split(qualifier, "::")
+	in := func(names []string) bool {
+		return slices.ContainsFunc(names, func(name string) bool { return name != "" && slices.Contains(parts, name) })
+	}
+	return in([]string{cppClassOf(n)}) || in(cppPathParts(cppPathInRepo(n, n.FilePath))) ||
+		cppHasNamespace(n, func(ns string) bool { return in(strings.Split(ns, "::")) }) ||
+		slices.ContainsFunc(r.cppProjectHeaders(n), func(header string) bool { return in(cppPathParts(header)) })
 }
 
 // cppPathInRepo returns file without the name of the repository of n, which says
@@ -325,8 +450,8 @@ func (r *Resolver) cppIncludes(file, target string) bool {
 }
 
 func (r *Resolver) cppIncludesOf(file string) cppIncludeSet {
-	if set, ok := r.cppIncludeMemo[file]; ok {
-		return set
+	if set, ok := r.cppIncludeMemo.Load(file); ok {
+		return set.(cppIncludeSet)
 	}
 	set := cppIncludeSet{files: map[string]bool{}}
 	files := []string{file}
@@ -354,10 +479,7 @@ func (r *Resolver) cppIncludesOf(file string) cppIncludeSet {
 			}
 		}
 	}
-	if r.cppIncludeMemo == nil {
-		r.cppIncludeMemo = make(map[string]cppIncludeSet)
-	}
-	r.cppIncludeMemo[file] = set
+	r.cppIncludeMemo.Store(file, set)
 	return set
 }
 
@@ -375,15 +497,12 @@ func (r *Resolver) cppHeaderNear(header, file string) string {
 
 // isCppFile reports whether file is a file of the project.
 func (r *Resolver) isCppFile(file string) bool {
-	known, ok := r.cppFileMemo[file]
-	if !ok {
-		n := r.cachedGetNode(file)
-		known = n != nil && n.Kind == graph.KindFile
-		if r.cppFileMemo == nil {
-			r.cppFileMemo = make(map[string]bool)
-		}
-		r.cppFileMemo[file] = known
+	if known, ok := r.cppFileMemo.Load(file); ok {
+		return known.(bool)
 	}
+	n := r.cachedGetNode(file)
+	known := n != nil && n.Kind == graph.KindFile
+	r.cppFileMemo.Store(file, known)
 	return known
 }
 

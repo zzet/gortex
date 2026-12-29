@@ -21,6 +21,9 @@ type addedDeclarations struct {
 	owners map[string][]goTypeKey
 	embeds goEmbeddings
 	moves  map[addedMove]bool
+	// dropped are the reuse keys dropReuse and dropReuseOfMoreReferences
+	// opened, so a deletion importer does not bind those calls again by line.
+	dropped []reuseKey
 }
 
 // addedMove is one question to mayMove: a member of target's type is linked, a
@@ -49,21 +52,21 @@ func newAddedDeclarations(g graph.Store, repoPrefix string, ownModules func() ma
 }
 
 // addFile notes every name that fresh declares more often than prior does for
-// one kind and receiver. It ignores IDs, because some contain a line and change
-// when the declaration only moves. Of several declarations with one ID, such as
-// a field and a method of the same name in Rust, the store has only the last
-// one, so only that one counts in fresh. graphPath is the file's path in the
-// store; the fresh nodes and edges may still lack the repository prefix.
+// one kind, receiver and place. It ignores IDs, because some contain a line and
+// change when the declaration only moves. Of several declarations with one ID,
+// such as a field and a method of the same name in Rust, the store has only the
+// last one, so only that one counts in fresh. graphPath is the file's path in
+// the store; the fresh nodes and edges may still lack the repository prefix.
 func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node, freshEdges []*graph.Edge) {
 	type declaration struct {
-		kind           graph.NodeKind
-		receiver, name string
+		kind                  graph.NodeKind
+		receiver, name, place string
 	}
 	counts := make(map[declaration]int)
 	count := func(nodes []*graph.Node, step int) {
 		for _, n := range nodes {
 			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
+				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name, typePlace(n)}] += step
 			}
 		}
 	}
@@ -81,8 +84,40 @@ func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node
 		}
 		a.owners[d.name] = owners
 	}
+	// Two types of a name can also swap their places, and with them their IDs.
+	places := make(map[string]string)
+	for _, n := range prior {
+		if namesItsOwner(n) {
+			_, id, _ := strings.Cut(n.ID, "::")
+			places[id] = typePlace(n)
+		}
+	}
+	for _, n := range stored {
+		_, id, _ := strings.Cut(n.ID, "::")
+		place, known := places[id]
+		if _, noted := a.owners[n.Name]; known && !noted && place != typePlace(n) {
+			a.owners[n.Name] = nil
+		}
+	}
 	if isGo {
 		a.embeds.addFile(graphPath, fresh, freshEdges)
+	}
+}
+
+// addStored notes the names that added files, which are in the store already,
+// declare or import for others.
+func (a *addedDeclarations) addStored(files map[string][]*graph.Node) {
+	for file, nodes := range files {
+		a.addFile(file, nil, nodes, nil)
+		for _, n := range nodes {
+			if n == nil || n.Kind != graph.KindFile {
+				continue
+			}
+			passed, _ := n.Meta[graph.PyReexportsMeta].(map[string]any)
+			for name := range passed {
+				a.owners[name] = append(a.owners[name], goTypeKey{})
+			}
+		}
 	}
 }
 
@@ -104,6 +139,25 @@ func (a *addedDeclarations) dropReuse(reuse map[reuseKey]*reuseVal) {
 		owners, added := a.owners[key.name]
 		if added && (!confirmedGoBind(key, bind) || a.mayMove(key, bind, owners)) {
 			poisonReuse(reuse, key)
+			a.dropped = append(a.dropped, key)
+		}
+	}
+}
+
+// dropLineReuse forgets the line binds of calls whose plain reuse key an added
+// declaration opened. Line reuse exists so a deletion can poison the shared key
+// and still restore a surviving call; it must not put back a call that this
+// save left open because the added declaration may take it.
+func (a *addedDeclarations) dropLineReuse(lines map[lineReuseKey]*reuseVal) {
+	if a == nil || len(lines) == 0 || len(a.dropped) == 0 {
+		return
+	}
+	for lineKey := range lines {
+		for _, key := range a.dropped {
+			if lineKey.from == key.from && lineKey.kind == key.kind && lineKey.name == key.name {
+				delete(lines, lineKey)
+				break
+			}
 		}
 	}
 }
@@ -136,6 +190,7 @@ func (a *addedDeclarations) dropReuseOfMoreReferences(reuse map[reuseKey]*reuseV
 	for bind, key := range confirmed {
 		if len(lines[bind]) > bind.lines {
 			poisonReuse(reuse, key)
+			a.dropped = append(a.dropped, key)
 		}
 	}
 }

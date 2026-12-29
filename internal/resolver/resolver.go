@@ -39,18 +39,35 @@ const (
 	resolvePendingPageBytes    = 16 << 20
 )
 
+type unresolvedStreamPhase uint8
+
+const (
+	unresolvedPhaseImports unresolvedStreamPhase = iota
+	unresolvedPhaseNonImports
+)
+
+func isImportPhaseEdgeKind(kind graph.EdgeKind) bool {
+	return kind == graph.EdgeImports || kind == graph.EdgeReExports
+}
+
 // unresolvedEdgeStream keeps ResolveAll's raw pending corpus outside Go's
 // retained heap. SQLite uses a stable rowid high-water/keyset scan; legacy
-// stores use the early-stoppable iterator and retain at most one bounded page.
+// stores use the early-stoppable iterator and retain at most one bounded page
+// per bucket. Both backends replay all pending EdgeImports and EdgeReExports
+// pages before any non-import page so import-derived reachability and barrel
+// re-export evidence do not depend on shard order or page boundaries.
 type unresolvedEdgeStream struct {
-	ctx        context.Context
-	pager      graph.UnresolvedEdgePager
-	scan       graph.UnresolvedEdgeScan
-	legacy     *unresolvedLegacySpool
-	afterID    int64
-	initErr    error
-	countKnown bool
-	exhausted  bool
+	ctx             context.Context
+	pager           graph.UnresolvedEdgePager
+	scan            graph.UnresolvedEdgeScan
+	legacy          *unresolvedLegacySpool
+	afterID         int64
+	initErr         error
+	countKnown      bool
+	exhausted       bool
+	phase           unresolvedStreamPhase
+	lastPageImports bool
+	pageRows        int
 }
 
 func newUnresolvedEdgeStream(store graph.Store) *unresolvedEdgeStream {
@@ -98,14 +115,79 @@ func (s *unresolvedEdgeStream) close() {
 
 func (s *unresolvedEdgeStream) nextPage() ([]*graph.Edge, bool, error) {
 	if s.exhausted {
+		s.lastPageImports = false
 		return nil, true, nil
 	}
 	if s.initErr != nil {
 		return nil, false, s.initErr
 	}
 	if s.pager != nil {
+		return s.nextPagerPage()
+	}
+
+	maxRows := resolvePendingPageRows
+	if s.pageRows > 0 {
+		maxRows = s.pageRows
+	}
+	page, isImports, exhausted, err := s.legacy.nextPage(maxRows, resolvePendingPageBytes)
+	if err != nil {
+		return nil, false, err
+	}
+	s.lastPageImports = isImports
+	s.exhausted = exhausted
+	return page, exhausted, nil
+}
+
+func (s *unresolvedEdgeStream) nextPagerPage() ([]*graph.Edge, bool, error) {
+	maxRows := resolvePendingScanPageRows
+	if s.pageRows > 0 {
+		maxRows = s.pageRows
+	}
+	for {
+		if s.phase == unresolvedPhaseImports {
+			importScan := s.scan
+			importScan.Kinds = []graph.EdgeKind{graph.EdgeImports, graph.EdgeReExports}
+			page, err := s.pager.ReadUnresolvedEdgePage(
+				s.ctx, importScan, s.afterID, maxRows, resolvePendingPageBytes,
+			)
+			if err != nil {
+				return nil, false, err
+			}
+			if page.NextID <= s.afterID && !page.Exhausted {
+				return nil, false, fmt.Errorf("unresolved edge pager did not advance after %d", s.afterID)
+			}
+			// Defensive filter: scan.Kinds is part of the pager contract, and
+			// phase 2 visits any non-import row that slips through here.
+			var imports []*graph.Edge
+			for _, edge := range page.Edges {
+				if edge != nil && isImportPhaseEdgeKind(edge.Kind) {
+					imports = append(imports, edge)
+				}
+			}
+			if page.Exhausted {
+				s.phase = unresolvedPhaseNonImports
+				s.afterID = 0
+				if len(imports) > 0 {
+					s.lastPageImports = true
+					s.exhausted = false
+					return imports, false, nil
+				}
+				continue
+			}
+			s.afterID = page.NextID
+			if len(imports) > 0 {
+				s.lastPageImports = true
+				s.exhausted = false
+				return imports, false, nil
+			}
+			continue
+		}
+
+		// Phase 2: non-import edges only. Filter out import-phase kinds in Go
+		// so EdgeImports and EdgeReExports that remained unresolved after
+		// phase 1 are neither re-processed nor double-counted.
 		page, err := s.pager.ReadUnresolvedEdgePage(
-			s.ctx, s.scan, s.afterID, resolvePendingScanPageRows, resolvePendingPageBytes,
+			s.ctx, s.scan, s.afterID, maxRows, resolvePendingPageBytes,
 		)
 		if err != nil {
 			return nil, false, err
@@ -114,16 +196,23 @@ func (s *unresolvedEdgeStream) nextPage() ([]*graph.Edge, bool, error) {
 			return nil, false, fmt.Errorf("unresolved edge pager did not advance after %d", s.afterID)
 		}
 		s.afterID = page.NextID
-		s.exhausted = page.Exhausted
-		return page.Edges, s.exhausted, nil
+		nonImports := make([]*graph.Edge, 0, len(page.Edges))
+		for _, edge := range page.Edges {
+			if edge != nil && !isImportPhaseEdgeKind(edge.Kind) {
+				nonImports = append(nonImports, edge)
+			}
+		}
+		if page.Exhausted {
+			s.lastPageImports = false
+			s.exhausted = true
+			return nonImports, true, nil
+		}
+		if len(nonImports) > 0 {
+			s.lastPageImports = false
+			s.exhausted = false
+			return nonImports, false, nil
+		}
 	}
-
-	page, exhausted, err := s.legacy.nextPage(resolvePendingPageRows, resolvePendingPageBytes)
-	if err != nil {
-		return nil, false, err
-	}
-	s.exhausted = exhausted
-	return page, exhausted, nil
 }
 
 // resolveProfileStarted guards the one-shot GORTEX_RESOLVE_CPUPROFILE capture
@@ -262,6 +351,17 @@ type ResolveStats struct {
 	// makes a claim about a count of REFERENCES, so charging the second leg
 	// again would report twice the hole that exists.
 	IncomingAdmissionDropped int `json:"incoming_admission_dropped,omitempty"`
+	// IncomingPages is how many pages resolved an incoming leg that the ceiling
+	// had refused (finishIncomingLeg). Refused and Dropped then report only what
+	// the pages left for a later pass (IncomingBacklog).
+	IncomingPages int `json:"incoming_pages,omitempty"`
+
+	// pageIncoming is set for a pass that resolves a refused incoming leg in
+	// pages, and incomingOverflow is what is left for them.
+	pageIncoming     bool
+	incomingOverflow *incomingOverflow
+	// changedKeys is what IncomingEvidence reports, nil without evidence.
+	changedKeys map[string]struct{}
 
 	// incomingAdmissionCharged is the set of refused key sets already charged
 	// to IncomingAdmissionDropped: each admission's key-set digest
@@ -378,7 +478,12 @@ func logIncomingAdmissionRefusal(logger *zap.Logger, leg string, stubKeys int, f
 // incoming leg's completeness fact before it looks at frontier.pending, which
 // a refusal has already emptied of every incoming entry.
 func recordFrontierIncomingAdmission(logger *zap.Logger, stats *ResolveStats, frontier incrementalFileFrontier, leg string) {
+	stats.noteChangedKeys(frontier)
 	recordIncomingAdmission(stats, frontier.stubKeys, frontier.incomingAdmission, frontier.incomingRefusal)
+	if frontier.incomingAdmission.Refused && stats.pageIncoming {
+		stats.incomingOverflow = &incomingOverflow{parked: frontier.parkedRows, carry: frontier.carry}
+		return
+	}
 	logIncomingAdmissionRefusal(logger, leg, len(frontier.stubKeys), frontier.incomingAdmission, frontier.incomingRefusal)
 }
 
@@ -408,10 +513,10 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
-	// cppIncludeMemo and cppFileMemo hold what cppIncludes found out while the
-	// guard checks one batch of calls.
-	cppIncludeMemo map[string]cppIncludeSet
-	cppFileMemo    map[string]bool
+	// cppIncludeMemo and cppFileMemo hold what cppIncludes found out in one pass,
+	// or while the guard checks one batch of calls.
+	cppIncludeMemo sync.Map // file path -> cppIncludeSet
+	cppFileMemo    sync.Map // file path -> bool
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
@@ -613,6 +718,8 @@ type Resolver struct {
 	targetMarks   map[string]map[string]string
 	rustReexports map[string][]string // the paths that a file re-exports, under the same lock
 	rustLibraries rustLibraryNames    // under the same lock
+	rustExamples  rustExampleCache    // Cargo example target keys, cleared with the lookup caches
+	swiftPackages map[string]bool     // manifests looked for, under the same lock
 
 	nodesByName     map[string][]*graph.Node
 	nodesByQualName map[string][]*graph.Node
@@ -654,13 +761,15 @@ type Resolver struct {
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
 	goRootPathProof sync.Map // goRootPath -> func() bool, cleared after each pass
+	declSpansByFile sync.Map // file path -> []declSpan, cleared after each pass
 
-	// Page-local JS/TS binding and file evidence. Adjacency is prefetched
+	// Page-local JS/TS and Rust import evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
-	importsByCaller map[string]*callerImportEvidence
-	importOutByFile map[string][]*graph.Edge
-	requireNodeByID map[string]*graph.Node
-	importFilesMu   sync.RWMutex
+	importsByCaller    map[string]*callerImportEvidence
+	importOutByFile    map[string][]*graph.Edge
+	requireNodeByID    map[string]*graph.Node
+	rustValueProviders rustCargoProviders
+	importFilesMu      sync.RWMutex
 
 	// csharpNSByFile memoises each C# file's visible namespaces (usings
 	// + own namespace chain). Built lazily inside the parallel resolve
@@ -712,6 +821,20 @@ type Resolver struct {
 	// single-file index path. nil on every batch/whole-graph pass.
 	incrementalSkip      map[string]struct{}
 	incrementalTerminals map[graph.EdgeIdentity]*graph.Edge
+	// phpDispatchFiles, when set, limits a PHP override-dispatch pass to
+	// calls recorded in those files. A deletion importer is re-resolved
+	// without the whole-graph tail, and its untyped calls have to fan out
+	// the way a full index does.
+	phpDispatchFiles map[string]struct{}
+	// phpDispatchDirect / phpDispatchClosure cache the PHP hierarchy for one
+	// file-scoped dispatch. That pass used to rebuild it for the unresolved
+	// walk, the heuristic rebind, and the interface sibling restore.
+	// phpDispatchLazy fills those maps for the names the scoped pass asks
+	// about, instead of walking every type in the store.
+	phpDispatchDirect         map[string]map[string]bool
+	phpDispatchClosure        map[string]map[string]bool
+	phpDispatchHierarchyBuilt bool
+	phpDispatchLazy           *phpLazyHierarchy
 	// priorBindings are the forward leg's carried bindings (prior_bindings.go);
 	// carriedReindex / carriedJobs are the carried edges awaiting the outgoing
 	// leg's apply.
@@ -779,6 +902,10 @@ type Resolver struct {
 	// resolvePendingPageRows. Test-only injection point so multi-page drain
 	// behaviour is exercisable without thousand-row fixtures.
 	lspSpoolPageRows int
+	// pendingPageRows overrides the unresolved-edge stream page size; zero uses
+	// resolvePendingScanPageRows (native pager) or resolvePendingPageRows
+	// (legacy spool). Test-only injection point for page-boundary tests.
+	pendingPageRows int
 	// lspNow overrides the clock the expensive-path cutoff reads; nil uses
 	// time.Now. Test-only injection point — cutoff tests must not sleep.
 	lspNow func() time.Time
@@ -794,6 +921,8 @@ type Resolver struct {
 	// placeholder's complete adjacency again (see placeholder_sources.go).
 	// Reset at pass start; touched only from the pass's serial apply phases.
 	placeholderSrcIdx placeholderSourceIndex
+	// incomingBacklog has the parked references that passes left to a later one.
+	incomingBacklog *IncomingBacklog
 	// lspDeferredRetry preserves only budget-skipped LSP work across
 	// ResolveAll calls. This is required for heuristic-resolved edges: after
 	// the heuristic rewrites To they no longer appear in
@@ -899,6 +1028,7 @@ func New(g graph.Store) *Resolver {
 		mu:                   g.ResolveMutex(),
 		logger:               zap.NewNop(),
 		lspResolvePassBudget: lspResolvePassBudgetFromEnv(),
+		incomingBacklog:      NewIncomingBacklog(),
 	}
 	r.setDefaultWriteCounterSource(g)
 	return r
@@ -969,6 +1099,9 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.pendingAttribFiles = nil
 	r.goImportsByFile.Clear()
 	r.goRootPathProof.Clear()
+	r.declSpansByFile.Clear()
+	r.cppIncludeMemo.Clear()
+	r.cppFileMemo.Clear()
 	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
@@ -1934,6 +2067,14 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer r.finishLSPSpoolLocked()
+	if _, durable := r.graph.(graph.InEdgePageReader); durable {
+		restore := r.incomingBacklog.settle(false, r.scope)
+		defer func() {
+			if retErr != nil || retStats == nil || retStats.WriteRefused {
+				restore()
+			}
+		}()
+	}
 	retryOpts := RetryTakeOpts{
 		Repos:       r.scope,
 		AllRepos:    len(r.scope) == 0,
@@ -1986,6 +2127,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	// deliberately precedes every workspace index and backend bulk pass: a warm
 	// no-op pays one indexed pending query, not several whole-graph scans.
 	pendingStream := r.prepareResolveAllStream(ctx)
+	pendingStream.pageRows = r.pendingPageRows
 	defer pendingStream.close()
 	// Push the scoped pass's row filters into the store: ScopeFilter drops
 	// rows edgeInResolveScope provably never reconsiders, and SkipTerminal
@@ -2266,9 +2408,24 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	applyStoreElapsed := time.Duration(0)
 	applyPlaceholderElapsed := time.Duration(0)
 	applyGuardSpoolElapsed := time.Duration(0)
+	sawImportsPhase := len(pending) > 0 && pendingStream.lastPageImports
 	for {
 		if err := ctx.Err(); err != nil {
 			return resolveError(err)
+		}
+		if sawImportsPhase && !pendingStream.lastPageImports {
+			// Clear caches that can retain pre-resolution EdgeImports or
+			// EdgeReExports targets loaded during phase 1: goImportsByFile
+			// records filePathDir(e.To) from callerOutEdges, and
+			// clearImportEvidence drops importOutByFile, importsByCaller, and
+			// requireNodeByID. reachabilityFiles never stores files with
+			// unresolved imports, and importAdjacency is already invalidated
+			// per file via importDirtyFiles/importEdgeGen.
+			r.goImportsByFile.Clear()
+			r.clearImportEvidence()
+			sawImportsPhase = false
+		} else if len(pending) > 0 && pendingStream.lastPageImports {
+			sawImportsPhase = true
 		}
 		// The pending page is a stable edge snapshot taken while mu is held.
 		// Production stores expose a cheap edge mutation revision. As long as
@@ -3804,6 +3961,7 @@ func (r *Resolver) clearLookupCache() {
 	r.clearNamesMiss()
 	r.clearTargetMarks()
 	r.clearImportEvidence()
+	r.rustExamples.Clear()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
 	r.csharpNSMu.Unlock()
@@ -3990,6 +4148,9 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 func (r *Resolver) clearPassIndexes() {
 	r.goImportsByFile.Clear()
 	r.goRootPathProof.Clear()
+	r.declSpansByFile.Clear()
+	r.cppIncludeMemo.Clear()
+	r.cppFileMemo.Clear()
 	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
@@ -4055,10 +4216,17 @@ func (r *Resolver) ResolveFile(filePath string) *ResolveStats {
 // ResolveIncomingForFile back-to-back, which built and tore down the
 // same four indexes twice per save.
 func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
+	stats := &ResolveStats{pageIncoming: true}
+	r.resolveFileAndIncoming(filePath, stats)
+	files := []string{filePath}
+	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, nil, 0)
+	return stats
+}
+
+func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) {
 	started := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stats := &ResolveStats{}
 	retryOpts := r.retryOptsForFilesLocked([]string{filePath})
 	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
 	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
@@ -4073,7 +4241,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	matchStub := r.declaredStubNamesForFilesLocked([]string{filePath})
 	if !r.flushFrontierRetryWritesLocked([]string{filePath}, matchStub, allowedRepo) {
 		r.notePendingAttributionFilesLocked([]string{filePath})
-		return stats
+		return
 	}
 
 	// Establish whether this edit left any work before building the four
@@ -4088,7 +4256,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	r.parkOverriddenCalls(&frontier, stats)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
-		return stats
+		return
 	}
 	r.incomingCarried, r.incomingRepos, r.incomingFiles = frontier.carry, frontier.reposOf(), frontier.paths
 	defer func() { r.incomingCarried, r.incomingRepos, r.incomingFiles = nil, nil, nil }()
@@ -4111,14 +4279,14 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			r.runFileAttributionPassesForFileLocked(filePath, stats)
 			if stats.WriteRefused {
 				r.notePendingAttributionFilesLocked([]string{filePath})
-				return stats
+				return
 			}
 			r.clearPendingAttributionFilesLocked([]string{filePath})
 			if !stats.IncomingAdmissionRefused {
 				r.restoreIncrementalTerminalStampsLocked([]string{filePath})
 			}
 			r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-			return stats
+			return
 		}
 		r.rebindFrontierGoReceivers(frontier)
 		if !stats.WriteRefused {
@@ -4129,13 +4297,13 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
-			return stats
+			return
 		}
 		if !stats.IncomingAdmissionRefused {
 			r.restoreIncrementalTerminalStampsLocked([]string{filePath})
 		}
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
+		return
 	}
 
 	indexStarted := time.Now()
@@ -4155,7 +4323,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 		r.clearLookupCache()
 		r.logger.Warn("resolver: Go package preparation failed", zap.Error(err))
 		stats.Unresolved = len(pending)
-		return stats
+		return
 	}
 	warmDuration := time.Since(warmStarted)
 	defer r.clearLookupCache()
@@ -4165,7 +4333,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	forwardDuration := time.Since(forwardStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
-		return stats
+		return
 	}
 	attributionStarted := time.Now()
 	r.incrementalDetached = map[string][]*graph.Edge{filePath: frontier.detached}
@@ -4174,7 +4342,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	attributionDuration := time.Since(attributionStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
-		return stats
+		return
 	}
 	r.clearPendingAttributionFilesLocked([]string{filePath})
 	incomingStarted := time.Now()
@@ -4200,7 +4368,6 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			zap.Duration("incoming", incomingDuration),
 			zap.Duration("total", elapsed))
 	}
-	return stats
 }
 
 // incrementalFileFrontier gathers the unresolved edges the forward and reverse
@@ -4243,6 +4410,8 @@ type incrementalFileFrontier struct {
 	// treat a refused frontier as an exhaustive one.
 	incomingAdmission graph.IncomingSourceAdmission
 	incomingRefusal   error
+	// parkedRows counts the references per stub key that the admission read.
+	parkedRows []parkedKey
 	// declared is what the save has newly declared, if it was refused.
 	declared []newDeclaration
 	// carry is the set of stub keys the mutation provably left unchanged
@@ -4408,7 +4577,7 @@ func collectIncrementalFileFrontierKeys(
 		// read in full: a carried key admits only restubbed references, and
 		// the restub mark rides the edge Meta, which the identity projection
 		// omits.
-		idsByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys)
+		idsByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys, &frontier.parkedRows)
 		frontier.incomingAdmission, frontier.incomingRefusal = fact, err
 		frontier.incomingIDs = time.Since(incomingStarted)
 		parked := make([]string, 0)
@@ -4444,7 +4613,7 @@ func collectIncrementalFileFrontierKeys(
 			}
 		}
 	} else if lightweightIncoming {
-		inByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys)
+		inByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys, &frontier.parkedRows)
 		frontier.incomingAdmission, frontier.incomingRefusal = fact, err
 		for _, key := range frontier.stubKeys {
 			for _, identity := range inByStub[key] {
@@ -4461,7 +4630,7 @@ func collectIncrementalFileFrontierKeys(
 		}
 	} else {
 		inByStub, fact, err := graph.AdmitIncomingRowsBounded(
-			context.Background(), g.GetInEdgesByNodeIDs, frontier.stubKeys, nil)
+			context.Background(), notingParked(g.GetInEdgesByNodeIDs, &frontier.parkedRows), frontier.stubKeys, nil)
 		frontier.incomingAdmission, frontier.incomingRefusal = fact, err
 		for _, key := range frontier.stubKeys {
 			for _, edge := range inByStub[key] {
@@ -4482,9 +4651,15 @@ func collectIncrementalFileFrontierKeys(
 // four pass indexes and re-run the whole-graph attribution sweeps once
 // per file, turning a bounded fan-out into N whole-graph passes.
 func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(started, acquired time.Time), maxWait time.Duration) *ResolveStats {
-	stats := &ResolveStats{}
+	stats := &ResolveStats{pageIncoming: true}
+	r.resolveFilesAndIncomingPass(filePaths, stats, observe, maxWait)
+	r.finishIncomingLeg(stats, filePaths, func() RetryTakeOpts { return r.retryOptsForFilesLocked(filePaths) }, observe, maxWait)
+	return stats
+}
+
+func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *ResolveStats, observe func(started, acquired time.Time), maxWait time.Duration) {
 	if len(filePaths) == 0 {
-		return stats
+		return
 	}
 	started := time.Now()
 	logger := r.logger.With(zap.Int("input_files", len(filePaths)))
@@ -4499,6 +4674,9 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		// through, so no future early return can reintroduce the mislabel.
 		if stats.IncomingAdmissionRefused && (outcome == "complete" || outcome == "no_pending") {
 			outcome = "incoming_refused"
+			if stats.incomingOverflow != nil {
+				outcome = "incoming_paged"
+			}
 		}
 		logger.Info("resolver: incremental files phases",
 			zap.String("outcome", outcome),
@@ -4570,7 +4748,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if !r.flushFrontierRetryWritesLocked(filePaths, matchStub, allowedRepo) {
 		r.notePendingAttributionFilesLocked(filePaths)
 		outcome = "write_refused"
-		return stats
+		return
 	}
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
@@ -4579,7 +4757,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked(frontier.paths)
 		outcome = "write_refused"
-		return stats
+		return
 	}
 	stats.ownFiles = make(map[string]struct{}, len(frontier.paths))
 	for _, path := range frontier.paths {
@@ -4590,7 +4768,12 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	outgoingComplete := false
 	if len(r.priorParentBindings) > 0 {
 		defer func() {
-			if outgoingComplete {
+			switch {
+			case !outgoingComplete:
+			case stats.incomingOverflow != nil:
+				// The incoming leg is not over: finishIncomingLeg compares.
+				stats.incomingOverflow.compare = &frontier
+			default:
 				r.recordOutgoingParentBindings(frontier, stats)
 			}
 		}()
@@ -4643,7 +4826,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			if stats.WriteRefused {
 				r.notePendingAttributionFilesLocked(frontier.paths)
 				outcome = "write_refused"
-				return stats
+				return
 			}
 			r.clearPendingAttributionFilesLocked(frontier.paths)
 			if !stats.IncomingAdmissionRefused {
@@ -4651,7 +4834,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			}
 			r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 			outcome = "complete"
-			return stats
+			return
 		}
 		outcome = "no_pending"
 		r.rebindFrontierGoReceivers(frontier)
@@ -4664,13 +4847,13 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"
-			return stats
+			return
 		}
 		if !stats.IncomingAdmissionRefused {
 			r.restoreIncrementalTerminalStampsLocked(frontier.paths)
 		}
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
+		return
 	}
 	// The pass indexes cover the carried edges too (the attribution passes
 	// below read them for the changed files, as they do after any resolve);
@@ -4686,7 +4869,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		outcome = "metadata_error"
 		stats.Unresolved = len(frontier.pending)
 		logger.Warn("resolver: Go package preparation failed", zap.Error(err))
-		return stats
+		return
 	}
 	warmDuration = finish()
 	defer r.clearLookupCache()
@@ -4709,7 +4892,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked(frontier.paths)
 		outcome = "write_refused"
-		return stats
+		return
 	}
 	outgoingComplete = true
 	beforeIncoming := *stats
@@ -4722,7 +4905,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked(frontier.paths)
 		outcome = "write_refused"
-		return stats
+		return
 	}
 	finish = r.startIncrementalPhase(logger, "attribution")
 	r.prepareIncrementalAttributionCache(frontier)
@@ -4732,7 +4915,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked(frontier.paths)
 		outcome = "write_refused"
-		return stats
+		return
 	}
 	r.clearPendingAttributionFilesLocked(frontier.paths)
 	if !stats.IncomingAdmissionRefused {
@@ -4740,7 +4923,6 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	}
 	r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	outcome = "complete"
-	return stats
 }
 
 // Keep one bounded summary per pass, never one log record per admitted edge.
@@ -5294,9 +5476,16 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string, stats 
 // so an ambiguous name binds no differently and unsafe matches stay
 // pending for the periodic ResolveAll.
 func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
+	stats := &ResolveStats{pageIncoming: true}
+	r.resolveIncomingForFile(filePath, stats)
+	files := []string{filePath}
+	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, nil, 0)
+	return stats
+}
+
+func (r *Resolver) resolveIncomingForFile(filePath string, stats *ResolveStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stats := &ResolveStats{}
 	retryOpts := r.retryOptsForFilesLocked([]string{filePath})
 	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
 	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
@@ -5308,7 +5497,7 @@ func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
 	r.scopedCSharpVisibilityInvalidate([]string{filePath})
 	matchStub := r.declaredStubNamesForFilesLocked([]string{filePath})
 	if !r.flushFrontierRetryWritesLocked([]string{filePath}, matchStub, allowedRepo) {
-		return stats
+		return
 	}
 
 	clear := r.buildPassIndexes()
@@ -5318,7 +5507,6 @@ func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
 	if !stats.WriteRefused {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	}
-	return stats
 }
 
 // ResolveIncomingForNames rebinds the pending references parked under the
@@ -5332,10 +5520,16 @@ func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
 // resolveEdge refuses ambiguity identically here, so a name whose surviving
 // candidates are still ambiguous binds no differently and stays pending.
 func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *ResolveStats {
-	stats := &ResolveStats{}
+	stats := &ResolveStats{pageIncoming: true}
 	if len(names) == 0 {
 		return stats
 	}
+	r.resolveIncomingForNames(names, repoPrefixes, stats)
+	r.finishIncomingLeg(stats, nil, func() RetryTakeOpts { return r.retryOptsForNamesLocked(repoPrefixes) }, nil, 0)
+	return stats
+}
+
+func (r *Resolver) resolveIncomingForNames(names, repoPrefixes []string, stats *ResolveStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	retryOpts := r.retryOptsForNamesLocked(repoPrefixes)
@@ -5363,7 +5557,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 		}
 	}
 	if !r.flushFrontierRetryWritesLocked(nil, matchStub, allowedRepo) {
-		return stats
+		return
 	}
 
 	seen := make(map[string]struct{}, len(names))
@@ -5390,7 +5584,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	}
 	if len(stubKeys) == 0 {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
+		return
 	}
 	// Probe the pending buckets before paying for the pass indexes: the
 	// receipt consumers call this on every apply, and the common case is
@@ -5414,7 +5608,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	}
 	if len(pending) == 0 {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
+		return
 	}
 	// The pass indexes for exactly these references (their repositories and
 	// caller files), not graph-wide ones: the whole-graph build scales with
@@ -5433,7 +5627,6 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	if !stats.WriteRefused {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	}
-	return stats
 }
 
 // nothingLeftBehindLocked reports that no earlier pass left a write behind. A
@@ -5571,6 +5764,9 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			// Restore the provenance the restub stashed when the stub rebound
 			// to the same target it had before the re-parse.
 			restored := graph.RestoreRestubProvenance(edge)
+			if stashed && edge.To != prevTo && stats.changedKeys != nil {
+				stats.changedKeys[key] = struct{}{}
+			}
 			switch {
 			case changed:
 				stats.noteBound(edge)
@@ -5854,6 +6050,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		r.resolvePythonRelativeImport(e, strings.TrimPrefix(target, "pyrel::"), stats)
 	case strings.HasPrefix(target, "import::"):
 		r.resolveImport(e, strings.TrimPrefix(target, "import::"), stats)
+	case ownedInOtherFile(e):
+		r.resolveMemberOwner(e, target, stats)
 	case strings.HasPrefix(target, "extern::"):
 		// Package-qualified call (json.NewEncoder): the parser attached
 		// the full import path + symbol so we don't have to guess a
@@ -6140,13 +6338,9 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		return
 	}
 
-	if !trackedImport {
-		if c := r.goRootPackageByClause(e, importPath, callerRepo, candidates, goOwnership); c != nil {
-			e.To = c.ID
-			e.CrossRepo = false
-			stats.Resolved++
-			return
-		}
+	if r.bindGoRootPackage(e, importPath, callerRepo, candidates, goOwnership) {
+		stats.Resolved++
+		return
 	}
 
 	// Pass 2: classify the import path. "stdlib::" when the path looks
@@ -6245,6 +6439,21 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	callerWorkspace := r.callerWorkspaceID(e)
 	goOwnership := r.goImportGateForEdge(e, importPath)
 	ambiguousQualName := false
+	// A grouped Rust use can reach a sibling crate whose package and
+	// checkout names differ. Only an explicit Cargo path can prove it.
+	if raw, ok := e.Meta["rust_source_use_path"].(string); ok && callerRepo != "" {
+		head, _, _ := strings.Cut(strings.TrimPrefix(raw, "::"), "::")
+		if head != "" && !rustCrateKeyword(head) && !rustStandardCrate(head) {
+			if entry, _ := r.rustValueProviders.lookupProvider(r.requireGetNode, callerRepo, e.FilePath, head, true); entry != "" {
+				target := r.requireGetNode(entry)
+				if target != nil && r.externWorkspaceEligible(e, target, head) {
+					e.To, e.CrossRepo = target.ID, true
+					stats.Resolved++
+					return
+				}
+			}
+		}
+	}
 
 	// JS/TS relative + tsconfig-path-alias / baseUrl import: resolve the
 	// specifier onto the in-repo file (or exported symbol) it names. The
@@ -6697,6 +6906,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		}
 		candidates = functions
 	}
+	// An example target is its own crate: its declarations are candidates
+	// only for calls from the same target, never by name from the library,
+	// another example or test, or an external crate.
+	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
 	if isJSTSCall {
 		switch jsLexical {
 		case graph.JSLexicalLocal:
@@ -6758,6 +6971,12 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	if len(own) > 0 {
 		candidates = own
 	}
+	args := scopePositionalArgHints(e.Meta)
+	if candidates = cppTakingArgs(args, candidates); len(candidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+	own = cppTakingArgs(args, own)
 
 	// Per-language scope-based static resolver. Consulted before the
 	// generic locality cascade so C file-static / C++ namespace +
@@ -7217,6 +7436,23 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // match here would be a name-only guess; CrossRepoResolver handles the
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
+	if raw, ok := e.Meta["rust_value_path"].(string); ok {
+		if raw == "" {
+			raw = graph.UnresolvedName(e.To)
+		}
+		if target, proven := r.rustValueTarget(e, raw); target != nil {
+			bindRustValue(e, raw, target)
+			e.Origin, e.Confidence = graph.OriginASTResolved, 0.9
+			if !proven {
+				e.Origin, e.Confidence = graph.OriginASTInferred, 0.7
+			}
+			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return // no basename or function fallback for a value path
+	}
 	callerRepo := r.callerRepoPrefix(e)
 	if e.Kind == graph.EdgeInstantiates {
 		if target := r.imbaImportedType(e.FilePath, name); target != nil && target.RepoPrefix == callerRepo {
@@ -7229,6 +7465,7 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 	if !aliased {
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)
 	}
+	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
 	if len(candidates) == 0 {
 		stats.Unresolved++
 		return
@@ -7305,6 +7542,7 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	if !aliased {
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)
 	}
+	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
 	if len(candidates) == 0 {
 		stats.Unresolved++
 		return
@@ -7327,6 +7565,18 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		candidates = narrowed
 	}
 
+	if spec, _ := e.Meta[graph.ParentImportMeta].(string); spec != "" && len(candidates) > 1 {
+		if narrowed := r.importedParentTypes(e.FilePath, callerRepo, spec, candidates); len(narrowed) > 0 {
+			candidates = narrowed
+		}
+	}
+
+	if parent := r.sameFileParent(e, name, candidates); parent != nil {
+		e.To = parent.ID
+		stats.Resolved++
+		return
+	}
+
 	// Land the edge on the canonical type/interface definition. The
 	// ranker prefers a real, exported, top-level, non-test definition
 	// over same-named rivals (external stubs, test/mock defs, private or
@@ -7334,12 +7584,54 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	// a tiebreak — so a same-directory test/stub no longer steals the
 	// edge from a cross-directory canonical def (the bug that made
 	// widely-imported and builder-pattern types look unused).
-	if best := bestTypeCandidate(candidates, callerDir); best != nil {
+	if best := r.possibleParent(e, name, callerRepo, bestTypeCandidate(candidates, callerDir)); best != nil {
 		e.To = best.ID
 		stats.Resolved++
 		return
 	}
 	stats.Unresolved++
+}
+
+// Rank only types in the explicitly imported module when possible. An
+// external, missing or moved module must not discard the ordinary fallback.
+func (r *Resolver) importedParentTypes(file, repo, spec string, candidates []*graph.Node) []*graph.Node {
+	var matches func(string) bool
+	switch {
+	case isJSTSPath(file):
+		target := resolveJSTSImportTarget(r.requireGetNode, r.pathAlias, file, spec)
+		if target == "" {
+			return nil
+		}
+		matches = func(path string) bool { return path == target }
+	case isPythonSourcePath(file):
+		if spec == graph.ParentInOwnFile {
+			matches = func(path string) bool { return path == file }
+			break
+		}
+		if stem, relative := strings.CutPrefix(spec, graph.PyRelativeReexportSource); relative {
+			if repo != "" {
+				stem = repo + "/" + stem
+			}
+			matches = func(path string) bool {
+				return path == stem+".py" || path == stem+".pyi" || path == stem+"/__init__.py" || path == stem+"/__init__.pyi"
+			}
+			break
+		}
+		matches = func(path string) bool { return pythonModuleFileMatches(path, spec) }
+	case strings.HasSuffix(file, ".go"):
+		matches = func(path string) bool {
+			return r.goImportPathMatchesDir(repo, spec, filePathDir(path))
+		}
+	default:
+		return nil
+	}
+	var narrowed []*graph.Node
+	for _, c := range candidates {
+		if (c.Kind == graph.KindType || c.Kind == graph.KindInterface) && matches(c.FilePath) {
+			narrowed = append(narrowed, c)
+		}
+	}
+	return narrowed
 }
 
 // resolveFieldRef lands an EdgeWrites/EdgeReads edge on a KindField
@@ -7479,9 +7771,23 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		}
 		return
 	}
-	if _, ok := rustStaticReceiverChain(e); ok {
-		// Rust scope resolution walks the typed chain. A name match here
-		// would preempt that pass and could credit the wrong method to a test.
+	if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.FilePath, ".rs") {
+		// Only a unique local owner is conclusive here. Leave aliases,
+		// trait bounds and chains to Rust scope, never to locality guesses.
+		if target := r.rustLocalReceiverMethod(e, methodName); target != nil {
+			e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTResolved, 0.95
+			stats.Resolved++
+		} else if target := r.rustOnlyMethodNamed(e, methodName); target != nil {
+			e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTInferred, 0.6
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return
+	}
+	if _, ok := rustAsyncReceiverExpr(e); ok {
+		// Rust scope resolution proves the awaited chain hop by hop. A
+		// name match here could credit a same-named decoy method.
 		stats.Unresolved++
 		return
 	}
@@ -7520,8 +7826,20 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		stats.Unresolved++
 		return
 	}
+	rawCandidates = r.dropRustExampleCandidates(r.callerRepoPrefix(e), e.FilePath, rawCandidates)
+	if len(rawCandidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+	if r.resolveKotlinImport(e, rawCandidates, stats) {
+		return
+	}
 
 	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
+	if rawCandidates = cppTakingArgs(scopePositionalArgHints(e.Meta), rawCandidates); len(rawCandidates) == 0 {
+		stats.Unresolved++
+		return
+	}
 
 	// Pass 0: import-reachability filter. Drop candidates whose package
 	// the caller's file does not import (or sit in). This collapses
@@ -8334,7 +8652,10 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 	targetSet := make(map[string]struct{})
 	for _, filePath := range missingFiles {
 		for _, targetID := range importsByFile[filePath] {
-			if !graph.IsUnresolvedTarget(targetID) && !strings.HasPrefix(targetID, "external::") {
+			if !graph.IsUnresolvedTarget(targetID) &&
+				!strings.HasPrefix(targetID, "external::") &&
+				!graph.IsStdlibStub(targetID) &&
+				!strings.HasPrefix(targetID, "dep::") {
 				targetSet[targetID] = struct{}{}
 			}
 		}
@@ -8363,9 +8684,16 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 				importedDir = r.importedDirForSpec(filePath, path)
 			case graph.IsUnresolvedTarget(targetID):
 				stable = false
-			case strings.HasPrefix(targetID, "external::"):
+			case strings.HasPrefix(targetID, "external::") || graph.IsStdlibStub(targetID) || strings.HasPrefix(targetID, "dep::"):
 			default:
-				if target, ok := targets[targetID]; ok && target.FilePath != "" {
+				// Accept non-file symbol/module targets (e.g. PHP `use` class
+				// bindings, JS/TS symbol imports, package/module qualname hits)
+				// so their declaring file's directory enters reachableDirsByFile
+				// and the pass-scoped stableByFile cache, while skipping
+				// KindContract nodes (dep:: is already skipped above; this also
+				// guards non-dep contract/manifest nodes whose FilePath sits at
+				// a manifest or route file).
+				if target, ok := targets[targetID]; ok && target.FilePath != "" && target.Kind != graph.KindContract {
 					importedDir = filePathDir(target.FilePath)
 					dirs[target.FilePath] = importedDir
 				}

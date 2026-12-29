@@ -17,7 +17,7 @@ import (
 	"time"
 	"weak"
 
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
+	"github.com/gortexhq/fswatcher/v2"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
@@ -335,6 +335,10 @@ type Watcher struct {
 	// already owns the repository lane. MultiWatcher installs its raw tail here.
 	pointReindexRaw func(string, *PublicationStamps) (*IndexResult, error)
 
+	// watchRoots are the roots of the latest backend. Its filter runs on
+	// the backend's goroutines.
+	watchRoots atomic.Pointer[[]watchRoot]
+
 	// poller is the adaptive-interval fallback that re-checks git
 	// HEAD movement and tracked-file mtimes on a timer, catching the
 	// changes the fsnotify backend misses (inotify watch exhaustion,
@@ -349,11 +353,9 @@ type Watcher struct {
 	// tree walk produces one coalesced follow-up pass. The kernel inotify queue
 	// can overflow (EventOverflow) or the backend can drop events
 	// under backpressure (the Dropped() channel), and either means we
-	// may have lost a create/modify with no path to re-index. macOS
-	// FSEvents self-heals (it re-scans on UserDropped/KernelDropped),
-	// but Linux inotify does not — without this the lost event waits on
-	// the up-to-1h janitor. reconcileFn is a test seam: nil in
-	// production (the real full-tree coordinator runs).
+	// may have lost a change with no path to re-index. Without this the
+	// lost event waits on the up-to-1h janitor. reconcileFn is a test
+	// seam: nil in production (the real full-tree coordinator runs).
 	reconcileMu         sync.Mutex
 	reconcilePending    bool
 	reconcileGeneration uint64
@@ -888,27 +890,16 @@ func (w *Watcher) startNativeAttempt(
 	promoting bool,
 ) nativeStartOutcome {
 	ready := make(chan struct{})
-	// Own the events/dropped channels so the library never closes them on
-	// teardown. fswatcher's shutdown closes its events channel while its
-	// EventAggregator goroutine may still be flushing a final event into
-	// it — a "send on closed channel" panic under -race on the Linux
-	// inotify path (the aggregator's close() does not join its run loop).
-	// When we supply the channels, ownsEventsChannel is false and the
-	// library skips the close; the aggregator's send is already
-	// non-blocking, so a late flush lands harmlessly in our buffer (or
-	// the dropped channel) and our loop still exits on its own stop
-	// signal, not on the channel closing. Buffer sizes match the
-	// library's defaults so coalescing behaviour is unchanged.
+	// Own the events and dropped channels, so that the library never closes
+	// them: loop() ends on its own stop signal, and a stopped backend is
+	// reported by the goroutine below. The sizes are the library's defaults.
 	droppedSize := max(fswatcher.DefaultBufferSize/fswatcher.MaxDroppedBufferRatio, fswatcher.MinDroppedBuffer)
 	fswEvents := make(chan fswatcher.WatchEvent, fswatcher.DefaultBufferSize)
 	fswDropped := make(chan fswatcher.WatchEvent, droppedSize)
 
 	opts := []fswatcher.WatcherOpt{
-		// Disable fswatcher's internal debouncer. Its mergeEvents path
-		// mutates the Types backing array of an already-delivered event
-		// when a follow-up event for the same path arrives, racing with
-		// our consumer's read. Our per-file debounce + storm-mode logic
-		// is the authoritative coalescer anyway.
+		// Deliver events at once. Our per-file debounce and storm mode
+		// decide which of them belong together.
 		fswatcher.WithCooldown(0),
 		// Drop the library's own logging chatter; we surface what we
 		// care about through our own logger.
@@ -917,12 +908,17 @@ func (w *Watcher) startNativeAttempt(
 		// Without this the first events after Start race against
 		// stream registration and silently disappear.
 		fswatcher.WithReadyChannel(ready),
-		// We own the channels (see above) — eliminates the teardown
-		// send-on-closed-channel race.
+		// We own the channels (see above).
 		fswatcher.WithCustomChannels(fswEvents, fswDropped),
+		// Report .gitignore, .github and other hidden paths too. The exclude
+		// rules decide which of them count.
+		fswatcher.WithHidden(),
 	}
 	filter := &watcherExcludeFilter{w: w}
+	roots := make([]watchRoot, 0, len(absPaths))
 	for _, absPath := range absPaths {
+		root := newWatchRoot(absPath, w.indexer.rootPath)
+		roots = append(roots, root)
 		// Hand the backend our exclude matcher so events under ignored
 		// trees — .git, node_modules, vendor, target — are dropped at the
 		// source instead of crossing the event channel, the aggregator and
@@ -932,10 +928,11 @@ func (w *Watcher) startNativeAttempt(
 		// This does not reduce the inotify watch count on Linux: the
 		// backend's recursive walk adds a watch per subdirectory without
 		// consulting the filter (fswatcher watcher_linux_inotify.go), and
-		// the filter is applied only on the event path. Cutting the watch
-		// count needs a change upstream.
-		opts = append(opts, fswatcher.WithPath(backendWatchPath(absPath), fswatcher.WithPathFilter(filter)))
+		// the filter is applied only on the event path. Skipping excluded
+		// folders in that walk would cut the count.
+		opts = append(opts, fswatcher.WithPath(root.reported, fswatcher.WithPathFilter(filter)))
 	}
+	w.watchRoots.Store(&roots)
 
 	var (
 		fsw fswatcher.Watcher
@@ -1670,9 +1667,7 @@ func (w *Watcher) drainInitialReplayFrom(
 			if !ok {
 				return nil, errors.New("watcher: event stream closed during startup replay drain")
 			}
-			if err := w.mergeInitialReplayEvent(deferred, event); err != nil {
-				return nil, err
-			}
+			w.mergeInitialReplayEvent(deferred, event)
 			if !t.Stop() {
 				select {
 				case <-t.C:
@@ -1692,15 +1687,10 @@ func (w *Watcher) drainInitialReplayFrom(
 	}
 }
 
-func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent, event fswatcher.WatchEvent) error {
-	for _, eventType := range event.Types {
-		if eventType == fswatcher.EventOverflow {
-			return errors.New("watcher: event stream overflowed during startup replay barrier")
-		}
-	}
-	path := filepath.Clean(normalizeEventPath(event.Path, w.indexer.rootPath))
-	if path == "." || isProbeMarkerPath(path) {
-		return nil
+func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent, event fswatcher.WatchEvent) {
+	path := filepath.Clean(w.eventPath(event.Path))
+	if isProbeMarkerPath(path) || (path == "." && !hasEventType(event.Types, fswatcher.EventOverflow)) {
+		return
 	}
 	event.Path = path
 	if prior, exists := events[path]; exists {
@@ -1716,7 +1706,6 @@ func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent
 		event.Types = merged
 	}
 	events[path] = event
-	return nil
 }
 
 // reconcileInitialReplayThroughMarkers closes the Darwin FSEvents startup
@@ -1893,9 +1882,7 @@ func (w *Watcher) reconcileInitialReplayThroughMarkersFrom(
 			if isProbeMarkerPath(event.Path) {
 				continue
 			}
-			if err := w.mergeInitialReplayEvent(deferred, event); err != nil {
-				return fmt.Errorf("%w: %w", errStartupBarrierIncomplete, err)
-			}
+			w.mergeInitialReplayEvent(deferred, event)
 		case _, ok := <-droppedCh:
 			if !ok {
 				droppedCh = nil
@@ -1987,7 +1974,11 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 		return nil
 	}
 	paths := make([]string, 0, len(events))
-	for path := range events {
+	for path, event := range events {
+		if hasEventType(event.Types, fswatcher.EventOverflow) {
+			w.handleEvent(event)
+			continue
+		}
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
@@ -2814,23 +2805,28 @@ func isGortexAtomicTemp(path string) bool {
 	return true
 }
 
+// overflowIsExcluded reports whether all changes an overflow event stands for
+// lie in an excluded folder. FSEvents names the folder in which it lost
+// changes, often one below .git. Linux names none and Windows the root.
+func (w *Watcher) overflowIsExcluded(path string) bool {
+	if path == "" || w.indexer.rootPath == "" {
+		return false
+	}
+	rel, err := filepath.Rel(w.indexer.rootPath, w.eventPath(path))
+	return err == nil && rel != "." && filepath.IsLocal(rel) && (&watcherExcludeFilter{w: w}).ShouldSkipDir(path)
+}
+
 func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
-	// Kernel queue overflow arrives as a pathless EventOverflow on the
-	// Events channel: the Linux inotify and Windows backends emit it when
-	// the kernel drops events and cannot tell us which paths were lost.
-	// macOS FSEvents never emits it — the darwin backend absorbs
-	// UserDropped/KernelDropped by re-scanning the affected subtree
-	// internally — so this branch is effectively Linux/Windows-only. With
-	// no path to re-index, trigger a coalesced full-tree reconcile and
-	// stop; every path-based step below would misfire on the empty path.
-	for _, t := range event.Types {
-		if t == fswatcher.EventOverflow {
+	// The backend lost changes and cannot say which. A coalesced full-tree
+	// reconcile finds them; the path-based steps below cannot.
+	if hasEventType(event.Types, fswatcher.EventOverflow) {
+		if !w.overflowIsExcluded(event.Path) {
 			w.triggerOverflowReconcile("queue-overflow")
-			return
 		}
+		return
 	}
 
-	path := normalizeEventPath(event.Path, w.indexer.rootPath)
+	path := w.eventPath(event.Path)
 	// Guarded edits use atomic temp files in the watched directory. They are
 	// implementation artifacts, not source changes; indexing them duplicates
 	// the subsequent target-file patch and can monopolize the serialized queue.
@@ -4990,6 +4986,20 @@ func (w *Watcher) snapshotSymbols(graphKey string) []*graph.Node {
 	return snapshot
 }
 
+// eventPath returns the path of a backend event with its root spelled as
+// Gortex registered it, and the part below in Unicode NFC, the form of every
+// graph key.
+func (w *Watcher) eventPath(path string) string {
+	if roots := w.watchRoots.Load(); roots != nil {
+		for _, root := range *roots {
+			if rest, ok := root.below(path); ok {
+				return root.join(pathkey.Normalize(rest))
+			}
+		}
+	}
+	return normalizeEventPath(path, w.indexer.rootPath)
+}
+
 // normalizeEventPath aligns an event path emitted by the OS-level
 // backend with the form the indexer stored when it walked the tree.
 //
@@ -5032,34 +5042,6 @@ func normalizeEventPath(path, rootPath string) string {
 		return path
 	}
 	return stripped
-}
-
-// backendWatchPath returns the form of root to register with the fswatcher
-// backend.
-//
-// The backend resolves a path-scoped option — our exclude filter — by string
-// prefix against the registered root (fswatcher findMostSpecificWatchPath).
-// On macOS, FSEvents reports the symlink-resolved path, so a root registered
-// as /var/... never prefix-matches an event at /private/var/..., the backend
-// finds no owning watch path, and the filter is silently skipped for every
-// event. The result is not a wrong answer — handleEvent re-checks excludes —
-// but the whole ignored tree (.git object churn, node_modules) crosses
-// the channel, the aggregator and the storm counter unfiltered. Registering
-// the resolved form makes the match succeed.
-//
-// Event paths are unaffected: FSEvents already emits the resolved form, and
-// normalizeEventPath maps it back to whichever form the indexer root uses.
-// Confined to darwin because inotify reports paths as registered — resolving
-// there would emit canonical paths the rest of the daemon does not expect.
-func backendWatchPath(root string) string {
-	if runtime.GOOS != "darwin" {
-		return root
-	}
-	resolved, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return root
-	}
-	return resolved
 }
 
 // pickKind reduces the aggregated event-type set from fswatcher to a

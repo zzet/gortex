@@ -3,6 +3,7 @@ package languages
 import (
 	"strings"
 
+	"github.com/zzet/gortex/internal/graph"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
@@ -17,7 +18,7 @@ type pyScope struct {
 	names  map[string]*pyName
 	// outer sends a name declared `global` or `nonlocal` to its scope.
 	outer map[string]*pyScope
-	// modules holds the dotted modules the file imports without an alias,
+	// modules holds the dotted modules the file imports, with or without an alias,
 	// parent packages included: `import a.b.c` adds `a.b` and `a.b.c`. All
 	// scopes of a file share it.
 	modules map[string]bool
@@ -39,6 +40,9 @@ type pyName struct {
 	relative   *pyRelativeBinding
 	values     []pyValue
 	builtin    *string // cached builtinType
+	// classAfterImport is set while a class statement that always runs, below the
+	// imports of the name in its scope, is what the name means.
+	classAfterImport bool
 }
 
 // A relative import keeps the module (including leading dots) separate
@@ -65,10 +69,10 @@ type pyScopes struct {
 	classes map[string]int       // class definitions per name, nested ones too
 }
 
-func buildPyScopes(root *sitter.Node, src []byte) *pyScopes {
+func buildPyScopes(root *sitter.Node, src []byte, parents map[uintptr][]*graph.Edge) *pyScopes {
 	scopes := &pyScopes{module: newPyScope(nil, pyFunctionScope), calls: map[uintptr]*pyScope{}, classes: map[string]int{}}
 	if root != nil {
-		(&pyScopeWalk{src: src, calls: scopes.calls, classes: scopes.classes}).children(root, scopes.module)
+		(&pyScopeWalk{src: src, calls: scopes.calls, classes: scopes.classes, parents: parents}).children(root, scopes.module)
 	}
 	return scopes
 }
@@ -202,6 +206,7 @@ type pyScopeWalk struct {
 	src     []byte
 	calls   map[uintptr]*pyScope
 	classes map[string]int
+	parents map[uintptr][]*graph.Edge
 }
 
 func (w *pyScopeWalk) children(n *sitter.Node, s *pyScope) {
@@ -231,9 +236,11 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		w.visit(n.ChildByFieldName("body"), inner)
 		return
 	case "class_definition":
+		stampPythonParentImports(w.parents[n.Id()], s)
 		if name := n.ChildByFieldName("name"); name != nil {
 			w.classes[name.Content(w.src)]++
 			w.targets(name, s, pyValue{class: true})
+			s.name(name.Content(w.src)).classAfterImport = pyAlwaysRuns(n)
 		}
 		s = w.typeParams(n, s)
 		w.visit(n.ChildByFieldName("superclasses"), s)
@@ -278,6 +285,33 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		return
 	}
 	w.children(n, s)
+}
+
+// isClassOfFile reports that the name means a class statement of the file where the walk is.
+func (n *pyName) isClassOfFile() bool {
+	return len(n.values) > 0 && n.values[len(n.values)-1].class &&
+		(n.classAfterImport || n.importPath == "" && n.relative == nil)
+}
+
+// pyAlwaysRuns reports a class statement directly in the body of a module, a
+// function or a class. One below `if`, `try` or `except` may be what stands in
+// for an import that failed.
+func pyAlwaysRuns(class *sitter.Node) bool {
+	parent := class.Parent()
+	if parent != nil && parent.Type() == "decorated_definition" {
+		parent = parent.Parent()
+	}
+	if parent != nil && parent.Type() == "block" {
+		parent = parent.Parent()
+	}
+	if parent == nil {
+		return false
+	}
+	switch parent.Type() {
+	case "module", "function_definition", "class_definition":
+		return true
+	}
+	return false
 }
 
 // typeParams returns the scope that holds the type parameters of a function or
@@ -436,12 +470,18 @@ func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
 		case "aliased_import":
 			if p, a := c.ChildByFieldName("name"), c.ChildByFieldName("alias"); p != nil && a != nil {
 				path, name = p.Content(w.src), a.Content(w.src)
+				// `import a.b as c` loads a.b too, though it binds only c.
+				head, _, _ := strings.Cut(path, ".")
+				for m := path; len(m) > len(head); m = m[:strings.LastIndexByte(m, '.')] {
+					s.modules[m] = true
+				}
 			}
 		}
 		if name == "" {
 			continue
 		}
 		b := s.name(name)
+		b.classAfterImport = false
 		if relative {
 			b.importPath = ""
 			b.relative = &pyRelativeBinding{module: prefix, name: path}
