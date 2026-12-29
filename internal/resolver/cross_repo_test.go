@@ -400,6 +400,65 @@ func TestCrossRepoResolveAll_MethodCrossRepo(t *testing.T) {
 	assert.True(t, edge.CrossRepo)
 }
 
+// A name that another repository declares several times does not tell which of the
+// declarations a call means, so the call stays open. One declaration gets the call,
+// also if it has overloads, and so does the only one of several methods in a folder
+// that the caller's file imports from.
+func TestCrossRepoResolveAll_NameDeclaredSeveralTimesElsewhere(t *testing.T) {
+	type decl struct {
+		file, id, receiver string
+		kind               graph.NodeKind
+	}
+	method := func(file, id, receiver string) decl { return decl{file, id, receiver, graph.KindMethod} }
+	function := func(file, id string) decl { return decl{file, id, "", graph.KindFunction} }
+	const file, other, outside = "repoB/lib/b.go", "repoB/lib/c.go", "repoB/more/d.go"
+	for _, tc := range []struct {
+		name  string
+		decls []decl
+		want  string
+	}{
+		{"one method in a folder without an import", []decl{method(outside, "Server.Start", "Server")}, "repoB/more/d.go::Server.Start"},
+		{"one of several methods in the imported folder", []decl{method(outside, "Client.Start", "Client"), method(file, "Server.Start", "Server")}, "repoB/lib/b.go::Server.Start"},
+		{"two of three methods in the imported folder", []decl{method(outside, "Client.Start", "Client"), method(file, "Server.Start", "Server"), method(other, "Client.Start", "Client")}, ""},
+		{"no method in the imported folder", []decl{method(outside, "Client.Start", "Client"), method(outside, "Server.Start", "Server")}, ""},
+		{"one method", []decl{method(file, "Server.Start", "Server")}, "repoB/lib/b.go::Server.Start"},
+		{"overloads of one method", []decl{method(file, "Server.Start", "Server"), method(file, "Server.Start_L9", "Server")}, "repoB/lib/b.go::Server.Start"},
+		{"methods of two types", []decl{method(file, "Server.Start", "Server"), method(file, "Client.Start", "Client")}, ""},
+		{"methods of two files", []decl{method(file, "Server.Start", "Server"), method(other, "Client.Start", "Client")}, ""},
+		{"methods of two types and a function", []decl{method(file, "Server.Start", "Server"), method(file, "Client.Start", "Client"), function(file, "Start")}, ""},
+		{"one function", []decl{function(file, "Start")}, "repoB/lib/b.go::Start"},
+		{"functions of two files", []decl{function(file, "Start"), function(other, "Start")}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: "repoA/pkg/a.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "repoA/pkg/a.go", Language: "go", RepoPrefix: "repoA"})
+			for i, d := range tc.decls {
+				n := &graph.Node{ID: d.file + "::" + d.id, Kind: d.kind, Name: "Start", FilePath: d.file, StartLine: 5 + 4*i, Language: "go", RepoPrefix: "repoB"}
+				if d.receiver != "" {
+					n.Meta = map[string]any{"receiver": d.receiver}
+				}
+				g.AddNode(n)
+			}
+			wireImport(g, "repoA/pkg/a.go", "repoB", file)
+			call := &graph.Edge{From: "repoA/pkg/a.go::Caller", To: "unresolved::*.Start", Kind: graph.EdgeCalls, FilePath: "repoA/pkg/a.go", Line: 10}
+			field := &graph.Edge{From: call.From, To: call.To, Kind: graph.EdgeReads, FilePath: call.FilePath, Line: 11}
+			g.AddEdge(call)
+			g.AddEdge(field)
+
+			NewCrossRepo(g).ResolveAll()
+			want := tc.want
+			if want == "" {
+				want = "unresolved::*.Start"
+			}
+			assert.Equal(t, want, call.To)
+			assert.Equal(t, tc.want != "", call.CrossRepo)
+			if strings.HasPrefix(tc.name, "one of several") {
+				assert.Equal(t, "unresolved::*.Start", field.To, "a field is not one of the methods")
+			}
+		})
+	}
+}
+
 // A method call into a repo the caller never imports must stay
 // unresolved — the receiver-type name alone is not evidence the call
 // crosses to that particular repo.
