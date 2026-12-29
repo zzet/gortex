@@ -415,6 +415,39 @@ func TestResolveDeferredMutationsLeavesNoCallersToALaterPass(t *testing.T) {
 	}
 }
 
+// An edit while the start still runs leaves its rest to the next pass of its own
+// repository. The start goes on with that too and needs no whole-graph pass.
+func TestResolveDeferredMutationsTakesWhatAnEditLeft(t *testing.T) {
+	for _, callerRepo := range []string{"lib", "app"} {
+		t.Run(callerRepo, func(t *testing.T) {
+			t.Parallel()
+			mi, store, receipt := deferredFanInFixture(t, graph.MaxIncomingSourceCandidateRows+1, callerRepo)
+			edited, crossRepo := receipt.ChangedFiles, callerRepo != "lib"
+			if crossRepo {
+				mi.runCrossRepoResolveForRepo("lib", nil, edited, nil, 0)
+			} else {
+				mi.runMasterResolveFilesForRepoObserved("lib", edited, false, nil, nil)
+			}
+			require.Len(t, store.GetInEdges(graph.UnresolvedMarker+"Serve"), 1)
+			require.True(t, mi.incomingBacklog.OwesAny(crossRepo))
+			require.False(t, mi.incomingBacklog.Owes("app"), "the rest is not that of the edited repository")
+
+			const other = "lib/other.go"
+			store.AddBatch([]*graph.Node{{ID: other, Kind: graph.KindFile, Name: "other.go", FilePath: other, RepoPrefix: "lib", WorkspaceID: "ws", Language: "go"}}, nil)
+			mode, complete := mi.resolveDeferredMutations(&graph.MutationReceipt{
+				Complete:           true,
+				ResolutionRelevant: true,
+				ChangedFiles:       []string{other},
+				DefinitionFiles:    []string{other},
+			}, true, nil, false)
+			require.True(t, complete)
+			require.Equal(t, deferredResolveExact, mode)
+			require.Empty(t, store.GetInEdges(graph.UnresolvedMarker+"Serve"), "callers stayed unresolved")
+			require.False(t, mi.incomingBacklog.OwesAny(crossRepo))
+		})
+	}
+}
+
 // oneWriteStore refuses every resolver write after the first.
 type oneWriteStore struct {
 	*store_sqlite.Store

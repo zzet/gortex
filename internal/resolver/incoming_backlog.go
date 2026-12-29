@@ -102,6 +102,20 @@ func (b *IncomingBacklog) take(leg incomingLeg) incomingDebt {
 	return debt
 }
 
+// pool moves what the legs of a kind owe to the one without a repository, for a
+// pass that goes on with all of it.
+func (b *IncomingBacklog) pool(crossRepo bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	unnamed := incomingLeg{crossRepo: crossRepo}
+	for leg, debt := range b.debt {
+		if leg.crossRepo == crossRepo && leg != unnamed {
+			delete(b.debt, leg)
+			b.putLocked(unnamed, debt)
+		}
+	}
+}
+
 // put adds debt to what a leg owes.
 func (b *IncomingBacklog) put(leg incomingLeg, debt incomingDebt) {
 	b.mu.Lock()
@@ -149,6 +163,9 @@ func (b *IncomingBacklog) Owes(repo string) bool {
 // OwesAny reports whether a pass of any repository left references to a later
 // one, among the cross-repository passes or among the others.
 func (b *IncomingBacklog) OwesAny(crossRepo bool) bool {
+	if b == nil {
+		return false
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for leg := range b.debt {
@@ -197,8 +214,10 @@ func (r *Resolver) OwesIncoming() bool {
 }
 
 // ResolveOwedIncoming is a pass over nothing but what earlier passes left in the
-// backlog, for a caller that cannot leave it to the next save.
+// backlog, whatever their repository, for a caller that cannot leave it to the
+// next save.
 func (r *Resolver) ResolveOwedIncoming() *ResolveStats {
+	r.incomingBacklog.pool(false)
 	stats := &ResolveStats{pageIncoming: true}
 	r.finishIncomingLeg(stats, nil, func() RetryTakeOpts { return r.retryOptsForNamesLocked(nil) }, nil, 0)
 	return stats
@@ -207,6 +226,7 @@ func (r *Resolver) ResolveOwedIncoming() *ResolveStats {
 // ResolveOwedIncoming is Resolver.ResolveOwedIncoming for the cross-repository
 // passes.
 func (cr *CrossRepoResolver) ResolveOwedIncoming() *CrossRepoStats {
+	cr.incomingBacklog.pool(true)
 	stats := newCrossRepoStats()
 	cr.finishIncomingPages(mutationFrontiers{}, stats, &CrossRepoIncomingAdmission{}, nil, 0)
 	return stats
