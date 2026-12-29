@@ -6452,6 +6452,7 @@ func (idx *Indexer) indexFile(
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
 	bindingCallers = append(bindingCallers, idx.parkReturnedImports(graphPath, priorNodes, result.Nodes, markerBatch)...)
+	bindingCallers = append(bindingCallers, idx.filesOverridingAdded(graphPath, priorNodes, result.Nodes)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	// No subsequent stage reads source bytes or the parse tree. Release both
 	// here instead of retaining them through resolver/enrichment work; the
@@ -7160,6 +7161,17 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			}
 			if graph.IsUnresolvedTarget(e.To) {
 				continue // already a pending stub
+			}
+			if rustOverride(e) {
+				if _, survives := survivingIDs[n.ID]; survives {
+					if _, dup := carriedSeen[e]; !dup {
+						carriedSeen[e] = struct{}{}
+						carried = append(carried, e)
+					}
+				} else if move := openRustOverride(idx.graph, e, n); move != nil {
+					batch = append(batch, *move)
+				}
+				continue
 			}
 			if graph.EdgeKeptByOtherFile(e.Kind) {
 				if _, survives := survivingIDs[n.ID]; survives && !typeOwners.movedInFile(e, n) {

@@ -284,6 +284,15 @@ func ValidateFrameworkSynthesizers(names []string) error {
 	return err
 }
 
+// Only narrows the selection to one pass. A pass that is switched off stays off.
+func (s FrameworkSynthesizerSelection) Only(name string) FrameworkSynthesizerSelection {
+	names := make(map[string]struct{})
+	if s.allows(name) {
+		names[name] = struct{}{}
+	}
+	return FrameworkSynthesizerSelection{configured: true, names: names}
+}
+
 func (s FrameworkSynthesizerSelection) allows(name string) bool {
 	if !s.configured {
 		return true

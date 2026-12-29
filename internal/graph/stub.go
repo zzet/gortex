@@ -222,6 +222,24 @@ func IsUnresolvedTarget(id string) bool {
 	return strings.Contains(id, "::"+UnresolvedMarker)
 }
 
+// MetaRustOverrideFallback retains the extractor's unresolved trait-method
+// target on an inferred Rust override. Its concrete endpoint is a fallback,
+// not a scope-proven trait declaration.
+const MetaRustOverrideFallback = "rust_override_fallback"
+
+// RustOverrideOpenTarget returns the still-unproven Rust trait-method spelling,
+// whether the edge is open or has a provisional type-level binding.
+func RustOverrideOpenTarget(e *Edge) string {
+	if e == nil || e.Kind != EdgeOverrides {
+		return ""
+	}
+	if IsUnresolvedTarget(e.To) {
+		return e.To
+	}
+	original, _ := e.Meta[MetaRustOverrideFallback].(string)
+	return original
+}
+
 // UnresolvedNameCandidateIDs returns every placeholder target id that a
 // symbol's NAME owns — the ids that unbound call sites naming it park on.
 // Four shapes, because a call site is either a free-function call

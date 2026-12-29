@@ -228,10 +228,10 @@ func resolveRustTraitOverrides(g graph.Store, idx *rustScopeIndex) int {
 	var cands []*graph.Edge
 	fromIDs := make(map[string]struct{})
 	for e := range g.EdgesByKind(graph.EdgeOverrides) {
-		if e == nil || !graph.IsUnresolvedTarget(e.To) {
+		if e == nil {
 			continue
 		}
-		if _, _, ok := parseRustOverrideTarget(e.To); !ok {
+		if _, _, ok := parseRustOverrideTarget(graph.RustOverrideOpenTarget(e)); !ok {
 			continue
 		}
 		cands = append(cands, e)
@@ -251,7 +251,7 @@ func resolveRustTraitOverrides(g graph.Store, idx *rustScopeIndex) int {
 	bound := 0
 	var batch []graph.EdgeReindex
 	for _, e := range cands {
-		trait, method, _ := parseRustOverrideTarget(e.To)
+		trait, method, _ := parseRustOverrideTarget(graph.RustOverrideOpenTarget(e))
 		from := fromNodes[e.From]
 		if from == nil || from.Language != "rust" {
 			continue
@@ -260,10 +260,7 @@ func resolveRustTraitOverrides(g graph.Store, idx *rustScopeIndex) int {
 			trait = rustBaseTypeName(path)
 		}
 		target := idx.uniqueTraitMethod(from, trait, method)
-		if target == "" || target == e.To {
-			continue
-		}
-		if idx.exampleBlocked(from, target) {
+		if target == "" || idx.exampleBlocked(from, target) {
 			continue
 		}
 		oldTo := e.To
@@ -274,6 +271,7 @@ func resolveRustTraitOverrides(g graph.Store, idx *rustScopeIndex) int {
 		if e.Meta == nil {
 			e.Meta = map[string]any{}
 		}
+		delete(e.Meta, graph.MetaRustOverrideFallback)
 		e.Meta["rust_resolution"] = "trait_override"
 		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		bound++

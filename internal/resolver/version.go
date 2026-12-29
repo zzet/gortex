@@ -181,7 +181,10 @@ import (
 // itself.
 // A call left linked by name alone is decided again when a save adds a class or
 // method that it now means.
-const ResolutionSemanticsVersion = 47
+// A call on a value whose type declares the method more than once binds to that type, not
+// to a class near the caller.
+// A Rust method overrides a trait method only where an impl block of that trait declares it.
+const ResolutionSemanticsVersion = 48
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
