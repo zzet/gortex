@@ -16,7 +16,6 @@ import (
 	cmakeforest "github.com/alexaandru/go-sitter-forest/cmake"
 	cobolforest "github.com/alexaandru/go-sitter-forest/cobol"
 	crystalforest "github.com/alexaandru/go-sitter-forest/crystal"
-	dforest "github.com/alexaandru/go-sitter-forest/d"
 	elispforest "github.com/alexaandru/go-sitter-forest/elisp"
 	fortranforest "github.com/alexaandru/go-sitter-forest/fortran"
 	fsharpforest "github.com/alexaandru/go-sitter-forest/fsharp"
@@ -42,6 +41,7 @@ import (
 	valaforest "github.com/alexaandru/go-sitter-forest/vala"
 	vimforest "github.com/alexaandru/go-sitter-forest/vim"
 	zigforest "github.com/alexaandru/go-sitter-forest/zig"
+	dgrammar "github.com/gdamore/tree-sitter-d/bindings/go"
 	erlanggrammar "github.com/gortexhq/tree-sitter-erlang/bindings/go"
 	haskellgrammar "github.com/gortexhq/tree-sitter-haskell/bindings/go"
 	jinjagrammar "github.com/gortexhq/tree-sitter-jinja/bindings/go"
@@ -166,7 +166,7 @@ const Point = struct { x: i32, y: i32 };
 fn add(a: i32, b: i32) i32 { return a + b; }
 pub fn hello() void {}
 `},
-		{"d", dforest.GetLanguage, `module m;
+		{"d", dgrammar.Language, `module m;
 import std.stdio;
 struct Point { int x, y; }
 class Greeter { void hello() {} }

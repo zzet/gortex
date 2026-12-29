@@ -42,6 +42,9 @@ type Extractor struct {
 	getLang  GetLanguageFn
 	getQuery GetQueryFn
 
+	// yielding holds the node types set by Yielding.
+	yielding map[string]bool
+
 	once    sync.Once
 	initErr error
 	lang    *sitter.Language
@@ -58,6 +61,17 @@ func New(language string, extensions []string, getLang GetLanguageFn, getQuery G
 		getLang:    getLang,
 		getQuery:   getQuery,
 	}
+}
+
+// Yielding marks node types of the tags query whose definition gives way: a
+// name that any other definition in the file also declares goes to that one,
+// wherever it stands. For declarations that repeat a name, such as an alias.
+func (e *Extractor) Yielding(nodeTypes ...string) *Extractor {
+	e.yielding = make(map[string]bool, len(nodeTypes))
+	for _, t := range nodeTypes {
+		e.yielding[t] = true
+	}
+	return e
 }
 
 func (e *Extractor) Language() string     { return e.language }

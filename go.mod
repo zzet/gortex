@@ -31,7 +31,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/crystal v1.9.29
 	github.com/alexaandru/go-sitter-forest/cuda v1.9.1
 	github.com/alexaandru/go-sitter-forest/cue v1.9.1
-	github.com/alexaandru/go-sitter-forest/d v1.9.0
 	github.com/alexaandru/go-sitter-forest/dataweave v1.9.0
 	github.com/alexaandru/go-sitter-forest/dbml v1.9.0
 	github.com/alexaandru/go-sitter-forest/desktop v1.9.4
@@ -60,7 +59,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/gitattributes v1.9.1
 	github.com/alexaandru/go-sitter-forest/gitcommit v1.9.4
 	github.com/alexaandru/go-sitter-forest/gitignore v1.9.0
-	github.com/alexaandru/go-sitter-forest/gleam v1.9.9
 	github.com/alexaandru/go-sitter-forest/glimmer v1.9.0
 	github.com/alexaandru/go-sitter-forest/glsl v1.9.1
 	github.com/alexaandru/go-sitter-forest/gn v1.9.0
@@ -217,6 +215,8 @@ require (
 	github.com/davalillo/tree-sitter-mql5 v0.2.1
 	github.com/elixir-lang/tree-sitter-elixir v0.3.6-0.20260702090814-c4f9f5a15dda
 	github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59
+	github.com/gdamore/tree-sitter-d v0.9.1
+	github.com/gleam-lang/tree-sitter-gleam v1.1.1-0.20260918091344-fa6d0d94804f
 	github.com/go-viper/mapstructure/v2 v2.6.0
 	github.com/gofrs/flock v0.13.2
 	github.com/gomlx/go-huggingface v0.4.53
@@ -270,7 +270,7 @@ require (
 	github.com/tree-sitter/tree-sitter-html v0.23.2
 	github.com/tree-sitter/tree-sitter-java v0.23.5
 	github.com/tree-sitter/tree-sitter-javascript v0.25.0
-	github.com/tree-sitter/tree-sitter-ocaml v0.26.0
+	github.com/tree-sitter/tree-sitter-ocaml v0.26.1-0.20260919125042-3b2e14e0697d
 	github.com/tree-sitter/tree-sitter-php v0.26.0
 	github.com/tree-sitter/tree-sitter-python v0.25.0
 	github.com/tree-sitter/tree-sitter-ruby v0.23.1

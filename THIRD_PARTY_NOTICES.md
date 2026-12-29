@@ -59,7 +59,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/crystal` @ v1.9.29
 - `github.com/alexaandru/go-sitter-forest/cuda` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/cue` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/d` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/dataweave` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/dbml` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/desktop` @ v1.9.4
@@ -88,7 +87,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/gitattributes` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/gitcommit` @ v1.9.4
 - `github.com/alexaandru/go-sitter-forest/gitignore` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/gleam` @ v1.9.9
 - `github.com/alexaandru/go-sitter-forest/glimmer` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/glsl` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/gn` @ v1.9.0
@@ -272,6 +270,8 @@ For an automated license-aware report, run a tool such as
 - `github.com/frankban/quicktest` @ v1.14.6
 - `github.com/fsnotify/fsnotify` @ v1.10.1
 - `github.com/fwcd/tree-sitter-kotlin` @ v0.0.0-20260411204054-55622a49bd59
+- `github.com/gdamore/tree-sitter-d` @ v0.9.1
+- `github.com/gleam-lang/tree-sitter-gleam` @ v1.1.1-0.20260918091344-fa6d0d94804f
 - `github.com/go-errors/errors` @ v1.5.1
 - `github.com/go-logr/logr` @ v1.4.4
 - `github.com/go-viper/mapstructure/v2` @ v2.5.0
@@ -388,7 +388,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/tree-sitter/tree-sitter-java` @ v0.23.5
 - `github.com/tree-sitter/tree-sitter-javascript` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-json` @ v0.24.8
-- `github.com/tree-sitter/tree-sitter-ocaml` @ v0.25.0
+- `github.com/tree-sitter/tree-sitter-ocaml` @ v0.26.1-0.20260919125042-3b2e14e0697d
 - `github.com/tree-sitter/tree-sitter-php` @ v0.26.0
 - `github.com/tree-sitter/tree-sitter-python` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-ruby` @ v0.23.1
