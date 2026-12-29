@@ -415,6 +415,66 @@ func TestContractStuckRepairStagesAnEnvelopeAfterThreeFailures(t *testing.T) {
 	require.Equal(t, contractIDs(coldContracts(t, map[string]string{"routes.go": jobRoutes, "consts.go": consts, "helper.go": jobHelper})), contractIDs(f.strict(t, 20*time.Second)))
 }
 
+func TestContractStuckRepairKeepsFailedSaveInIndexHealth(t *testing.T) {
+	const file = "fixture/helper.go"
+	f := newContractJobFixtureWithRegistry(t, map[string]string{"helper.go": jobHelper}, contractColdMatrixRegistry())
+	w, err := NewWatcher(f.mi.GetIndexer("fixture"), config.WatchConfig{Paths: []string{f.root}}, zap.NewNop())
+	require.NoError(t, err)
+	w.degradedNoFsnotify = true // Direct patches do not start the native loop.
+	t.Cleanup(func() { require.NoError(t, w.Stop()) })
+	path := filepath.Join(f.root, "helper.go")
+	failSave := func() {
+		t.Helper()
+		writeFile(t, path, jobHelper+"// EXTRACT_FAIL\n")
+		require.Error(t, w.patchGraph(path, ChangeModified))
+		require.NotEmpty(t, f.store.OpenContractCoreWindows("fixture"))
+	}
+	failures := func() []FileIndexFailure {
+		t.Helper()
+		rows, err := LoadFileIndexFailuresWithError(f.store, "fixture")
+		require.NoError(t, err)
+		return rows
+	}
+	// Run the real repair synchronously, without waiting for the periodic scan.
+	r := &ContractStuckRepair{options: ContractStuckRepairOptions{
+		Store: f.store, MultiIndexer: f.mi, Baseline: f.options, Logger: f.options.Logger,
+	}, ctx: t.Context(), period: time.Hour}
+	state := &contractRepoRepair{repo: "fixture", attempts: make(map[string]int)}
+	pass := func() {
+		t.Helper()
+		release, ok := f.mi.TryRepositoryMutationLanesFor(OutputEntryContractRepair, []string{"fixture"})
+		require.True(t, ok)
+		r.runAdmittedPass(state, release)
+	}
+
+	failSave()
+	require.NotNil(t, f.store.GetNode(file+"::Helper"))
+	want := failures()
+	require.Len(t, want, 1)
+	require.Equal(t, file, want[0].Path)
+	require.Contains(t, want[0].Error, "go: unparseable source")
+	for range contractRepairEnvelopeAfter {
+		pass()
+	}
+	row, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", file)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.True(t, row.Accepted && contractReceiptIsFailureEnvelope(row))
+	require.Empty(t, f.store.GetFileNodes(file))
+	require.Equal(t, want, failures(), "excluding stale symbols must not clear the failed save")
+
+	f.save("helper.go", "package fixture\nfunc Recovered() {}\n")
+	require.NotNil(t, f.store.GetNode(file+"::Recovered"))
+	require.Empty(t, failures())
+
+	failSave()
+	require.NotEmpty(t, failures())
+	require.NoError(t, os.Remove(path))
+	pass()
+	require.Empty(t, f.store.GetFileNodes(file))
+	require.Empty(t, failures(), "a repair that finds a real deletion clears the failure")
+}
+
 // The stuck shapes that no failed body marks: each is found by its window's
 // age (or a job's report) and repaired within one period.
 func TestContractStuckRepairFailedStagingTransaction(t *testing.T) {
