@@ -538,6 +538,18 @@ func dropReuseOfNames(reuse map[reuseKey]*reuseVal, names map[string]struct{}) {
 	}
 }
 
+// savedNotReread reports whether absPath is read as a file the batch saved,
+// not read again for another file's sake: the importer of an added file
+// (forcedReparse) and the reader of a changed re-export
+// (pythonReexportRereads) are not the body an overtaken attempt read.
+func (idx *Indexer) savedNotReread(absPath string) bool {
+	if _, forced := idx.forcedReparse[absPath]; forced {
+		return false
+	}
+	_, reread := idx.pythonReexportRereads[filepath.Clean(absPath)]
+	return !reread
+}
+
 // endPythonReexportRereads forgets the pass's readers and names.
 func (idx *Indexer) endPythonReexportRereads() {
 	idx.pythonReexportReaders, idx.pythonReexportRereads, idx.pythonReexportRereadNames = nil, nil, nil

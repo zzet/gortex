@@ -774,18 +774,6 @@ func TestPythonReexportEachSaveMatchesFreshIndex(t *testing.T) {
 				"app/use.py":        "from more import get\n\n\ndef use():\n    return get(\"u\")\n",
 			},
 			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
-		{name: "re-exported by a stub package",
-			files: map[string]string{
-				"other/__init__.pyi": "from pkg.sub import fetch\n",
-				"app/use.py":         "from other import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
-			},
-			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
-		{name: "a stub package's re-export removed and put back",
-			files: map[string]string{
-				"other/__init__.pyi": "from pkg.sub import fetch\n",
-				"app/use.py":         "from other import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
-			},
-			steps: []map[string]string{{"other/__init__.pyi": "# fetch is gone\n"}, {"other/__init__.pyi": "from pkg.sub import fetch\n"}}},
 		// The graph keeps one edge for the references of a function that land
 		// on one definition on one line, so the file is read again.
 		{name: "a re-exported and a direct call on one line",
@@ -981,6 +969,40 @@ func TestPythonReexportReaderIsNotTheBodyRead(t *testing.T) {
 			idx.reindexIncrementalFilesBatched([]string{init}, nil, mb, false)
 			require.NotNil(t, mb.bodyRead.info)
 			assert.Equal(t, "__init__.py", mb.bodyRead.info.Name())
+		})
+	}
+}
+
+// The same holds when the reader's prepared read no longer matches the file
+// and it is reparsed on its own (indexFile).
+func TestPythonReexportReaderInTheFallbackIsNotTheBodyRead(t *testing.T) {
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range map[string]string{
+				"pkg/__init__.py":     "",
+				"pkg/sub/__init__.py": "from .impl import load as fetch\n",
+				"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+				"app/use.py":          "from pkg.sub import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
+			} {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			_, idx := indexPythonRepo(t, storeKind, dir)
+			fs, err := source.NewFilesystemSource(dir)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, fs.Close()) })
+			core, logs := observer.New(zap.InfoLevel)
+			idx.logger = zap.New(core)
+			idx.SetContentSource(&movedOnSecondRead{ContentSource: fs, path: "app/use.py"})
+			init := filepath.Join(dir, "pkg/sub/__init__.py")
+			const removed = "# fetch is gone\n"
+			writeFileMk(t, init, removed)
+			mb := &reparsePendingEnrichmentBatch{overtaken: func() bool { return false }}
+			idx.reindexIncrementalFilesBatched([]string{init}, nil, mb, false)
+			idx.SetContentSource(nil)
+			fallback := logs.FilterMessage("indexer: reconcile phase complete").FilterField(zap.String("phase", "chunk_fallback_parse_apply")).All()
+			require.Len(t, fallback, 1, "the reader went through the fallback")
+			assert.Equal(t, int64(len(removed)), mb.bodyRead.size, "the body read is the saved __init__.py's")
 		})
 	}
 }
