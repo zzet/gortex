@@ -263,11 +263,12 @@ type rustGlobAnswer struct {
 
 // searchGlobs looks for p behind the globs of m. Modules that glob-import each
 // other form circles, and many routes lead to the same module. One search asks
-// each module only once: a module that is still being asked counts as unknown.
+// each module only once: a module that is still being asked counts as unknown,
+// and in a round it answers with what it gave in the rounds before.
 func (idx *rustMountIndex) searchGlobs(foreign bool, m *rustTestModule, p string, depth int) ([]rustMountPlace, bool) {
-	answers := &idx.globAnswers
-	if idx.globRound != nil {
-		answers = &idx.globRound.answers
+	answers, round := &idx.globAnswers, idx.globRound
+	if round != nil {
+		answers = &round.answers
 	}
 	key := rustGlobPath{m: m, path: p, foreign: foreign}
 	if answer, asked := (*answers)[key]; asked {
@@ -276,8 +277,15 @@ func (idx *rustMountIndex) searchGlobs(foreign bool, m *rustTestModule, p string
 	if *answers == nil {
 		*answers = make(map[rustGlobPath]rustGlobAnswer)
 	}
-	(*answers)[key] = rustGlobAnswer{}
+	if round != nil {
+		(*answers)[key] = rustGlobAnswer{places: round.before[key]}
+	} else {
+		(*answers)[key] = rustGlobAnswer{}
+	}
 	places, known := idx.askGlobs(foreign, m, p, depth)
+	if round != nil && len(places) > len(round.before[key]) {
+		round.before[key], round.grew = places, true
+	}
 	(*answers)[key] = rustGlobAnswer{places: places, known: known}
 	return places, known
 }
@@ -339,7 +347,8 @@ type rustGlob struct {
 type rustGlobRound struct {
 	answers map[rustGlobPath]rustGlobAnswer
 	asked   map[rustGlob]bool
-	grew    bool // a target is known that the round before didn't have
+	before  map[rustGlobPath][]rustMountPlace // the most places of any round so far
+	grew    bool                              // something was found that no round before had
 }
 
 // globTarget returns the modules and types that a glob of m names. The first
@@ -355,8 +364,9 @@ func (idx *rustMountIndex) globTarget(m *rustTestModule, prefix string) ([]rustM
 		return idx.followGlob(glob)
 	}
 	idx.globFound = make(map[rustGlob]rustGlobAnswer)
+	before := make(map[rustGlobPath][]rustMountPlace)
 	for grew := true; grew; grew = idx.globRound.grew {
-		idx.globRound = &rustGlobRound{asked: make(map[rustGlob]bool)}
+		idx.globRound = &rustGlobRound{asked: make(map[rustGlob]bool), before: before}
 		idx.followGlob(glob)
 	}
 	if idx.globTargets == nil {
@@ -377,6 +387,9 @@ func (idx *rustMountIndex) followGlob(glob rustGlob) ([]rustMountPlace, bool) {
 	round.asked[glob] = true
 	idx.globFound[glob] = rustGlobAnswer{places: before.places}
 	places, known := idx.search(glob.m, glob.m, glob.prefix+"::", 0)
+	if len(places) < len(before.places) {
+		places = before.places // so the rounds always end
+	}
 	round.grew = round.grew || len(places) > len(before.places)
 	idx.globFound[glob] = rustGlobAnswer{places: places, known: known}
 	return places, known

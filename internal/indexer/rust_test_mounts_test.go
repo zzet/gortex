@@ -208,6 +208,35 @@ func TestRustPathMountGlobTargets(t *testing.T) {
 	}
 }
 
+// Two modules glob-import each other, and both name a module that only one of
+// them gets from a third one. The links must not depend on which is asked first.
+func TestRustPathMountGlobCircleOrder(t *testing.T) {
+	for _, order := range [][2]string{{"m1", "m2"}, {"m2", "m1"}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			g := indexRustMounts(t, map[string]string{
+				"app/Cargo.toml":          "[package]\nname = 'app-core'\nedition = '2021'\n",
+				"app/src/lib.rs":          "pub mod m1;\npub mod m2;\npub mod outer;",
+				"app/src/m1.rs":           "use super::m2::*;\npub use shapes::*;",
+				"app/src/m2.rs":           "use super::m1::*;\npub use super::outer::*;\npub use shapes::*;",
+				"app/src/outer.rs":        "pub mod shapes;",
+				"app/src/outer/shapes.rs": "pub fn step() {}",
+				"app/tests/profile.rs":    "#[path = \"../fixtures/a.rs\"]\nmod a;\n#[path = \"../fixtures/b.rs\"]\nmod b;",
+				"app/fixtures/a.rs":       "use app_core::" + order[0] + "::*;\n#[test]\nfn runs() { step(); }",
+				"app/fixtures/b.rs":       "use app_core::" + order[1] + "::*;\n#[test]\nfn runs() { step(); }",
+				// Only the exact search can tell this one from the library's.
+				"other/src/lib.rs": "pub fn step() {}",
+			})
+			var got []string
+			for _, e := range g.GetInEdges("app/src/outer/shapes.rs::step") {
+				if e.Kind == graph.EdgeCalls {
+					got = append(got, e.From)
+				}
+			}
+			require.ElementsMatch(t, []string{"app/fixtures/a.rs::runs", "app/fixtures/b.rs::runs"}, got)
+		})
+	}
+}
+
 func TestRustPathMountScopedSaves(t *testing.T) {
 	const shared = "common/checks.rs"
 	const scenario = shared + "::scenario"
