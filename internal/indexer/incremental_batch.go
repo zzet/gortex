@@ -631,8 +631,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 		// structural stage whatever its fingerprints say
 		// (deletion_importers.go).
 		forced := idx.forceReparse(filePath) || len(legacyIDs) > 0
+		manifestRefresh := idx.config.Coverage.IsEnabled("modules") && (idx.isRootModuleManifest(filePath) || idx.isRootWorkspaceManifest(filePath))
 		resolutionStale := idx.inputsStaleForFile(idx.relKey(filePath)) || importsAffectBinding(graphPath) && probeOK && importSurfaceChanged(storedDerived, probe.derived)
-		inert := !resolutionStale && probeOK && storedGraph.semantic != "" &&
+		inert := !manifestRefresh && !resolutionStale && probeOK && storedGraph.semantic != "" &&
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&
 			unchangedProbeContractInputs(priorNodes, probe)
@@ -729,7 +730,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 			storedGraph: storedGraph, storedDerived: storedDerived, probe: probe,
 			resolutionStale:  resolutionStale,
 			deletedReuseKeys: idx.deletedImporterReuseKeys(filePath),
-			metadataOnly: !resolutionStale && !forced && storedGraph.semantic != "" &&
+			metadataOnly: !manifestRefresh && !resolutionStale && !forced && storedGraph.semantic != "" &&
 				probe.fingerprints.semantic == storedGraph.semantic &&
 				unchangedProbeContractInputs(priorNodes, probe),
 		}
@@ -3920,6 +3921,7 @@ func (idx *Indexer) evictFileIncrementalRawMode(relPath string, reason fileEvict
 	invalidation.Files = appendUniqueSorted(invalidation.Files, parked...)
 	graphPath := idx.prefixPath(relPath)
 	idx.removeIncrementalContractsForFile(graphPath, &invalidation)
+	idx.refreshManifestsAfterEviction(relPath, &invalidation)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, dependencyFiles...)
 
 	idx.noteTrigramDirty(filepath.ToSlash(relPath))

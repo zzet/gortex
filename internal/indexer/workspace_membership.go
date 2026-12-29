@@ -1,11 +1,70 @@
 package indexer
 
 import (
+	"path"
 	"path/filepath"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/modules"
 )
+
+func isRootWorkspaceManifestRelPath(relPath string) bool {
+	rel := filepath.ToSlash(relPath)
+	return rel == "package.json" || rel == "Cargo.toml" || rel == "pnpm-workspace.yaml"
+}
+
+func isWorkspaceManifestRelPath(relPath string) bool {
+	rel := filepath.ToSlash(relPath)
+	return isRootWorkspaceManifestRelPath(rel) || path.Base(rel) == "package.json" || path.Base(rel) == "Cargo.toml"
+}
+
+func (idx *Indexer) evictSyntheticNodesByIDs(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	if evicter, ok := idx.graph.(graph.PathlessNodeBatchEvicter); ok {
+		evicter.EvictPathlessNodesByIDs(ids)
+		return
+	}
+	var edges []*graph.Edge
+	for _, out := range idx.graph.GetOutEdgesByNodeIDs(ids) {
+		edges = append(edges, out...)
+	}
+	for _, in := range idx.graph.GetInEdgesByNodeIDs(ids) {
+		edges = append(edges, in...)
+	}
+	if len(edges) > 0 {
+		graph.RemoveEdgesExact(idx.graph, edges)
+	}
+}
+
+func (idx *Indexer) evictPackageWorkspace() {
+	candidates := []string{
+		idx.prefixPath(modules.WorkspaceRootNodeID(modules.WorkspaceNPM, ".")),
+		idx.prefixPath(modules.WorkspaceRootNodeID(modules.WorkspacePnpm, ".")),
+		idx.prefixPath(modules.WorkspaceRootNodeID(modules.WorkspaceCargo, ".")),
+	}
+	existing := idx.graph.GetNodesByIDs(candidates)
+	ids := make([]string, 0, len(candidates))
+	for _, id := range candidates {
+		if n := existing[id]; n != nil && n.RepoPrefix == idx.repoPrefix {
+			ids = append(ids, id)
+		}
+	}
+	idx.evictSyntheticNodesByIDs(ids)
+}
+
+func (idx *Indexer) refreshPackageWorkspace() {
+	idx.refreshPackageWorkspaceExcluding()
+}
+
+func (idx *Indexer) refreshPackageWorkspaceExcluding(excluded ...string) {
+	if !idx.config.Coverage.IsEnabled("modules") {
+		return
+	}
+	idx.evictPackageWorkspace()
+	idx.extractPackageWorkspaceExcluding(excluded...)
+}
 
 // extractPackageWorkspace detects whether this repo's root is a
 // package-manager workspace (npm/yarn, pnpm, or Cargo), resolves its
@@ -22,6 +81,10 @@ import (
 // extraction, so member manifest file nodes the module pass may have
 // created already exist and may carry target metadata.
 func (idx *Indexer) extractPackageWorkspace() {
+	idx.extractPackageWorkspaceExcluding()
+}
+
+func (idx *Indexer) extractPackageWorkspaceExcluding(excluded ...string) {
 	if !idx.config.Coverage.IsEnabled("modules") {
 		return
 	}
@@ -29,7 +92,26 @@ func (idx *Indexer) extractPackageWorkspace() {
 	if manifest == nil {
 		return
 	}
+	var skip map[string]struct{}
+	if len(excluded) > 0 {
+		skip = make(map[string]struct{}, len(excluded))
+		for _, p := range excluded {
+			skip[filepath.ToSlash(p)] = struct{}{}
+		}
+		if _, gone := skip[filepath.ToSlash(manifest.ManifestPath)]; gone {
+			return
+		}
+	}
 	members := modules.ResolveWorkspaceMembers(idx.rootPath, manifest)
+	if len(skip) > 0 {
+		kept := members[:0]
+		for _, mem := range members {
+			if _, gone := skip[filepath.ToSlash(mem.ManifestPath)]; !gone {
+				kept = append(kept, mem)
+			}
+		}
+		members = kept
+	}
 	root, edges := modules.BuildWorkspaceArtifacts(manifest, members)
 	if root == nil || len(edges) == 0 {
 		return
