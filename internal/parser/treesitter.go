@@ -220,6 +220,9 @@ func acquireSharedQuery(pattern string, lang *sitter.Language) *sharedQuery {
 }
 
 // release gives back one reference and reports whether it was the last one.
+// An entry is in byKey exactly while its refs is above zero, so the entry
+// deleted here is always s and never a newer one for the same key. Close
+// depends on this to free the query.
 func (s *sharedQuery) release() bool {
 	sharedQueries.Lock()
 	defer sharedQueries.Unlock()
@@ -273,6 +276,8 @@ func MustPreparedQuery(pattern string, lang *sitter.Language) *PreparedQuery {
 func (pq *PreparedQuery) Close() {
 	if pq != nil && pq.q != nil {
 		if pq.shared.release() {
+			// Free only after release has deleted the entry, so that no
+			// NewPreparedQuery can still pick up this query.
 			pq.q.Close()
 		}
 		pq.q = nil

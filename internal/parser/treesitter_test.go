@@ -309,6 +309,57 @@ func TestPreparedQuery_SharedConcurrent(t *testing.T) {
 	assert.False(t, queryIsShared(pattern), "the last Close must release the query")
 }
 
+// TestPreparedQuery_SharedChurn opens, runs and closes one query from many
+// goroutines, round after round. The count falls to zero at least once per
+// round, so the query is freed and compiled again while other goroutines ask
+// for it.
+func TestPreparedQuery_SharedChurn(t *testing.T) {
+	const pattern = `(function_declaration name: (identifier) @churn.func)`
+	src := []byte("package main\n\nfunc Hello() {}\nfunc World() {}\n")
+	trees := make([]*tsitter.Tree, 16)
+	for i := range trees {
+		tree, err := ParseFile(src, golang.GetLanguage())
+		require.NoError(t, err)
+		defer tree.Close()
+		trees[i] = tree
+	}
+	for round := range 1000 {
+		var wg sync.WaitGroup
+		for _, tree := range trees {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				pq, err := NewPreparedQuery(pattern, golang.GetLanguage())
+				if err != nil {
+					t.Errorf("churn round %d: %v", round, err)
+					return
+				}
+				defer pq.Close()
+				got := 0
+				EachMatch(pq, tree.RootNode(), src, func(QueryResult) { got++ })
+				if got != 2 {
+					t.Errorf("churn round %d: %d matches, want 2", round, got)
+				}
+			}()
+		}
+		wg.Wait()
+		require.False(t, queryIsShared(pattern), "the last Close must release the query")
+	}
+}
+
+// TestPreparedQuery_LanguagesDoNotShare compiles one pattern for two
+// grammars. Each language must get its own query.
+func TestPreparedQuery_LanguagesDoNotShare(t *testing.T) {
+	const pattern = `(identifier) @id`
+	goQuery, err := NewPreparedQuery(pattern, golang.GetLanguage())
+	require.NoError(t, err)
+	defer goQuery.Close()
+	pyQuery, err := NewPreparedQuery(pattern, python.GetLanguage())
+	require.NoError(t, err)
+	defer pyQuery.Close()
+	assert.NotSame(t, goQuery.q, pyQuery.q)
+}
+
 func TestNewPreparedQuery_CompileErrorIsNotKept(t *testing.T) {
 	const pattern = `(not_a_go_node) @bad`
 	for range 2 {
