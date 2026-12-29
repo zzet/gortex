@@ -7487,6 +7487,13 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 		candidates = narrowed
 	}
 
+	// Java: an import of exactly this name decides. The type it names may be
+	// outside the repository, and then no candidate is left.
+	if candidates = r.javaKeepImportedType(e, name, candidates); len(candidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+
 	// Land the edge on the canonical type/interface definition (real,
 	// exported, top-level, non-test), preferring same-package only as a
 	// tiebreak. See bestTypeCandidate / resolveTypeRef for the rationale:
@@ -7563,6 +7570,13 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	// narrowing-only contract as the PHP pass above. See csharp_ns_narrow.go.
 	if narrowed := r.csharpNarrowByNamespace(e, candidates); len(narrowed) > 0 {
 		candidates = narrowed
+	}
+
+	// Java: an import of exactly this name decides. The type it names may be
+	// outside the repository, and then no candidate is left.
+	if candidates = r.javaKeepImportedType(e, name, candidates); len(candidates) == 0 {
+		stats.Unresolved++
+		return
 	}
 
 	if spec, _ := e.Meta[graph.ParentImportMeta].(string); spec != "" && len(candidates) > 1 {
