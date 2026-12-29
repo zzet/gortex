@@ -41,6 +41,8 @@ type fakeLSPSocketServer struct {
 	// handler answers a request method. Return (result, ok) — ok=false
 	// makes the server send a method-not-found error.
 	handler func(method string, params json.RawMessage) (any, bool)
+	// onNotification observes the notification payloads, which have no reply.
+	onNotification func(method string, params json.RawMessage)
 	// stopped guards the accept loop's lifecycle.
 	stopped chan struct{}
 }
@@ -225,9 +227,13 @@ func (s *fakeLSPSocketServer) serve(conn net.Conn) {
 			s.mu.Lock()
 			s.methods = append(s.methods, msg.Method)
 			h := s.handler
+			onNotification := s.onNotification
 			s.mu.Unlock()
 			// Notifications carry no id; nothing to reply with.
 			if len(msg.ID) == 0 {
+				if onNotification != nil {
+					onNotification(msg.Method, msg.Params)
+				}
 				continue
 			}
 			if h == nil {

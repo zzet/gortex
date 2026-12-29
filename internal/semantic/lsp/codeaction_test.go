@@ -89,10 +89,7 @@ func TestProvider_PublishDiagnostics_NotificationFanout(t *testing.T) {
 			if absParsed == "" {
 				return
 			}
-			p.docMu.Lock()
-			p.lastDiag[absParsed] = pd.Diagnostics
-			p.docMu.Unlock()
-			p.fanoutDiagnostics(absParsed, pd.Diagnostics)
+			p.fanoutDiagnostics(absParsed, pd.Version, pd.Diagnostics)
 		})
 
 	// Push a notification framed like an LSP message — the client
@@ -141,8 +138,8 @@ func TestWaitForDiagnosticsEndsOnCancelAndClose(t *testing.T) {
 			// The timeout is far beyond the test's own deadline, so only
 			// the cancellation or the close can end this wait.
 			require.Nil(t, p.WaitForDiagnostics(ctx, "/nowhere.go", 24*time.Hour))
-			p.diagWaitersMu.Lock()
-			defer p.diagWaitersMu.Unlock()
+			p.docMu.RLock()
+			defer p.docMu.RUnlock()
 			require.Empty(t, p.diagWaiters["/nowhere.go"], "an ended wait left its waiter registered")
 		})
 	}
@@ -580,7 +577,7 @@ func TestDeadClientCannotSatisfyCachedOpen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.go")
 	p.openDocs[path] = true
 	p.docVersions[path] = 1
-	require.ErrorIs(t, p.openDocumentOnce(path), errDocumentChangedWhileSending)
+	require.ErrorIs(t, p.openDocumentOnce(path, true), errDocumentChangedWhileSending)
 }
 
 // The on-demand MCP calls pass the file's containing directory, not the
