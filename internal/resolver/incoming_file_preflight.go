@@ -125,6 +125,9 @@ func incomingStubKeys(nodes iter.Seq[*graph.Node], extra []string) []string {
 		for _, key := range graph.UnresolvedNameCandidateIDs(node) {
 			appendKey(key)
 		}
+		for _, key := range csharpAttributeAliasKeys(node) {
+			appendKey(key)
+		}
 	}
 	for _, key := range extra {
 		appendKey(key)

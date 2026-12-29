@@ -179,7 +179,8 @@ import (
 // project depend far less on how many processors index it.
 // A class extends the parent of that name in its own file, before one of another file, and never
 // itself.
-const ResolutionSemanticsVersion = 46
+// C# attributes resolve to attribute classes with or without the Attribute suffix.
+const ResolutionSemanticsVersion = 47
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
