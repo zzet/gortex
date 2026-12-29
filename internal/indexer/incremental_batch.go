@@ -1169,7 +1169,10 @@ func (idx *Indexer) commitIncrementalStages(
 			} else {
 				if idx.isDeletionImporter(stage.absPath) {
 					idx.poisonDeletionImporterReuse(stage.absPath, stage.reuse)
-					stage.priorPending = nil
+					// One that is saved too keeps its open references, like any saved file.
+					if _, saved := idx.savedImporters[filepath.Clean(stage.absPath)]; !saved {
+						stage.priorPending = nil
+					}
 				}
 				if idx.isAddedImporter(stage.absPath) {
 					idx.poisonAddedImporterReuse(stage.absPath, stage.reuse, added)
