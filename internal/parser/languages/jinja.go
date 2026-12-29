@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	jinjaforest "github.com/alexaandru/go-sitter-forest/jinja"
+	jinjagrammar "github.com/gortexhq/tree-sitter-jinja/bindings/go"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -29,7 +29,7 @@ type JinjaExtractor struct {
 
 func NewJinjaExtractor() *JinjaExtractor {
 	return &JinjaExtractor{
-		forest: forest.New("jinja", []string{".jinja", ".jinja2", ".j2"}, jinjaforest.GetLanguage, jinjaforest.GetQuery),
+		forest: forest.New("jinja", []string{".jinja", ".jinja2", ".j2"}, jinjagrammar.Language, nil),
 	}
 }
 

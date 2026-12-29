@@ -15,6 +15,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
 )
 
 // The dependents of a working-tree delta are planned from the pass's own rows:
@@ -143,11 +144,17 @@ type typeScriptWorktree struct {
 
 func newTypeScriptWorktree(t *testing.T, tree map[string]string) *typeScriptWorktree {
 	t.Helper()
+	return newWorktreeReadBy(t, tree, goTSRegistry)
+}
+
+// newWorktreeReadBy is newTypeScriptWorktree for the languages of registry.
+func newWorktreeReadBy(t *testing.T, tree map[string]string, registry func() *parser.Registry) *typeScriptWorktree {
+	t.Helper()
 	f := newCoordinatorFixtureIndexedBy(t, tree, func(t testing.TB, store *store_sqlite.Store, dir string) {
-		indexWithRegistry(t, store, dir, goTSRegistry())
+		indexWithRegistry(t, store, dir, registry())
 	})
 	core, logs := observer.New(zap.InfoLevel)
-	builder := builderWithRegistry(f.store, goTSRegistry())
+	builder := builderWithRegistry(f.store, registry())
 	builder.Logger = zap.New(core)
 	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{Builder: builder})
 	c.compaction.quiet = -1

@@ -39,6 +39,38 @@ impl Error {
 	assert.Equal(t, "Error", c.Meta["rust_chain_root"])
 }
 
+func TestRustChainReceiver_SameNamePattern(t *testing.T) {
+	for _, keyword := range []string{"if", "while"} {
+		t.Run(keyword, func(t *testing.T) {
+			src := `fn render(row: &Value) {
+    ` + keyword + ` let Value::Record { val: row, .. } = row {
+        row.columns();
+    }
+}`
+			call := rustCallEdge(t, src, ".columns")
+			require.Equal(t, "row.val#field:Record", call.Meta["rust_recv_expr"])
+			require.Equal(t, "Value", call.Meta["rust_chain_root"])
+		})
+	}
+}
+
+func TestRustChainReceiver_PatternInitializerAndElseUseOuterBinding(t *testing.T) {
+	const src = `fn render(row: &Value) {
+    if let Some(row) = row.as_record() {
+        row.columns();
+    } else {
+        row.describe();
+    }
+    for row in row.items() {
+        row.display();
+    }
+}`
+	for _, method := range []string{".as_record", ".describe", ".items"} {
+		require.Equal(t, "Value", rustCallEdge(t, src, method).Meta["receiver_type"], method)
+	}
+	require.Equal(t, "row.as_record?", rustCallEdge(t, src, ".columns").Meta["rust_recv_expr"])
+}
+
 // if-let over a trait-bound field call: Some(...) unwraps the declared
 // Option return, recorded as a `?` marker on the producing hop.
 func TestRustChainReceiver_IfLetSomeTraitCall(t *testing.T) {

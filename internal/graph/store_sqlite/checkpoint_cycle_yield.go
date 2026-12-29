@@ -105,8 +105,9 @@ type checkpointCycleYield struct {
 	// runs): over it the periodic PASSIVE stands aside.
 	loopThreshold atomic.Int64
 
-	leaseOverrides    atomic.Int64 // reclaim attempts run inside a bulk window: WAL over the ceiling
-	lastLeaseOverride atomic.Int64 // unix nanos of the last one
+	leaseOverrides     atomic.Int64 // reclaim attempts run inside a bulk window: WAL over the ceiling, or requested
+	lastLeaseOverride  atomic.Int64 // unix nanos of the last one that spent the spacing
+	leaseOverrideSpent atomic.Int64 // writer nanos of cheap refusals since (spendLeaseOverride)
 
 	retirementWaits    atomic.Int64 // retirement chunks that waited for the reclaim (retirement_wal_wait.go)
 	retirementTimeouts atomic.Int64 // of those, waits that ran out and proceeded
