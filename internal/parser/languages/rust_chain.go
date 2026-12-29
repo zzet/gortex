@@ -139,6 +139,15 @@ func rustReceiverType(raw string) string {
 	return base
 }
 
+// Self in an annotation denotes the concrete enclosing impl target, not a
+// globally named type. A trait or nested free function has no such target.
+func rustReceiverTypeInFunction(raw string, fn *sitter.Node, src []byte) string {
+	if rustStripRefType(raw) == "Self" {
+		return rustImplMethodReceiver(fn, src)
+	}
+	return rustReceiverType(raw)
+}
+
 type rustReceiverKey struct {
 	block uint32
 	name  string
@@ -183,8 +192,25 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 				return inferTypeFromRustExpr(l.value, b.src), rustScopedCallChain(l.value, b.src), l.value
 			}
 		case "closure_expression":
-			if params := n.ChildByFieldName("parameters"); params != nil && containsRustIdentifier(params.Content(b.src), name) {
-				return "", "", site
+			if params := n.ChildByFieldName("parameters"); params != nil {
+				for param := range params.NamedChildren() {
+					pattern := param
+					if param.Type() == "parameter" {
+						pattern = param.ChildByFieldName("pattern")
+					}
+					if !rustPatternBinds(pattern, name, b.src) {
+						continue
+					}
+					// A destructured binding does not have the type of the
+					// entire parameter. Only a simple typed name proves it.
+					if pattern.Type() == "identifier" {
+						if ty := param.ChildByFieldName("type"); ty != nil {
+							fn := findEnclosingRustContainer(n, "function_item")
+							return rustReceiverTypeInFunction(ty.Content(b.src), fn, b.src), "", site
+						}
+					}
+					return "", "", site
+				}
 			}
 		case "for_expression":
 			if p := n.ChildByFieldName("pattern"); p != nil && containsRustIdentifier(p.Content(b.src), name) {

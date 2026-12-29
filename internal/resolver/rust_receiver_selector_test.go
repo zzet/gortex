@@ -349,3 +349,69 @@ impl Book { pub fn for_approval(&self) {} }`,
 		require.True(t, graph.IsUnresolvedTarget(targets[0]), "%s: %v", caller, targets)
 	}
 }
+
+// Both annotations prove their receiver even when another type has the same
+// method. An untyped closure parameter must still shadow an outer typed one.
+func TestRustScope_SelfAndClosureParameterReceivers(t *testing.T) {
+	const file = "app/src/lib.rs"
+	g := buildRustGraph(t, map[string]string{file: `
+struct Rect;
+struct Other;
+
+impl Rect {
+    fn right(&self) {}
+    fn by_self(other: Self) { other.right(); }
+    fn by_ref(other: &Self) { other.right(); }
+    fn by_closure() { let _f = |other: &Self| { other.right(); }; }
+}
+impl Other {
+    fn right(&self) {}
+}
+fn typed() {
+    let _f = |other: &Rect| { other.right(); };
+}
+fn shadow(other: Other) {
+    let _f = |other: &Rect| { other.right(); };
+    other.right();
+}
+fn untyped(other: Other) {
+    let _f = |other| { other.right(); };
+}
+fn destructured(other: Other) {
+    let _f = |(other,): (Rect,)| { other.right(); };
+}
+fn captured(other: Other) {
+    let _f = |unrelated: Rect| { other.right(); };
+}
+`})
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for _, caller := range []string{"Rect.by_self", "Rect.by_ref", "Rect.by_closure", "typed"} {
+		t.Run(caller, func(t *testing.T) {
+			require.Contains(t, callTargetsFromRust(g, file+"::"+caller), file+"::Rect.right")
+			require.NotContains(t, callTargetsFromRust(g, file+"::"+caller), file+"::Other.right")
+			for _, edge := range g.GetOutEdges(file + "::" + caller) {
+				if edge.Kind == graph.EdgeCalls && edge.To == file+"::Rect.right" {
+					require.Equal(t, graph.OriginASTResolved, edge.Origin)
+				}
+			}
+		})
+	}
+	t.Run("shadow", func(t *testing.T) {
+		targets := callTargetsFromRust(g, file+"::shadow")
+		require.Contains(t, targets, file+"::Rect.right")
+		require.Contains(t, targets, file+"::Other.right")
+	})
+	for _, caller := range []string{"untyped", "destructured"} {
+		t.Run(caller, func(t *testing.T) {
+			targets := callTargetsFromRust(g, file+"::"+caller)
+			require.Contains(t, targets, "unresolved::*.right")
+			require.NotContains(t, targets, file+"::Other.right")
+			require.NotContains(t, targets, file+"::Rect.right")
+		})
+	}
+	t.Run("captured", func(t *testing.T) {
+		require.Contains(t, callTargetsFromRust(g, file+"::captured"), file+"::Other.right")
+	})
+}
