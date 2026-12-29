@@ -454,10 +454,9 @@ func (s *Store) payloadSweepSteps(generationID int64) []payloadSweepStep {
 }
 
 // payloadGenerationHasRows covers exactly the populations retired by the sweep.
-// Call only after the generation is fenced, sealed and its writers drained:
-// a false result then remains true through the empty steps. The final catalog
-// delete still rechecks every reference. An error never grants this shortcut.
-func (s *Store) payloadGenerationHasRows(ctx context.Context, generationID int64) (bool, error) {
+// Retirement uses the sealed generation. A copy must run the same proof
+// in its first write transaction, before installing its building fence.
+func payloadGenerationHasRows(ctx context.Context, q contextQuerier, generationID int64) (bool, error) {
 	tables := []string{"analysis_generations"}
 	for _, docidMap := range generationFTSDocidMaps {
 		tables = append(tables, docidMap.ids)
@@ -476,7 +475,7 @@ func (s *Store) payloadGenerationHasRows(ctx context.Context, generationID int64
 		args = append(args, generationID)
 	}
 	var present bool
-	err := s.db.QueryRowContext(ctx, "SELECT EXISTS("+strings.Join(selects, " UNION ALL ")+")", args...).Scan(&present)
+	err := q.QueryRowContext(ctx, "SELECT EXISTS("+strings.Join(selects, " UNION ALL ")+")", args...).Scan(&present)
 	return present, err
 }
 

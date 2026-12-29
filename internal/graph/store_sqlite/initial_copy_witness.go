@@ -67,6 +67,7 @@ func (s *Store) CaptureInitialCopyWitness(ctx context.Context, repo string) (*Pa
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.initialCopyWatchActive = true
 	return &PayloadInputWitness{core: s.storeCore, admin: s.payloadInputAdminRevision.Load(), initialCopyID: id, initialRepo: repo}, nil
 }
 
@@ -137,6 +138,7 @@ func (w *PayloadInputWitness) ReleaseInitialCopyWitness(s *Store) error {
 	defer tx.Rollback()
 	if _, err := tx.Exec(`DELETE FROM temp.`+initialCopyWatch+` WHERE id=?`, w.initialCopyID); err != nil {
 		if isNoSuchTableErr(err) {
+			s.initialCopyWatchActive = false
 			return nil
 		}
 		return err
@@ -157,7 +159,27 @@ func (w *PayloadInputWitness) ReleaseInitialCopyWitness(s *Store) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.initialCopyWatchActive = active
+	return nil
+}
+
+// SQLite cannot attach a trigger to a virtual table. An in-place content
+// update keeps the docid map unchanged, so mark its owner explicitly in
+// the same transaction. A replacement writer has lost all TEMP witnesses;
+// validation already refuses them, but the edit itself must still succeed.
+func (s *Store) noteContentBodyChangeTx(tx *sql.Tx, repo string) error {
+	if s.viewGen != baseViewGeneration || !s.initialCopyWatchActive {
+		return nil
+	}
+	_, err := tx.Exec(`UPDATE temp.`+initialCopyWatch+` SET dirty=1 WHERE dirty=0 AND watched_repo=?`, repo)
+	if err != nil && isNoSuchTableErr(err) {
+		s.initialCopyWatchActive = false
+		return nil
+	}
+	return err
 }
 
 // The trigger write rolls back with its input write. Its dirty bit is sticky

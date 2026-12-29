@@ -139,12 +139,14 @@ func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, to int64
 				return err
 			}
 			if steps == 0 {
-				empty, err := generationPayloadEmptyTx(step, tx, to)
+				// Reverse seeks work only when every destination table starts
+				// empty. An interrupted reparse can leave just sidecar rows.
+				present, err := payloadGenerationHasRows(step, tx, to)
 				if err != nil {
 					return err
 				}
-				if !empty {
-					return fmt.Errorf("%w: generation %d", ErrGenerationBulkLoadPopulated, to)
+				if present {
+					return fmt.Errorf("%w: %w: generation %d", ErrInitialCopyAbandoned, ErrGenerationBulkLoadPopulated, to)
 				}
 				if _, err := tx.ExecContext(step, `INSERT INTO generation_producer_completeness
  (view_gen,producer,state,reason) VALUES (?,?,?,'copy in progress')`, to, initialCopyProducer, string(ProducerStateBuilding)); err != nil {

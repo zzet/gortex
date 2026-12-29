@@ -57,6 +57,49 @@ func TestInitialCopyWitnessRollbackRevertAndOverlappingCaptures(t *testing.T) {
 	require.Zero(t, left, "the last release must remove writer overhead")
 }
 
+func TestInitialCopyWitnessContentBodyChange(t *testing.T) {
+	s := openPayloadStore(t)
+	const repo = "repo"
+	item := graph.ContentFTSItem{NodeID: "repo/doc.md::section", FilePath: "repo/doc.md", Ordinal: 1, Body: "before"}
+	files := func(item graph.ContentFTSItem) []graph.ContentFTSFileReplacement {
+		return []graph.ContentFTSFileReplacement{{FilePath: item.FilePath, Items: []graph.ContentFTSItem{item}}}
+	}
+	require.NoError(t, s.ReconcileContentFTSFiles(repo, files(item)))
+	doc := func() (int64, string) {
+		var id int64
+		var body string
+		require.NoError(t, s.db.QueryRow(`SELECT m.fts_rowid,f.body FROM content_fts_rowid m
+ JOIN content_fts f ON f.rowid=m.fts_rowid WHERE m.view_gen=0 AND m.repo_prefix=?`, repo).Scan(&id, &body))
+		return id, body
+	}
+	id, body := doc()
+	require.Equal(t, "before", body)
+	w := captureInitialWitness(t, s, repo)
+	foreign := captureInitialWitness(t, s, "other")
+	require.NoError(t, s.ReconcileContentFTSFiles(repo, files(item)))
+	require.NoError(t, checkInitialWitnessStep(t, s, w), "identical body")
+	item.Body = "after"
+	func() {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		tx, err := s.beginWrite()
+		require.NoError(t, err)
+		defer tx.Rollback()
+		added, err := s.reconcileContentFileGroupTx(tx, repo, `["repo/doc.md"]`, []graph.ContentFTSItem{item})
+		require.NoError(t, err)
+		require.Empty(t, added)
+		require.ErrorIs(t, w.validateInitialCopyTx(t.Context(), tx), ErrPayloadInputChanged)
+		require.NoError(t, tx.Rollback())
+	}()
+	require.NoError(t, checkInitialWitnessStep(t, s, w), "rolled back body")
+	require.NoError(t, s.ReconcileContentFTSFiles(repo, files(item)))
+	after, body := doc()
+	require.Equal(t, id, after)
+	require.Equal(t, "after", body)
+	require.ErrorIs(t, checkInitialWitnessStep(t, s, w), ErrPayloadInputChanged)
+	require.NoError(t, checkInitialWitnessStep(t, s, foreign))
+}
+
 func TestInitialCopyWitnessGraphScope(t *testing.T) {
 	s := openPayloadStore(t)
 	seedPayloadBase(t, s)

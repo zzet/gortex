@@ -15,8 +15,9 @@ import (
 )
 
 // A controlled overlap, not a startup simulator. Queue one burst of real
-// point mutations before commit (the second page for a stepped copy). Retry
-// the atomic control immediately, without the indexer's quiet-period wait.
+// point mutations before commit (the second page for a stepped copy). Both
+// arms include the complete burst and its readback before resuming the copy,
+// without the indexer's quiet-period wait.
 func TestPerformanceInitialCopyWriterBurst(t *testing.T) {
 	for _, workers := range []int{0, 1, 8, 32} {
 		for _, stepped := range []bool{false, true} {
@@ -52,6 +53,21 @@ func TestPerformanceInitialCopyWriterBurst(t *testing.T) {
 						samples <- sample{ack, time.Since(started), err}
 					}()
 				}
+				var ack, read []time.Duration
+				awaitBurst := func() {
+					// The first queued writer cancels the transaction. A released
+					// worker may not yet have reached the gate at that point.
+					for len(ack) < workers {
+						select {
+						case m := <-samples:
+							require.NoError(t, m.err)
+							ack = append(ack, m.ack)
+							read = append(read, m.read)
+						case <-ctx.Done():
+							t.Fatal(ctx.Err())
+						}
+					}
+				}
 				calls := 0
 				burst := 1
 				if stepped {
@@ -73,7 +89,10 @@ func TestPerformanceInitialCopyWriterBurst(t *testing.T) {
 					w, err := s.CaptureInitialCopyWitness(ctx, copyFixtureRepo)
 					require.NoError(t, err)
 					defer w.ReleaseInitialCopyWitness(s)
-					counts, err = s.CopyPayloadGenerationCooperatively(ctx, to, w, func(y *GenerationCopyYield) { retained = y.Rows })
+					counts, err = s.CopyPayloadGenerationCooperatively(ctx, to, w, func(y *GenerationCopyYield) {
+						retained = y.Rows
+						awaitBurst()
+					})
 					require.NoError(t, err)
 					require.NoError(t, s.PublishPayloadGenerationWithInputWitness(ctx, to, 123, w))
 					if workers > 0 {
@@ -88,6 +107,7 @@ func TestPerformanceInitialCopyWriterBurst(t *testing.T) {
 						})
 						if attempt == 0 && workers > 0 {
 							require.ErrorIs(t, err, ErrGenerationCopyYielded)
+							awaitBurst()
 							continue
 						}
 						require.NoError(t, err)
@@ -96,17 +116,7 @@ func TestPerformanceInitialCopyWriterBurst(t *testing.T) {
 					require.NoError(t, s.PublishPayloadGeneration(ctx, to, 123))
 				}
 				elapsed := time.Since(started)
-				var ack, read []time.Duration
-				for range workers {
-					select {
-					case m := <-samples:
-						require.NoError(t, m.err)
-						ack = append(ack, m.ack)
-						read = append(read, m.read)
-					case <-ctx.Done():
-						t.Fatal(ctx.Err())
-					}
-				}
+				require.Len(t, ack, workers)
 				p95 := func(d []time.Duration) time.Duration {
 					if len(d) == 0 {
 						return 0

@@ -524,6 +524,9 @@ type storeCore struct {
 	batchWriteHook  atomic.Pointer[func(nodeRows, edgeRows int) error]
 	evictWriteHook  atomic.Pointer[func(fenced bool) error]
 	aliasDigestHook atomic.Pointer[func(repo, digest string) error]
+	// initialCopyWatchActive avoids querying the writer's TEMP database
+	// on ordinary content edits. Guarded by writeMu.
+	initialCopyWatchActive bool
 	// initialCopyHook is SetInitialCopyHookForTest's hook.
 	initialCopyHook atomic.Pointer[func(context.Context)]
 	// Live FTS-finalize statement trace for tests; invoked only on those two

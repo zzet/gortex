@@ -1100,7 +1100,7 @@ func (s *Store) retirePayloadGeneration(
 	// emptiness after sealing instead of waiting behind payload reclamation
 	// before every empty step. Nonempty and quantum retirement keep their policy.
 	if budget.quantum == nil {
-		present, err := s.payloadGenerationHasRows(ctx, generationID)
+		present, err := payloadGenerationHasRows(ctx, s.db, generationID)
 		if err != nil {
 			return s.noteRetirementFailure(generationID, err)
 		}
