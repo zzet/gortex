@@ -72,6 +72,7 @@ var hotEagerTools = map[string]bool{
 	"sibling_diff_context": true,
 	"review":               true,
 	"review_pack":          true,
+	"review_patch":         true,
 	"suppress_finding":     true,
 	"post_review":          true,
 }

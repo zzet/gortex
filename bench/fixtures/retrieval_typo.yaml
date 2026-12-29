@@ -567,7 +567,7 @@ cases:
         - internal/indexer/indexer.go::Indexer.IncrementalReindexPaths
     - id: concept-new-vector-typo
       tier: concept
-      query: HNSW vector indxe backend
+      query: in-process vecotr search backend
       expected:
         - internal/search/vector.go::VectorBackend
     - id: concept-api-embedder-typo

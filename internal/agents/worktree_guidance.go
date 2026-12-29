@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -52,6 +53,39 @@ func FamilyRepoRoots(registered, configured []string) []string {
 func PendingAutomaticCheckout(cwd string, trackedRoots []string) bool {
 	_, represented := AutomaticCheckoutFamily(cwd, trackedRoots)
 	return represented != ""
+}
+
+// LinkedWorktreeFamily returns the root among roots that represents target's
+// Git family, or "" when none does. A linked worktree whose family is
+// represented is served automatically over that root, so `gortex track` and
+// the MCP track_repository tool both refuse to build it a separate graph
+// unless one is asked for explicitly. When target is itself among roots it is
+// already tracked or configured, a track of it creates no new graph, and the
+// result is "". Callers check that target is a linked worktree first.
+func LinkedWorktreeFamily(target string, roots []string) string {
+	for _, root := range roots {
+		if pathkey.SamePathIdentity(pathkey.CanonicalExistingRoot(root), target) {
+			return ""
+		}
+	}
+	_, family := AutomaticCheckoutFamily(target, roots)
+	return family
+}
+
+// LinkedWorktreeTrackRefusal explains why a track of target is refused.
+// optIn is how the caller's surface asks for a separate graph, such as
+// "--as-worktree".
+func LinkedWorktreeTrackRefusal(target, family, optIn string) string {
+	return fmt.Sprintf("%s is a linked worktree of %s; it is served automatically over that checkout and needs no track. Pass %s to build a separate graph anyway.", target, family, optIn)
+}
+
+// ExplainViewSummary is the one-line view state shown with a refused track.
+// An empty checkout state is reported as unknown.
+func ExplainViewSummary(checkoutState, effectiveMode, route, reason string) string {
+	if checkoutState == "" {
+		checkoutState = "unknown"
+	}
+	return fmt.Sprintf("explain-view: checkout_state=%s, effective_mode=%s, route=%s, reason=%s", checkoutState, effectiveMode, route, reason)
 }
 
 // AutomaticCheckoutFamily returns the nearest Git checkout and the first

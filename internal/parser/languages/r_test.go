@@ -148,3 +148,26 @@ func TestRPkgFnDispatchPreserved(t *testing.T) {
 	r, _ := dollar.Meta["r_receiver"].(string)
 	assert.Equal(t, "obj", r, "dollar dispatch must preserve the receiver")
 }
+
+func TestRClassWithoutClassNameTakesItsBinding(t *testing.T) {
+	src := []byte(`Counter <- R6Class(public = list(n = 0))
+Timer = R6Class(
+  public = list()
+)
+R6Class(public = list()) -> Queue
+Named <- R6Class("Stack", public = list())
+make <- function() R6Class(public = list())
+all <- list(R6Class(public = list()))
+`)
+	res, err := NewRExtractor().Extract("m.R", src)
+	require.NoError(t, err)
+
+	var classes []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindType {
+			classes = append(classes, n.Name)
+			assert.Equal(t, "R6", n.Meta["class_system"], n.Name)
+		}
+	}
+	assert.ElementsMatch(t, []string{"Counter", "Timer", "Queue", "Stack"}, classes)
+}

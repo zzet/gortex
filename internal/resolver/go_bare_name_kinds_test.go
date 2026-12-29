@@ -241,6 +241,25 @@ func TestGoBareNameReferenceShapes(t *testing.T) {
 	require.False(t, goBareNameReference(edge(graph.EdgeCalls, "app/a.go"), nil, "err"))
 }
 
+func TestGoBareNameSourceShapes(t *testing.T) {
+	for _, tc := range []struct {
+		from, file string
+		kind       graph.EdgeKind
+		want       bool
+	}{
+		{"unresolved::cursor", "a/x.go", graph.EdgeArgOf, true},
+		{"unresolved::cursor", "a/x.go", graph.EdgeValueFlow, true},
+		{"unresolved::*.cursor", "a/x.go", graph.EdgeValueFlow, false},
+		{"unresolved::cursor", "a/x.ts", graph.EdgeArgOf, false},
+		{"unresolved::cursor", "a/x.go", graph.EdgeCalls, false},
+		{"a/x.go::cursor", "a/x.go", graph.EdgeArgOf, false},
+	} {
+		edge := &graph.Edge{From: tc.from, To: "unresolved::use", Kind: tc.kind, FilePath: tc.file}
+		require.Equal(t, tc.want, GoBareNameSource(edge), "%s %s in %s", tc.from, tc.kind, tc.file)
+	}
+	require.False(t, GoBareNameSource(nil))
+}
+
 // A name read without the ignored kinds stays out of the repository-wide view
 // and never answers a later read that keeps them; a read that kept them,
 // filtered, answers a bare-name read.

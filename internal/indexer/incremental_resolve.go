@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -62,6 +63,7 @@ type reuseKey struct {
 type reuseVal struct {
 	to         string
 	target     *graph.Node // set under the plain key only
+	openAt     []int       // lines where another reference with the key is open (linksOfDeletionImporter)
 	confidence float64
 	confLabel  string
 	origin     string
@@ -84,6 +86,8 @@ type reuseVal struct {
 	// module index and later export deltas read.
 	jsBindingName   string
 	jsBindingModule string
+	// lines is on how many lines the file had this bind under the plain key.
+	lines int
 }
 
 // reuseResolutionTag reads the provenance tag a reuse must carry —
@@ -172,6 +176,20 @@ func poisonUnresolvedJSReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
 	}
 }
 
+// pythonImportSeenKey marks that a caller had a call through the import path of
+// qualifier q. No reference has an empty name, so no lookup takes the mark for
+// a binding.
+func pythonImportSeenKey(e *graph.Edge, q bindingQualifier) reuseKey {
+	return reuseKey{from: e.From, kind: e.Kind, qualifier: q.reuseKey()}
+}
+
+// notePythonImport records the import path of a prior call, bound or not.
+func notePythonImport(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
+	if e.Kind == graph.EdgeCalls && stringMeta(e.Meta, "py_import_path") != "" {
+		poisonReuse(reuse, pythonImportSeenKey(e, edgeBindingQualifier(e)))
+	}
+}
+
 // recordReuseEdge records one resolved out-edge under its reuse keys.
 // includeSemanticMeta keeps the bind's confirmation provenance; only a
 // caller that later strips or prunes it per stage passes true.
@@ -191,11 +209,13 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	} else if cur, seen := reuse[k]; seen {
 		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
 			poisonReuse(reuse, k) // ambiguous -> never reuse
+		} else if cur != nil {
+			cur.lines++
 		}
 	} else {
 		reuse[k] = &reuseVal{
 			to: e.To, target: target, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
-			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta,
+			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta, lines: 1,
 		}
 	}
 	if e.Kind != graph.EdgeCalls || e.Meta == nil {
@@ -282,44 +302,23 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
-// dropReuseOfAddedNames makes the resolver decide every reference whose name
-// gained a declaration in the reparse. The captured target may have been a
-// guess: a call to a method its type did not declare yet binds to another
-// type's method of that name.
-func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}) {
+// pendingWithoutAddedNames makes the resolver decide again about the references
+// that were open before the reparse and whose name gained a declaration, as
+// addedDeclarations.dropReuse does for the linked ones. The forward pass skips
+// what looks like one of them, by name and whatever stands before it: an open
+// `s.get()` would keep a `requests.get()` open whose link dropReuse has just
+// dropped.
+func pendingWithoutAddedNames(pending []*graph.Edge, added map[string][]goTypeKey) []*graph.Edge {
 	if len(added) == 0 {
-		return
+		return pending
 	}
-	for key := range reuse {
-		if _, ok := added[key.name]; ok {
-			poisonReuse(reuse, key)
+	return slices.DeleteFunc(pending, func(e *graph.Edge) bool {
+		if e == nil {
+			return true
 		}
-	}
-}
-
-// collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It ignores IDs, because some
-// contain a line and change when the declaration only moves.
-func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
-	type declaration struct {
-		kind           graph.NodeKind
-		receiver, name string
-	}
-	counts := make(map[declaration]int)
-	count := func(nodes []*graph.Node, step int) {
-		for _, n := range nodes {
-			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
-			}
-		}
-	}
-	count(prior, -1)
-	count(fresh, 1)
-	for d, n := range counts {
-		if n > 0 {
-			names[d.name] = struct{}{}
-		}
-	}
+		_, ok := added[reuseIdentifier(graph.UnresolvedName(e.To))]
+		return ok
+	})
 }
 
 // lookupReuseVal finds the captured resolution a freshly extracted pending
@@ -356,23 +355,53 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if name == "" {
 		return nil
 	}
-	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v)) {
+	q := edgeBindingQualifier(e)
+	key := reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: q.reuseKey(), name: name}
+	v, known := reuse[key]
+	if !known && q.pythonImport != "" {
+		// The type check adds the method that `Class.method()` calls as a link
+		// of its own, without the import path. It still holds if the caller
+		// used the same import before.
+		if _, same := reuse[pythonImportSeenKey(e, q)]; same {
+			q.pythonImport, q.pythonAttr = "", false
+			key.qualifier = q.reuseKey()
+			v = reuse[key]
+		}
+	}
+	if !known && recv != "" {
+		// The type check also adds the method of a call that the rules for names
+		// have left open, without the receiver type of the call. The method has it.
+		key.recv = ""
+		if added := reuse[key]; added != nil && added.origin == graph.OriginLSPResolved && stringMeta(added.target.Meta, "receiver") == recv {
+			v = added
+		}
+	}
+	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v.semanticMeta) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
 	return v
 }
 
-// goReuseFormMismatch keeps a bare Go call from stealing a same-caller
-// package-qualified binding (which carries go_selector or go_import).
-func goReuseFormMismatch(e *graph.Edge, v *reuseVal) bool {
-	if !strings.HasSuffix(e.FilePath, ".go") || len(v.semanticMeta) == 0 {
+// goReuseFormMismatch keeps a Go call from stealing a same-caller binding that
+// was written with another package. priorMeta is the Meta of that binding, with
+// the package in go_selector or go_import. Bindings are looked up by name, so
+// `log.Error` and `web.Error` look alike, and so does a bare `Error`. A binding
+// without such a note may still be taken.
+func goReuseFormMismatch(e *graph.Edge, priorMeta map[string]any) bool {
+	if !strings.HasSuffix(e.FilePath, ".go") || len(priorMeta) == 0 {
 		return false
 	}
-	if strings.ContainsAny(graph.UnresolvedName(e.To), ".:") {
+	name := graph.UnresolvedName(e.To)
+	written, qualified := strings.CutPrefix(name, "extern::")
+	if !qualified && strings.ContainsAny(name, ".:") {
 		return false
 	}
-	return v.semanticMeta["go_selector"] != nil || v.semanticMeta["go_import"] != nil
+	for _, key := range reuseCarriedMetaKeys {
+		if noted := priorMeta[key]; noted != nil && (!qualified || noted != written) {
+			return true
+		}
+	}
+	return false
 }
 
 // otherGoForm reports a pending Go reference that is written in a form which
@@ -478,9 +507,10 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			continue
 		}
 		for _, e := range byNode[n.ID] {
-			if e == nil || e.To == "" {
+			if e == nil || e.To == "" || canonicalPartialForeignEdge(n, e) {
 				continue
 			}
+			notePythonImport(reuse, e)
 			if graph.IsUnresolvedTarget(e.To) {
 				prior := *e
 				priorUnresolved = append(priorUnresolved, &prior)
@@ -731,6 +761,18 @@ func (idx *Indexer) reresolveCSharpGlobalUsingDependents(changed []string, exclu
 	batch.recordResolveStats(idx.resolver.ResolveFilesAndIncoming(resolveList))
 }
 
+// canonicalPartialForeignEdge reports an outgoing row that a C# partial merge
+// parked on the canonical type even though another file recorded it. Reusing
+// that row while saving the canonical file would copy the other part's link
+// onto this file's fresh edges. Other languages keep their existing reuse.
+func canonicalPartialForeignEdge(n *graph.Node, e *graph.Edge) bool {
+	if n == nil || e == nil || e.FilePath == "" || n.FilePath == "" || e.FilePath == n.FilePath {
+		return false
+	}
+	partial, _ := n.Meta["partial"].(bool)
+	return partial && n.Language == "csharp"
+}
+
 // reuseKeyClaimant reports a resolved edge whose target name claims its reuse
 // key, reusable or not. reuseKey cannot tell a bare call bound through an
 // import or a lexical scope from a same-named member call, so a bound edge that
@@ -748,7 +790,7 @@ func reuseKeyClaimant(e *graph.Edge) bool {
 // A Rust import can change providers while the call itself is unchanged.
 // Neither the reuse key nor the same-line carry encodes the use tree.
 func rustImportedCall(e *graph.Edge) bool {
-	return e.CrossRepo && e.Kind == graph.EdgeCalls && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil)
+	return e.Kind == graph.EdgeCalls && (e.Meta["resolution"] == "rust_use" || e.CrossRepo && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil))
 }
 
 func reusableResolvedEdge(e *graph.Edge) bool {
@@ -805,6 +847,12 @@ func edgeReceiverType(e *graph.Edge) string {
 	if e.Meta["scope_kind"] == "unqualified" {
 		return "cpp:bare"
 	}
+	// `fmt::format()` and `text::format()` are different functions, and
+	// `using namespace` decides which `detail::format()` is meant.
+	if q, _ := e.Meta["scope_qualifier"].(string); q != "" {
+		around, _ := e.Meta["scope_lookup"].(string)
+		return "cpp::" + q + "|" + around
+	}
 	return ""
 }
 
@@ -812,8 +860,12 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
-	storeBinding, refContext                          string
+	storeBinding, refContext, staticReceiver          string
 	rustParentGlob                                    bool
+	// Resolution replaces the extern target with a node ID. Keep the Python
+	// import path so a different module's same-named symbol gets a fresh lookup.
+	pythonImport string
+	pythonAttr   bool
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
 	// binds the first to the caller's own file and may leave the second
@@ -829,9 +881,30 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
+		staticReceiver:   staticReceiver(e),
+		pythonImport:     stringMeta(e.Meta, "py_import_path"),
+		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
+}
+
+// staticReceiver separates same-named methods when the extractor knows the
+// receiver spelling but not its type. JS and TS also stamp receiver_name on
+// local variables: renaming one must not discard a confirmed call.
+func staticReceiver(e *graph.Edge) string {
+	if e.Meta == nil {
+		return ""
+	}
+	switch ExtractorLangForFile(e.FilePath) {
+	case "csharp", "java", "kotlin", "python":
+		return stringMeta(e.Meta, "receiver_name")
+	case "ruby":
+		return stringMeta(e.Meta, "recv_const")
+	case "php":
+		return stringMeta(e.Meta, "scope_kind")
+	}
+	return ""
 }
 
 // reuseKey keeps the ordinary map key small enough to store inline. Most
@@ -843,12 +916,15 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}
 	if q.receiverSelf {
 		key = append(key, 's')
+	}
+	if q.pythonAttr {
+		key = append(key, 'a')
 	}
 	return string(key)
 }

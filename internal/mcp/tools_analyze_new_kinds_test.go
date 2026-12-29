@@ -107,6 +107,22 @@ func TestMineFixCommits_DetectsFixSubjects(t *testing.T) {
 	}
 }
 
+func TestMineFixCommits_NonASCIIFileName(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	dir := t.TempDir()
+	mustGit(t, dir, "init", "-q")
+	mustGit(t, dir, "config", "core.quotePath", "true")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "café.go"), []byte("package a\n"), 0o644))
+	mustGit(t, dir, "add", "café.go")
+	mustGit(t, dir, "commit", "-q", "-m", "fix: nil deref")
+
+	commits := mineFixCommits(context.Background(), dir, 100)
+	require.Len(t, commits, 1)
+	require.Equal(t, []string{"café.go"}, commits[0].files)
+}
+
 func TestAnalyzeFixesHistory_EndToEnd(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")

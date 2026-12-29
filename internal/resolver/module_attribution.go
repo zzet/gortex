@@ -140,6 +140,9 @@ type moduleImportRewrite struct {
 }
 
 func (p *moduleImportPlan) add(e *graph.Edge, lang string) {
+	if first, _ := e.Meta[pythonFirstPartyImportMeta].(bool); first {
+		return
+	}
 	importPath := strings.TrimPrefix(e.To, "external::")
 	moduleID, mlang, ok := nonGoImportToModuleID(lang, importPath)
 	if !ok {

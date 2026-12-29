@@ -24,14 +24,14 @@ var errInvalidDims = errors.New("store_sqlite: invalid vector dims")
 // so sqlite-vec / sqlite-vector are off the table — and staying CGo-free
 // is the whole point of this backend. Embeddings are persisted as a
 // little-endian float32 BLOB in the `vectors` table; the win over the
-// daemon's in-process HNSW fallback is durability: vectors survive a
+// daemon's in-process fallback is durability: vectors survive a
 // restart instead of being recomputed.
 //
 // Queries use an exact brute-force cosine top-k: SimilarTo streams every
 // stored vector, scores it against the query, and keeps the best `limit`
 // in a bounded max-heap. This is O(N) per query but fully correct,
 // deterministic, and holds no extra Store state (the Store struct lives
-// in store.go and cannot be edited here). An on-Store HNSW cache is a
+// in store.go and cannot be edited here). An on-Store approximate index is a
 // future optimisation; for the corpus sizes this backend targets the
 // exact path is the simplest thing that is verifiably right.
 //

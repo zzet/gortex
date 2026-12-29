@@ -60,11 +60,11 @@ func (s *Server) handleQueryProject(ctx context.Context, req mcp.CallToolRequest
 		allowed[p] = true
 	}
 
-	// Search the base graph unscoped, then confine to the target's
-	// repos. Using baseEngineFor (not engineFor) keeps this off the session
-	// overlay and routed view while still honoring pre-withdrawal repository
-	// admission — query_project is an explicit cross-project read.
-	nodes := s.baseEngineFor(ctx).SearchSymbolsScoped(q, limit*5, query.QueryOptions{})
+	// Scope the search to the target's repos so the limit applies after
+	// the repo filter. Using baseEngineFor (not engineFor) keeps this off
+	// the session overlay and routed view while still honoring pre-withdrawal
+	// repository admission — query_project is an explicit cross-project read.
+	nodes := s.baseEngineFor(ctx).SearchSymbolsScoped(q, limit, query.QueryOptions{RepoAllow: allowed})
 	nodes = filterNodes(nodes, allowed)
 	if len(nodes) > limit {
 		nodes = nodes[:limit]

@@ -37,6 +37,7 @@ func finishLateStartupRepos(ctx context.Context, mi *indexer.MultiIndexer, logge
 	result := mi.FinishLateStartupRepos(ctx, late, err == nil)
 	timings.enrichScheduled += result.EnrichScheduled
 	timings.enrichErr = errors.Join(timings.enrichErr, result.EnrichErr)
+	timings.derivedErr = errors.Join(timings.derivedErr, result.DerivedErr)
 	finish(zap.Bool("resolved", err == nil))
 	return err == nil
 }

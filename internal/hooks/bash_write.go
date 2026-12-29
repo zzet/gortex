@@ -254,7 +254,7 @@ func readWord(text string, i int) (string, int) {
 			inSingle = !inSingle
 		case c == '"' && !inSingle:
 			inDouble = !inDouble
-		case !inSingle && !inDouble && strings.IndexByte(" \t\n;|&<>", c) >= 0:
+		case !inSingle && !inDouble && strings.IndexByte(" \t\n;|&<>)", c) >= 0:
 			return string(word), i
 		default:
 			word = append(word, c)

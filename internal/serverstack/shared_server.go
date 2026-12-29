@@ -122,8 +122,8 @@ type SharedServerConfig struct {
 // persistence.RepoCacheKey); an empty dir OR repo yields an in-memory
 // store that never flushes. The zero value therefore makes every store
 // ephemeral — entry points opt into persistence explicitly, encoding
-// whether the server owns one repo (per-repo keying) or many (a
-// workspace-global key).
+// whether the server owns one repo (per-repo keying) or many (a scope such
+// as persistence.DaemonScope).
 type SideStores struct {
 	// NotesDir / NotesRepo back the durable, repo-partitioned notes and
 	// development-memory stores.
@@ -272,6 +272,29 @@ func (s *SharedServer) Close() error {
 		s.closeErr = errors.Join(errs...)
 	})
 	return s.closeErr
+}
+
+// joinDaemonRows takes over the notes, memories, suppressions and learned tools
+// of earlier versions, which kept them under a key for each folder that the
+// daemon was started in.
+func joinDaemonRows(dir string, global *config.GlobalConfig, logger *zap.Logger) {
+	folders := append(global.ConfiguredRepoRoots(), string(filepath.Separator))
+	if home, err := os.UserHomeDir(); err == nil {
+		folders = append(folders, home)
+	}
+	moved, left, err := persistence.JoinDaemonRows(dir, folders)
+	if err != nil {
+		logger.Warn("could not take over all notes and memories of an earlier version; the next start tries again",
+			zap.String("dir", dir), zap.Error(err))
+	}
+	if len(moved) > 0 {
+		logger.Info("took over the notes and memories of an earlier version",
+			zap.String("dir", dir), zap.Strings("keys", moved))
+	}
+	if len(left) > 0 {
+		logger.Info("left notes and memories where they are that may belong to a single project",
+			zap.String("dir", dir), zap.Strings("keys", left))
+	}
 }
 
 // telemetrySendInterval bounds how often the daemon flushes the in-memory
@@ -457,6 +480,9 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	}
 	s.addCleanup("backend", backendCleanup)
 	s.Graph = g
+	if cfg.MigrationObserver != nil {
+		cfg.MigrationObserver(store_sqlite.MigrationProgress{Phase: store_sqlite.MigrationStoreOpened})
+	}
 
 	reg := parser.NewRegistry()
 	languages.RegisterAll(reg)
@@ -992,6 +1018,9 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 		if dir != "" {
 			s.sidecarPaths = append(s.sidecarPaths, persistence.DefaultSidecarPath(dir))
 		}
+	}
+	if sideCfg.NotesDir != "" && sideCfg.NotesRepo == persistence.DaemonScope {
+		joinDaemonRows(sideCfg.NotesDir, cfg.Global, logger)
 	}
 	srv.InitFeedback(sideCfg.FeedbackDir, sideCfg.FeedbackRepo)
 	srv.InitNotes(sideCfg.NotesDir, sideCfg.NotesRepo)

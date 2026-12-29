@@ -1523,18 +1523,9 @@ func (e *CSharpExtractor) emitCSharpEnumMembers(enumNode *sitter.Node, src []byt
 		if mem.Type() != "enum_member_declaration" {
 			continue
 		}
-		var nameNode, valNode *sitter.Node
-		if nn := mem.ChildByFieldName("name"); nn != nil {
-			nameNode = nn
-		}
-		for j, _nc := 0, int(mem.NamedChildCount()); j < _nc; j++ {
-			c := mem.NamedChild(j)
-			if c.Type() == "identifier" && nameNode == nil {
-				nameNode = c
-			} else if c != mem.ChildByFieldName("name") && c.Type() != "identifier" {
-				valNode = c
-			}
-		}
+		// Attributes and comments are children of the member too, so the
+		// value is read from its own field.
+		nameNode, valNode := mem.ChildByFieldName("name"), mem.ChildByFieldName("value")
 		if nameNode == nil {
 			continue
 		}

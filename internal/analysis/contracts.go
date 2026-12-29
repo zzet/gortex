@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/declparams"
 	"github.com/zzet/gortex/internal/parser/rustparams"
 	"github.com/zzet/gortex/internal/query"
 )
@@ -41,6 +42,7 @@ type VerifyResult struct {
 	Errors              []string             `json:"errors,omitempty"`
 	CrossRepoViolations bool                 `json:"cross_repo_violations,omitempty"`
 	ReturnUsage         []ReturnUsageSummary `json:"return_usage,omitempty"`
+	CallersLowerBound   bool                 `json:"callers_lower_bound,omitempty"`
 }
 
 // ReturnUsageSummary aggregates how the call sites of one changed
@@ -57,14 +59,17 @@ type ReturnUsageSummary struct {
 }
 
 // HasCallSignature reports whether node is a function or method. Other symbols,
-// such as fields, take no arguments, so VerifyChanges cannot check them.
+// such as fields and Rust data types, don't have a call signature.
 func HasCallSignature(node *graph.Node) bool {
 	return node != nil && (node.Kind == graph.KindFunction || node.Kind == graph.KindMethod)
 }
 
 // UnsupportedSignature explains why VerifyChanges does not check node.
 func UnsupportedSignature(node *graph.Node) string {
-	return fmt.Sprintf("signature verification does not support %s symbols, only functions and methods; nothing was checked", node.Kind)
+	if node.Language == "rust" && (node.Kind == graph.KindField || node.Meta["kind"] == "enum_variant") {
+		return "Rust shape verification incomplete: propose the complete declaration on the owning struct or enum and inspect relations.references on this member"
+	}
+	return fmt.Sprintf("signature verification does not support %s symbols; nothing was checked", node.Kind)
 }
 
 // summarizeReturnUsage builds the return-usage distribution for one
@@ -83,7 +88,7 @@ func summarizeReturnUsage(g graph.Reader, node *graph.Node) *ReturnUsageSummary 
 		// and the rest) hide them by default, so counting them here would
 		// make this distribution disagree with the call sites a user
 		// actually sees.
-		if e.IsSpeculative() {
+		if query.IsSpeculativeUsageEdge(e) || node.Language == "rust" && query.IsSuppressibleUsageNameMatch(e) {
 			continue
 		}
 		summary.CallSites++
@@ -108,7 +113,7 @@ type parsedSignature struct {
 	Returns      []string
 	receiverBase string   // Go type name without type arguments
 	receiverKind string   // "value" or "pointer" when known
-	typeKeys     []string // Rust grammar tokens, independent of display spelling
+	typeKeys     []string // grammar tokens, independent of display spelling; empty for a parameter without a type
 	variadic     bool     // Rust C variadics accept additional arguments after Params
 
 	rust        *rustparams.Shape
@@ -134,7 +139,8 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 		return s.rust.SameType(i, other.rust, s.declaration.FilePath == other.declaration.FilePath)
 	}
 	if s.typeKeys != nil && other.typeKeys != nil {
-		return s.typeKeys[i] == other.typeKeys[i]
+		a, b := s.typeKeys[i], other.typeKeys[i]
+		return a == b || a == "" || b == ""
 	}
 	return s.Params[i] == other.Params[i]
 }
@@ -143,9 +149,10 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 // change. A result that reached it may be missing callers.
 const MaxVerifiedCallers = 500
 
-// VerifyChanges checks parameter changes against direct callers and interface
+// VerifyChanges checks Rust structs and enums against indexed constructions
+// and patterns. It checks parameter changes against direct callers and interface
 // implementors, and reports Go receiver changes on the method itself. It
-// summarizes return usage, not return-type compatibility.
+// summarizes return usage and checks Rust tuple and iterator consumers.
 func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChange) *VerifyResult {
 	result := &VerifyResult{}
 	cache := rustImportCache{}
@@ -155,6 +162,10 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		if node == nil {
 			// Report error for missing symbol, continue checking others
 			result.Errors = append(result.Errors, fmt.Sprintf("symbol not found: %s", change.SymbolID))
+			continue
+		}
+		if HasRustTypeShape(node) {
+			result.checkRustShape(g, node, change.NewSignature)
 			continue
 		}
 		if !HasCallSignature(node) {
@@ -177,10 +188,30 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		// not "this site is safe to change".
 		if summary := summarizeReturnUsage(g, node); summary != nil {
 			result.ReturnUsage = append(result.ReturnUsage, *summary)
+			if node.Language == "rust" && oldOK && newOK {
+				result.checkRustReturns(g, node, oldSig.rust.Return, newSig.rust.Return)
+			}
+		}
+
+		// A changed Rust borrow relationship needs review, not a definite
+		// mismatch on every caller. Report a concrete type change first.
+		if oldOK && newOK && oldSig.rust != nil && !oldSig.rust.SameLifetimeConstraints(newSig.rust) && oldSig.sameParams(&newSig) {
+			result.addUnknown(fmt.Sprintf("%s: Rust parameter lifetime constraints may have changed; caller compatibility unknown", change.SymbolID))
 		}
 
 		// Check callers for parameter mismatches
 		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: MaxVerifiedCallers})
+		if node.Language == "rust" {
+			// GetCallers also includes references (such as passing a function
+			// as a value). Neither those nor name-only matches prove a call.
+			before := len(callerSG.Edges)
+			callerSG.Edges = slices.DeleteFunc(callerSG.Edges, func(e *graph.Edge) bool {
+				return e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e)
+			})
+			if len(callerSG.Edges) != before {
+				query.SelectCallerGraph(callerSG, node.ID, "", false) // prune disconnected nodes
+			}
+		}
 		for _, callerNode := range callerSG.Nodes {
 			if callerNode.ID == change.SymbolID {
 				continue
@@ -237,9 +268,10 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			})
 		}
 
-		// Rust argument slots don't identify which bindings were removed. Report
-		// the arity change above, not a guess that the last slots disappeared.
-		if node.Language != "rust" && len(newSig.Params) < len(oldSig.Params) {
+		// Argument slots don't identify which bindings were removed. Where the
+		// grammar gave exact ones, report the arity change above, not a guess that
+		// the last slots disappeared.
+		if oldSig.typeKeys == nil && len(newSig.Params) < len(oldSig.Params) {
 			for i := len(newSig.Params); i < len(oldSig.Params); i++ {
 				// Find callers that pass the removed parameter
 				for _, callerNode := range callerSG.Nodes {
@@ -259,12 +291,21 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			}
 		}
 
-		if node.Kind == graph.KindMethod {
-			if node.Language == "rust" {
+		if node.Language == "rust" {
+			violations, errors := len(result.Violations), len(result.Errors)
+			if node.Kind == graph.KindMethod {
 				result.checkRustTrait(g, node, &oldSig, &newSig, cache)
-			} else {
-				checkInterfaceViolations(g, engine, node, &newSig, result)
 			}
+			// Reverse edges cannot prove all Cargo targets and receiver dispatches
+			// were resolved. The seed itself is not a checked caller.
+			if !oldSig.sameArity(&newSig) {
+				result.CallersLowerBound = true
+				if len(callerSG.Nodes) <= 1 && len(result.Violations) == violations && len(result.Errors) == errors {
+					result.addUnknown(node.ID + ": Rust arity changed but no direct callers were verified; check unresolved dispatch and Cargo test targets")
+				}
+			}
+		} else if node.Kind == graph.KindMethod {
+			checkInterfaceViolations(g, engine, node, &newSig, result)
 		}
 	}
 
@@ -302,6 +343,17 @@ func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string, imp
 		if parsed, ok := parseGoSignature(sig); ok {
 			return parsed, true
 		}
+	}
+	if declparams.Supports(node.Language) {
+		// An object literal's member is stored under its owner-qualified name.
+		if i := strings.LastIndexByte(node.Name, '.'); i >= 0 {
+			sig = strings.Replace(sig, node.Name, node.Name[i+1:], 1)
+		}
+		shape, ok := declparams.Parse(node.Language, sig)
+		if !ok {
+			r.addUnknown(fmt.Sprintf("%s: %s signature arity unknown", node.ID, side))
+		}
+		return parsedSignature{Params: shape.Params, typeKeys: shape.Keys}, ok
 	}
 	if node.Language != "rust" {
 		return parseSignature(sig), true

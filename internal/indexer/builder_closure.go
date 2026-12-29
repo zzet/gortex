@@ -578,6 +578,8 @@ type closureWalk struct {
 	// fileIndex is the same scan's membership set: what a joined relative
 	// specifier's stem is probed against.
 	fileIndex map[string]struct{}
+	// fileLanguage is the language the same scan records per file.
+	fileLanguage map[string]string
 
 	// qualNameFiles is the qualified-name arm's per-specifier placement,
 	// filled by prepareQualNames in ONE batched lookup per build. A present
@@ -758,7 +760,8 @@ func (w *closureWalk) collectManifests(out map[string]struct{}) {
 // it could only add every same-named directory in the repository. The rule is
 // held to a change set that adds and deletes nothing: an added or removed file
 // can change which candidate the cascade reaches first, and then every
-// specifier is placed again as before.
+// specifier is placed again: whole directories for most languages, and for
+// Go the files placeGoImports names.
 func (w *closureWalk) collectIntroduced(
 	present map[string]struct{},
 	dependents map[string]struct{},
@@ -781,7 +784,7 @@ func (w *closureWalk) collectIntroduced(
 	accounted := w.baseAccountedNames(graphPaths)
 
 	refs := closureRefs{
-		names:         map[string]struct{}{},
+		names:         map[string]closureNameUse{},
 		imports:       map[string]map[string]struct{}{},
 		defines:       map[string]struct{}{},
 		semantic:      &semantic,
@@ -820,7 +823,8 @@ func (w *closureWalk) collectIntroduced(
 			return semantic
 		}
 		for _, node := range nodes {
-			if node == nil || node.FilePath == "" || !graph.IsReferenceableSymbol(node.Kind) {
+			if node == nil || node.FilePath == "" || !graph.IsReferenceableSymbol(node.Kind) ||
+				!refs.names[name].admits(node.Kind) {
 				continue
 			}
 			if node.RepoPrefix != "" && node.RepoPrefix != w.req.RepoPrefix {
@@ -836,9 +840,12 @@ func (w *closureWalk) collectIntroduced(
 	}
 
 	named := w.baseNamedImports(graphPaths)
-	imports := make([]string, 0, len(refs.imports))
+	// An added or deleted file can change which candidate the resolver's import
+	// cascade reaches, so then no specifier may be skipped.
+	settled := w.modifiesOnly()
+	var imports, goImports []string
 	for importPath, callers := range refs.imports {
-		if closureImportAlreadyNamed(importPath, callers, named) {
+		if settled && closureImportAlreadyNamed(importPath, callers, named) {
 			continue
 		}
 		imports = append(imports, importPath)
@@ -852,9 +859,19 @@ func (w *closureWalk) collectIntroduced(
 	// holds the walk to.
 	w.prepareQualNames(imports)
 	for _, importPath := range imports {
-		for _, graphPath := range w.importedFiles(importPath, refs.importCallers(importPath)) {
+		callers := refs.importCallers(importPath)
+		if goImportsOnly(callers) {
+			goImports = append(goImports, importPath)
+			continue
+		}
+		for _, graphPath := range w.importedFiles(importPath, callers) {
 			out[graphPath] = struct{}{}
 		}
+	}
+	w.placeGoImports(goImports, &refs, named, out)
+	w.placeGoReceivers(refs.goReceivers, out)
+	if w.err != nil {
+		return semantic
 	}
 	if len(refs.markdownLinks) > 0 {
 		// resolveImport binds a Markdown path link by joining it with its file's folder, not by the cascade.
@@ -961,18 +978,9 @@ func closureDirNamedBySpec(dir, spec, repo, module string) bool {
 }
 
 // baseNamedImports is, per changed file, every import specifier the layer
-// below already records the file importing — its import nodes' paths. It is nil
-// (nothing may be skipped) when the change set adds or deletes a file, because
-// either can change which candidate the resolver's import cascade reaches.
+// below already records the file importing — its import nodes' paths. An added
+// file has none.
 func (w *closureWalk) baseNamedImports(graphPaths []string) map[string]map[string]struct{} {
-	if len(w.req.Changes) == 0 {
-		return nil
-	}
-	for _, change := range w.req.Changes {
-		if change.Kind != LayerPathModified {
-			return nil
-		}
-	}
 	byFile := w.req.Base.GetFileNodesByPaths(graphPaths)
 	named := make(map[string]map[string]struct{}, len(byFile))
 	for graphPath, nodes := range byFile {
@@ -997,10 +1005,21 @@ func (w *closureWalk) baseNamedImports(graphPaths []string) map[string]map[strin
 	return named
 }
 
+// modifiesOnly reports whether the change set is known and neither adds nor
+// deletes a file.
+func (w *closureWalk) modifiesOnly() bool {
+	for _, change := range w.req.Changes {
+		if change.Kind != LayerPathModified {
+			return false
+		}
+	}
+	return len(w.req.Changes) > 0
+}
+
 // closureImportAlreadyNamed reports whether every file that names spec in the
 // target already named it in the layer below.
 func closureImportAlreadyNamed(spec string, callers map[string]struct{}, named map[string]map[string]struct{}) bool {
-	if named == nil || len(callers) == 0 {
+	if len(callers) == 0 {
 		return false
 	}
 	for caller := range callers {
@@ -1472,7 +1491,7 @@ func (w *closureWalk) extractInto(rel string, refs *closureRefs) {
 // :294). Placing an import without knowing who wrote it is what made the
 // closure's last-component arm wider than the cascade it claims parity with.
 type closureRefs struct {
-	names   map[string]struct{}
+	names   map[string]closureNameUse
 	imports map[string]map[string]struct{}
 	defines map[string]struct{}
 	// qualified is, per import specifier, the symbol names reached through it
@@ -1487,6 +1506,43 @@ type closureRefs struct {
 	// pythonStems holds the stems of relative Python imports. They are graph
 	// paths: extractInto parses under the prefixed path.
 	pythonStems map[string]struct{}
+	// goNames holds, per Go file, every name its references carry and how they
+	// spell it, the receiver types of its method calls included.
+	goNames map[string]map[string]closureNameUse
+	// goReceivers holds, per directory (a graph path), the types that Go files
+	// there declare methods on without declaring the type themselves.
+	goReceivers map[string]map[string]struct{}
+}
+
+// addGoReceiver records the type a member_of edge names. The extraction parses
+// under the prefixed path, so the directory is a graph path.
+func (r *closureRefs) addGoReceiver(typeID string) {
+	file, name, ok := strings.Cut(typeID, "::")
+	if !ok || name == "" || !strings.HasSuffix(file, ".go") {
+		return
+	}
+	dir := path.Dir(file)
+	if r.goReceivers == nil {
+		r.goReceivers = map[string]map[string]struct{}{}
+	}
+	if r.goReceivers[dir] == nil {
+		r.goReceivers[dir] = map[string]struct{}{}
+	}
+	r.goReceivers[dir][name] = struct{}{}
+}
+
+// addGoName records a name the current file uses, if it is a Go file.
+func (r *closureRefs) addGoName(name string, use closureNameUse) {
+	if name == "" || !strings.HasSuffix(r.current, ".go") {
+		return
+	}
+	if r.goNames == nil {
+		r.goNames = map[string]map[string]closureNameUse{}
+	}
+	if r.goNames[r.current] == nil {
+		r.goNames[r.current] = map[string]closureNameUse{}
+	}
+	r.goNames[r.current][name] |= use
 }
 
 // addImport records one import specifier against the file currently being
@@ -1525,10 +1581,12 @@ func (r *closureRefs) importCallers(spec string) []string {
 // value_flow edge runs FROM the callee, so an unresolved callee appears on the
 // source side there and nowhere else.
 func (r *closureRefs) collect(result *parser.ExtractionResult) {
+	nodes := make(map[string]*graph.Node, len(result.Nodes))
 	for _, node := range result.Nodes {
 		if node == nil {
 			continue
 		}
+		nodes[node.ID] = node
 		if node.Name != "" && graph.IsReferenceableSymbol(node.Kind) {
 			r.defines[node.Name] = struct{}{}
 		}
@@ -1543,8 +1601,22 @@ func (r *closureRefs) collect(result *parser.ExtractionResult) {
 		if edge == nil {
 			continue
 		}
-		r.addEndpoint(edge.From)
-		r.addEndpoint(edge.To)
+		use := closureNameAny
+		if resolver.GoBareNameSource(edge) {
+			use = closureNameBare
+		}
+		r.addEndpoint(edge.From, use)
+		use = closureNameAny
+		if resolver.GoBareNameReference(edge, nodes[edge.From]) || goFunctionValue(edge) {
+			use = closureNameBare
+		}
+		r.addEndpoint(edge.To, use)
+		if edge.Kind == graph.EdgeMemberOf && nodes[edge.To] == nil {
+			r.addGoReceiver(edge.To)
+		}
+		if receiver, _ := edge.Meta["receiver_type"].(string); receiver != "" {
+			r.addGoName(closureBareName(receiver), closureNameAny)
+		}
 		if target, _ := edge.Meta[graph.MarkdownPathLinkMeta].(string); target != "" && !strings.HasPrefix(target, "/") && r.markdownLinks != nil {
 			if rel := closureJoinRelative(path.Dir(r.current), target); rel != "" {
 				r.markdownLinks[rel] = struct{}{}
@@ -1559,7 +1631,7 @@ func (r *closureRefs) collect(result *parser.ExtractionResult) {
 // way the resolver reads them: `import::<path>` names a module, `extern::
 // <path>::<symbol>` names a symbol reached THROUGH one, and anything else is a
 // name — bare, member-qualified (`*.foo`), or scope-qualified.
-func (r *closureRefs) addEndpoint(id string) {
+func (r *closureRefs) addEndpoint(id string, use closureNameUse) {
 	if !graph.IsUnresolvedTarget(id) {
 		return
 	}
@@ -1582,7 +1654,7 @@ func (r *closureRefs) addEndpoint(id string) {
 		}
 		r.addImport(rest)
 	default:
-		r.addName(name)
+		r.addName(name, use)
 	}
 }
 
@@ -1609,6 +1681,7 @@ func (r *closureRefs) addQualified(spec, raw string) {
 	if spec == "" || name == "" {
 		return
 	}
+	r.addGoName(name, closureNameAny)
 	if r.qualified == nil {
 		r.qualified = map[string]map[string]struct{}{}
 	}
@@ -1619,9 +1692,10 @@ func (r *closureRefs) addQualified(spec, raw string) {
 }
 
 // addName records the bare symbol name a placeholder carries.
-func (r *closureRefs) addName(raw string) {
+func (r *closureRefs) addName(raw string, use closureNameUse) {
 	if name := closureBareName(raw); name != "" {
-		r.names[name] = struct{}{}
+		r.names[name] |= use
+		r.addGoName(name, use)
 	}
 }
 
@@ -2321,6 +2395,7 @@ func (w *closureWalk) buildDirIndexes() {
 	w.dirIndex = make(map[string][]string)
 	w.lastDirIndex = make(map[string][]string)
 	w.fileIndex = make(map[string]struct{})
+	w.fileLanguage = make(map[string]string)
 	for node := range w.req.Base.NodesByKind(graph.KindFile) {
 		if node == nil || node.FilePath == "" {
 			continue
@@ -2329,6 +2404,7 @@ func (w *closureWalk) buildDirIndexes() {
 			continue
 		}
 		w.fileIndex[node.FilePath] = struct{}{}
+		w.fileLanguage[node.FilePath] = node.Language
 		dir := path.Dir(node.FilePath)
 		w.dirIndex[dir] = append(w.dirIndex[dir], node.FilePath)
 		if last := path.Base(dir); last != "" && last != dir {
@@ -2490,7 +2566,9 @@ func (b *SparseGenerationBuilder) collectDependenciesSplit(
 				if edge == nil || graph.IsUnresolvedTarget(edge.To) {
 					continue
 				}
-				if !closureCarriesEdge(edge.Kind) && !recordedHere(edge) {
+				// A Go method's type may be declared in another file of the
+				// package; without it the method stays with a type of its own file.
+				if !closureCarriesEdge(edge.Kind) && edge.Kind != graph.EdgeMemberOf && !recordedHere(edge) {
 					continue
 				}
 				if closureSimilarityEdge(edge.Kind) {

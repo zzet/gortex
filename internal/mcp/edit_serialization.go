@@ -276,6 +276,15 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 	}, nil
 }
 
+// mutationPathBusy reports whether a tool holds or waits for the lock of an
+// already-captured path identity. A tool keeps the lock from its disk write
+// until the projection of the bytes is published or refused.
+func mutationPathBusy(path string) bool {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	return mutationPathLocks.byPath[path] != nil
+}
+
 func releaseMutationPathRef(path string, entry *mutationPathLock) {
 	mutationPathLocks.Lock()
 	defer mutationPathLocks.Unlock()

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -13,7 +12,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"text/template"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -54,6 +52,8 @@ var daemonUninstallServiceCmd = &cobra.Command{
 	Use:   "uninstall-service",
 	Short: "Remove the launchd/systemd unit and stop the daemon",
 	RunE:  runDaemonUninstallService,
+	// A refused uninstall is not a usage mistake.
+	SilenceUsage: true,
 }
 
 var daemonServiceStatusCmd = &cobra.Command{
@@ -225,11 +225,13 @@ func runDaemonUninstallService(cmd *cobra.Command, _ []string) error {
 	w := cmd.ErrOrStderr()
 	switch runtime.GOOS {
 	case "darwin":
-		return uninstallLaunchd(w)
+		ctx, cancel := context.WithTimeout(context.Background(), launchdReloadBudget)
+		defer cancel()
+		return uninstallLaunchd(w, runCmd, newLaunchdReload(ctx, os.Getuid()))
 	case "linux":
-		return uninstallSystemd(w)
+		return uninstallSystemd(w, runCmd, systemdActiveState)
 	case "windows":
-		return uninstallWindowsTask(w)
+		return uninstallWindowsTask(w, runCmd)
 	default:
 		return fmt.Errorf("service uninstall not supported on %s", runtime.GOOS)
 	}
@@ -263,15 +265,18 @@ func runDaemonServiceStatus(cmd *cobra.Command, _ []string) error {
 // EnvironmentVariables carries the installing shell's PATH with missing
 // Homebrew / system defaults appended, plus any XDG_* overrides in effect at
 // install time, and GORTEX_DAEMON_LOGFILE — see servicePath and xdgServiceEnv.
+//
+// The verbs take, in order: label, executable, log path (twice), PATH, and
+// the rendered <key>/<string> lines of the other variables.
 const launchdPlistTemplate = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>{{.Label}}</string>
+    <string>%s</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{{.Exe}}</string>
+        <string>%s</string>
         <string>daemon</string>
         <string>start</string>
     </array>
@@ -283,17 +288,13 @@ const launchdPlistTemplate = `<?xml version="1.0" encoding="UTF-8"?>
         <false/>
     </dict>
     <key>StandardOutPath</key>
-    <string>{{.LogPath}}</string>
+    <string>%s</string>
     <key>StandardErrorPath</key>
-    <string>{{.LogPath}}</string>
+    <string>%s</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>{{.Path}}</string>
-{{- range .EnvVars}}
-        <key>{{.Key}}</key>
-        <string>{{.Value}}</string>
-{{- end}}
+        <string>%s</string>%s
     </dict>
 </dict>
 </plist>
@@ -302,25 +303,18 @@ const launchdPlistTemplate = `<?xml version="1.0" encoding="UTF-8"?>
 // renderLaunchdPlist fills launchdPlistTemplate. String values are
 // XML-escaped so a path containing an XML metacharacter can't produce a
 // malformed, unloadable plist.
-func renderLaunchdPlist(label, exe, logPath string, env []serviceEnvVar) (string, error) {
-	data := struct {
-		Label, Exe, LogPath, Path string
-		EnvVars                   []serviceEnvVar
-	}{
-		Label:   xmlEscape(label),
-		Exe:     xmlEscape(exe),
-		LogPath: xmlEscape(logPath),
-		Path:    xmlEscape(servicePath([]string{"/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"})),
-		EnvVars: make([]serviceEnvVar, len(env)),
+//
+// Unit files are rendered with fmt, not text/template: executing a template
+// looks methods up by name through reflection, which makes the linker keep
+// every exported method of every reachable type.
+func renderLaunchdPlist(label, exe, logPath string, env []serviceEnvVar) string {
+	var vars strings.Builder
+	for _, e := range env {
+		fmt.Fprintf(&vars, "\n        <key>%s</key>\n        <string>%s</string>", e.Key, xmlEscape(e.Value))
 	}
-	for i, e := range env {
-		data.EnvVars[i] = serviceEnvVar{Key: e.Key, Value: xmlEscape(e.Value)}
-	}
-	var buf bytes.Buffer
-	if err := template.Must(template.New("plist").Parse(launchdPlistTemplate)).Execute(&buf, data); err != nil {
-		return "", err
-	}
-	return buf.String(), nil
+	logPath = xmlEscape(logPath)
+	path := servicePath([]string{"/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"})
+	return fmt.Sprintf(launchdPlistTemplate, xmlEscape(label), xmlEscape(exe), logPath, logPath, xmlEscape(path), vars.String())
 }
 
 func launchdPlistPath() (string, error) {
@@ -345,10 +339,7 @@ func installLaunchd(w io.Writer, exe string) error {
 		return err
 	}
 	stderrLog := daemon.StderrLogPath(logFile)
-	plist, err := renderLaunchdPlist(daemonServiceName, exe, stderrLog, xdgServiceEnv(logFile))
-	if err != nil {
-		return fmt.Errorf("render plist: %w", err)
-	}
+	plist := renderLaunchdPlist(daemonServiceName, exe, stderrLog, xdgServiceEnv(logFile))
 	if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
 		return fmt.Errorf("write plist: %w", err)
 	}
@@ -475,14 +466,33 @@ func (r launchdReload) until(want launchdLookup, step func(launchdServiceState))
 	}
 }
 
-func uninstallLaunchd(w io.Writer) error {
+func uninstallLaunchd(w io.Writer, run serviceRunner, launchd launchdReload) error {
 	path, err := launchdPlistPath()
 	if err != nil {
 		return err
 	}
-	// unload is idempotent — emits a warning if the plist isn't loaded,
-	// but exit 0. Swallow its error path so uninstall is safe to retry.
-	_ = runCmd(w, "launchctl", "unload", "-w", path)
+	// unload can fail and still exit 0, so its result proves nothing. launchd
+	// is asked whether the service is gone, and the plist stays until it is, so
+	// a failed uninstall can be repeated.
+	_ = run(w, "launchctl", "unload", "-w", path)
+	installed := serviceDefinitionMayExist(path, nil)
+	var detail string
+	state, lookup := launchd.until(launchdAbsent, func(loaded launchdServiceState) {
+		if loaded.ServicePath != "" {
+			installed = true
+			out, _ := launchd.run("bootout", loaded.ServicePath)
+			detail = launchctlFailureDetail(out)
+		}
+	})
+	switch {
+	case lookup == launchdFound:
+		if detail != "" {
+			detail = fmt.Sprintf(" (launchctl bootout: %s)", detail)
+		}
+		return fmt.Errorf("launchd still has the service loaded%s; run `launchctl bootout %s`, then `gortex daemon uninstall-service` again", detail, state.ServicePath)
+	case lookup == launchdUnreadable && installed:
+		return errors.New("launchd did not say whether the service is still loaded, so it was not removed; check with `gortex daemon service-status`")
+	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove plist: %w", err)
 	}
@@ -767,6 +777,9 @@ func noteRunningDaemon(w io.Writer, daemonRunning func() bool) {
 // PATH, XDG_* overrides, and GORTEX_DAEMON_LOGFILE at install time so the
 // daemon resolves the same paths as the installing shell — see servicePath
 // and xdgServiceEnv.
+//
+// The verbs take, in order: executable, the rendered Environment= lines, and
+// the log path (twice).
 const systemdUnitTemplate = `[Unit]
 Description=Gortex code intelligence daemon
 Documentation=https://github.com/zzet/gortex
@@ -774,43 +787,50 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart={{.Exe}} daemon start
-{{- range .EnvVars}}
-Environment={{.}}
-{{- end}}
+ExecStart=%s daemon start%s
 Restart=on-failure
 RestartSec=2
-StandardOutput=append:{{.LogPath}}
-StandardError=append:{{.LogPath}}
+StandardOutput=append:%s
+StandardError=append:%s
 
 [Install]
 WantedBy=default.target
 `
 
+// systemdExecArg renders one ExecStart= argument safe for systemd. A bare
+// path is emitted as-is, but a path containing whitespace, a quote or a
+// backslash is double-quoted (with those characters escaped) because
+// systemd splits ExecStart= on whitespace — an unquoted `/home/u/my
+// dir/gortex` is read as the command `/home/u/my` and the unit refuses to
+// start. `%` is escaped to `%%` (a specifier introducer across the whole
+// unit file, see systemd.unit(5)) and `$` is escaped to `$$`
+// (environment-variable expansion in ExecStart=), so a directory like
+// `/opt/100%d/$app` survives too.
+func systemdExecArg(arg string) string {
+	arg = strings.ReplaceAll(arg, "%", "%%")
+	arg = strings.ReplaceAll(arg, "$", "$$")
+	if !strings.ContainsAny(arg, " \t\n\\\"'") {
+		return arg
+	}
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return `"` + r.Replace(arg) + `"`
+}
+
 // renderSystemdUnit fills systemdUnitTemplate, quoting Environment=
-// assignments that need it.
-func renderSystemdUnit(exe, logPath string, env []serviceEnvVar) (string, error) {
+// assignments and the ExecStart= program path that need it.
+func renderSystemdUnit(exe, logPath string, env []serviceEnvVar) string {
 	if path := servicePath(nil); path != "" {
 		env = append([]serviceEnvVar{{Key: "PATH", Value: path}}, env...)
 	}
-	data := struct {
-		Exe, LogPath string
-		EnvVars      []string
-	}{
-		Exe: exe,
-		// systemd expands % specifiers in StandardOutput= and StandardError=
-		// paths too, so escape them as systemdEnvValue does.
-		LogPath: strings.ReplaceAll(logPath, "%", "%%"),
-		EnvVars: make([]string, len(env)),
+	var vars strings.Builder
+	for _, e := range env {
+		vars.WriteString("\nEnvironment=")
+		vars.WriteString(systemdEnvValue(e.Key + "=" + e.Value))
 	}
-	for i, e := range env {
-		data.EnvVars[i] = systemdEnvValue(e.Key + "=" + e.Value)
-	}
-	var buf bytes.Buffer
-	if err := template.Must(template.New("unit").Parse(systemdUnitTemplate)).Execute(&buf, data); err != nil {
-		return "", err
-	}
-	return buf.String(), nil
+	// systemd expands % specifiers in StandardOutput= and StandardError=
+	// paths too, so escape them as systemdEnvValue does.
+	logPath = strings.ReplaceAll(logPath, "%", "%%")
+	return fmt.Sprintf(systemdUnitTemplate, systemdExecArg(exe), vars.String(), logPath, logPath)
 }
 
 func systemdUnitPath() (string, error) {
@@ -835,10 +855,7 @@ func installSystemd(w io.Writer, exe string) error {
 		return err
 	}
 	stderrLog := daemon.StderrLogPath(logFile)
-	unit, err := renderSystemdUnit(exe, stderrLog, xdgServiceEnv(logFile))
-	if err != nil {
-		return fmt.Errorf("render unit: %w", err)
-	}
+	unit := renderSystemdUnit(exe, stderrLog, xdgServiceEnv(logFile))
 	if err := os.WriteFile(path, []byte(unit), 0o644); err != nil {
 		return fmt.Errorf("write unit: %w", err)
 	}
@@ -856,21 +873,56 @@ func installSystemd(w io.Writer, exe string) error {
 	return nil
 }
 
-func uninstallSystemd(w io.Writer) error {
-	// `disable --now` = stop + disable autostart. Swallowed so uninstall
-	// is safe to run on a never-installed system.
-	_ = runCmd(w, "systemctl", "--user", "disable", "--now", daemonServiceName)
-
+func uninstallSystemd(w io.Writer, run serviceRunner, activeState func() (string, error)) error {
 	path, err := systemdUnitPath()
 	if err != nil {
 		return err
 	}
+	installed := serviceDefinitionMayExist(path, nil)
+	// `disable --now` = stop + disable autostart. It also fails on a
+	// never-installed system, so its error counts only if there is a unit. The
+	// unit file stays until the service is gone, so a failed uninstall can be
+	// repeated.
+	disableErr := run(w, "systemctl", "--user", "disable", "--now", daemonServiceName)
+	state, err := activeState()
+	switch {
+	case errors.Is(err, errNoSystemd):
+		// Nothing on this host can run the unit.
+	case err != nil || state == "":
+		if installed {
+			return fmt.Errorf("systemd did not say whether the service is still running, so %s was not removed; run this again from a login session of this user", path)
+		}
+	case state != "inactive" && state != "failed":
+		return fmt.Errorf("the service is still %s; run `systemctl --user stop %s`, then `gortex daemon uninstall-service` again", state, daemonServiceName)
+	case installed && disableErr != nil:
+		return fmt.Errorf("systemctl disable: %w; %s was not removed; run this again as the user who installed the service, or remove the file by hand", disableErr, path)
+	}
+
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove unit: %w", err)
 	}
-	_ = runCmd(w, "systemctl", "--user", "daemon-reload")
+	// systemd keeps the old definition in memory until it reloads. That is
+	// harmless for a stopped, disabled service.
+	_ = run(w, "systemctl", "--user", "daemon-reload")
 	fmt.Fprintln(w, "[gortex daemon] service uninstalled")
 	return nil
+}
+
+var errNoSystemd = errors.New("this host does not run systemd")
+
+// systemdActiveState returns the unit's ActiveState. systemd answers
+// "inactive" for a unit it does not know. The error is errNoSystemd when there
+// is no systemd to ask, as in most containers and some WSL hosts.
+func systemdActiveState() (string, error) {
+	out, err := exec.Command("systemctl", "--user", "show", "--property=ActiveState", daemonServiceName).Output()
+	if err != nil {
+		// sd_booted(3) looks for this directory too.
+		_, statErr := os.Stat("/run/systemd/system")
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(statErr, os.ErrNotExist) {
+			return "", errNoSystemd
+		}
+	}
+	return strings.TrimPrefix(strings.TrimSpace(string(out)), "ActiveState="), err
 }
 
 func statusSystemd(w io.Writer) error {
@@ -894,6 +946,10 @@ func statusSystemd(w io.Writer) error {
 	fmt.Fprintln(w)
 	return nil
 }
+
+// serviceRunner runs a service manager command. Uninstall takes it as a
+// parameter so refused commands are testable; production passes runCmd.
+type serviceRunner func(w io.Writer, name string, args ...string) error
 
 // runCmd is a helper that runs an external command with its stdout /
 // stderr piped through the caller's writer so users see launchctl /
@@ -937,7 +993,7 @@ func windowsTaskCreateArgs(taskName, exe string) []string {
 	}
 }
 
-func installWindowsTask(w io.Writer, exe string, policy config.DaemonConfig, run func(io.Writer, string, ...string) error) error {
+func installWindowsTask(w io.Writer, exe string, policy config.DaemonConfig, run serviceRunner) error {
 	if err := run(w, "schtasks", windowsTaskCreateArgs(windowsTaskName, exe)...); err != nil {
 		return fmt.Errorf("schtasks create: %w", err)
 	}
@@ -955,14 +1011,30 @@ func installWindowsTask(w io.Writer, exe string, policy config.DaemonConfig, run
 	return nil
 }
 
-func uninstallWindowsTask(w io.Writer) error {
-	// End a running instance, then delete the task. Both are swallowed so
-	// uninstall is idempotent on a host where the task was never installed
-	// (schtasks exits non-zero for an unknown task).
-	_ = runCmd(w, "schtasks", "/End", "/TN", windowsTaskName)
-	_ = runCmd(w, "schtasks", "/Delete", "/TN", windowsTaskName, "/F")
+func uninstallWindowsTask(w io.Writer, run serviceRunner) error {
+	// End a running instance, then delete the task. /End also fails when the
+	// task is not running, so only the /Delete result counts.
+	_ = run(w, "schtasks", "/End", "/TN", windowsTaskName)
+	if err := run(w, "schtasks", "/Delete", "/TN", windowsTaskName, "/F", "/HRESULT"); err != nil && !windowsTaskMissing(err) {
+		return fmt.Errorf("schtasks delete: %w", err)
+	}
+	switch err := run(io.Discard, "schtasks", "/Query", "/TN", windowsTaskName, "/HRESULT"); {
+	case err == nil:
+		return fmt.Errorf("the logon task %s is still registered after schtasks /Delete", windowsTaskName)
+	case !windowsTaskMissing(err):
+		return fmt.Errorf("check that the logon task is gone: schtasks query: %w", err)
+	}
 	fmt.Fprintln(w, "[gortex daemon] logon task uninstalled")
 	return nil
+}
+
+// windowsTaskMissing reports whether schtasks failed because there is no such
+// task. Without /HRESULT it exits 1 for every failure, and its message is
+// translated.
+func windowsTaskMissing(err error) bool {
+	const fileNotFound = 0x80070002 // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+	var exit interface{ ExitCode() int }
+	return errors.As(err, &exit) && uint32(exit.ExitCode()) == fileNotFound
 }
 
 func statusWindowsTask(w io.Writer) error {

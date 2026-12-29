@@ -2,12 +2,21 @@ package mcp
 
 import (
 	"context"
+	"fmt"
+	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphpath"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 )
 
@@ -170,29 +179,77 @@ func applyFieldFilters(nodes []*graph.Node, fq fieldQuery) []*graph.Node {
 	return out
 }
 
-// applyPathFilter narrows a node slice to those whose file path sits
-// under one of the given sub-paths. Unlike the inline `path:` clause
-// (a loose substring match via applyFieldFilters), this is an
-// ANCHORED, slash-segment-normalised prefix test: the path
-// "services/billing" matches "services/billing/invoice.go" but NOT
-// "other/services/billingX/y.go" -- the prefix must align on a
-// directory boundary at the start of the path.
-//
-// In multi-repo mode a node's FilePath is repo-prefixed
-// ("<repo>/services/billing/x.go"); the repo prefix is stripped
-// before matching so a sub-path is expressed relative to the repo
-// root regardless of repo mode.
-//
-// An empty paths slice is a no-op (every node passes). A node passes
-// when it matches ANY of the paths.
-func applyPathFilter(nodes []*graph.Node, paths []string, trackedRepos ...string) []*graph.Node {
-	norm := normalizePathPrefixes(paths)
-	if len(norm) == 0 {
+const searchPathDescription = "Comma-separated files, directories or globs (OR). Same rules as the find_files / search.files glob: *_test.go at any depth, dir/* recursive, ** spans directories."
+
+// Reject invalid or oversized patterns before any search lane scans candidates.
+func validateSearchPaths(paths []string) error {
+	for _, raw := range paths {
+		if !graphpath.IsGlob(raw) {
+			continue
+		}
+		pattern := strings.ReplaceAll(raw, "\\", "/")
+		if len(pattern) > graphpath.MaxGlobBytes || strings.Count(pattern, "/")+1 > graphpath.MaxGlobSegments {
+			return fmt.Errorf("path glob is too large; limits are %d bytes and %d segments", graphpath.MaxGlobBytes, graphpath.MaxGlobSegments)
+		}
+		if _, err := path.Match(pattern, ""); err != nil {
+			return fmt.Errorf("invalid path glob %q: %w", raw, err)
+		}
+	}
+	return nil
+}
+
+// searchPaths keeps repository qualification separate from the glob. A
+// wildcard always sees a repository-relative path, never a repository stamp.
+type searchPaths struct {
+	shared graphpath.Filters
+	byRepo map[string]graphpath.Filters
+}
+
+func compileSearchPaths(paths, repos []string) searchPaths {
+	shared, qualified := splitPathFilterForRepos(normalizePathPrefixes(paths), repos)
+	p := searchPaths{shared: graphpath.CompileFilters(shared)}
+	if len(qualified) == 0 || (len(shared) != 0 && len(p.shared) == 0) {
+		return p
+	}
+	p.byRepo = make(map[string]graphpath.Filters, len(qualified))
+	for repo, filters := range qualified {
+		p.byRepo[repo] = graphpath.CompileFilters(filters)
+	}
+	return p
+}
+
+func (p searchPaths) restricted() bool { return len(p.shared) != 0 || len(p.byRepo) != 0 }
+
+func (p searchPaths) match(repo, rel string) bool {
+	if len(p.byRepo) == 0 {
+		return p.shared.Match(rel)
+	}
+	own, ok := p.byRepo[repo]
+	return (ok && own.Match(rel)) || (len(p.shared) != 0 && p.shared.Match(rel))
+}
+
+func (p searchPaths) matchNode(n *graph.Node) bool {
+	return p.match(n.RepoPrefix, repoRelativePath(n))
+}
+
+func (p searchPaths) apply(scope *query.QueryOptions) {
+	if !p.restricted() {
+		return
+	}
+	// Only a repo-independent literal prefix can be pushed into storage.
+	if len(p.byRepo) == 0 {
+		scope.SearchPathPrefixes = p.shared.Prefixes()
+	}
+	scope.SearchNodeFilter = p.matchNode
+}
+
+func (p searchPaths) filter(nodes []*graph.Node) []*graph.Node {
+	if !p.restricted() {
 		return nodes
 	}
 	out := make([]*graph.Node, 0, len(nodes))
 	for _, n := range nodes {
-		if nodeMatchesPathFilter(n, norm, trackedRepos) {
+		if p.matchNode(n) {
 			out = append(out, n)
 		}
 	}
@@ -209,34 +266,6 @@ func scopedRepoPrefixes(tracked []string, allow map[string]bool) []string {
 
 func isRepoQualifiedPrefix(p string, repos []string) bool {
 	return slices.ContainsFunc(repos, func(rp string) bool { return rp != "" && (p == rp || strings.HasPrefix(p, rp+"/")) })
-}
-
-func applySearchPathFilter(scope *query.QueryOptions, prefixes, activeRepos []string) {
-	if len(prefixes) == 0 {
-		return
-	}
-	if !slices.ContainsFunc(prefixes, func(p string) bool { return isRepoQualifiedPrefix(p, activeRepos) }) {
-		scope.SearchPathPrefixes = prefixes
-	}
-	scope.SearchNodeFilter = func(n *graph.Node) bool { return nodeMatchesPathFilter(n, prefixes, activeRepos) }
-}
-
-func nodeMatchesPathFilter(n *graph.Node, norm, trackedRepos []string) bool {
-	full := strings.ReplaceAll(n.FilePath, "\\", "/")
-	rel := full
-	if n.RepoPrefix != "" {
-		rel = strings.TrimPrefix(full, n.RepoPrefix+"/")
-	}
-	for _, pre := range norm {
-		target := rel
-		if isRepoQualifiedPrefix(pre, trackedRepos) {
-			target = full
-		}
-		if target == pre || strings.HasPrefix(target, pre+"/") {
-			return true
-		}
-	}
-	return false
 }
 
 // repoRelativePath returns a node's file path with its repo prefix
@@ -276,57 +305,14 @@ func normalizePathPrefixesWith(paths []string, slash func(string) string) []stri
 	return out
 }
 
-// pathMatchesAnyPrefix reports whether a repo-relative file path sits
-// under any of the (already-normalised) sub-path prefixes. A prefix
-// matches when the path equals it exactly or continues past it at a
-// slash boundary -- so "services/billing" matches
-// "services/billing/x.go" but not "services/billingX/x.go".
-func pathMatchesAnyPrefix(path string, prefixes []string) bool {
-	for _, pre := range prefixes {
-		if path == pre {
-			return true
-		}
-		if strings.HasPrefix(path, pre+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-// expandPathPrefixesWithRepos returns the normalised sub-path prefixes
-// plus, for every non-empty repo prefix, the prefix-qualified form
-// (<repoPrefix>/<subpath>). In multi-repo mode trigram match paths carry
-// a repo prefix (gortex/internal/...) while callers pass repo-relative
-// sub-paths (internal/...); expanding the filter lets the repo-relative
-// form still match without loosening the anchored, segment-boundary
-// matching of pathMatchesAnyPrefix. Returns norm unchanged when the
-// store reports no repo prefixes at all (the standalone Indexer, whose
-// paths are unprefixed).
-func expandPathPrefixesWithRepos(norm, repoPrefixes []string) []string {
-	if len(repoPrefixes) == 0 {
-		return norm
-	}
-	out := make([]string, 0, len(norm)*(1+len(repoPrefixes)))
-	for _, p := range norm {
-		out = append(out, p)
-		if isRepoQualifiedPrefix(p, repoPrefixes) {
-			continue
-		}
-		for _, rp := range repoPrefixes {
-			if rp = strings.Trim(rp, "/"); rp != "" {
-				out = append(out, rp+"/"+p)
-			}
-		}
-	}
-	return out
-}
-
 type pathFilterResult struct {
 	paths      []string
 	tracked    []string
 	pinnedRepo string
 	hasForeign bool
 	fq         fieldQuery
+	// Reject malformed globs and absolute paths in a different checkout.
+	err error
 }
 
 func narrowRepoAllow(allow map[string]bool, pinnedRepo string) (map[string]bool, bool) {
@@ -347,6 +333,66 @@ func applyPinnedRepo(resolved *ResolvedScope, pinnedRepo string) bool {
 	return disjoint
 }
 
+// relativeToSelectedRoot returns the part of p beneath root, "" for root itself.
+// It compares as the lookup that selected root for p did.
+func relativeToSelectedRoot(p, root string) string {
+	rel, ok := pathkey.RelativeTo(p, root)
+	if !ok {
+		rel, _ = pathkey.RelativeTo(pathkey.CanonicalPath(p), pathkey.CanonicalPath(root))
+	}
+	return rel
+}
+
+// mapAbsolutePathFilters rewrites, in place, each absolute filter inside a
+// tracked root to the repo-prefixed spelling the graph uses, and returns the
+// repositories it mapped to. A path in another checkout of a searched repository
+// is refused, because the files of the searched checkout would answer for it. A
+// path under no known root keeps its spelling: "/pkg/sub" is also a
+// repository-relative filter.
+func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, paths []string) ([]string, error) {
+	var repos []string
+	for i, p := range paths {
+		if s.multiIndexer == nil || !filepath.IsAbs(p) {
+			continue
+		}
+		inView := view.contains(p)
+		checkout, found, err := s.checkoutForAbsoluteFilter(ctx, p, inView)
+		if err != nil {
+			// A catalog fault must not fail the search. It loses only the
+			// checkout match: the repository mapping and the refusals below
+			// need no catalog.
+			if s.logger != nil {
+				s.logger.Debug("mcp: absolute path filter checkout lookup", zap.String("path", p), zap.Error(err))
+			}
+			checkout, found = store_sqlite.Checkout{}, false
+		}
+		// Only a checkout nested in the view owns a path that the view contains.
+		if inView && (!found || pathkey.EqualPaths(checkout.RootPath, view.root) || !view.contains(checkout.RootPath)) {
+			continue
+		}
+		if found && pathkey.EqualPaths(checkout.RootPath, view.root) {
+			paths[i] = filepath.Join(view.root, relativeToSelectedRoot(p, view.root))
+			continue
+		}
+		if found && checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic && s.checkoutInSessionScope(ctx, checkout) == nil {
+			return nil, graphview.NewViewError(graphview.CodeSelectorConflict, fmt.Sprintf(
+				"path %q is in a linked worktree this request does not search; select it with view:{kind:\"worktree\",path:%q}", p, checkout.RootPath))
+		}
+		repo := s.multiIndexer.RepoForFile(p)
+		if repo == "" {
+			continue
+		}
+		root, _ := s.multiIndexer.RepoRoot(repo)
+		if repo == view.repoPrefix {
+			return nil, graphview.NewViewError(graphview.CodeSelectorConflict, fmt.Sprintf(
+				"path %q is in the checkout at %q, which this request does not search; select it with view:{kind:\"base\",graph_id:%q}", p, root, indexer.GraphIDFor(repo)))
+		}
+		paths[i] = joinRepoPrefix(repo, filepath.ToSlash(relativeToSelectedRoot(p, root)))
+		repos = append(repos, repo)
+	}
+	return repos, nil
+}
+
 func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest, fq fieldQuery) pathFilterResult {
 	var rawPaths []string
 	for p := range strings.SplitSeq(req.GetString("path", ""), ",") {
@@ -357,6 +403,11 @@ func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest,
 	fqIdx := -1
 	if p := strings.TrimSpace(fq.Path); p != "" {
 		fqIdx, rawPaths = len(rawPaths), append(rawPaths, p)
+		// The path filter handles globs; don't also require the literal
+		// wildcard spelling as a substring in applyFieldFilters.
+		if graphpath.IsGlob(p) {
+			fqIdx, fq.Path = -1, ""
+		}
 	}
 	if scopeArg := strings.TrimSpace(req.GetString("scope", "")); scopeArg != "" {
 		if sc, ok := s.lookupScope(scopeArg); ok {
@@ -364,8 +415,24 @@ func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest,
 		}
 	}
 	view := requestViewPathRoot(ctx)
+	absRepos, err := s.mapAbsolutePathFilters(ctx, view, rawPaths)
+	if err != nil {
+		return pathFilterResult{fq: fq, err: err}
+	}
+	if err := validateSearchPaths(rawPaths); err != nil {
+		return pathFilterResult{fq: fq, err: err}
+	}
+	if fqIdx >= 0 {
+		fq.Path = rawPaths[fqIdx]
+	}
 	if view.root == "" || requestReadsCommittedTree(ctx) {
-		return pathFilterResult{paths: rawPaths, fq: fq}
+		pf := pathFilterResult{paths: rawPaths, fq: fq}
+		if len(absRepos) > 0 {
+			home, _ := s.sessionLocality(ctx)
+			pf.tracked = s.repoPrefixesSnapshot()
+			pf.hasForeign = slices.ContainsFunc(absRepos, func(repo string) bool { return repo != home })
+		}
+		return pf
 	}
 	if fq.Repo != "" && fq.Repo != "*" {
 		if p := s.resolveRepoPrefixForRequest(ctx, fq.Repo); p != "" {

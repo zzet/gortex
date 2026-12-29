@@ -184,7 +184,12 @@ func (s *Server) handleGenerateDocs(ctx context.Context, req mcp.CallToolRequest
 			}
 		}
 	}
-	sinceDur, _ := parseDurationArg(args, "since")
+	sinceDur, err := parseDurationArg(args, "since")
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf(
+			"invalid `since` duration %q: %v (use a Go duration such as 24h, 30m, or 7d)",
+			stringArg(args, "since"), err)), nil
+	}
 
 	opts := docs.Options{
 		Since:        sinceDur,

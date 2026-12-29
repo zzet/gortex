@@ -1195,14 +1195,14 @@ func TestTSExtractor_NamedFunctionExpression(t *testing.T) {
 			file:    "adapter.ts",
 			src:     "export default isHttpAdapterSupported && function httpAdapter(config: Config) {\n  return config;\n};\n",
 			want:    "httpAdapter",
-			wantSig: "function httpAdapter()",
+			wantSig: "function httpAdapter(config: Config)",
 		},
 		{
 			name:    "const initializer",
 			file:    "wrap.ts",
 			src:     "const wrapped = function inner(a: number) {\n  return a;\n};\n",
 			want:    "inner",
-			wantSig: "function inner()",
+			wantSig: "function inner(a: number)",
 		},
 		{
 			name:    "var initializer",
@@ -1223,7 +1223,7 @@ func TestTSExtractor_NamedFunctionExpression(t *testing.T) {
 			file:    "cjs.ts",
 			src:     "module.exports = function createServer(opts: Options) {\n  return opts;\n};\n",
 			want:    "createServer",
-			wantSig: "function createServer()",
+			wantSig: "function createServer(opts: Options)",
 		},
 		{
 			name:    "tsx grammar",

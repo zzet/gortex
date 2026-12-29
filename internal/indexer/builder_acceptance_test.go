@@ -408,9 +408,9 @@ func Calculate() int {
 	if report.UnmaskedPayloadNodes == 0 {
 		t.Fatal("the fixture's builtin return type produces no pathless payload — it no longer tests anything")
 	}
-	if report.NodeTombstones != report.UnmaskedPayloadNodes {
-		t.Fatalf("tombstones = %d for %d pathless nodes; every one of them must be claimed",
-			report.NodeTombstones, report.UnmaskedPayloadNodes)
+	if claims := report.NodeTombstones + report.NodeIdentityClaims; claims != report.UnmaskedPayloadNodes {
+		t.Fatalf("identity claims = %d for %d pathless nodes; every one of them must be claimed",
+			claims, report.UnmaskedPayloadNodes)
 	}
 
 	tombstones, err := store.AtGeneration(generationID).NodeTombstones()
@@ -424,8 +424,12 @@ func Calculate() int {
 	}
 
 	builtinID := builderRepoPrefix + "::builtin::go::type::int"
-	if !slices.Contains(tombstones, builtinID) {
-		t.Fatalf("tombstones %v do not claim the builtin the generation re-materialised", tombstones)
+	claims, err := store.AtGeneration(generationID).NodeIdentityMasks()
+	if err != nil {
+		t.Fatalf("NodeIdentityMasks: %v", err)
+	}
+	if !slices.Contains(claims, store_sqlite.NodeIdentityMask{NodeID: builtinID, Kind: store_sqlite.NodeIdentityMaskReplace}) {
+		t.Fatalf("identity claims %v do not replace the builtin the generation re-materialised", claims)
 	}
 
 	composed := builderComposed(t, store, generationID)
@@ -462,7 +466,7 @@ func Calculate() int {
 		builtinID,
 	})
 	// The pathless identity is unioned in exactly once — base's copy is hidden
-	// by the tombstone, the layer's is appended by the detached-row set — and
+	// by the identity claim, the layer's is appended by the detached-row set — and
 	// no other identity is doubled either.
 	if got := builderCountID(composedRepoIDs, builtinID); got != 1 {
 		t.Errorf("GetRepoNodes carries the pathless builtin %d times, want once", got)

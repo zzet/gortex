@@ -60,7 +60,7 @@ func TestFacadeEditBatchSchemaAllowsStatusLookup(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	spec, ok := srv.facades.operation("edit", "batch")
 	require.True(t, ok)
-	schema := facadeSchemaMapForTest(t, srv.facadeCapability(spec, true)["input_schema"])
+	schema := facadeSchemaMapForTest(t, srv.facadeCapability(spec, "schema")["input_schema"])
 	changes := []any{map[string]any{"op": "edit_file", "path": "main.go", "old_string": "old", "new_string": "new"}}
 	status := map[string]any{"transaction_id": "some-transaction"}
 	for _, args := range []map[string]any{

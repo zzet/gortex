@@ -387,8 +387,8 @@ func TestRound2SymbolAnchorMigrationReadsRawUnfilteredGraph(t *testing.T) {
 	eng := query.NewEngine(store)
 	srv := NewServer(eng, store, nil, nil, zap.NewNop(), nil)
 	t.Cleanup(srv.DrainBackground)
-	srv.memories = newMemoryManagerFromSidecar(sidecar, "repo-key", "")
-	srv.notes = newNotesManagerFromSidecar(sidecar, "repo-key", "")
+	srv.memories = newMemoryManagerFromSidecar(sidecar, "repo-key", "", nil)
+	srv.notes = newNotesManagerFromSidecar(sidecar, "repo-key", "", nil)
 
 	require.NoError(t, sidecar.UpsertMemory("repo-key", persistence.MemoryEntry{
 		ID: "m1", Body: "ambiguous note", SymbolIDs: []string{"internal/foo.go::Bar"},
@@ -568,7 +568,7 @@ func TestRound2DerivedViewBatchReusesWarmFTSRankerAndFiltersBaseDuringWithdrawal
 	// Warm the shared per-core FTSRanker using the raw store handle (as WarmRoute does).
 	rawGen1Backend := search.NewSymbolSearcherBackend(gen1)
 	beforeRanked := search.FTSRankedGenerations()
-	resWarm, handled, err := rawGen1Backend.SearchViewBatchContextErr(context.Background(), "sharedtoken", []search.Backend{rawGen1Backend}, 10)
+	resWarm, handled, err := rawGen1Backend.SearchViewBatchContextErr(context.Background(), "sharedtoken", nil, []search.Backend{rawGen1Backend}, 10)
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Len(t, resWarm, 1)
@@ -588,7 +588,7 @@ func TestRound2DerivedViewBatchReusesWarmFTSRankerAndFiltersBaseDuringWithdrawal
 	servingGen0Backend := search.NewSymbolSearcherBackend(store)
 	beforeMixed := search.FTSRankedGenerations()
 	mixed, handled, err := servingGen1Backend.SearchViewBatchContextErr(
-		context.Background(), "sharedtoken", []search.Backend{servingGen1Backend, servingGen0Backend}, 10,
+		context.Background(), "sharedtoken", nil, []search.Backend{servingGen1Backend, servingGen0Backend}, 10,
 	)
 	require.NoError(t, err)
 	require.True(t, handled)
