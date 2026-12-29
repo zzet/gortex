@@ -302,13 +302,13 @@ func TestWatcher_OverflowReconcileCoalesces(t *testing.T) {
 		"overflow signals during an in-flight reconcile must coalesce to one")
 
 	close(release)
-	// Once the in-flight reconcile drains, a fresh signal runs again.
+	// The burst's follow-up waits for its pause, then the worker is done.
 	require.Eventually(t, func() bool {
 		w.reconcileMu.Lock()
 		pending := w.reconcilePending
 		w.reconcileMu.Unlock()
 		return !pending
-	}, 2*time.Second, 5*time.Millisecond, "reconcilePending must clear after the reconcile finishes")
+	}, reconcilePauseMin+10*time.Second, 5*time.Millisecond, "reconcilePending must clear after the reconcile finishes")
 }
 
 // TestWatcher_OverflowReconcileIndexesMissedFile is the end-to-end proof
