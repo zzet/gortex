@@ -381,6 +381,8 @@ func TestStaleLangsDetection(t *testing.T) {
 			"model.ml":     policySalt + "|ocaml@3",
 			"model.mli":    policySalt + "|ocaml@3",
 			"app.json5":    policySalt + "|json@3",
+			"app.d":        policySalt + "|d@2",
+			"app.di":       policySalt + "|d@2",
 			"app.res":      policySalt + "|rescript@2",
 			"app.resi":     policySalt + "|rescript@2",
 			"app.erl":      policySalt + "|erlang@2",

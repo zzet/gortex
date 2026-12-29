@@ -59,7 +59,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/crystal` @ v1.9.29
 - `github.com/alexaandru/go-sitter-forest/cuda` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/cue` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/d` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/dataweave` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/dbml` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/desktop` @ v1.9.4
@@ -276,6 +275,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/frankban/quicktest` @ v1.14.6
 - `github.com/fsnotify/fsnotify` @ v1.10.1
 - `github.com/fwcd/tree-sitter-kotlin` @ v0.0.0-20260411204054-55622a49bd59
+- `github.com/gdamore/tree-sitter-d` @ v0.9.1
 - `github.com/go-errors/errors` @ v1.5.1
 - `github.com/go-logr/logr` @ v1.4.4
 - `github.com/go-viper/mapstructure/v2` @ v2.5.0

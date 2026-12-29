@@ -35,6 +35,13 @@ func (e *Extractor) extractByTags(
 	}
 	var calls []pendingCall
 
+	// Definitions that give way are added after all others.
+	type pendingDef struct {
+		kind      graph.NodeKind
+		name, def parser.CapturedNode
+	}
+	var later []pendingDef
+
 	parser.EachMatch(e.tagsQ, root, src, func(qr parser.QueryResult) {
 		var (
 			defKind   graph.NodeKind
@@ -63,6 +70,10 @@ func (e *Extractor) extractByTags(
 		}
 
 		if defNode != nil && defKind != "" && nameCap != nil {
+			if defNode.Node != nil && e.yielding[defNode.Node.Type()] {
+				later = append(later, pendingDef{kind: defKind, name: *nameCap, def: *defNode})
+				return
+			}
 			emitDefinition(filePath, fileNode, e.language, defKind, nameCap, defNode, seen, result)
 			return
 		}
@@ -70,6 +81,9 @@ func (e *Extractor) extractByTags(
 			calls = append(calls, pendingCall{name: strings.TrimSpace(nameCap.Text), line: refLine})
 		}
 	})
+	for _, d := range later {
+		emitDefinition(filePath, fileNode, e.language, d.kind, &d.name, &d.def, seen, result)
+	}
 
 	if len(calls) == 0 {
 		return

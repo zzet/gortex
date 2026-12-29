@@ -64,8 +64,6 @@ github.com/alexaandru/go-sitter-forest/cuda v1.9.1 h1:cpt2374o7HWFzqbbLkwJo2t2jT
 github.com/alexaandru/go-sitter-forest/cuda v1.9.1/go.mod h1:jV6wS6b8cCTPSVNIEX1C1tZYoH8LA/3IbBmPje4cRps=
 github.com/alexaandru/go-sitter-forest/cue v1.9.1 h1:Dtrh/66ckdmE+0yXdUpq5Xzc189x5flNjFi83izjWOg=
 github.com/alexaandru/go-sitter-forest/cue v1.9.1/go.mod h1:LAAU8XksDpU4K34PJ5nq2hJkvvfqFRA8vvF933Ud08M=
-github.com/alexaandru/go-sitter-forest/d v1.9.0 h1:BJVFQM4gMlo6lqsFsMShBOO/TLXIhPsifWSkkeMRPFM=
-github.com/alexaandru/go-sitter-forest/d v1.9.0/go.mod h1:h+jXbECGhUMYBK4ekzN68z0Z1Geh9UBGCcqZ682IhvU=
 github.com/alexaandru/go-sitter-forest/dataweave v1.9.0 h1:VzTFI753EM9ixKi93bFShetE2//Yn8SrJCoAh+l8MzY=
 github.com/alexaandru/go-sitter-forest/dataweave v1.9.0/go.mod h1:K/t9UdBFxbbnAwXH+dyqV9CbrxT2cfRGs9gEx/CPXpc=
 github.com/alexaandru/go-sitter-forest/dbml v1.9.0 h1:duKl06ON4sgvXKT+X4uj8d8DXgGuh+lalc7G5Zco22w=
@@ -480,6 +478,8 @@ github.com/fsnotify/fsnotify v1.10.1 h1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx5
 github.com/fsnotify/fsnotify v1.10.1/go.mod h1:TLheqan6HD6GBK6PrDWyDPBaEV8LspOxvPSjC+bVfgo=
 github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59 h1:Ak0dQNcXtk4vsJydXZs1NtzR8795lFIbMWDKKPgP9qU=
 github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59/go.mod h1:VDp2dbLmXdPwjWnz7xVmjLKP6U2ZJyaQrGNxbEflMPc=
+github.com/gdamore/tree-sitter-d v0.9.1 h1:3JWwd+wY2deoxLqDKumn4TDvVvul3cXpZGMLlBodrD4=
+github.com/gdamore/tree-sitter-d v0.9.1/go.mod h1:wCxKkOxf/HWM0uCbULl5PiHvQ0yWghXCG9FnUjiwXMA=
 github.com/go-logr/logr v1.4.4 h1:tG4xh9yMsRCAiodLVTxyrkzSZ9+o0L1Kg/+cPVcbP/8=
 github.com/go-logr/logr v1.4.4/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=
 github.com/go-viper/mapstructure/v2 v2.6.0 h1:UMNJPL8AWYJALWOsrdHf90VZIHi0WB1ICFrIlbUrtWs=

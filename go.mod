@@ -31,7 +31,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/crystal v1.9.29
 	github.com/alexaandru/go-sitter-forest/cuda v1.9.1
 	github.com/alexaandru/go-sitter-forest/cue v1.9.1
-	github.com/alexaandru/go-sitter-forest/d v1.9.0
 	github.com/alexaandru/go-sitter-forest/dataweave v1.9.0
 	github.com/alexaandru/go-sitter-forest/dbml v1.9.0
 	github.com/alexaandru/go-sitter-forest/desktop v1.9.4
@@ -221,6 +220,7 @@ require (
 	github.com/davalillo/tree-sitter-mql5 v0.2.1
 	github.com/elixir-lang/tree-sitter-elixir v0.3.6-0.20260702090814-c4f9f5a15dda
 	github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59
+	github.com/gdamore/tree-sitter-d v0.9.1
 	github.com/go-viper/mapstructure/v2 v2.6.0
 	github.com/gofrs/flock v0.13.2
 	github.com/gomlx/go-huggingface v0.4.53
