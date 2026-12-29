@@ -392,18 +392,29 @@ func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
 		expect[target] = append(expect[target], ex)
 	}
 	prefix := idx.prefixPath("")
-	srcIsPackage := idx.graph.GetNode(idx.prefixPath("src/__init__.py")) != nil ||
-		idx.graph.GetNode(idx.prefixPath("src/__init__.pyi")) != nil
+	pkgInitCache := map[string]bool{}
+	hasPkgInit := func(dir string) bool {
+		if dir == "" {
+			return false
+		}
+		if v, ok := pkgInitCache[dir]; ok {
+			return v
+		}
+		v := idx.graph.GetNode(idx.prefixPath(dir+"/__init__.py")) != nil ||
+			idx.graph.GetNode(idx.prefixPath(dir+"/__init__.pyi")) != nil
+		pkgInitCache[dir] = v
+		return v
+	}
 	for file := range names.files {
 		rel, own := strings.CutPrefix(file, prefix)
 		if !own || !pythonSourcePath(rel) {
 			continue
 		}
-		stem := strings.TrimSuffix(strings.TrimSuffix(rel, ".pyi"), ".py")
-		if stem == "__init__" || stem == "" {
+		rawStem := strings.TrimSuffix(strings.TrimSuffix(rel, ".pyi"), ".py")
+		if rawStem == "__init__" || rawStem == "" {
 			continue
 		}
-		stem = strings.TrimSuffix(stem, "/__init__")
+		stem, isInitFile := strings.CutSuffix(rawStem, "/__init__")
 		parts := strings.Split(stem, "/")
 		if len(parts) == 0 {
 			continue
@@ -432,15 +443,20 @@ func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
 				}
 			}
 		}
-		exactStart := 0
-		if len(parts) > 1 && parts[0] == "src" && !srcIsPackage {
-			exactStart = 1
-		}
 		last := parts[len(parts)-1]
 		for i := range parts {
 			mod := strings.Join(parts[i:], ".")
+			// Treat the repository root, a non-package `src/`, and any regular package
+			// directory whose parent is not a package (Python's import root, e.g. `lib/pkg`)
+			// as exact readings; shorter tails remain bounded guesses.
+			exact := i == 0 || (i == 1 && parts[0] == "src" && !hasPkgInit("src"))
+			if !exact && (i < len(parts)-1 || isInitFile) {
+				curDir := strings.Join(parts[:i+1], "/")
+				parentDir := strings.Join(parts[:i], "/")
+				exact = hasPkgInit(curDir) && !hasPkgInit(parentDir)
+			}
 			tail := ""
-			if i > exactStart {
+			if !exact {
 				if resolver.IsStdlibImport(file, parts[i]) {
 					continue
 				}

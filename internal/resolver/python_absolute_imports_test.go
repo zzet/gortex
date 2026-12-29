@@ -876,6 +876,18 @@ func TestImportedDirForSpecPython(t *testing.T) {
 		assert.Equal(t, "", r.importedDirForSpec("repo/test/test_suite.py", "pkg.sub"))
 	})
 
+	t.Run("pyi stub beside module or __init__ in same folder is not ambiguous", func(t *testing.T) {
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{
+				"repo/lib/pkg/sub.py",
+				"repo/lib/pkg/sub.pyi",
+				"repo/lib/pkg/subpkg/__init__.py",
+				"repo/lib/pkg/subpkg/__init__.pyi",
+			}, nil)
+		assert.Equal(t, "repo/lib/pkg", r.importedDirForSpec("repo/test/test_suite.py", "pkg.sub"))
+		assert.Equal(t, "repo/lib/pkg/subpkg", r.importedDirForSpec("repo/test/test_suite.py", "pkg.subpkg"))
+	})
+
 	t.Run("firstParty package misses do not fall back to build copy", func(t *testing.T) {
 		r := seedPythonExternGraphWithFiles(t, "repo/tests/test_admin.py", "repo",
 			[]string{

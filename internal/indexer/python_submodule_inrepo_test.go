@@ -448,6 +448,82 @@ func TestPythonSubmoduleBelowLibFolder(t *testing.T) {
 	}
 }
 
+// A `lib/` package root (regular package under a non-package folder) counts as
+// an exact reading rather than a bounded guess, so deleting and restoring a
+// widely-called helper with more than `maxGuessedImporters` callers restores
+// every caller's links to match a fresh index.
+func TestPythonSubmoduleBelowLibManyCallersDeleteAndRestore(t *testing.T) {
+	files := map[string]string{
+		"lib/sqlalchemy/__init__.py":         "",
+		"lib/sqlalchemy/testing/__init__.py": "",
+		"lib/sqlalchemy/testing/util.py":     "def resolve_lambda(fn):\n    return fn\n",
+	}
+	numCallers := maxGuessedImporters + 2
+	callerPaths := make([]string, 0, numCallers)
+	for i := 0; i < numCallers; i++ {
+		rel := fmt.Sprintf("test/test_caller_%d.py", i)
+		callerPaths = append(callerPaths, "repo/"+rel)
+		if i%2 == 0 {
+			files[rel] = fmt.Sprintf("from sqlalchemy import testing\n\n\ndef test_fn_%d():\n    return testing.util.resolve_lambda(None)\n", i)
+		} else {
+			files[rel] = fmt.Sprintf("import sqlalchemy\n\n\ndef test_fn_%d():\n    return sqlalchemy.testing.util.resolve_lambda(None)\n", i)
+		}
+	}
+	callerSet := map[string]bool{}
+	for _, cp := range callerPaths {
+		callerSet[cp] = true
+	}
+	callerLinks := func(store graph.Store) []string {
+		var out []string
+		for _, e := range store.AllEdges() {
+			if !callerSet[e.FilePath] {
+				continue
+			}
+			switch e.Kind {
+			case graph.EdgeCalls, graph.EdgeInstantiates, graph.EdgeTests, graph.EdgeImports:
+				out = append(out, fmt.Sprintf("%s [%s] -> %s L%d", e.From, e.Kind, e.To, e.Line))
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range files {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			store, idx := indexPythonRepo(t, storeKind, dir)
+			fresh := callerLinks(store)
+			for i, cp := range callerPaths {
+				require.Equal(t,
+					[]string{"repo/lib/sqlalchemy/testing/util.py::resolve_lambda"},
+					pythonCallTargets(store, fmt.Sprintf("%s::test_fn_%d", cp, i)),
+					"fresh index caller %d", i,
+				)
+			}
+
+			utilPath := filepath.Join(dir, "lib/sqlalchemy/testing/util.py")
+			require.NoError(t, os.Remove(utilPath))
+			_, err := idx.IncrementalReindexPaths(dir, []string{"lib/sqlalchemy/testing/util.py"})
+			require.NoError(t, err)
+			for i, cp := range callerPaths {
+				require.NotContains(t,
+					pythonCallTargets(store, fmt.Sprintf("%s::test_fn_%d", cp, i)),
+					"repo/lib/sqlalchemy/testing/util.py::resolve_lambda",
+					"after delete caller %d", i,
+				)
+			}
+
+			writeFileMk(t, utilPath, files["lib/sqlalchemy/testing/util.py"])
+			_, err = idx.IncrementalReindexPaths(dir, []string{"lib/sqlalchemy/testing/util.py"})
+			require.NoError(t, err)
+			assert.Equal(t, fresh, callerLinks(store), "restoring util.py must restore every caller link to match a fresh index")
+		})
+	}
+}
+
 // Deleting and restoring a submodule file (`django/contrib/admin/checks.py`)
 // must re-link every call in surviving callers (`tests/admin_checks/tests.py`)
 // so the graph matches a fresh index: both submodule calls through the parent
@@ -630,5 +706,42 @@ func TestPythonExternCallersOfAddedModuleLevelAndGuessCap(t *testing.T) {
 			filepath.Clean(filepath.Join(dir, "c_plain.py")),
 			filepath.Clean(filepath.Join(dir, "c_prefixed.py")),
 		}, got)
+	})
+
+	t.Run("treats regular package root below non-package folder as exact while capping subpackages", func(t *testing.T) {
+		dir := t.TempDir()
+		g := graph.New()
+		idx := &Indexer{graph: g, rootPath: dir, repoPrefix: "repo"}
+		addedFile := "repo/lib/sqlalchemy/testing/util.py"
+		g.AddNode(&graph.Node{ID: "repo/lib/sqlalchemy/__init__.py", Kind: graph.KindFile, Name: "repo/lib/sqlalchemy/__init__.py", FilePath: "repo/lib/sqlalchemy/__init__.py", RepoPrefix: "repo"})
+		g.AddNode(&graph.Node{ID: "repo/lib/sqlalchemy/testing/__init__.py", Kind: graph.KindFile, Name: "repo/lib/sqlalchemy/testing/__init__.py", FilePath: "repo/lib/sqlalchemy/testing/__init__.py", RepoPrefix: "repo"})
+		g.AddNode(&graph.Node{ID: addedFile, Kind: graph.KindFile, Name: addedFile, FilePath: addedFile, RepoPrefix: "repo"})
+		g.AddNode(&graph.Node{ID: addedFile + "::resolve_lambda", Kind: graph.KindFunction, Name: "resolve_lambda", FilePath: addedFile, RepoPrefix: "repo"})
+
+		// Import-root reading `sqlalchemy.testing.util` (i = 1, regular package under non-package `lib/`): exact, unbounded.
+		var want []string
+		for i := 0; i < maxGuessedImporters+2; i++ {
+			fp := fmt.Sprintf("repo/lib_exact_%d.py", i)
+			g.AddEdge(&graph.Edge{
+				From: fp + "::f", To: "external-call::stdlib::sqlalchemy", Kind: graph.EdgeCalls, FilePath: fp,
+				Meta: map[string]any{"py_import_path": "sqlalchemy", "py_attr_path": "testing.util"},
+			})
+			want = append(want, filepath.Clean(filepath.Join(dir, fmt.Sprintf("lib_exact_%d.py", i))))
+		}
+		// Subpackage reading `testing.util` (i = 2, parent `sqlalchemy` is also a package): guessed, capped.
+		for i := 0; i < maxGuessedImporters+2; i++ {
+			fp := fmt.Sprintf("repo/sub_guess_%d.py", i)
+			g.AddEdge(&graph.Edge{From: fp + "::f", To: "unresolved::extern::testing.util::resolve_lambda", Kind: graph.EdgeCalls, FilePath: fp})
+		}
+		// Plain tail `util` (i = 3): guessed, capped.
+		for i := 0; i < maxGuessedImporters+2; i++ {
+			fp := fmt.Sprintf("repo/util_guess_%d.py", i)
+			g.AddEdge(&graph.Edge{From: fp + "::f", To: "unresolved::extern::util::resolve_lambda", Kind: graph.EdgeCalls, FilePath: fp})
+		}
+
+		names := addedFileNames{files: map[string]struct{}{addedFile: {}}, names: map[string]string{}}
+		got := idx.pythonExternCallersOfAdded(names)
+		sort.Strings(want)
+		assert.Equal(t, want, got)
 	})
 }

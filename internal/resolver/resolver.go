@@ -8684,7 +8684,7 @@ func (r *Resolver) importedDirForSpec(callerFile, spec string) string {
 						keys = append(keys, parent)
 					}
 				}
-				matchedFile := ""
+				matchedDir := ""
 				ambiguous := false
 				for _, key := range keys {
 					if key == "" {
@@ -8698,9 +8698,10 @@ func (r *Resolver) importedDirForSpec(callerFile, spec string) string {
 							if !pythonModuleFileMatches(f.FilePath, spec) {
 								continue
 							}
-							if matchedFile == "" {
-								matchedFile = f.FilePath
-							} else if matchedFile != f.FilePath {
+							d := filePathDir(f.FilePath)
+							if matchedDir == "" {
+								matchedDir = d
+							} else if matchedDir != d {
 								ambiguous = true
 								break
 							}
@@ -8713,8 +8714,8 @@ func (r *Resolver) importedDirForSpec(callerFile, spec string) string {
 						break
 					}
 				}
-				if !ambiguous && matchedFile != "" {
-					dir = filePathDir(matchedFile)
+				if !ambiguous {
+					dir = matchedDir
 				}
 			}
 		}
