@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -30,6 +31,10 @@ func (f *fakeProber) ProbeDeclaration(_ context.Context, name, importHint string
 // file carries an import edge (the evidence hint).
 func stitchFixture(withImport bool) (*graph.Graph, *graph.Edge) {
 	g := graph.New()
+	return g, addStitchCaller(g, withImport)
+}
+
+func addStitchCaller(g graph.Store, withImport bool) *graph.Edge {
 	g.AddNode(&graph.Node{
 		ID: "repoA/pkg/a.go::Caller", Kind: graph.KindFunction, Name: "Caller",
 		FilePath: "repoA/pkg/a.go", Language: "go", RepoPrefix: "repoA",
@@ -42,7 +47,7 @@ func stitchFixture(withImport bool) (*graph.Graph, *graph.Edge) {
 		Kind: graph.EdgeCalls, FilePath: "repoA/pkg/a.go", Line: 5,
 	}
 	g.AddEdge(edge)
-	return g, edge
+	return edge
 }
 
 func hitDecl() RemoteDecl {
@@ -94,7 +99,10 @@ func TestStitch_ImportHint_RemoteHit_Mints(t *testing.T) {
 	cr := NewCrossRepo(g)
 	p := &fakeProber{hit: true, decl: hitDecl()}
 	cr.EnableRemoteStitch(p, 100)
-	cr.ResolveAll()
+	stats := cr.ResolveAll()
+	require.Equal(t, 1, stats.CrossRepoEdges)
+	require.Zero(t, stats.Unresolved)
+	require.True(t, stats.Mutated())
 
 	pid := graph.ProxyNodeID("remoteB", "rb/lib/c.go::Helper")
 	if edge.To != pid {
@@ -113,6 +121,24 @@ func TestStitch_ImportHint_RemoteHit_Mints(t *testing.T) {
 	if n.Origin != "remote:remoteB" || !n.Stub {
 		t.Errorf("proxy node fields wrong: %+v", n)
 	}
+}
+
+func TestStitch_DiscardedProxyStaysUnresolved(t *testing.T) {
+	t.Setenv("GORTEX_RESOLVE_CHUNK", "1")
+	g := newCrossRepoCandidateStore(t, "sqlite").Store
+	caller := addStitchCaller(g, true)
+	p := &fakeProber{hit: true, decl: hitDecl()}
+	cr := NewCrossRepo(g)
+	cr.EnableRemoteStitch(p, 100)
+
+	stats := cr.ResolveAll()
+	require.Positive(t, p.calls)
+	edges := g.GetOutEdges(caller.From)
+	require.Len(t, edges, 1)
+	require.Equal(t, "unresolved::Helper", edges[0].To)
+	require.Zero(t, stats.CrossRepoEdges)
+	require.Equal(t, 1, stats.Unresolved)
+	require.False(t, stats.Mutated())
 }
 
 // (d) budget exceeded -> mint refused, edge stays unresolved.
