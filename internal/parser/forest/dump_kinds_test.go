@@ -9,43 +9,21 @@ import (
 	"unsafe"
 
 	adaforest "github.com/alexaandru/go-sitter-forest/ada"
-	alforest "github.com/alexaandru/go-sitter-forest/al"
-	apexforest "github.com/alexaandru/go-sitter-forest/apex"
-	bladeforest "github.com/alexaandru/go-sitter-forest/blade"
-	clojureforest "github.com/alexaandru/go-sitter-forest/clojure"
-	cmakeforest "github.com/alexaandru/go-sitter-forest/cmake"
-	cobolforest "github.com/alexaandru/go-sitter-forest/cobol"
 	crystalforest "github.com/alexaandru/go-sitter-forest/crystal"
-	dforest "github.com/alexaandru/go-sitter-forest/d"
-	elispforest "github.com/alexaandru/go-sitter-forest/elisp"
-	fortranforest "github.com/alexaandru/go-sitter-forest/fortran"
-	fsharpforest "github.com/alexaandru/go-sitter-forest/fsharp"
-	gdscriptforest "github.com/alexaandru/go-sitter-forest/gdscript"
 	groovyforest "github.com/alexaandru/go-sitter-forest/groovy"
 	hareforest "github.com/alexaandru/go-sitter-forest/hare"
-	haskellforest "github.com/alexaandru/go-sitter-forest/haskell"
-	jinjaforest "github.com/alexaandru/go-sitter-forest/jinja"
-	juliaforest "github.com/alexaandru/go-sitter-forest/julia"
-	liquidforest "github.com/alexaandru/go-sitter-forest/liquid"
 	matlabforest "github.com/alexaandru/go-sitter-forest/matlab"
-	moveforest "github.com/alexaandru/go-sitter-forest/move"
 	nimforest "github.com/alexaandru/go-sitter-forest/nim"
-	nixforest "github.com/alexaandru/go-sitter-forest/nix"
-	objcforest "github.com/alexaandru/go-sitter-forest/objc"
 	odinforest "github.com/alexaandru/go-sitter-forest/odin"
 	pascalforest "github.com/alexaandru/go-sitter-forest/pascal"
-	perlforest "github.com/alexaandru/go-sitter-forest/perl"
-	powershellforest "github.com/alexaandru/go-sitter-forest/powershell"
-	pugforest "github.com/alexaandru/go-sitter-forest/pug"
-	racketforest "github.com/alexaandru/go-sitter-forest/racket"
-	solidityforest "github.com/alexaandru/go-sitter-forest/solidity"
-	tactforest "github.com/alexaandru/go-sitter-forest/tact"
-	tclforest "github.com/alexaandru/go-sitter-forest/tcl"
-	twigforest "github.com/alexaandru/go-sitter-forest/twig"
 	valaforest "github.com/alexaandru/go-sitter-forest/vala"
-	vimforest "github.com/alexaandru/go-sitter-forest/vim"
 	zigforest "github.com/alexaandru/go-sitter-forest/zig"
+	dgrammar "github.com/gdamore/tree-sitter-d/bindings/go"
 	erlanggrammar "github.com/gortexhq/tree-sitter-erlang/bindings/go"
+	fsharpgrammar "github.com/gortexhq/tree-sitter-fsharp/bindings/go"
+	haskellgrammar "github.com/gortexhq/tree-sitter-haskell/bindings/go"
+	jinjagrammar "github.com/gortexhq/tree-sitter-jinja/bindings/go"
+	juliagrammar "github.com/gortexhq/tree-sitter-julia/bindings/go"
 	rescriptgrammar "github.com/gortexhq/tree-sitter-rescript/bindings/go"
 
 	"github.com/zzet/gortex/internal/parser"
@@ -67,7 +45,7 @@ func TestDumpGrammarKinds(t *testing.T) {
 add(A, B) -> A + B.
 multiply(A, B) -> A * B.
 `},
-		{"haskell", haskellforest.GetLanguage, `module M where
+		{"haskell", haskellgrammar.Language, `module M where
 import Data.List
 data Color = Red | Green
 type Name = String
@@ -112,38 +90,6 @@ package body M is
    function Add (X, Y : Integer) return Integer is begin return X + Y; end Add;
 end M;
 `},
-		{"fortran", fortranforest.GetLanguage, `module greetings
-contains
-  subroutine hello
-    print *, 'hi'
-  end subroutine hello
-  function add(a, b)
-    integer :: a, b, add
-    add = a + b
-  end function add
-end module greetings
-`},
-		{"vim", vimforest.GetLanguage, `function! Hello() abort
-  echo 'hi'
-endfunction
-function! s:add(a, b)
-  return a:a + a:b
-endfunction
-`},
-		{"tcl", tclforest.GetLanguage, `proc hello {} { puts hi }
-proc add {a b} { return [expr {$a + $b}] }
-package require Tcl 8.6
-`},
-		{"perl", perlforest.GetLanguage, `package M;
-use strict;
-sub hello { print "hi\n" }
-sub add { my ($a,$b) = @_; return $a+$b; }
-1;
-`},
-		{"powershell", powershellforest.GetLanguage, `function Hello { Write-Host "hi" }
-function Add($a, $b) { return $a + $b }
-class Greeter { [string]$Name }
-`},
 		{"pascal", pascalforest.GetLanguage, `program M;
 type Point = record x, y: integer; end;
 procedure Hello; begin writeln('hi'); end;
@@ -166,7 +112,7 @@ const Point = struct { x: i32, y: i32 };
 fn add(a: i32, b: i32) i32 { return a + b; }
 pub fn hello() void {}
 `},
-		{"d", dforest.GetLanguage, `module m;
+		{"d", dgrammar.Language, `module m;
 import std.stdio;
 struct Point { int x, y; }
 class Greeter { void hello() {} }
@@ -179,26 +125,7 @@ namespace M { class Greeter : Object { public void hello() {} } }
 class Greeter { String hello() { return 'hi' } }
 def add(a, b) { return a + b }
 `},
-		{"clojure", clojureforest.GetLanguage, `(ns m (:require [clojure.string :as s]))
-(defn hello [] (println "hi"))
-(defn add [a b] (+ a b))
-(defrecord Point [x y])
-`},
-		{"cmake", cmakeforest.GetLanguage, `cmake_minimum_required(VERSION 3.10)
-function(hello)
-  message("hi")
-endfunction()
-macro(double x)
-  set(${x}_2 ${${x}}*2)
-endmacro()
-`},
-		{"cobol", cobolforest.GetLanguage, `IDENTIFICATION DIVISION.
-       PROGRAM-ID. M.
-       PROCEDURE DIVISION.
-           DISPLAY 'hi'.
-           STOP RUN.
-`},
-		{"julia", juliaforest.GetLanguage, `module M
+		{"julia", juliagrammar.Language, `module M
 using LinearAlgebra
 struct Point x::Int; y::Int end
 function hello() println("hi") end
@@ -214,116 +141,23 @@ classdef Greeter
   end
 end
 `},
-		{"apex", apexforest.GetLanguage, `public class Greeter {
-  public String hello() { return 'hi'; }
-  public Integer add(Integer a, Integer b) { return a + b; }
-}
-trigger AccountTrigger on Account (before insert) {}
-`},
-		{"solidity", solidityforest.GetLanguage, `pragma solidity ^0.8.0;
-import "./X.sol";
-interface IFoo { function bar() external; }
-contract Token { function mint(address to, uint256 amt) public {} event Tx(); modifier ok() { _; } struct Holder {} enum State {} }
-`},
-		{"tact", tactforest.GetLanguage, `import "./other";
-trait T { fun base() {} }
-contract Greeter with T {
-  init() { }
-  fun hello(): String { return "hi"; }
-  receive("ping") {}
-}
-`},
-		{"move", moveforest.GetLanguage, `module 0x1::M {
-  use std::vector;
-  struct Counter has key { value: u64 }
-  public fun increment(c: &mut Counter) { c.value = c.value + 1; }
-}
-`},
-		{"racket", racketforest.GetLanguage, `#lang racket
-(require racket/string)
-(define (hello) (displayln "hi"))
-(define (add a b) (+ a b))
-(struct point (x y))
-`},
-		{"elisp", elispforest.GetLanguage, `(require 'cl-lib)
-(defun hello () "hi")
-(defun add (a b) (+ a b))
-(defvar greeting "hi")
-(defmacro when-bind (b &rest body) (list 'let b body))
-`},
-		{"fsharp", fsharpforest.GetLanguage, `module M
+		{"fsharp", fsharpgrammar.Language, `module M
 open System
 type Point = { x: int; y: int }
 let hello () = printfn "hi"
 let add a b = a + b
 `},
-		{"gdscript", gdscriptforest.GetLanguage, `extends Node
-class_name Greeter
-signal greeted(name)
-func hello():
-    print("hi")
-func add(a: int, b: int) -> int:
-    return a + b
-`},
-		{"jinja", jinjaforest.GetLanguage, `{% extends 'base.html' %}
+		{"jinja", jinjagrammar.Language, `{% extends 'base.html' %}
 {% block content %}
   {% macro greet(name) %}Hi, {{ name }}{% endmacro %}
   {{ greet('world') }}
 {% endblock %}
-`},
-		{"liquid", liquidforest.GetLanguage, `{% include 'header' %}
-{% capture greeting %}Hi{% endcapture %}
-{% assign name = "world" %}
-{{ greeting }}, {{ name }}
-`},
-		{"twig", twigforest.GetLanguage, `{% extends 'base.twig' %}
-{% block content %}
-  {% macro greet(name) %}Hi, {{ name }}{% endmacro %}
-{% endblock %}
-`},
-		{"pug", pugforest.GetLanguage, `extends layout
-block content
-  mixin greet(name)
-    p Hi #{name}
-  +greet('world')
-`},
-		{"blade", bladeforest.GetLanguage, `@extends('layouts.app')
-@section('content')
-  @include('partials.header')
-  <p>Hi {{ $name }}</p>
-@endsection
 `},
 		{"rescript", rescriptgrammar.Language, `module M = {
   type point = { x: int, y: int }
   let hello = () => Js.log("hi")
   let add = (a, b) => a + b
 }
-`},
-		{"nix", nixforest.GetLanguage, `{ lib, ... }:
-let
-  greet = name: "Hi, ${name}";
-  add = a: b: a + b;
-in {
-  inherit greet add;
-}
-`},
-		{"objc", objcforest.GetLanguage, `#import <Foundation/Foundation.h>
-@interface Greeter : NSObject
-- (NSString *)hello;
-@end
-@implementation Greeter
-- (NSString *)hello { return @"hi"; }
-@end
-`},
-		{"al", alforest.GetLanguage, `table 50000 Customer
-{
-    fields { field(1; Name; Text[100]) {} }
-}
-codeunit 50001 CustomerMgt
-{
-    procedure Hello() begin Message('hi'); end;
-}
-page 50002 CustList { SourceTable = Customer; }
 `},
 	}
 

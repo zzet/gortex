@@ -179,10 +179,14 @@ import (
 // project depend far less on how many processors index it.
 // A class extends the parent of that name in its own file, before one of another file, and never
 // itself.
-// Rust qualified calls follow the caller's module declarations instead
-// of choosing a same-named target: competing mounts stay open, agreeing
-// mounts keep the narrower visibility, and a mount save rebinds callers.
-const ResolutionSemanticsVersion = 47
+// A call left linked by name alone is decided again when a save adds a class or
+// method that it now means.
+// A call on a value whose type declares the method more than once binds to that type, not
+// to a class near the caller.
+// A Rust method overrides a trait method only where an impl block of that trait declares it.
+// Rust module paths retain agreeing declarations, leave competing mounts
+// open, and rebind affected callers when a mount changes.
+const ResolutionSemanticsVersion = 49
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

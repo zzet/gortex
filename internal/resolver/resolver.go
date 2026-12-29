@@ -762,6 +762,7 @@ type Resolver struct {
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
 	goRootPathProof sync.Map // goRootPath -> func() bool, cleared after each pass
 	declSpansByFile sync.Map // file path -> []declSpan, cleared after each pass
+	javaImports     sync.Map // file path -> func() []string, cleared after each pass
 
 	// Page-local JS/TS and Rust import evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
@@ -1098,6 +1099,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.pendingTailRetryScopes = nil
 	r.pendingAttribFiles = nil
 	r.goImportsByFile.Clear()
+	r.javaImports.Clear()
 	r.goRootPathProof.Clear()
 	r.declSpansByFile.Clear()
 	r.cppIncludeMemo.Clear()
@@ -2422,6 +2424,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			// unresolved imports, and importAdjacency is already invalidated
 			// per file via importDirtyFiles/importEdgeGen.
 			r.goImportsByFile.Clear()
+			r.javaImports.Clear()
 			r.clearImportEvidence()
 			sawImportsPhase = false
 		} else if len(pending) > 0 && pendingStream.lastPageImports {
@@ -4147,6 +4150,7 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 
 func (r *Resolver) clearPassIndexes() {
 	r.goImportsByFile.Clear()
+	r.javaImports.Clear()
 	r.goRootPathProof.Clear()
 	r.declSpansByFile.Clear()
 	r.cppIncludeMemo.Clear()
@@ -7952,23 +7956,23 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 			return
 		}
 		// Pass 2: exact type match, any directory, over the UNFILTERED
-		// candidate set with a uniqueness guard (so a same-named type in
-		// another package is never mis-picked).
-		var exact *graph.Node
+		// candidate set. Overloads are one method. Of several types with this
+		// name, the caller's file must see exactly one (so a same-named type
+		// in another package is never mis-picked).
+		var named []*graph.Node
 		for _, c := range rawCandidates {
 			if c.Kind == graph.KindMethod && nodeReceiverType(c) == receiverType {
-				typeHasMethod = true
-				if exact != nil && exact.ID != c.ID {
-					exact = nil
-					break
-				}
-				exact = c
+				named = append(named, c)
 			}
 		}
-		if exact != nil {
+		typeHasMethod = len(named) > 0
+		if exact := r.methodOfVisibleType(e, named); exact != nil {
 			e.To = exact.ID
 			e.Confidence = 0.85
 			e.Origin = graph.OriginASTResolved
+			if len(named) > 1 {
+				e.Meta["resolution"] = graph.ResolutionFirstOverload
+			}
 			stats.Resolved++
 			return
 		}
