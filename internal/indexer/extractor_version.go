@@ -218,6 +218,9 @@ var extractorSaltExtLang = map[string]string{
 	".hh":     "cpp",
 	".hxx":    "cpp",
 	".metal":  "cpp",
+	".mq4":    "mql",
+	".mq5":    "mql",
+	".mqh":    "mql",
 	".cs":     "csharp",
 
 	".bal":      "ballerina",

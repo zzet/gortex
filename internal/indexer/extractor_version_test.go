@@ -407,8 +407,10 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("Experts/Trend.mq5"), policySalt+"|mql@2"; got != want {
-			t.Errorf("MQL extractor salt = %q, want %q", got, want)
+		for _, path := range []string{"Experts/Trend.mq4", "Experts/Trend.mq5", "Include/Trade.mqh"} {
+			if got, want := merkleSaltFor(path), policySalt+"|mql@2"; got != want {
+				t.Errorf("MQL extractor salt for %s = %q, want %q", path, got, want)
+			}
 		}
 		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@"+strconv.Itoa(extractorVersions["toml"]); got != want {
 			t.Errorf("TOML extractor salt = %q, want %q", got, want)
