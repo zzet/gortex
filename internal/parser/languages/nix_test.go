@@ -162,7 +162,7 @@ func TestNixExtractor_BindingLineAndComparison(t *testing.T) {
   f = x: x;
 in
   assert
-    a == 1;
+    b == 1;
   f a
 `)
 	assert.Equal(t, []string{"function f@5", "variable a@3"}, got)
