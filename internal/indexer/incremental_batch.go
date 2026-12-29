@@ -2600,6 +2600,7 @@ func planIncomingRestub(
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	reindexes = append(reindexes, typeOwners.membersOfNamesakes()...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
+	reindexes = append(reindexes, callsOfLostSupertypes(g, priorNodes, freshNodes, callerSurvives)...)
 	rustRenames := resolver.RustRenames(saved)
 	frontiers := make([]restubFrontier, len(stages))
 	for i, stage := range stages {

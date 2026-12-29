@@ -1236,7 +1236,7 @@ type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
 	rustChainRoot                                     string
 	storeBinding, refContext, staticReceiver          string
-	swiftImports                                      string
+	swiftImports, javaBinding                         string
 	rustParentGlob                                    bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
 	// import path so a different module's same-named symbol gets a fresh lookup.
@@ -1263,6 +1263,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		staticReceiver:   staticReceiver(e),
 		swiftImports:     stringMeta(e.Meta, "swift_imports"),
+		javaBinding:      resolver.JavaBindingShape(e),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
 		parentImport:     stringMeta(e.Meta, graph.ParentImportMeta),
 		pythonAttr:       e.Meta["py_import_attr"] == true,
@@ -1304,7 +1305,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport, q.javaBinding} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

@@ -63,6 +63,9 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 		if !javaOverridesRelated(cands, ancestors) {
 			continue
 		}
+		if kept, _ := r.javaNamesFor(e).candidates(e, cands); len(kept) == 0 {
+			continue // a method of a type from outside
+		}
 		jobs = append(jobs, fanout{edge: e, base: cands[0], others: cands[1:]})
 	}
 

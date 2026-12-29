@@ -335,6 +335,7 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				name:        m.Captures["call.name"].Text,
 				line:        expr.StartLine + 1,
 				returnUsage: classifyReturnUsage(expr.Node, src, javaReturnUsageSpec),
+				callNode:    expr.Node,
 			})
 		}
 	})
@@ -421,7 +422,14 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// (`Foo.CONST`, `Foo.class`, `Foo.staticMethod()`), and annotations
 	// (`@Foo`). These are the find_usages(Foo) hits the declaration passes
 	// above don't cover. Attributed to the enclosing method via funcRanges.
-	emitJavaReferenceForms(root, src, filePath, fileID, funcRanges, result)
+	fields := make(typeEnv)
+	for _, v := range varBuf {
+		if _, seen := fields[v.name]; !v.isLocal && !seen && v.explicit != "" {
+			fields[v.name] = v.explicit
+		}
+	}
+	scope := newJavaScope(root, src, types, fields, tenv)
+	emitJavaReferenceForms(root, src, filePath, fileID, funcRanges, scope, result)
 
 	// React Native native event emits (getJSModule(...).emit / sendEvent helper)
 	// pair with the JS addListener handler on the same rn_native_event topic.
@@ -451,25 +459,7 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			From: callerID, To: "unresolved::*." + c.name,
 			Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 		}
-		if c.isSelector {
-			// `this.<field>` receivers resolve through the enclosing class's
-			// field types exactly like the bare `<field>` spelling: strip the
-			// `this.` qualifier and look the field up in the type env (field
-			// declarations already seed tenv). The two spellings must behave
-			// identically so a DI-injected repository called as `this.owners.x()`
-			// and `owners.x()` both stamp the field's declared type.
-			recv := c.receiver
-			if field, ok := strings.CutPrefix(recv, "this."); ok && field != "" && !strings.ContainsAny(field, ".([") {
-				recv = field
-			}
-			if recvType, ok := tenv[recv]; ok {
-				edge.Meta = map[string]any{"receiver_type": recvType}
-			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
-				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
-			} else if c.receiver != "" && isUpperASCII(c.receiver[0]) && !strings.Contains(c.receiver, "[") {
-				edge.Meta = map[string]any{"receiver_name": c.receiver}
-			}
-		}
+		scope.stampReceiver(edge, c, result)
 		stampReturnUsage(edge, c.returnUsage)
 		result.Edges = append(result.Edges, edge)
 
@@ -537,9 +527,9 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		})
 	}
 
-	pkg := javaPackageName(root, src)
-	stampScopePkg(result, pkg)
-	types.bindParams(result, nil, pkg)
+	stampScopePkg(result, scope.pkg)
+	scope.stampTypes(result.Nodes)
+	types.bindParams(result, nil, scope.pkg)
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
 

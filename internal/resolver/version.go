@@ -181,7 +181,9 @@ import (
 // itself.
 // A call left linked by name alone is decided again when a save adds a class or
 // method that it now means.
-const ResolutionSemanticsVersion = 47
+// A Java call of a type from outside the repository stays open, and the package
+// and the imports of its file tell which own type of a name it means.
+const ResolutionSemanticsVersion = 48
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
