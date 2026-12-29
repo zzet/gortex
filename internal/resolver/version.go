@@ -175,6 +175,8 @@ import (
 // that moves the declaration to another file of the package links it again.
 // A save binds the callers waiting on a name that more references wait on than one
 // admission takes; a layer built before that has them unresolved.
+// Every import edge is resolved before any other edge, so the links of a
+// project no longer depend on how many processors index it.
 const ResolutionSemanticsVersion = 45
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
