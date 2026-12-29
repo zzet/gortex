@@ -1170,6 +1170,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 						stats.Unresolved += len(sc)
 						return stats, fmt.Errorf("%w: %d cross-repo edge(s)", ErrReindexWriteRefused, len(scBatch))
 					}
+					stats.mutated = true
 					// Moves wait for the last page, as in ResolveAll
 					// (placeholderSourceIndex.deferRepoints).
 					cr.placeholderSrcIdx.deferRepoints(cr.graph, scBatch, cr.inMemoryRepoForEdge)

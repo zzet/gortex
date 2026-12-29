@@ -124,14 +124,23 @@ func TestStitch_ImportHint_RemoteHit_Mints(t *testing.T) {
 }
 
 func TestStitch_DiscardedProxyStaysUnresolved(t *testing.T) {
+	checkUnresolvedSQLiteCall(t, &fakeProber{hit: true, decl: hitDecl()})
+}
+
+func TestStitch_SQLiteRemoteMiss(t *testing.T) {
+	checkUnresolvedSQLiteCall(t, &fakeProber{})
+}
+
+func checkUnresolvedSQLiteCall(t *testing.T, p *fakeProber) {
+	t.Helper()
 	t.Setenv("GORTEX_RESOLVE_CHUNK", "1")
 	g := newCrossRepoCandidateStore(t, "sqlite").Store
 	caller := addStitchCaller(g, true)
-	p := &fakeProber{hit: true, decl: hitDecl()}
 	cr := NewCrossRepo(g)
 	cr.EnableRemoteStitch(p, 100)
 
-	stats := cr.ResolveAll()
+	stats, err := cr.ResolveAllContext(context.Background())
+	require.NoError(t, err)
 	require.Positive(t, p.calls)
 	edges := g.GetOutEdges(caller.From)
 	require.Len(t, edges, 1)
@@ -139,6 +148,38 @@ func TestStitch_DiscardedProxyStaysUnresolved(t *testing.T) {
 	require.Zero(t, stats.CrossRepoEdges)
 	require.Equal(t, 1, stats.Unresolved)
 	require.False(t, stats.Mutated())
+}
+
+func TestStitch_DiscardedProxyDoesNotHideParkedLinkWrite(t *testing.T) {
+	t.Setenv("GORTEX_RESOLVE_CHUNK", "1")
+	t.Setenv("GORTEX_RESOLVE_CHUNK_SIZE", "1024")
+	g := newCrossRepoCandidateStore(t, "sqlite").Store
+	caller := addStitchCaller(g, true)
+	// The old target is gone. Writing the link back by name is a mutation
+	// even though neither call resolves.
+	parked := &graph.Edge{
+		From: caller.From, To: "repoB/pkg/gone.go::Gone", CrossRepo: true,
+		Kind: graph.EdgeCalls, FilePath: caller.FilePath, Line: 6,
+	}
+	graph.ParkReplacedTarget(parked, "unresolved::Gone")
+	g.AddEdge(parked)
+	p := &fakeProber{hit: true, decl: hitDecl()}
+	cr := NewCrossRepo(g)
+	cr.EnableRemoteStitch(p, 100)
+
+	stats, err := cr.ResolveAllContext(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "Helper", p.lastName)
+	targets := make(map[int]string)
+	for _, edge := range g.GetOutEdges(caller.From) {
+		targets[edge.Line] = edge.To
+	}
+	require.Equal(t, "unresolved::Helper", targets[caller.Line])
+	require.Equal(t, "unresolved::Gone", targets[parked.Line])
+	require.Zero(t, stats.Resolved)
+	require.Zero(t, stats.CrossRepoEdges)
+	require.Equal(t, 2, stats.Unresolved)
+	require.True(t, stats.Mutated())
 }
 
 // (d) budget exceeded -> mint refused, edge stays unresolved.
