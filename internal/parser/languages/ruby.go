@@ -28,11 +28,12 @@ const qRubyAll = `
   (module
     name: (constant) @mod.name) @mod.def
 
+  ; a method name can also be a setter or an operator: value=, ==, []
   (method
-    name: (identifier) @method.name) @method.def
+    name: (_) @method.name) @method.def
 
   (singleton_method
-    name: (identifier) @singleton.name) @singleton.def
+    name: (_) @singleton.name) @singleton.def
 
   (call
     method: (identifier) @req.method
@@ -432,11 +433,9 @@ func (e *RubyExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		if !ok {
 			return
 		}
-		meta := map[string]any{
-			"receiver":   className,
-			"signature":  "def " + name,
-			"visibility": VisibilityPublic,
-		}
+		meta := headerMeta("ruby", rubyMethodHeader(def.Node, src), def.Node, src)
+		meta["receiver"] = className
+		meta["visibility"] = VisibilityPublic
 		if doc := ExtractDocAbove(src, def.StartLine, DocLangHash); doc != "" {
 			meta["doc"] = doc
 		}
@@ -459,10 +458,8 @@ func (e *RubyExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 	if !ok {
 		return
 	}
-	meta := map[string]any{
-		"signature":  "def " + name,
-		"visibility": VisibilityPublic,
-	}
+	meta := headerMeta("ruby", rubyMethodHeader(def.Node, src), def.Node, src)
+	meta["visibility"] = VisibilityPublic
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangHash); doc != "" {
 		meta["doc"] = doc
 	}
@@ -493,13 +490,12 @@ func (e *RubyExtractor) emitSingletonMethod(m parser.QueryResult, filePath, file
 	if !ok {
 		return
 	}
+	meta := headerMeta("ruby", rubyMethodHeader(def.Node, src), def.Node, src)
+	meta["receiver"] = className
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindMethod, Name: name,
 		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-		Language: "ruby", Meta: map[string]any{
-			"receiver":  className,
-			"signature": "def " + name,
-		},
+		Language: "ruby", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,

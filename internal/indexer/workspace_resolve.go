@@ -750,6 +750,7 @@ func (mi *MultiIndexer) newCrossRepoResolver() *resolver.CrossRepoResolver {
 		return nil
 	}
 	cr := resolver.NewCrossRepo(mi.graph)
+	cr.SetIncomingBacklog(&mi.incomingBacklog)
 	cr.SetLogger(mi.logger)
 	cr.SetCrossWorkspaceDepLookup(mi.crossWorkspacePassLookup())
 	modules, revision := mi.goModuleSnapshot()
@@ -852,14 +853,17 @@ func (mi *MultiIndexer) runCrossRepoResolveMutationFiles(resolutionFiles, materi
 }
 
 func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiers(resolutionFiles, edgeSourceFiles, definitionFiles []string) *resolver.CrossRepoStats {
-	return mi.runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles, nil)
+	return mi.runCrossRepoResolveMutation("", nil, resolutionFiles, edgeSourceFiles, definitionFiles, nil, 0)
 }
 
-func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time)) *resolver.CrossRepoStats {
-	return mi.runCrossRepoResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles, observe, 0)
+// runCrossRepoResolveForRepo is runCrossRepoResolveFiles for the catch-up of one
+// repository's mutation. evidence is what the repository's own pass learned
+// about the references parked on the names it declares (nil without any).
+func (mi *MultiIndexer) runCrossRepoResolveForRepo(repoPrefix string, evidence *resolver.IncomingEvidence, files []string, observe func(time.Time, time.Time), maxWait time.Duration) *resolver.CrossRepoStats {
+	return mi.runCrossRepoResolveMutation(repoPrefix, evidence, files, files, files, observe, maxWait)
 }
 
-func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time), maxWait time.Duration) *resolver.CrossRepoStats {
+func (mi *MultiIndexer) runCrossRepoResolveMutation(repoPrefix string, evidence *resolver.IncomingEvidence, resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time), maxWait time.Duration) *resolver.CrossRepoStats {
 	if len(resolutionFiles) == 0 && len(edgeSourceFiles) == 0 && len(definitionFiles) == 0 {
 		return nil
 	}
@@ -867,6 +871,7 @@ func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObservedWithTimeout(
 	if cr == nil {
 		return nil
 	}
+	cr.SetMutation(repoPrefix, evidence)
 	stats := cr.ResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles, observe, maxWait)
 	if maxWait > 0 && stats != nil && stats.WriteRefused {
 		return stats
@@ -1042,7 +1047,7 @@ func (mi *MultiIndexer) resolveIncomingGoModules(repo string) error {
 }
 
 func (mi *MultiIndexer) resolveIncomingGoModulesTracked(repo string) (bool, error) {
-	if mi.graph == nil || len(mi.graph.RepoPrefixes()) < 2 || mi.trackedGoModules()[repo] == "" {
+	if mi.graph == nil || len(mi.graph.RepoPrefixes()) < 2 || !hasGoModule(mi.trackedGoModules(), repo) {
 		return false, nil
 	}
 	cr := mi.newCrossRepoResolver()
@@ -1230,7 +1235,7 @@ func (mi *MultiIndexer) postPublishGoModulesForRecovery(ctx context.Context, idx
 	if idx.deferResolve.Load() {
 		return total, nil // the batch's shared pass owns resolution
 	}
-	if mi.graph != nil && len(mi.graph.RepoPrefixes()) >= 2 && mi.trackedGoModules()[prefix] != "" {
+	if mi.graph != nil && len(mi.graph.RepoPrefixes()) >= 2 && hasGoModule(mi.trackedGoModules(), prefix) {
 		cr := mi.newCrossRepoResolver()
 		res, err := cr.ResolveGoModuleIncomingForScope(prefix)
 		total.Merge(res)

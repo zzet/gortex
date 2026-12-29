@@ -362,6 +362,20 @@ type CommittedTreeReader interface {
 	ReadsCommittedTree() bool
 }
 
+// CommittedPassLeavesRoom reports whether an edit's compiler load can run beside
+// a committed pass. Without room it would end that pass.
+func (m *Manager) CommittedPassLeavesRoom() bool {
+	if m == nil {
+		return true
+	}
+	for _, provider := range m.selectProviders() {
+		if limited, ok := provider.(interface{ CommittedPassLeavesRoom() bool }); ok && !limited.CommittedPassLeavesRoom() {
+			return false
+		}
+	}
+	return true
+}
+
 // readsCommittedTree reports whether provider may run in a committed pass.
 func readsCommittedTree(provider Provider) bool {
 	reader, ok := provider.(CommittedTreeReader)

@@ -154,6 +154,15 @@ type prediction struct {
 	guarded bool // guards holds a finished evaluation, possibly an empty one
 }
 
+// whole reports whether the prediction read all it was asked about: every seed
+// is in the graph, and neither the simulation nor the impact walk stopped early.
+func (p *prediction) whole() bool {
+	if len(p.nodes) != len(p.impactIDs) || p.step != nil && p.step.issues != 0 {
+		return false
+	}
+	return p.impact == nil || !p.impact.LowerBound && !p.impact.Pending && p.impact.Risk != riskUnknown
+}
+
 // nodesForIDs resolves symbol IDs to graph nodes, dropping any that no longer
 // exist.
 func (s *Server) nodesForIDs(ctx context.Context, ids []string) []*graph.Node {
@@ -1067,6 +1076,13 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 	return env
 }
 
+func changeLoweringError(ctx context.Context, err error) (*mcp.CallToolResult, error) {
+	if ctxErr := requestContextError(ctx, err); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return mcp.NewToolResultError(err.Error()), nil
+}
+
 func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if s == nil || s.graph == nil {
 		return mcp.NewToolResultError("change_contract: server not fully initialised"), nil
@@ -1076,20 +1092,38 @@ func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolReque
 	gaps := s.laggingMutationReceipts(ctx)
 	p, err := s.lowerChange(ctx, req)
 	if err != nil {
-		if ctxErr := requestContextError(ctx, err); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return mcp.NewToolResultError(err.Error()), nil
+		return changeLoweringError(ctx, err)
 	}
 	if req.GetBool("ack", false) {
 		return s.handleRiskAck(ctx, req, p)
 	}
+	freshness := takeRequestFreshness(&req)
+	behind := freshness.requireFresh &&
+		s.labelRelations(ctx, gaps, p.changedIDs, p.touchedFiles).state != ""
+	waitStarted := time.Now()
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", p.changedIDs, p.touchedFiles, time.Time{}); err != nil {
 		return nil, err
+	}
+	waited := time.Since(waitStarted)
+	// The change had to be read to learn what to wait for. If an edit in that
+	// scope was unpublished then and is published now, that read is out of
+	// date: take new evidence and read again. Otherwise the label still says
+	// what the answer lacks.
+	if behind && s.freshnessFor(ctx, "relations", p.changedIDs, p.touchedFiles).state == "" {
+		var release func()
+		ctx, gaps, release = s.renewReadEvidence(ctx, req)
+		defer release()
+		if p, err = s.lowerChange(ctx, req); err != nil {
+			return changeLoweringError(ctx, err)
+		}
 	}
 	violations := s.evaluateChange(ctx, p)
 	env := s.assembleEnvelope(ctx, p, violations)
 	label := s.labelRelations(ctx, gaps, p.changedIDs, nil)
 	res, err := s.respondJSONOrTOON(ctx, req, label.labelled(env))
-	return label.decorate(res), err
+	res = label.decorate(res)
+	if err == nil && freshness.requireFresh && label.state == "" && p.whole() {
+		res = s.proveConsumerFreshness(ctx, req, freshness, p.changedIDs, p.touchedFiles, waited, res)
+	}
+	return res, err
 }

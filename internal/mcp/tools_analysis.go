@@ -524,6 +524,15 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 				return label.requireFreshError(), nil
 			}
 		}
+		if freshness.requireFresh {
+			// The witnesses taken before the handler predate this wait: an edit
+			// published during it would void them, although the read below
+			// starts from the graph that holds it.
+			var release func()
+			if ctx, release = s.captureExplicitFreshness(ctx, req); release != nil {
+				defer release()
+			}
+		}
 	}
 	if diff == nil {
 		diff, err = s.detectGitDiff(ctx, budget, target, scope, baseRef)
@@ -535,6 +544,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	var unjoined, symbolIDs []string
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
 		result["impact_seed_ids"] = symbolIDs
+		if len(diff.PartialFiles) != 0 {
+			markPartialVerusImpact(result, diff.PartialFiles)
+		}
 		if target.file != "" {
 			result["target_file"] = target.file
 		}
@@ -568,6 +580,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			res, err = s.respondJSONOrTOON(ctx, req, result)
 		}
 		res = label.decorate(res)
+		if err == nil && !checkoutScoped && freshness.requireFresh && !isCompact(req) && label.state == "" && result["complete"] == true {
+			res = s.proveConsumerFreshness(ctx, req, freshness, symbolIDs, keys, label.waited, res)
+		}
 		s.logDetect(repoPrefix, scope, result, budget)
 		return res, err
 	}
@@ -868,19 +883,29 @@ func (s *Server) tryImpactAnalysisSnapshots() (*analysis.CommunityResult, *analy
 
 type impactTargetFileKey struct{}
 
-func withImpactTargetFile(ctx context.Context, path string) context.Context {
-	if path == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, impactTargetFileKey{}, path)
+func withImpactTargetFile(ctx context.Context, selected fileSymbols) context.Context {
+	return context.WithValue(ctx, impactTargetFileKey{}, selected)
 }
 
-func impactTargetFileFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
+func impactTargetFileFromContext(ctx context.Context) fileSymbols {
+	selected, _ := ctx.Value(impactTargetFileKey{}).(fileSymbols)
+	return selected
+}
+
+// Keep known dependents and any observed elevated risk. A file-only
+// result is not proof that unsupported Verus declarations have no users.
+func markPartialVerusImpact(result map[string]any, files []string) {
+	result["partial_files"] = capStrings(files, detectMaxUnjoinedFiles)
+	result["complete"] = false
+	result["lower_bound"] = true
+	const note = "Verus declaration coverage is incomplete; inspect the changed source and check references with the language server."
+	switch fmt.Sprint(result["risk"]) {
+	case "NONE", "LOW":
+		result["risk"] = riskUnknown
+		result["summary"] = note
+	default:
+		result["summary"] = fmt.Sprint(result["summary"]) + " " + note
 	}
-	path, _ := ctx.Value(impactTargetFileKey{}).(string)
-	return path
 }
 
 const maxProjectedUntrackedDetectFiles = 8
@@ -1012,13 +1037,14 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 		walkCtx = reach.WithCoordinationDeadline(walkCtx, deadline)
 	}
-	if impactTargetFileFromContext(ctx) == "" {
+	target := impactTargetFileFromContext(ctx)
+	if target.File == "" {
 		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {
 			return refusal, nil
 		}
 	}
 	impact := analysis.AnalyzeImpactContext(walkCtx, impactReader, ids, communities, processes)
-	if targetFile := impactTargetFileFromContext(ctx); targetFile != "" && strings.HasSuffix(strings.ToLower(targetFile), ".vue") {
+	if targetFile := target.File; targetFile != "" && strings.HasSuffix(strings.ToLower(targetFile), ".vue") {
 		analysis.IncludeFileImporterTestsContext(walkCtx, impactReader, impact, targetFile)
 	}
 	if waits.cutShort() && ctx.Err() == nil {
@@ -1112,6 +1138,9 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 	result["risk"] = impact.Risk
 	result["summary"] = impact.Summary
+	if target.Partial {
+		markPartialVerusImpact(result, []string{target.File})
+	}
 
 	// Only diagnose an exact zero, after any contract upgrade. Optional
 	// evidence can strengthen the warning but cannot change completeness.

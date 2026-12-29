@@ -32,7 +32,7 @@ func TestResolveFilePath_WorkspaceRelativeNestedWorktree(t *testing.T) {
 	require.Equal(t, resolvePath(t, mainCheckout), resolvePath(t, root))
 	ctx := WithSessionCWD(context.Background(), workspace)
 	// Live precondition: the sibling checkout is readable by absolute path.
-	trackRepoPrefix(t, srv, map[string]any{"path": feature, "name": "web-feature"})
+	trackRepoPrefix(t, srv, map[string]any{"path": feature, "name": "web-feature", "as_worktree": true})
 	_, _, err := srv.resolveFilePath(ctx, filepath.Join(feature, "README.md"))
 	require.NoError(t, err)
 

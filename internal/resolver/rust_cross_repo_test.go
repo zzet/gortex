@@ -13,10 +13,14 @@ import (
 type rustImportReadCounter struct {
 	graph.Store
 	pointReads int
+	readsByID  map[string]int
 }
 
 func (s *rustImportReadCounter) GetNode(id string) *graph.Node {
 	s.pointReads++
+	if s.readsByID != nil {
+		s.readsByID[id]++
+	}
 	return s.Store.GetNode(id)
 }
 
@@ -67,7 +71,10 @@ struct Book;
 impl Book { fn control(&self) {} }`,
 		"b/src/lib.rs": `pub fn parse() {}
 pub struct Parser;
-impl Parser { pub fn new() -> Self { Self } }
+impl Parser {
+    pub fn new() -> Self { Self }
+    pub fn inspect(&self) {}
+}
 pub struct Ledger;
 impl Ledger { pub fn new() -> Self { Self } }
 fn hidden() {}
@@ -94,12 +101,20 @@ extern crate c;
 use b::parse;
 use b::{parse as decode, Parser};
 use std::sync::Arc;
+mod left { mod tests {} }
+mod right {
+    pub mod tests { pub fn new() {} }
+    pub mod helpers {}
+}
+fn mixed() { crate::right::tests::new(); b::Parser::new(); b::Ledger::new(); }
 fn bare() { parse(); }
 fn qualified() { b::parse(); }
 fn alias() { decode(); }
 fn nested() { b::codec::parse(); }
 fn other() { c::parse(); }
 fn factory() { Parser::new(); }
+fn inspect(value: &Parser) { value.inspect(); }
+fn opaque(value: &Opaque) { value.inspect(); }
 fn publish() { Arc::new(1); }
 fn wrong_owner() { b::Unknown::new(); }
 fn private_item() { b::hidden(); }
@@ -125,6 +140,25 @@ fn fixture() { control(); }`
 					cr.ResolveFilesAndIncoming([]string{caller})
 				}
 				ResolveRustScopeCalls(g)
+				// The same-line calls must remain distinct and only the imported
+				// paths may leave the caller's repository.
+				type call struct {
+					path, target string
+					crossRepo    bool
+				}
+				var mixed []call
+				for _, e := range g.GetOutEdges(caller + "::mixed") {
+					if e.Kind == graph.EdgeCalls {
+						path, _ := e.Meta["rust_path"].(string)
+						mixed = append(mixed, call{path, e.To, e.CrossRepo})
+					}
+				}
+				require.ElementsMatch(t, []call{
+					{"crate::right::tests::new", caller + "::new", false},
+					{"b::Parser::new", "b/src/lib.rs::Parser.new", true},
+					{"b::Ledger::new", "b/src/lib.rs::Ledger.new", true},
+				}, mixed)
+
 				for fn, want := range map[string]string{
 					"bare":      "b/src/lib.rs::parse",
 					"qualified": "b/src/lib.rs::parse",
@@ -132,12 +166,13 @@ fn fixture() { control(); }`
 					"nested":    "b/src/codec.rs::parse",
 					"other":     "c/src/lib.rs::parse",
 					"factory":   "b/src/lib.rs::Parser.new",
+					"inspect":   "b/src/lib.rs::Parser.inspect",
 				} {
 					e := storedOutEdge(t, g, caller+"::"+fn, graph.EdgeCalls)
 					require.Equal(t, want, e.To, fn)
 					require.True(t, e.CrossRepo, fn)
 				}
-				for _, fn := range []string{"publish", "wrong_owner", "private_item", "not_imported", "local_value", "fixture"} {
+				for _, fn := range []string{"publish", "wrong_owner", "private_item", "not_imported", "local_value", "fixture", "opaque"} {
 					e := storedOutEdge(t, g, caller+"::"+fn, graph.EdgeCalls)
 					require.True(t, graph.IsUnresolvedTarget(e.To), "%s incorrectly bound to %s", fn, e.To)
 					require.False(t, e.CrossRepo, fn)

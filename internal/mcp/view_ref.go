@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
@@ -106,6 +107,12 @@ func (s *Server) refViewBuilding(
 ) (*requestView, error) {
 	rider.BuildToken = result.BuildToken
 	rider.RetryAfter = refViewRetryAfterSeconds
+	build := buildTokenOrUnknown(result.BuildToken)
+	if progress := result.Progress; progress != nil {
+		rider.BuildPhase, rider.BuildPlace = progress.Phase, progress.Place
+		rider.BuildSince = progress.Since.UTC().Format(time.RFC3339)
+		build = fmt.Sprintf("%s (%s)", build, progress)
+	}
 
 	stored, found, err := s.lifecycle.RefViewGeneration(ctx, result.RefViewID)
 	if err == nil && found && stored.ActiveGenerationID > 0 {
@@ -116,7 +123,7 @@ func (s *Server) refViewBuilding(
 			fallback.rider.ResolvedTree = stored.ActiveTree
 			markErr := fallback.rider.MarkFallback(fallback.rider.ActualView,
 				fmt.Sprintf("%s: build %s is producing the requested tree",
-					graphview.CodeViewBuilding, buildTokenOrUnknown(result.BuildToken)))
+					graphview.CodeViewBuilding, build))
 			if markErr != nil {
 				fallback.close()
 				return nil, markErr
@@ -126,7 +133,7 @@ func (s *Server) refViewBuilding(
 	}
 	return nil, graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
 		"ref view %s is building as build %s; retry after %ds",
-		result.RefViewID, buildTokenOrUnknown(result.BuildToken), refViewRetryAfterSeconds))
+		result.RefViewID, build, refViewRetryAfterSeconds))
 }
 
 // buildTokenOrUnknown names the build a caller polls. An empty token means the

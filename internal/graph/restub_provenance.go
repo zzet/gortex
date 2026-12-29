@@ -86,6 +86,9 @@ func StashRestubProvenance(e *Edge) {
 	e.Meta[metaRestubPrevTier] = e.Tier
 	e.Meta[metaRestubPrevConf] = e.Confidence
 	delete(e.Meta, metaRestubMark)
+	if e.Meta["resolution"] == ResolutionFirstOverload {
+		delete(e.Meta, "resolution") // whether there are several methods is seen when it is linked again
+	}
 	e.Origin, e.Tier, e.Confidence = "", "", 0
 }
 
@@ -229,6 +232,10 @@ func RestoreRestubProvenance(e *Edge) bool {
 	dropRestubStash(e)
 	return restored
 }
+
+// RestubStashMetaKey is the Meta key that every edge with a restub stash has, for
+// a store that finds those edges without decoding the others.
+const RestubStashMetaKey = metaRestubPrevTo
 
 // FollowLastTarget gives e the provenance that its last link had when the resolver knows
 // that e.To is that same declaration, wherever it is now, and drops the memory. A

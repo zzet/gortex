@@ -94,7 +94,7 @@ func UserSettingsEnv(home, name string) (string, bool) {
 // includes the native read-shaped tools — the enrich posture, where
 // InstallHookWithMode joins CurrentPostToolUseMatcher into the localization
 // matcher. Under the deny posture the matcher names only the Gortex MCP
-// tools. The alternatives are matched case-sensitively so the lowercase
+// tools and the native edit tools. The alternatives are matched case-sensitively so the lowercase
 // mcp__gortex__read alternative of the deny-posture matcher can never match.
 func postToolUseMatcherWatchesNativeTools(matcher string) bool {
 	return strings.Contains(matcher, "Read") ||

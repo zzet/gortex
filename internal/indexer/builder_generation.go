@@ -197,6 +197,9 @@ type BuildRequest struct {
 	// resumeSlot carries an in-process suspended commitBuildFlight across
 	// cooperative background lane yields. Non-coordinator builds leave it nil.
 	resumeSlot **commitBuildFlight
+	// offLane is set for a build that has left the build lane. It is back in
+	// it before it writes the first row of its graph.
+	offLane *offLanePass
 	// allowAdoptGen names a pre-pass WAL-refused reservation retained by the
 	// same coordinator in this process (#2135), distinguishing it from a
 	// crashed post-pass orphan reservation.
@@ -895,10 +898,21 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// and orphaned pathless-stub tombstones proportional to the deletion,
 		// and a prepared build learns its plan inside prepare, so both keep
 		// the window.
-		if prepare != nil || adopted || len(plan.indexed) > 0 || len(plan.deleted) > 0 {
-			if err := window.openSettling(ctx); err != nil {
-				return err
+		openWindow := func(ctx context.Context) error {
+			if prepare != nil || adopted || len(plan.indexed) > 0 || len(plan.deleted) > 0 {
+				return window.openSettling(ctx)
 			}
+			return nil
+		}
+		// Outside the lane the pass opens the window itself, once it is back.
+		var openErr error
+		if off := req.offLane; off == nil {
+			openErr = openWindow(ctx)
+		} else if off.openWindow = openWindow; adopted || len(plan.indexed) == 0 {
+			openErr = off.enter(ctx)
+		}
+		if openErr != nil {
+			return openErr
 		}
 		passClock.lap("window_open")
 		if prepare != nil {
@@ -946,6 +960,9 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			if separation, err = b.runPass(ctx, req, plan, handle, &report); err != nil {
 				return err
 			}
+			if err := req.offLane.enter(ctx); err != nil {
+				return err
+			}
 		} else if b.contractCoreRuntime != nil && !req.contractFullCensus {
 			var err error
 			emptyInputs, err = b.prepareEmptyContractCoreInputs(ctx, handle, req, plan)
@@ -968,6 +985,12 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			separation:     separation,
 			enrichmentOwed: !report.CommittedTypecheck.Requested || report.CommittedTypecheck.Preempted,
 			goRederived:    report.CommittedTypecheck.Preempted,
+		}
+		if req.resumeSlot != nil && req.Identity.BaseGenerationID > 0 && (adopted || len(plan.indexed) > 0) {
+			// The pass starts over after a stop, what follows does not.
+			if _, state.resumable = captureCommitAncestry(b.Store, req.Base); state.resumable {
+				endLaneHold(ctx)
+			}
 		}
 		isPublished, err := b.runPostPassStages(ctx, req, generationID, handle, window, emptyInputs, &emptyWritten, nil, &state)
 		report = state.report
@@ -1249,6 +1272,7 @@ func (b *SparseGenerationBuilder) runPass(
 	defer idx.Close()
 	idx.headProvenance = req.headProvenance
 	idx.passCheckNeeded = req.checkNeeded
+	idx.offLane = req.offLane
 	// An enrichment provider can inspect even the incoming adjacency of
 	// read-only files. Keep the whole graph whenever such a pass is possible.
 	if len(plan.declared) > 0 && (b.Semantic == nil || !enrichesWorkingCopy(req.Identity) || (req.Enrich == nil && req.committedTypecheck == nil)) {
@@ -1302,7 +1326,7 @@ func (b *SparseGenerationBuilder) runPass(
 				return err
 			}
 		}
-		return nil
+		return req.offLane.enter(ctx)
 	})
 
 	idx.SetRepoPrefix(req.RepoPrefix)

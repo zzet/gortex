@@ -10,14 +10,17 @@ import (
 
 // V is a Go-like language with `fn`, `struct`, `interface`, and
 // `enum`. Imports use `import x`, `import x.y`, or `import x as y`.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	vlangFuncRe   = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?fn\s+(?:\([^)]*\)\s+)?(\w+)\s*\(`)
-	vlangStructRe = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?struct\s+(\w+)\b`)
-	vlangIfaceRe  = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?interface\s+(\w+)\b`)
-	vlangEnumRe   = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?enum\s+(\w+)\b`)
-	vlangTypeRe   = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?type\s+(\w+)\s*=`)
-	vlangImportRe = regexp.MustCompile(`(?m)^\s*import\s+([\w.]+)`)
-	vlangModuleRe = regexp.MustCompile(`(?m)^\s*module\s+(\w+)`)
+	vlangFuncRe   = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?fn\s+(?:\([^)]*\)\s+)?(\w+)\s*\(`)
+	vlangStructRe = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?struct\s+(\w+)\b`)
+	vlangIfaceRe  = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?interface\s+(\w+)\b`)
+	vlangEnumRe   = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?enum\s+(\w+)\b`)
+	vlangTypeRe   = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?type\s+(\w+)\s*=`)
+	vlangImportRe = regexp.MustCompile(`(?m)^[ \t]*import\s+([\w.]+)`)
+	vlangModuleRe = regexp.MustCompile(`(?m)^[ \t]*module\s+(\w+)`)
 	vlangCallRe   = regexp.MustCompile(`\b([a-zA-Z_]\w*)\s*\(`)
 )
 

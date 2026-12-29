@@ -157,11 +157,11 @@ func TestIncrementalFrontierRefusesAdversarialIncomingFanOut(t *testing.T) {
 		t.Fatalf("the outgoing leg was collateral: outgoing pending = %d, want 1", frontier.outgoingPending)
 	}
 
-	// Production entrypoint: the batched incremental pass reaches the bound,
+	// The pass of a caller that runs the whole graph instead reaches the bound,
 	// carries the fact on its stats, and writes back nothing from the leg.
-	stats := New(g).ResolveFilesAndIncoming([]string{changed})
+	stats := New(g).ResolveFilesAndIncomingBounded([]string{changed})
 	if !stats.IncomingAdmissionRefused {
-		t.Fatalf("ResolveFilesAndIncoming did not surface the refusal: %+v", stats)
+		t.Fatalf("ResolveFilesAndIncomingBounded did not surface the refusal: %+v", stats)
 	}
 	if stats.IncomingAdmissionLimit != graph.MaxIncomingSourceCandidateRows {
 		t.Fatalf("stats ceiling = %d, want %d", stats.IncomingAdmissionLimit, graph.MaxIncomingSourceCandidateRows)
@@ -173,24 +173,13 @@ func TestIncrementalFrontierRefusesAdversarialIncomingFanOut(t *testing.T) {
 	if stats.Resolved != 1 {
 		t.Fatalf("outgoing resolution = %d, want the changed file's own edge bound", stats.Resolved)
 	}
-
-	// The receipt-exact names entrypoint carries the same bound.
-	nameStats := New(g).ResolveIncomingForNames([]string{"Close"}, nil)
-	if !nameStats.IncomingAdmissionRefused || nameStats.Resolved != 0 {
-		t.Fatalf("ResolveIncomingForNames bypassed the bound: %+v", nameStats)
-	}
-	if left := unresolvedInEdgeCount(g, stub); left != fanIn {
-		t.Fatalf("the names entrypoint rebound %d parked references", fanIn-left)
-	}
 }
 
-// ResolveFileAndIncoming is the per-save hot path and the most exposed
-// entrypoint to this bound. When the changed file holds no outgoing unresolved
-// edge, a refused incoming leg empties the whole pending frontier and the pass
-// takes its "nothing to do" early return. Without the fact recorded before that
-// return the save is indistinguishable from a genuine no-op: no stats, no log,
-// no outcome — the exact silent truncation the bound exists to prevent.
-func TestResolveFileAndIncomingReportsRefusalWithNoOutgoingWork(t *testing.T) {
+// When the changed file holds no outgoing unresolved edge, a refused incoming
+// leg empties the whole pending frontier and the bounded pass takes its "nothing
+// to do" early return. Without the fact recorded before that return it is
+// indistinguishable from a genuine no-op: no stats, no log, no outcome.
+func TestBoundedPassReportsRefusalWithNoOutgoingWork(t *testing.T) {
 	fanIn := graph.MaxIncomingSourceCandidateRows + 1
 	g, changed := incomingFanOutGraphMode(t, fanIn, false)
 	stub := graph.UnresolvedMarker + "Close"
@@ -198,11 +187,8 @@ func TestResolveFileAndIncomingReportsRefusalWithNoOutgoingWork(t *testing.T) {
 	logs, observed := observedResolverLogger()
 	r := New(g)
 	r.SetLogger(logs)
-	stats := r.ResolveFileAndIncoming(changed)
+	stats := r.ResolveFilesAndIncomingBounded([]string{changed})
 
-	if stats == nil {
-		t.Fatal("per-save pass returned no stats at all")
-	}
 	if !stats.IncomingAdmissionRefused {
 		t.Fatalf("refused reverse pass reported as a clean no-op: %+v", stats)
 	}
@@ -218,8 +204,6 @@ func TestResolveFileAndIncomingReportsRefusalWithNoOutgoingWork(t *testing.T) {
 	if left := unresolvedInEdgeCount(g, stub); left != fanIn {
 		t.Fatalf("%d of %d parked references were rebound by a refused admission", fanIn-left, fanIn)
 	}
-	// Both production callers of this entrypoint discard the stats, so the Warn
-	// is the only channel that reaches them.
 	entries := observed.FilterMessage("resolver: incoming stub admission refused").All()
 	if len(entries) != 1 {
 		t.Fatalf("refusal log records = %d, want exactly 1", len(entries))
@@ -274,7 +258,7 @@ func TestResolveFilesAndIncomingNeverLabelsARefusedPassComplete(t *testing.T) {
 			logs, observed := observedResolverLogger()
 			r := New(g)
 			r.SetLogger(logs)
-			stats := r.ResolveFilesAndIncoming([]string{changed})
+			stats := r.ResolveFilesAndIncomingBounded([]string{changed})
 			if stats.IncomingAdmissionRefused != tc.wantRefused {
 				t.Fatalf("refused = %v, want %v (%+v)", stats.IncomingAdmissionRefused, tc.wantRefused, stats)
 			}
@@ -372,27 +356,19 @@ func TestIncrementalFrontierKeepsOneIncomingReadPastTheScopedKeyCap(t *testing.T
 func TestBothIncomingLegsChargeTheDroppedHoleOnce(t *testing.T) {
 	fanIn := graph.MaxIncomingSourceCandidateRows + 1
 
-	t.Run("batched", func(t *testing.T) {
-		// withOutgoing: the changed file also has forward work, so the pass
-		// does NOT take its empty-frontier early return and the resolution leg
-		// really runs. This is the ordinary production shape and the one the
-		// single-leg oracles could not see.
-		g, changed := incomingFanOutGraphMode(t, fanIn, true)
-		stats := New(g).ResolveFilesAndIncoming([]string{changed})
-		assertIncomingHoleChargedOnce(t, stats, fanIn)
-		if stats.Resolved != 1 {
-			t.Fatalf("the forward leg was collateral: resolved = %d, want 1", stats.Resolved)
-		}
-		if left := unresolvedInEdgeCount(g, graph.UnresolvedMarker+"Close"); left != fanIn {
-			t.Fatalf("%d parked references were rebound by a refused admission", fanIn-left)
-		}
-	})
-
-	t.Run("per-save", func(t *testing.T) {
-		g, changed := incomingFanOutGraphMode(t, fanIn, true)
-		stats := New(g).ResolveFileAndIncoming(changed)
-		assertIncomingHoleChargedOnce(t, stats, fanIn)
-	})
+	// withOutgoing: the changed file also has forward work, so the pass does NOT
+	// take its empty-frontier early return and the resolution leg really runs.
+	// This is the ordinary production shape and the one the single-leg oracles
+	// could not see.
+	g, changed := incomingFanOutGraphMode(t, fanIn, true)
+	stats := New(g).ResolveFilesAndIncomingBounded([]string{changed})
+	assertIncomingHoleChargedOnce(t, stats, fanIn)
+	if stats.Resolved != 1 {
+		t.Fatalf("the forward leg was collateral: resolved = %d, want 1", stats.Resolved)
+	}
+	if left := unresolvedInEdgeCount(g, graph.UnresolvedMarker+"Close"); left != fanIn {
+		t.Fatalf("%d parked references were rebound by a refused admission", fanIn-left)
+	}
 }
 
 func assertIncomingHoleChargedOnce(t *testing.T, stats *ResolveStats, fanIn int) {

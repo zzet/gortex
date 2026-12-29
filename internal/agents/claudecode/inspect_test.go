@@ -115,6 +115,9 @@ func TestInspectDetectsPostToolUsePosture(t *testing.T) {
 		// mcp__gortex__read alternative must never read as native Read.
 		{"deny matcher watches only gortex tools",
 			"mcp__gortex__explore|mcp__gortex__search|mcp__gortex__read", true},
+		// The native edit tools are watched in both postures.
+		{"deny matcher may watch native edits",
+			"mcp__gortex__explore|mcp__gortex__read|Edit|Write|MultiEdit", true},
 		// Enrich joins CurrentPostToolUseMatcher into the localization set.
 		{"enrich matcher includes native tools",
 			"Read|Grep|Glob|mcp__gortex__explore|mcp__gortex__read", false},

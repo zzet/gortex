@@ -424,7 +424,7 @@ workspace derived from its launch cwd would name a directory that exists
 nowhere and fail the spawn.
 
 The router therefore requires an absolute, existing directory and
-rejects anything else before spawning. `gortex daemon --detach` can be
+rejects anything else before spawning. `gortex daemon start --detach` can be
 started from anywhere; no repo needs to be the daemon's cwd.
 
 ### Checkout workspaces
@@ -624,7 +624,7 @@ Resolution precedence, highest first:
 
 1. The `GORTEX_LSP_SWEEP` environment variable (`demand` / `full` / `off`, with
    `none` accepted as an alias for `off`; case- and whitespace-insensitive). Set
-   it where you launch `gortex daemon` / `gortex server` to dial one run without
+   it where you launch `gortex daemon start` to dial one run without
    editing config.
 2. The `.gortex.yaml` key `semantic.lsp_sweep` (same values).
 3. A per-server default. Most servers have none and fall through to the global
@@ -771,7 +771,7 @@ for the full edit-time diagnostic loop without polling.
 
 A few servers need per-language handling beyond the generic router. These
 knobs are **environment variables** read by the daemon process — set them
-where you launch `gortex daemon` / `gortex server`. There is no `.gortex.yaml`
+where you launch `gortex daemon start`. There is no `.gortex.yaml`
 key for them today; the one exception is `GORTEX_LSP_JDTLS_XMX`, which is also
 read from the server's `env:` list (see the heap cap below).
 

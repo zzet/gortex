@@ -30,16 +30,7 @@ func refuseAutomaticWorktree(w io.Writer, target string, gc *config.GlobalConfig
 	}
 	roots := gc.ConfiguredRepoRoots()
 	knownTarget := gc.FindRepoByPath(target) != nil
-	otherRoots := func(roots []string) []string {
-		var others []string
-		for _, root := range roots {
-			if !pathkey.SamePathIdentity(pathkey.CanonicalExistingRoot(root), target) {
-				others = append(others, root)
-			}
-		}
-		return others
-	}
-	_, family := agents.AutomaticCheckoutFamily(target, otherRoots(roots))
+	family := agents.LinkedWorktreeFamily(target, roots)
 	running := trackDaemonRunningFn()
 	if family == "" && running {
 		// Registered-only families can exist after an external config edit.
@@ -48,7 +39,7 @@ func refuseAutomaticWorktree(w io.Writer, target string, gc *config.GlobalConfig
 			for _, root := range registered {
 				knownTarget = knownTarget || pathkey.SamePathIdentity(pathkey.CanonicalExistingRoot(root), target)
 			}
-			_, family = agents.AutomaticCheckoutFamily(target, otherRoots(agents.FamilyRepoRoots(registered, roots)))
+			family = agents.LinkedWorktreeFamily(target, agents.FamilyRepoRoots(registered, roots))
 		}
 	}
 	if family == "" {
@@ -62,20 +53,16 @@ func refuseAutomaticWorktree(w io.Writer, target string, gc *config.GlobalConfig
 		}
 		return false
 	}
-	fmt.Fprintf(w, "%s is a linked worktree of %s; it is served automatically over that checkout and needs no track. Pass --as-worktree to build a separate graph anyway.\n", target, family)
+	fmt.Fprintln(w, agents.LinkedWorktreeTrackRefusal(target, family, "--as-worktree"))
 	if running {
 		if raw, err := trackExplainViewFn(target); err == nil {
 			var view viewBindingPayload
 			if json.Unmarshal(raw, &view) == nil {
-				state := view.CheckoutState
-				if state == "" {
-					state = "unknown"
-				}
 				route := "none"
 				if view.Route != nil {
 					route = view.Route.State
 				}
-				fmt.Fprintf(w, "explain-view: checkout_state=%s, effective_mode=%s, route=%s, reason=%s\n", state, view.EffectiveMode, route, view.Reason)
+				fmt.Fprintln(w, agents.ExplainViewSummary(view.CheckoutState, view.EffectiveMode, route, view.Reason))
 			}
 		} else {
 			fmt.Fprintf(w, "explain-view is currently unavailable: %v\n", err)

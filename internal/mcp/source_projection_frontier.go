@@ -51,6 +51,17 @@ func (s *Server) publishCommittedProjectionCohort(ctx context.Context, writes []
 		record.mu.Unlock()
 	}
 	err := pendingFileProjections.publishCohort(members)
+	for _, write := range writes {
+		if write.record == nil || write.prepared == nil {
+			continue
+		}
+		write.record.mu.RLock()
+		sequence, committed := write.record.commitSeq, write.record.disk == mutationDiskCommitted
+		write.record.mu.RUnlock()
+		if committed {
+			pendingFileProjections.noteUnpublishedToolWrite(write.prepared.key, sequence)
+		}
+	}
 	for i, record := range owners {
 		entry := members[i].Entry
 		record.mu.Lock()

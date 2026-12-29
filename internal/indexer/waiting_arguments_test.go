@@ -5,6 +5,7 @@ package indexer
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -81,6 +82,57 @@ func TestSaveLinksTheArgumentsOfWaitingCalls(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The same in a linked worktree, whose saves write layers over the shared
+// index: the save that ends the wait links the call, its argument and its
+// result as a save in the main checkout and a new index do.
+func TestWorktreeSaveLinksTheArgumentsOfWaitingCalls(t *testing.T) {
+	const box = "package p\n\ntype Box struct{}\n\nfunc (Box) Area(b int) int { return b }\n"
+	files := map[string]string{
+		"go.mod": "module example.test/p\n\ngo 1.24\n", "box.go": box,
+		"lib.go": "package p\n\ntype Shape struct{}\n\nfunc (Shape) Area(a int) int { return a }\n",
+		"use.go": "package p\n\nfunc Use(n int, all map[string]Box) int {\n\tm := 0\n\tfor _, x := range all {\n\t\tm = x.Area(n)\n\t}\n\treturn m\n}\n",
+	}
+	links := func(r graph.Reader) (out []string) {
+		for _, e := range r.AllEdges() {
+			switch e.Kind {
+			case graph.EdgeCalls, graph.EdgeArgOf, graph.EdgeReturnsTo:
+				out = append(out, fmt.Sprintf("%s -%s-> %s", e.From, e.Kind, e.To))
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	type save struct{ path, text string }
+	ends := save{"lib.go", "package p\n\ntype Shape struct{}\n"}
+	for name, saves := range map[string][]save{
+		"first save":            {ends},
+		"after an earlier save": {{"box.go", box + "\nfunc added() {}\n"}, ends},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCoordinatorFixtureWithTree(t, files)
+			c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+			coordinatorReconcile(t, c)
+			primary := newKindParityPrimary(t, f.worktree)
+			for _, s := range saves {
+				require.Contains(t, links(primary.store), "repo/use.go::Use -calls-> unresolved::*.Area")
+				builderWriteFile(t, f.worktree, s.path, s.text)
+				coordinatorReconcile(t, c)
+				primary.save([]string{s.path})
+			}
+			view := chainMaterialize(t, f)
+			defer view.Close()
+			want := []string{
+				"repo/box.go::Box.Area -returns_to-> repo/use.go::Use#local:m@+4",
+				"repo/use.go::Use -calls-> repo/box.go::Box.Area",
+				"repo/use.go::Use#param:n -arg_of-> repo/box.go::Box.Area#param:b",
+			}
+			require.Equal(t, want, links(primary.store), "main checkout")
+			require.Equal(t, want, links(kindParityClean(t, name, f.worktree, builderIndex)), "new index")
+			require.Equal(t, want, links(view.Reader), "linked worktree")
+		})
 	}
 }
 

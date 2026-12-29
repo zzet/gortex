@@ -246,13 +246,14 @@ func pyImports(root *sitter.Node, src []byte) []Import {
 				return
 			}
 			path := strings.ReplaceAll(module, ".", "/")
+			inside := pyModulePath(module)
 			for c := range n.NamedChildren() {
 				switch c.Type() {
 				case "dotted_name":
 					if c.Content(src) == module {
 						continue // the module_name child itself
 					}
-					out = append(out, Import{Local: c.Content(src), Path: path})
+					out = append(out, Import{Local: c.Content(src), Path: path, Module: inside + c.Content(src)})
 				case "aliased_import":
 					alias := fieldText(c, "alias", src)
 					name := fieldText(c, "name", src)
@@ -260,14 +261,22 @@ func pyImports(root *sitter.Node, src []byte) []Import {
 						alias = name
 					}
 					if alias != "" {
-						out = append(out, Import{Local: alias, Path: path})
+						out = append(out, Import{Local: alias, Path: path, Module: inside + name})
 					}
 				}
 			}
 		case "import_statement":
-			// `import a.b` binds the package root, not a class name —
-			// only `import x as y` introduces a flat local binding,
-			// and that's a module, not a type. Skip.
+			// `import a.b` binds the package a, `import a.b as m` the
+			// module: neither one is a type, so there is no Path.
+			for c := range n.NamedChildren() {
+				local, _, _ := strings.Cut(c.Content(src), ".")
+				module := local
+				if c.Type() == "aliased_import" {
+					local = fieldText(c, "alias", src)
+					module = strings.ReplaceAll(fieldText(c, "name", src), ".", "/")
+				}
+				out = append(out, Import{Local: local, Module: module})
+			}
 		default:
 			for child := range n.NamedChildren() {
 				visit(child)
@@ -276,4 +285,15 @@ func pyImports(root *sitter.Node, src []byte) []Import {
 	}
 	visit(root)
 	return out
+}
+
+// pyModulePath is the path before a name imported from the module, relative to
+// the importing file for a relative import: `from ..a import b` -> "./../a/".
+func pyModulePath(module string) string {
+	name := strings.TrimLeft(module, ".")
+	dir := strings.Replace(strings.Repeat("../", len(module)-len(name)), "../", "./", 1)
+	if name == "" {
+		return dir
+	}
+	return dir + strings.ReplaceAll(name, ".", "/") + "/"
 }

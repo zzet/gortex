@@ -466,6 +466,8 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
+			} else if c.receiver != "" && isUpperASCII(c.receiver[0]) && !strings.Contains(c.receiver, "[") {
+				edge.Meta = map[string]any{"receiver_name": c.receiver}
 			}
 		}
 		stampReturnUsage(edge, c.returnUsage)

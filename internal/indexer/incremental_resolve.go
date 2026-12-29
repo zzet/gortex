@@ -69,11 +69,12 @@ type reuseVal struct {
 	origin     string
 	tier       string
 	// resolution is the C# visibility tag (extension_method or
-	// using_static) when the captured bind carries one. It rides the reuse
-	// because the visibility restub (restubCSharpExtensionBinds) finds the
-	// edges to re-price BY this tag: a reused bind that lost it would never
-	// be re-priced again. Every other resolver-authored tag is left to the
-	// fresh resolve, as before.
+	// using_static) or graph.ResolutionFirstOverload when the captured bind
+	// carries one. The first two ride the reuse because the visibility restub
+	// (restubCSharpExtensionBinds) finds the edges to re-price BY this tag: a
+	// reused bind that lost it would never be re-priced again. The third lets
+	// a type analysis name another overload later. Every other
+	// resolver-authored tag is left to the fresh resolve, as before.
 	resolution string
 	// semanticMeta is the provenance a semantic confirmation stamped on the
 	// captured bind (confirmed_from_origin, semantic_source) plus the
@@ -86,16 +87,18 @@ type reuseVal struct {
 	// module index and later export deltas read.
 	jsBindingName   string
 	jsBindingModule string
+	// lines is on how many lines the file had this bind under the plain key.
+	lines int
 }
 
-// reuseResolutionTag reads the provenance tag a reuse must carry —
-// exactly the two the visibility restub consumes, nothing else.
+// reuseResolutionTag reads the provenance tag a reuse must carry: the two
+// that the visibility restub consumes and the one of an open overload.
 func reuseResolutionTag(e *graph.Edge) string {
 	if e == nil || e.Meta == nil {
 		return ""
 	}
 	switch res, _ := e.Meta["resolution"].(string); res {
-	case "extension_method", "using_static":
+	case "extension_method", "using_static", graph.ResolutionFirstOverload:
 		return res
 	}
 	return ""
@@ -195,23 +198,26 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	var semMeta map[string]any
 	if includeSemanticMeta {
 		semMeta = reuseSemanticMeta(e)
-	} else if strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
+	} else if e.Meta["via"] == "rust_test_mount" ||
+		strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
 		semMeta = reuseSemanticMeta(e)
 		for _, key := range reuseSemanticMetaKeys {
 			delete(semMeta, key)
 		}
 	}
-	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: reuseTargetName(e, target)}
+	k := plainReuseKey(e, target)
 	if !reusableResolvedEdge(e) {
 		poisonReuse(reuse, k) // a bound call shares the key -> never reuse
 	} else if cur, seen := reuse[k]; seen {
 		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
 			poisonReuse(reuse, k) // ambiguous -> never reuse
+		} else if cur != nil {
+			cur.lines++
 		}
 	} else {
 		reuse[k] = &reuseVal{
 			to: e.To, target: target, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
-			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta,
+			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta, lines: 1,
 		}
 	}
 	if e.Kind != graph.EdgeCalls || e.Meta == nil {
@@ -298,26 +304,13 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
-// dropReuseOfAddedNames makes the resolver decide every reference whose name
-// gained a declaration in the reparse. The captured target may have been a
-// guess: a call to a method its type did not declare yet binds to another
-// type's method of that name.
-func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}) {
-	if len(added) == 0 {
-		return
-	}
-	for key := range reuse {
-		if _, ok := added[key.name]; ok {
-			poisonReuse(reuse, key)
-		}
-	}
-}
-
-// pendingWithoutAddedNames does the same for the references that were open
-// before the reparse. The forward pass skips what looks like one of them, by
-// name and whatever stands before it: an open `s.get()` would keep a
-// `requests.get()` open whose link dropReuseOfAddedNames has just dropped.
-func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) []*graph.Edge {
+// pendingWithoutAddedNames makes the resolver decide again about the references
+// that were open before the reparse and whose name gained a declaration, as
+// addedDeclarations.dropReuse does for the linked ones. The forward pass skips
+// what looks like one of them, by name and whatever stands before it: an open
+// `s.get()` would keep a `requests.get()` open whose link dropReuse has just
+// dropped.
+func pendingWithoutAddedNames(pending []*graph.Edge, added map[string][]goTypeKey) []*graph.Edge {
 	if len(added) == 0 {
 		return pending
 	}
@@ -330,34 +323,6 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 	})
 }
 
-// collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It does not compare IDs, because
-// some contain a line and change when the declaration only moves. Of several
-// declarations with one ID, such as a field and a method of the same name in
-// Rust, the store has only the last one, so only that one counts in fresh.
-func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
-	fresh, _ = storedExtractionIdentities(fresh, nil)
-	type declaration struct {
-		kind           graph.NodeKind
-		receiver, name string
-	}
-	counts := make(map[declaration]int)
-	count := func(nodes []*graph.Node, step int) {
-		for _, n := range nodes {
-			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
-			}
-		}
-	}
-	count(prior, -1)
-	count(fresh, 1)
-	for d, n := range counts {
-		if n > 0 {
-			names[d.name] = struct{}{}
-		}
-	}
-}
-
 // lookupReuseVal finds the captured resolution a freshly extracted pending
 // edge may take, or nil. A bare JS/TS call consults its scoped key first; a
 // poisoned scoped key ends the lookup rather than falling through to the
@@ -368,6 +333,9 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	}
 	if e.Meta != nil && (e.Meta["via"] == "store-factory" || e.Meta["ref_context"] == "vue_import") {
 		return nil
+	}
+	if kotlinImportedCall(e) {
+		return nil // the import may be new, and the captured link made without it
 	}
 	ambient := e.Meta[graph.JSAmbientShadowMeta]
 	if ambient != nil && ambient != graph.JSShadowModule {
@@ -403,6 +371,14 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 			q.pythonImport, q.pythonAttr = "", false
 			key.qualifier = q.reuseKey()
 			v = reuse[key]
+		}
+	}
+	if !known && recv != "" {
+		// The type check also adds the method of a call that the rules for names
+		// have left open, without the receiver type of the call. The method has it.
+		key.recv = ""
+		if added := reuse[key]; added != nil && added.origin == graph.OriginLSPResolved && stringMeta(added.target.Meta, "receiver") == recv {
+			v = added
 		}
 	}
 	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v.semanticMeta) || slices.Contains(v.openAt, e.Line)) {
@@ -485,6 +461,354 @@ func applyReuseResolutionTag(e *graph.Edge, res string) {
 	e.Meta["resolution"] = res
 }
 
+// plainReuseKey is the source-side shape both recordReuseEdge and
+// recordDeletedReuseKeys claim for a resolved edge.
+func plainReuseKey(e *graph.Edge, target *graph.Node) reuseKey {
+	return reuseKey{
+		from:      e.From,
+		kind:      e.Kind,
+		recv:      edgeReceiverType(e),
+		qualifier: edgeBindingQualifier(e).reuseKey(),
+		name:      reuseTargetName(e, target),
+	}
+}
+
+// lineReuseKey identifies one call inside an unchanged deletion importer.
+// The plain reuse key has no line, so two same-named calls share it. Poisoning
+// that key after a deletion must not drop the surviving call: the importer's
+// bytes did not change, so the line and the receiver evidence still name it.
+type lineReuseKey struct {
+	from string
+	line int
+	kind graph.EdgeKind
+	name string
+	recv string
+}
+
+func lineReuseRecv(e *graph.Edge) string {
+	if e == nil {
+		return ""
+	}
+	if recv := edgeReceiverType(e); recv != "" {
+		return recv
+	}
+	if path := stringMeta(e.Meta, "php_property_path"); path != "" {
+		return "php:" + path
+	}
+	// A self-field call has no receiver_type until the Rust scope pass.
+	// The field expression is on both the prior bind and the fresh edge.
+	if expr := stringMeta(e.Meta, "rust_recv_expr"); expr != "" {
+		return "rust:" + expr
+	}
+	return ""
+}
+
+func lineReuseName(e *graph.Edge, target *graph.Node) string {
+	if target != nil && target.Name != "" {
+		return target.Name
+	}
+	if e == nil {
+		return ""
+	}
+	if raw := graph.UnresolvedName(e.To); raw != "" {
+		// Plain reuse refuses rust_self_field so the Rust scope pass
+		// re-resolves the field. An unchanged deletion importer still
+		// needs the method name: with two types of that field's name the
+		// scope pass cannot put the surviving call back.
+		if method := rustSelfFieldMethod(raw); method != "" {
+			return method
+		}
+		return reuseIdentifier(raw)
+	}
+	name := e.To
+	if i := strings.LastIndex(name, "::"); i >= 0 {
+		name = name[i+2:]
+	}
+	if i := strings.LastIndex(name, "."); i >= 0 {
+		name = name[i+1:]
+	}
+	return name
+}
+
+func lookupLineReuse(lines map[lineReuseKey]*reuseVal, e *graph.Edge) *reuseVal {
+	if len(lines) == 0 || e == nil || e.Line <= 0 || !graph.IsUnresolvedTarget(e.To) {
+		return nil
+	}
+	name := lineReuseName(e, nil)
+	if name == "" {
+		return nil
+	}
+	return lines[lineReuseKey{from: e.From, line: e.Line, kind: e.Kind, name: name, recv: lineReuseRecv(e)}]
+}
+
+// confirmedCallSite is one semantic confirmation, keyed by caller, line, and
+// method name. A confirmed call does not hide an unconfirmed same-line call of
+// another method. A line with two calls of one name keeps both when the prior
+// source is available to count them.
+type confirmedCallSite struct {
+	from string
+	line int
+	name string
+}
+
+// isSemanticConfirmedCall reports an EdgeCalls edge that a semantic provider
+// confirmed or added.
+func isSemanticConfirmedCall(e *graph.Edge) bool {
+	if e == nil || e.Kind != graph.EdgeCalls {
+		return false
+	}
+	if e.Origin == graph.OriginLSPResolved || e.Origin == graph.OriginLSPDispatch {
+		return true
+	}
+	return stringMeta(e.Meta, "semantic_source") != ""
+}
+
+// confirmedCallSites collects the sites where outByNode holds at least one
+// semantic-confirmed EdgeCalls edge. The answer is only used to hide an
+// override fan-out, so a file with no such fan-out skips the source scan.
+// With source, a site is recorded only when that line contains exactly one
+// call of the confirmed method: a second call of the same name may be the
+// unconfirmed one, and its fan-out must still poison reuse. Without source,
+// the site is still keyed by method name so a confirmed call does not hide a
+// different method on the same line.
+func confirmedCallSites(nodes []*graph.Node, outByNode map[string][]*graph.Edge, nodesByID map[string]*graph.Node, lines *sourceLines) map[confirmedCallSite]struct{} {
+	if !fileHasOverrideFanout(nodes, outByNode) {
+		return nil
+	}
+	var sites map[confirmedCallSite]struct{}
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		for _, e := range outByNode[n.ID] {
+			if e == nil || e.Line <= 0 || !isSemanticConfirmedCall(e) {
+				continue
+			}
+			name := lineReuseName(e, nodesByID[e.To])
+			if name == "" {
+				continue
+			}
+			if lines != nil && lines.methodCallCount(e.Line, name) != 1 {
+				continue
+			}
+			if sites == nil {
+				sites = make(map[confirmedCallSite]struct{})
+			}
+			sites[confirmedCallSite{from: e.From, line: e.Line, name: name}] = struct{}{}
+		}
+	}
+	return sites
+}
+
+// fileHasOverrideFanout reports an unconfirmed override-dispatch edge. Go and
+// TypeScript confirmations do not need a source scan when the file has none.
+func fileHasOverrideFanout(nodes []*graph.Node, outByNode map[string][]*graph.Edge) bool {
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		for _, e := range outByNode[n.ID] {
+			if e == nil || e.Kind != graph.EdgeCalls || e.Meta == nil {
+				continue
+			}
+			if e.Meta["dispatch"] == "override" && !isSemanticConfirmedCall(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isShadowedOverrideDispatchFanout reports an unconfirmed override-dispatch
+// fan-out edge (PHP/Java Meta["dispatch"] == "override") at a call site where
+// a semantic provider confirmed the target. Both lsp/provider.go and tstypes
+// confirm the declared target in place (or add it) and leave the sibling
+// fan-out edges at their heuristic tier; those siblings must not poison reuse
+// or prior-binding carry of the confirmed target at the same site.
+func isShadowedOverrideDispatchFanout(e *graph.Edge, confirmed map[confirmedCallSite]struct{}, nodesByID map[string]*graph.Node) bool {
+	if len(confirmed) == 0 || e == nil || e.Kind != graph.EdgeCalls || e.Line <= 0 || e.Meta == nil {
+		return false
+	}
+	if e.Meta["dispatch"] != "override" || isSemanticConfirmedCall(e) {
+		return false
+	}
+	name := lineReuseName(e, nodesByID[e.To])
+	if name == "" {
+		return false
+	}
+	_, ok := confirmed[confirmedCallSite{from: e.From, line: e.Line, name: name}]
+	return ok
+}
+
+// overrideFanoutBesideBoundCallLines reports an unconfirmed override fan-out that
+// shares a call with a resolved bind of the same method and property path.
+// A deletion reparse can restore those siblings after the surviving bind has
+// lost semantic confirmation. The siblings must not poison the plain reuse
+// key, or the next save drops the bind. A line with two calls of that name
+// keeps the fan-out, and a fan-out whose property path differs stays visible
+// so an untyped call on the same line still re-resolves.
+func overrideFanoutBesideBoundCallLines(e *graph.Edge, outs []*graph.Edge, nodesByID map[string]*graph.Node, lines *sourceLines) bool {
+	if e == nil || e.Kind != graph.EdgeCalls || e.Line <= 0 || e.Meta == nil {
+		return false
+	}
+	if e.Meta["dispatch"] != "override" || isSemanticConfirmedCall(e) {
+		return false
+	}
+	name := lineReuseName(e, nodesByID[e.To])
+	path := stringMeta(e.Meta, "php_property_path")
+	if name == "" || path == "" {
+		return false
+	}
+	if lines != nil && lines.methodCallCount(e.Line, name) != 1 {
+		return false
+	}
+	for _, other := range outs {
+		if other == nil || other == e || other.Kind != graph.EdgeCalls || other.From != e.From || other.Line != e.Line {
+			continue
+		}
+		if graph.IsUnresolvedTarget(other.To) {
+			continue
+		}
+		if other.Meta != nil && other.Meta["dispatch"] == "override" && !isSemanticConfirmedCall(other) {
+			continue
+		}
+		if lineReuseName(other, nodesByID[other.To]) != name {
+			continue
+		}
+		if other.Meta != nil && stringMeta(other.Meta, "php_property_path") == path {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceLines indexes newline offsets once so a later line lookup does not
+// walk the file from the start.
+type sourceLines struct {
+	src    []byte
+	starts []int
+}
+
+func indexSourceLines(src []byte) *sourceLines {
+	if len(src) == 0 {
+		return nil
+	}
+	starts := make([]int, 1, 1+len(src)/32)
+	for i, c := range src {
+		if c == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	return &sourceLines{src: src, starts: starts}
+}
+
+func (s *sourceLines) text(line int) string {
+	if s == nil || line <= 0 || line > len(s.starts) {
+		return ""
+	}
+	start := s.starts[line-1]
+	end := len(s.src)
+	if line < len(s.starts) {
+		end = s.starts[line] - 1
+	}
+	if start > end {
+		return ""
+	}
+	return string(s.src[start:end])
+}
+
+func (s *sourceLines) methodCallCount(line int, name string) int {
+	text := s.text(line)
+	if text == "" || name == "" {
+		return 0
+	}
+	count := 0
+	for i := 0; i+len(name) <= len(text); i++ {
+		if text[i:i+len(name)] != name {
+			continue
+		}
+		if i > 0 && identByte(text[i-1]) {
+			continue
+		}
+		j := i + len(name)
+		if j < len(text) && identByte(text[j]) {
+			continue
+		}
+		for j < len(text) && (text[j] == ' ' || text[j] == '\t') {
+			j++
+		}
+		if j < len(text) && text[j] == '(' {
+			count++
+		}
+	}
+	return count
+}
+
+func identByte(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
+}
+
+func fileSemanticFingerprint(nodes []*graph.Node) string {
+	for _, n := range nodes {
+		if n != nil && n.Kind == graph.KindFile {
+			return stringMeta(n.Meta, sourceSemanticFingerprintMeta)
+		}
+	}
+	return ""
+}
+
+func fileMetadataFingerprint(nodes []*graph.Node) string {
+	for _, n := range nodes {
+		if n != nil && n.Kind == graph.KindFile {
+			return stringMeta(n.Meta, sourceMetadataFingerprintMeta)
+		}
+	}
+	return ""
+}
+
+// fileLinesUnchanged reports that prior edges still sit on the lines the fresh
+// extraction will use. The semantic fingerprint ignores line numbers, so a
+// blank-line shift can keep it and still move every later line. The metadata
+// fingerprint includes those lines.
+func fileLinesUnchanged(prior, fresh []*graph.Node) bool {
+	semantic := fileSemanticFingerprint(prior)
+	metadata := fileMetadataFingerprint(prior)
+	return semantic != "" && metadata != "" &&
+		semantic == fileSemanticFingerprint(fresh) &&
+		metadata == fileMetadataFingerprint(fresh)
+}
+
+// fanoutSourceLines indexes src once when the file has override fan-out.
+// A file with no fan-out does not need the line counts.
+func fanoutSourceLines(nodes []*graph.Node, outByNode map[string][]*graph.Edge, src []byte) *sourceLines {
+	if len(src) == 0 || !fileHasOverrideFanout(nodes, outByNode) {
+		return nil
+	}
+	return indexSourceLines(src)
+}
+
+// priorCallSource returns src only when it is the source the prior edges were
+// recorded from. A changed file's new lines must not decide whether an old
+// call site was unique.
+func priorCallSource(unchanged bool, src []byte) []byte {
+	if !unchanged {
+		return nil
+	}
+	return src
+}
+
+// stagePriorLinesStable reports that a batch stage's prior edges still match
+// the source about to be reused. Semantic equality alone is not enough: that
+// fingerprint ignores line numbers.
+func stagePriorLinesStable(stage *incrementalBatchStage) bool {
+	if stage == nil {
+		return false
+	}
+	return stage.storedGraph.semantic != "" && stage.storedGraph.metadata != "" &&
+		stage.probe.fingerprints.semantic == stage.storedGraph.semantic &&
+		stage.probe.fingerprints.metadata == stage.storedGraph.metadata
+}
+
 // captureIncrementalState snapshots, in one walk of the file's outgoing edges:
 //   - reuse: resolved in-repo edges keyed by source shape, so an unchanged
 //     reference recovers its exact target (ambiguous keys poisoned to nil).
@@ -499,6 +823,10 @@ func applyReuseResolutionTag(e *graph.Edge, res string) {
 // external:: edges are neither reused nor skipped here: they are not
 // IsUnresolvedTarget, so the resolver already leaves them alone.
 func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKey]*reuseVal, priorUnresolved []*graph.Edge, vis csharpVisibilityStamp) {
+	return captureIncrementalStateSrc(g, graphPath, nil)
+}
+
+func captureIncrementalStateSrc(g graph.Store, graphPath string, src []byte) (reuse map[reuseKey]*reuseVal, priorUnresolved []*graph.Edge, vis csharpVisibilityStamp) {
 	reuse = map[reuseKey]*reuseVal{}
 	nodes := g.GetFileNodes(graphPath)
 	vis = csharpVisibilityStampForNodes(nodes)
@@ -531,6 +859,8 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 	if len(targetIDs) > 0 {
 		targets = g.GetNodesByIDs(targetIDs)
 	}
+	lines := fanoutSourceLines(nodes, byNode, src)
+	confirmed := confirmedCallSites(nodes, byNode, targets, lines)
 	for _, n := range nodes {
 		if n == nil {
 			continue
@@ -546,7 +876,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 				poisonUnresolvedJSReuseEdge(reuse, e)
 				continue
 			}
-			if !reuseKeyClaimant(e) {
+			if !reuseKeyClaimant(e) || isShadowedOverrideDispatchFanout(e, confirmed, targets) || overrideFanoutBesideBoundCallLines(e, byNode[n.ID], targets, lines) {
 				continue
 			}
 			tgt := targets[e.To]
@@ -577,7 +907,11 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 // would otherwise lose. A target absent from BOTH the graph and newIDs was
 // genuinely deleted and is still skipped.
 func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]*reuseVal, newIDs map[string]struct{}) int {
-	if len(idx) == 0 {
+	return applyResolvedOutEdgesRestoring(g, edges, idx, newIDs, nil)
+}
+
+func applyResolvedOutEdgesRestoring(g graph.Store, edges []*graph.Edge, idx map[reuseKey]*reuseVal, newIDs map[string]struct{}, lines map[lineReuseKey]*reuseVal) int {
+	if len(idx) == 0 && len(lines) == 0 {
 		return 0
 	}
 	// Determine the small set of captured targets actually referenced by this
@@ -591,6 +925,9 @@ func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]
 	targetIDSet := make(map[string]struct{})
 	for _, e := range edges {
 		v := lookupReuseVal(idx, e)
+		if v == nil {
+			v = lookupLineReuse(lines, e)
+		}
 		if v == nil {
 			continue // miss, poisoned key, or a target a global pass owns
 		}
@@ -787,6 +1124,9 @@ func (idx *Indexer) reresolveCSharpGlobalUsingDependents(changed []string, exclu
 		}
 	}
 	idx.observeIncrementalCatchup("resolve", resolveList)
+	if batch != nil {
+		batch.csharpDependentsResolved = true
+	}
 	batch.recordResolveStats(idx.resolver.ResolveFilesAndIncoming(resolveList))
 }
 
@@ -822,8 +1162,14 @@ func rustImportedCall(e *graph.Edge) bool {
 	return e.Kind == graph.EdgeCalls && (e.Meta["resolution"] == "rust_use" || e.CrossRepo && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil))
 }
 
+// kotlinImportedCall reports a Kotlin call of a name that its file imports. The
+// import decides its target, and an edit can change the import alone.
+func kotlinImportedCall(e *graph.Edge) bool {
+	return e.Meta["kotlin_import"] != nil
+}
+
 func reusableResolvedEdge(e *graph.Edge) bool {
-	if e == nil || e.To == "" || rustImportedCall(e) {
+	if e == nil || e.To == "" || rustImportedCall(e) || kotlinImportedCall(e) {
 		return false
 	}
 	if _, exact := e.Meta[graph.JSBindingNameMeta]; exact {
@@ -876,6 +1222,12 @@ func edgeReceiverType(e *graph.Edge) string {
 	if e.Meta["scope_kind"] == "unqualified" {
 		return "cpp:bare"
 	}
+	// `fmt::format()` and `text::format()` are different functions, and
+	// `using namespace` decides which `detail::format()` is meant.
+	if q, _ := e.Meta["scope_qualifier"].(string); q != "" {
+		around, _ := e.Meta["scope_lookup"].(string)
+		return "cpp::" + q + "|" + around
+	}
 	return ""
 }
 
@@ -883,12 +1235,17 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
-	storeBinding, refContext, csharpReceiver          string
+	rustChainRoot                                     string
+	storeBinding, refContext, staticReceiver          string
+	swiftImports                                      string
 	rustParentGlob                                    bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
 	// import path so a different module's same-named symbol gets a fresh lookup.
 	pythonImport string
 	pythonAttr   bool
+	// The class name and source line can stay identical while its import moves.
+	// Compare the module for both same-line carry and resolved-edge reuse.
+	parentImport string
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
 	// binds the first to the caller's own file and may leave the second
@@ -897,28 +1254,44 @@ type bindingQualifier struct {
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
-	return bindingQualifier{
+	q := bindingQualifier{
 		factory:          stringMeta(e.Meta, "receiver_expr"),
 		rustPath:         stringMeta(e.Meta, "rust_path"),
 		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
+		rustChainRoot:    stringMeta(e.Meta, "rust_chain_root"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
-		csharpReceiver:   csharpReceiver(e),
+		staticReceiver:   staticReceiver(e),
+		swiftImports:     stringMeta(e.Meta, "swift_imports"),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
+		parentImport:     stringMeta(e.Meta, graph.ParentImportMeta),
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
+	// Async descriptors replace ordinary receiver expressions and use
+	// their own pipe-delimited grammar. Never reuse a previous factory.
+	if expr := stringMeta(e.Meta, "rust_async_recv_expr"); expr != "" {
+		q.rustReceiverExpr = expr
+	}
+	return q
 }
 
-// csharpReceiver returns what stands before the member in a C# call, if the file does not
-// tell its type. That may be the name of a class. StringAssert.AreEqual of the repository
-// and Assert.AreEqual of a library are then two calls, and only the first has a target.
-func csharpReceiver(e *graph.Edge) string {
-	switch path.Ext(e.FilePath) {
-	case ".cs", ".razor", ".cshtml":
+// staticReceiver separates same-named methods when the extractor knows the
+// receiver spelling but not its type. JS and TS also stamp receiver_name on
+// local variables: renaming one must not discard a confirmed call.
+func staticReceiver(e *graph.Edge) string {
+	if e.Meta == nil {
+		return ""
+	}
+	switch ExtractorLangForFile(e.FilePath) {
+	case "csharp", "java", "kotlin", "python":
 		return stringMeta(e.Meta, "receiver_name")
+	case "ruby":
+		return stringMeta(e.Meta, "recv_const")
+	case "php":
+		return stringMeta(e.Meta, "scope_kind")
 	}
 	return ""
 }
@@ -932,9 +1305,12 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
+	}
+	if q.rustParentGlob {
+		key = append(key, 'g')
 	}
 	if q.receiverSelf {
 		key = append(key, 's')
@@ -943,6 +1319,18 @@ func (q bindingQualifier) reuseKey() string {
 		key = append(key, 'a')
 	}
 	return string(key)
+}
+
+// rustSelfFieldMethod returns the method in rust_self_field/self.<field>.<method>.
+func rustSelfFieldMethod(raw string) string {
+	rest, ok := strings.CutPrefix(raw, "rust_self_field/")
+	if !ok {
+		return ""
+	}
+	if i := strings.LastIndex(rest, "."); i >= 0 && i+1 < len(rest) {
+		return rest[i+1:]
+	}
+	return ""
 }
 
 // reuseIdentifier mirrors resolver.identifierFromTarget for the reuse key:

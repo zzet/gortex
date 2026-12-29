@@ -6,8 +6,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/assert"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 func TestPickKind_Priority(t *testing.T) {

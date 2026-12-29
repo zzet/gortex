@@ -2,6 +2,7 @@ package languages
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -60,6 +61,14 @@ const qSwiftAll = `
     (navigation_expression
       (navigation_suffix (simple_identifier) @callm.name)) @callm.nav) @callm.expr
 
+  ; The grammar can bind a call's arguments to an operator expression that
+  ; ends in the callee: x + y.map { }, !a.contains { }, .b.c(), copy.append(x).
+  (call_expression
+    . [(prefix_expression) (additive_expression) (multiplicative_expression)
+       (comparison_expression) (equality_expression) (conjunction_expression)
+       (disjunction_expression) (nil_coalescing_expression) (range_expression)
+       (infix_expression) (bitwise_operation)] @callx.head) @callx.expr
+
   ; A dotted generic call with value arguments, e.g. obj.f<T>(x: 1),
   ; can parse as two comparisons. Reuse the member call's captures.
   (comparison_expression
@@ -110,9 +119,10 @@ type swiftDeferredCall struct {
 
 type swiftTypeRange struct {
 	name        string
-	startLine   int  // 0-based
-	endLine     int  // 0-based
-	objcMembers bool // class declared @objcMembers -- exposes all members to ObjC
+	startLine   int    // 0-based
+	endLine     int    // 0-based
+	objcMembers bool   // class declared @objcMembers -- exposes all members to ObjC
+	path        string // what an extension writes, if more than the name: Outer.Name
 }
 
 func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
@@ -198,6 +208,9 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
+			if swiftArgsOnNextLine(expr.Node) {
+				break
+			}
 			calls = append(calls, swiftDeferredCall{
 				name: m.Captures["call.name"].Text,
 				line: expr.StartLine + 1,
@@ -209,6 +222,9 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 				break
 			}
 			expr := m.Captures["callm.expr"]
+			if swiftArgsOnNextLine(expr.Node) {
+				break
+			}
 			recv := ""
 			if nav := m.Captures["callm.nav"]; nav != nil && nav.Node != nil && nav.Node.NamedChildCount() > 0 {
 				recv = strings.TrimSpace(nav.Node.NamedChild(0).Content(src))
@@ -219,6 +235,17 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 				isMember: true,
 				receiver: recv,
 			})
+
+		case m.Captures["callx.expr"] != nil:
+			expr := m.Captures["callx.expr"]
+			if name, recv, isMember, ok := swiftWrappedCallee(m.Captures["callx.head"].Node, src); ok {
+				calls = append(calls, swiftDeferredCall{
+					name:     name,
+					line:     expr.StartLine + 1,
+					isMember: isMember,
+					receiver: recv,
+				})
+			}
 
 		case m.Captures["ctor.expr"] != nil:
 			expr := m.Captures["ctor.expr"]
@@ -318,6 +345,7 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
 	captureAppleUIRoles(result, root, filePath, src)
+	linkSwiftOuterOwners(filePath, typeRanges, result)
 	return result, nil
 }
 
@@ -370,6 +398,9 @@ func (e *SwiftExtractor) emitTypeContainer(m parser.QueryResult, prefix, filePat
 			flavor = "enum"
 		}
 		meta["type_flavor"] = flavor
+		if outer := swiftOuterType(def.Node, src); outer != "" {
+			meta["swift_outer"] = outer
+		}
 		if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 			meta["doc"] = doc
 		}
@@ -830,9 +861,9 @@ func swiftExtensionRanges(src []byte) []swiftTypeRange {
 	s := string(src)
 	var ranges []swiftTypeRange
 	for _, loc := range swiftExtensionRe.FindAllStringSubmatchIndex(s, -1) {
-		typeName := s[loc[2]:loc[3]]
+		typeName, written := s[loc[2]:loc[3]], ""
 		if i := strings.LastIndexByte(typeName, '.'); i >= 0 {
-			typeName = typeName[i+1:]
+			typeName, written = typeName[i+1:], typeName
 		}
 		rel := strings.IndexByte(s[loc[1]:], '{')
 		if rel < 0 {
@@ -847,6 +878,7 @@ func swiftExtensionRanges(src []byte) []swiftTypeRange {
 			name:      typeName,
 			startLine: strings.Count(s[:open], "\n"),
 			endLine:   strings.Count(s[:end], "\n"),
+			path:      written,
 		})
 	}
 	return ranges
@@ -1048,4 +1080,77 @@ func swiftUserTypePath(userType *sitter.Node, src []byte) []string {
 		}
 	}
 	return path
+}
+
+// swiftOuterType returns the name of the type or extension that a type is
+// declared in, or "".
+func swiftOuterType(decl *sitter.Node, src []byte) string {
+	if decl == nil {
+		return ""
+	}
+	for p := decl.Parent(); p != nil; p = p.Parent() {
+		if p.Type() == "class_declaration" {
+			if name := p.ChildByFieldName("name"); name != nil {
+				written := strings.TrimSpace(name.Content(src))
+				return written[strings.LastIndexByte(written, '.')+1:]
+			}
+		}
+	}
+	return ""
+}
+
+// linkSwiftOuterOwners leaves the owner of an extension's members open if the
+// file does not declare the type. receiver_type keeps the path of a nested one,
+// and swift_imports the modules that the type can come from.
+func linkSwiftOuterOwners(filePath string, typeRanges []swiftTypeRange, result *parser.ExtractionResult) {
+	declared := make(map[string]struct{}, len(result.Nodes))
+	for _, n := range result.Nodes {
+		declared[n.ID] = struct{}{}
+	}
+	imports := swiftImportedModules(result.Edges)
+	for _, e := range result.Edges {
+		name, inFile := strings.CutPrefix(e.To, filePath+"::")
+		if e.Kind != graph.EdgeMemberOf || !inFile {
+			continue
+		}
+		if _, ok := declared[e.To]; ok {
+			continue
+		}
+		tr, ok := findEnclosingSwiftTypeRange(typeRanges, e.Line-1)
+		if !ok || tr.name != name {
+			continue
+		}
+		e.To = graph.UnresolvedMarker + name
+		e.Meta = make(map[string]any, 2)
+		if tr.path != "" {
+			e.Meta["receiver_type"] = tr.path
+		}
+		if imports != "" {
+			e.Meta["swift_imports"] = imports
+		}
+	}
+}
+
+// swiftImportedModules returns the modules a file imports, separated by commas,
+// with an @ in front of those it also sees the internal types of.
+// Every member keeps them, so an implausibly long list is dropped.
+func swiftImportedModules(edges []*graph.Edge) string {
+	var modules []string
+	for _, e := range edges {
+		written, ok := strings.CutPrefix(e.To, "unresolved::import::")
+		if words := strings.Fields(written); ok && e.Kind == graph.EdgeImports && len(words) > 0 {
+			// `struct Model.Queue`, `@testable import Model`
+			module, _, _ := strings.Cut(words[len(words)-1], ".")
+			if words[0] == "@testable" {
+				module = "@" + module
+			}
+			modules = append(modules, module)
+		}
+	}
+	slices.Sort(modules)
+	joined := strings.Join(slices.Compact(modules), ",")
+	if len(joined) > maxOwnerEvidence {
+		return ""
+	}
+	return joined
 }

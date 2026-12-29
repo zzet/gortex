@@ -107,6 +107,11 @@ func TestParseFirstNonErrorReturnType(t *testing.T) {
 			sig:  "func(ctx context.Context) (*pkg.Resp, error)",
 			want: "*pkg.Resp",
 		},
+		{
+			name: "typescript header",
+			sig:  "function load(id: string): User",
+			want: "",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

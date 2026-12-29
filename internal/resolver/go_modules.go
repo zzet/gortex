@@ -14,13 +14,16 @@ import (
 
 const goSelectorMeta = "go_selector"
 
-// SetGoModules supplies root go.mod identities keyed by tracked repository
-// prefix. Graph paths are relative to these roots, not to the module name.
+// SetGoModules supplies go.mod identities keyed by the graph path of their
+// folder: the tracked repository prefix for a root go.mod, a folder below it for
+// a nested one. Graph paths are relative to these folders, not to the module name.
 func (r *Resolver) SetGoModules(modules map[string]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.goModules = maps.Clone(modules)
-	r.goModulePaths = indexGoModulePaths(modules)
+	published := maps.Clone(modules)
+	r.goModules = published
+	r.publishedGoModules.Store(&published)
+	r.goModulePaths, r.goModuleRepos = indexGoModulePaths(modules), indexGoModuleRepos(modules)
 }
 
 // SetCrossWorkspaceDepLookup installs the same boundary policy used by the
@@ -37,6 +40,21 @@ func (r *Resolver) SetGoModuleLookup(lookup func() map[string]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.goModuleLookup = lookup
+	r.publishedGoModules.Store(nil)
+}
+
+// GoModules returns the Go module paths keyed as in SetGoModules, as the last
+// resolve pass published them. It does not wait for a running pass: it takes the
+// resolver lock only when nothing is published yet. The map is shared, so
+// callers must not change it.
+func (r *Resolver) GoModules() map[string]string {
+	if published := r.publishedGoModules.Load(); published != nil {
+		return *published
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refreshGoModules()
+	return r.goModules
 }
 
 // refreshGoModules runs under the resolver lock before pass workers start.
@@ -48,9 +66,10 @@ func (r *Resolver) refreshGoModules() {
 	if r.goModuleLookup != nil {
 		modules := r.goModuleLookup()
 		if !maps.Equal(modules, r.goModules) {
-			r.goModulePaths = indexGoModulePaths(modules)
+			r.goModulePaths, r.goModuleRepos = indexGoModulePaths(modules), indexGoModuleRepos(modules)
 		}
 		r.goModules = modules
+		r.publishedGoModules.Store(&modules)
 	}
 }
 
@@ -90,6 +109,9 @@ func (r *Resolver) pendingGoModuleExtern(e *graph.Edge) bool {
 	}
 	ownModule := r.goModules[caller]
 	longest := r.goModulePaths.longest(importPath)
+	if longest != "" && longest == r.goModulePaths.nested(importPath, caller) && !r.goModulePaths.root(longest) {
+		return false // the caller's repository holds that module, below its root
+	}
 	if len(longest) > len(ownModule) {
 		return true
 	}
@@ -103,7 +125,24 @@ func (r *Resolver) pendingGoModuleExtern(e *graph.Edge) bool {
 // It is all there is when e's source names none, as an argument does that is
 // the result of a call into another module.
 func (r *Resolver) recordingRepo(e *graph.Edge) string {
-	if prefix := graph.RepoPrefixOfID(e.FilePath); r.goModules[prefix] != "" {
+	return r.goModuleRepos.recording(e)
+}
+
+// goModuleRepos are the repositories with a go.mod, in the root or below.
+type goModuleRepos map[string]bool
+
+func indexGoModuleRepos(modules map[string]string) goModuleRepos {
+	repos := make(goModuleRepos)
+	for folder, module := range modules {
+		if repo, _, _ := strings.Cut(folder, "/"); module != "" {
+			repos[repo] = true
+		}
+	}
+	return repos
+}
+
+func (repos goModuleRepos) recording(e *graph.Edge) string {
+	if prefix := graph.RepoPrefixOfID(e.FilePath); repos[prefix] {
 		return prefix
 	}
 	return ""
@@ -120,28 +159,32 @@ func (r *Resolver) resolveGoModuleExtern(e *graph.Edge, importPath, callerRepo s
 	if !strings.HasSuffix(e.FilePath, ".go") {
 		return false
 	}
-	replacement, replaced := goModuleReplacementFor(r.goModuleReplacements, callerRepo, importPath)
-	match := goModulePreciseLocal(r.goModules, importPath, candidates, callerRepo, replacement.Directory)
+	own := callerRepo
+	if own == "" {
+		own = r.recordingRepo(e)
+	}
+	replacement, replaced := goModuleReplacementFor(r.goModuleReplacements, own, importPath)
+	match := goModulePreciseLocal(r.goModules, r.goModulePaths, importPath, candidates, own, replacement.Directory)
 	if match.node == nil && replaced {
 		return false
 	}
 	if match.node == nil && r.pendingGoModuleExtern(e) {
 		var remote []*graph.Node
 		for _, candidate := range candidates {
-			if candidate.RepoPrefix != callerRepo {
+			if candidate.RepoPrefix != own {
 				remote = append(remote, candidate)
 			}
 		}
-		match = goModuleCandidate(r.goModules, importPath, remote,
-			callerRepo, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
+		match = goModuleCandidate(r.goModules, r.goModulePaths, importPath, remote,
+			own, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
 	} else if match.node == nil {
-		match = goModuleCandidate(r.goModules, importPath, candidates,
-			callerRepo, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
+		match = goModuleCandidate(r.goModules, r.goModulePaths, importPath, candidates,
+			own, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
 	}
 	if match.node == nil {
 		return false
 	}
-	bindGoModuleEdge(e, match.node, match.proven, callerRepo, r.goModules[callerRepo], r.goModuleReplacements)
+	bindGoModuleEdge(e, match.node, match.proven, own, r.goModules[own], r.goModuleReplacements)
 	stats.Resolved++
 	return true
 }
@@ -179,6 +222,41 @@ func goRootDir(repoPrefix string) string {
 	return repoPrefix
 }
 
+// bindGoRootPackage links e to the package that goRootPackageByClause finds. The
+// link keeps its import path: when the declaration moves to another file, the
+// name alone doesn't say which package it was.
+func (r *Resolver) bindGoRootPackage(e *graph.Edge, importPath, repo string, candidates []*graph.Node, gate goImportCandidateGate) bool {
+	if trackedGoImport(r.goModulePaths, importPath) {
+		return false
+	}
+	c := r.goRootPackageByClause(e, importPath, repo, candidates, gate)
+	if c == nil {
+		return false
+	}
+	e.Meta = maps.Clone(e.Meta)
+	if e.Meta == nil {
+		e.Meta = make(map[string]any)
+	}
+	e.Meta[goSelectorMeta] = importPath + "::" + c.Name
+	e.To = c.ID
+	e.CrossRepo = false
+	return true
+}
+
+// goRootPackageGuardKeep reports whether the import path that e has kept still
+// means the root package that target is in.
+func (r *Resolver) goRootPackageGuardKeep(e *graph.Edge, target *graph.Node) bool {
+	spec, _ := e.Meta[goSelectorMeta].(string)
+	importPath, ok := strings.CutSuffix(spec, "::"+target.Name)
+	if !ok || trackedGoImport(r.goModulePaths, importPath) {
+		return false
+	}
+	probe := *e
+	probe.To = graph.UnresolvedMarker + "extern::" + spec
+	gate := r.goImportGateForEdge(&probe, importPath)
+	return r.goRootPackageByClause(&probe, importPath, r.callerRepoPrefix(e), []*graph.Node{target}, gate) != nil
+}
+
 // goRootPackageByClause finds an imported name in the package at the root of a
 // repository without a go.mod. The package clause must match the import, and
 // the repository must show that it lives at that path (goRootPathProven).
@@ -201,7 +279,7 @@ func (r *Resolver) goRootPackageByClause(e *graph.Edge, importPath, repo string,
 	}
 	var match *graph.Node
 	for _, c := range candidates {
-		if c.RepoPrefix == repo && c.Language == "go" && goPackageLevelKind(c.Kind) && r.dirFor(c.FilePath) == root && r.goPackageForNode(c) == name {
+		if c.RepoPrefix == repo && c.Language == "go" && goPackageLevelKind(c.Kind) && r.dirFor(c.FilePath) == root && r.goPackageForNode(c) == name && !goExternalTestPackage(c.FilePath, name) {
 			match = pickGoModuleCandidate(match, c)
 		}
 	}
@@ -277,8 +355,9 @@ func (r *Resolver) goFolderInRepo(repo, folder string) bool {
 	return false
 }
 
-func goModulePreciseLocal(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) goModuleMatch {
+func goModulePreciseLocal(modules map[string]string, paths goModulePathIndex, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) goModuleMatch {
 	ownModule := modules[callerRepo]
+	nestedDir := paths.nestedDir(importPath, callerRepo)
 	ownDir := ""
 	ownSelector := ownModule != "" && (importPath == ownModule || strings.HasPrefix(importPath, ownModule+"/"))
 	if ownSelector {
@@ -294,6 +373,9 @@ func goModulePreciseLocal(modules map[string]string, importPath string, candidat
 			}
 			ownDir = callerRepo + rel
 		}
+	}
+	if nestedDir != "" {
+		ownSelector, ownDir = true, nestedDir
 	}
 	var exact, fallback *graph.Node
 	exactCount := 0
@@ -332,10 +414,11 @@ func goModulePreciseLocal(modules map[string]string, importPath string, candidat
 	return goModuleMatch{}
 }
 
-func goModuleCandidate(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, sourceWS string, lookup CrossWorkspaceDepLookup) goModuleMatch {
-	if match := goModulePreciseLocal(modules, importPath, candidates, callerRepo, ""); match.node != nil {
+func goModuleCandidate(modules map[string]string, paths goModulePathIndex, importPath string, candidates []*graph.Node, callerRepo, sourceWS string, lookup CrossWorkspaceDepLookup) goModuleMatch {
+	if match := goModulePreciseLocal(modules, paths, importPath, candidates, callerRepo, ""); match.node != nil {
 		return match
 	}
+	own := paths.nested(importPath, callerRepo)
 	var match *graph.Node
 	longest := 0
 	ambiguous := false
@@ -344,12 +427,15 @@ func goModuleCandidate(modules map[string]string, importPath string, candidates 
 		if (c.Language != "" && c.Language != "go") || (c.Kind != graph.KindFunction && c.Kind != graph.KindType && c.Kind != graph.KindInterface) || goExternalTestPackage(c.FilePath, nodeGoPackage(c)) {
 			continue // a package selector does not name a receiver method or an external *_test package
 		}
-		module := modules[c.RepoPrefix]
+		dir := filePathDir(c.FilePath)
+		folder, module := goModuleOf(modules, c.RepoPrefix, dir)
 		if module == "" || (importPath != module && !strings.HasPrefix(importPath, module+"/")) {
 			continue
 		}
-		wantDir := c.RepoPrefix + strings.TrimPrefix(importPath, module)
-		if filePathDir(c.FilePath) != wantDir || !crossWorkspaceEligible(lookup, sourceWS, candidateWorkspaceID(c), importPath) {
+		if folder != c.RepoPrefix && len(module) <= len(own) {
+			continue // the caller's repository has that nested module itself
+		}
+		if dir != folder+strings.TrimPrefix(importPath, module) || !crossWorkspaceEligible(lookup, sourceWS, candidateWorkspaceID(c), importPath) {
 			continue
 		}
 		// Dedicated worktrees use <primary>@<admin>. Prefer a primary
@@ -469,22 +555,57 @@ func (r *Resolver) tryResolvePreservedGoSelector(e *graph.Edge, funcName string,
 	probe := *e
 	probe.To = graph.UnresolvedMarker + "extern::" + spec
 	gate := r.goImportGateForEdge(&probe, importPath)
-	if !r.resolveGoModuleExtern(&probe, importPath, r.callerRepoPrefix(e), gate.filterNodes(candidates), stats) {
-		return false
+	caller := r.callerRepoPrefix(e)
+	if !r.resolveGoModuleExtern(&probe, importPath, caller, gate.filterNodes(candidates), stats) {
+		if !r.bindGoRootPackage(&probe, importPath, caller, candidates, gate) {
+			if r.goModules[caller] != "" || trackedGoImport(r.goModulePaths, importPath) {
+				return false
+			}
+			// No file of the root package has the name now. By its name alone, the
+			// use would go to another package and stay there.
+			stats.Unresolved++
+			return true
+		}
+		stats.Resolved++
 	}
 	*e = probe
 	return true
 }
 
+// goModuleOf returns the module that dir, a folder of repo, belongs to: that of
+// the nearest go.mod at or above it, and the folder of that go.mod.
+func goModuleOf(modules map[string]string, repo, dir string) (folder, module string) {
+	if repo == "" {
+		return "", modules[""] // paths can be absolute here, and only the root is known
+	}
+	for folder = dir; strings.HasPrefix(folder, repo+"/"); folder = path.Dir(folder) {
+		if module = modules[folder]; module != "" {
+			return folder, module
+		}
+	}
+	return repo, modules[repo]
+}
+
+// goModulesIn returns the modules that the go.mod files of repo declare.
+func goModulesIn(modules map[string]string, repo string) []string {
+	var in []string
+	for folder, module := range modules {
+		if module != "" && (folder == repo || strings.HasPrefix(folder, repo+"/")) {
+			in = append(in, module)
+		}
+	}
+	return in
+}
+
 // Index module paths once per snapshot; import lookups depend only on path depth.
-// Each path lists the repositories whose root go.mod declares it.
+// Each path lists the folders whose go.mod declares it.
 type goModulePathIndex map[string][]string
 
 func indexGoModulePaths(modules map[string]string) goModulePathIndex {
 	paths := make(goModulePathIndex, len(modules))
-	for repo, module := range modules {
+	for folder, module := range modules {
 		if module != "" {
-			paths[module] = append(paths[module], repo)
+			paths[module] = append(paths[module], folder)
 		}
 	}
 	return paths
@@ -502,6 +623,42 @@ func (paths goModulePathIndex) longest(importPath string) string {
 		path = path[:sep]
 	}
 	return ""
+}
+
+// root reports whether module is declared in the root of a repository.
+func (paths goModulePathIndex) root(module string) bool {
+	return slices.ContainsFunc(paths[module], func(folder string) bool { return !strings.Contains(folder, "/") })
+}
+
+// nested returns the longest module path of importPath that a go.mod below the
+// root of repo declares.
+func (paths goModulePathIndex) nested(importPath, repo string) string {
+	for module := paths.longest(importPath); module != ""; module = paths.longest(path.Dir(module)) {
+		if slices.ContainsFunc(paths[module], func(folder string) bool { return strings.HasPrefix(folder, repo+"/") }) {
+			return module
+		}
+	}
+	return ""
+}
+
+// nestedDir returns the folder of importPath's package if it belongs to a nested
+// module of repo. A copy of a module that a repository has in its root doesn't
+// count: without a replace directive, an import doesn't mean the copy.
+func (paths goModulePathIndex) nestedDir(importPath, repo string) string {
+	module := paths.nested(importPath, repo)
+	if module == "" || module != paths.longest(importPath) || paths.root(module) {
+		return ""
+	}
+	dir := ""
+	for _, folder := range paths[module] {
+		if strings.HasPrefix(folder, repo+"/") {
+			if dir != "" {
+				return "" // declared twice
+			}
+			dir = folder + strings.TrimPrefix(importPath, module)
+		}
+	}
+	return dir
 }
 
 func trackedGoImport(paths goModulePathIndex, importPath string) bool {
@@ -532,13 +689,14 @@ func (i *goForeignImport) admits(file graph.FileNodeIdentity) bool {
 	if !goImportableFile(file.FilePath) {
 		return false
 	}
-	dir, module := filePathDir(file.FilePath), i.modules[file.RepoPrefix]
+	dir := filePathDir(file.FilePath)
+	folder, module := goModuleOf(i.modules, file.RepoPrefix, dir)
 	if module == "" || dir == i.importPath {
 		return true
 	}
 	base, _, _ := gomodule.SplitPathVersion(module)
 	rest, within := strings.CutPrefix(i.importPath, base)
-	return within && !i.replaced && dir == file.RepoPrefix+rest
+	return within && !i.replaced && dir == folder+rest
 }
 
 // file returns the first file of the imported package. The repository is the one
@@ -550,20 +708,25 @@ func (i *goForeignImport) file(dirs map[string][]graph.FileNodeIdentity, workspa
 	if i.replaced {
 		return none, false
 	}
-	own := i.modules[i.callerRepo]
+	own, nested := i.modules[i.callerRepo], i.paths.nested(i.importPath, i.callerRepo)
 	for module := i.paths.longest(i.importPath); module != "" && module != own; module = i.paths.longest(path.Dir(module)) {
 		var match graph.FileNodeIdentity
 		priority, ambiguous := -1, false
-		for _, repo := range i.paths[module] {
-			files := dirs[repo+strings.TrimPrefix(i.importPath, module)]
+		for _, folder := range i.paths[module] {
+			if len(module) <= len(nested) && strings.Contains(folder, "/") {
+				continue // the caller's repository has that nested module itself
+			}
+			dir := folder + strings.TrimPrefix(i.importPath, module)
+			files := dirs[dir]
 			first := slices.IndexFunc(files, func(file graph.FileNodeIdentity) bool {
-				return file.RepoPrefix == repo && goImportableFile(file.FilePath)
+				in, _ := goModuleOf(i.modules, file.RepoPrefix, dir)
+				return in == folder && goImportableFile(file.FilePath)
 			})
 			if first < 0 || !crossWorkspaceEligible(lookup, workspace, fileCandidateWorkspaceID(files[first]), i.importPath) {
 				continue
 			}
 			rank := 0
-			if !strings.Contains(repo, "@") {
+			if !strings.Contains(files[first].RepoPrefix, "@") {
 				rank = 1
 			}
 			if rank > priority {

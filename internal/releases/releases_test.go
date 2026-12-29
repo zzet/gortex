@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -348,5 +349,19 @@ func TestReleaseNodeID(t *testing.T) {
 		if got != c.want {
 			t.Errorf("ReleaseNodeID(%q,%q) = %q, want %q", c.prefix, c.tag, got, c.want)
 		}
+	}
+}
+
+func TestFilesAtTag_NonASCIIName(t *testing.T) {
+	dir := setupTaggedRepo(t)
+	runCmd(t, dir, "git", "config", "core.quotePath", "true")
+	writeFile(t, filepath.Join(dir, "café.go"), "package main\n")
+	runCmd(t, dir, "git", "add", "café.go")
+	runCmd(t, dir, "git", "commit", "-q", "-m", "v03")
+	runCmd(t, dir, "git", "tag", "v0.3")
+
+	files := FilesAtTag(dir, "v0.3")
+	if !slices.Contains(files, "café.go") {
+		t.Errorf("FilesAtTag = %q, want it to contain %q", files, "café.go")
 	}
 }

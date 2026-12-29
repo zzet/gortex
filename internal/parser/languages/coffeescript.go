@@ -8,13 +8,26 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 )
 
+const (
+	coffeeString  = `"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`
+	coffeeComment = `##?(?:[^#\n].*)?\n|###(?:[^#]|##?[^#])*###`
+	coffeeOpen    = `\((?:[^()"'#\\]|\\.|` + coffeeString + `|` + coffeeComment + `|`
+	coffeeClose   = `)*\)`
+)
+
+// coffeeParams matches a parenthesized parameter list, whose default values
+// may hold parentheses of their own: `(a, b = (1))`, `(a, b = g(h()))`. The
+// parentheses inside strings and comments do not count.
+// Parentheses inside the list are read four levels deep.
+var coffeeParams = `(?:\([^()]*\)|` + strings.Repeat(coffeeOpen, 4) + `\([^()]*\)` + strings.Repeat(coffeeClose, 4) + `)`
+
 // CoffeeScript is indent-delimited and surfaces functions as
 // `name = (args) ->` (thin arrow) or `name = (args) =>` (bound/fat
 // arrow). `class Name [extends Parent]` defines a class. Top-level
 // `name = value` at column 0 is a plain variable binding. Module
 // loading uses CommonJS-style `require 'X'` or `require "X"`.
 var (
-	coffeeFuncRe   = regexp.MustCompile(`(?m)^\s*(\w+)\s*=\s*(?:\([^)]*\)\s*)?[-=]>`)
+	coffeeFuncRe   = regexp.MustCompile(`(?m)^\s*(\w+)\s*=\s*(?:(?:\(\s*)?` + coffeeParams + `\s*)?[-=]>`)
 	coffeeClassRe  = regexp.MustCompile(`(?m)^\s*class\s+(\w+)`)
 	coffeeVarRe    = regexp.MustCompile(`(?m)^(\w+)\s*=\s*[^=\->]`)
 	coffeeImportRe = regexp.MustCompile(`(?m)^\s*\w*\s*=?\s*require\s*\(?\s*['"]([^'"]+)['"]`)

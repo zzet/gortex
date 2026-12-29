@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -167,6 +168,66 @@ func isFixedNoLazyGitEnvKey(key string) bool {
 		if key == fixedKey {
 			return true
 		}
+	}
+	return false
+}
+
+// RepositoryMissing reports whether a failed Git command was run outside a
+// repository. A failed probe or a broken .git entry leaves the error intact.
+func RepositoryMissing(ctx context.Context, dir string, err error) bool {
+	var exitErr *exec.ExitError
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		!errors.As(err, &exitErr) || (exitErr.ExitCode() != 128 && exitErr.ExitCode() != 129) {
+		return false
+	}
+
+	var stderr bytes.Buffer
+	probeErr := RunCommand(ctx, dir, []string{"rev-parse", "--git-dir"}, func(cmd *exec.Cmd) {
+		cmd.Stderr = &stderr
+		// Only the probe needs a predictable diagnostic. Leave the original
+		// command's error in the user's locale.
+		cmd.Env = append(cmd.Env, "LC_ALL=C")
+	})
+	if !errors.As(probeErr, &exitErr) || exitErr.ExitCode() != 128 {
+		return false
+	}
+	first, tail, _ := strings.Cut(strings.TrimSpace(stderr.String()), "\n")
+	first = strings.TrimSuffix(first, "\r")
+	missing := first == "fatal: not a git repository (or any of the parent directories): .git" ||
+		(strings.HasPrefix(first, "fatal: not a git repository (or any parent up to mount point ") &&
+			strings.TrimSpace(tail) == "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).")
+	return missing && noGitMarker(ctx, dir) && ctx.Err() == nil
+}
+
+// Git can report no repository when it cannot read an existing .git entry.
+// Check for those markers only after Git's negative discovery result.
+func noGitMarker(ctx context.Context, dir string) bool {
+	if dir == "" {
+		dir = "."
+	}
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(root) {
+		root, err = filepath.Abs(root)
+		if err != nil {
+			return false
+		}
+		root, err = filepath.EvalSymlinks(root)
+		if err != nil {
+			return false
+		}
+	}
+	for ctx.Err() == nil {
+		if _, err := os.Lstat(filepath.Join(root, ".git")); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		parent := filepath.Dir(root)
+		if parent == root {
+			return true
+		}
+		root = parent
 	}
 	return false
 }
