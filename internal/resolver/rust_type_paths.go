@@ -41,7 +41,7 @@ func (r *Resolver) rustMountEvidenceFor(repo, file string) *rustMountEvidence {
 			}
 			for _, n := range nodes {
 				if n.Language != "rust" || n.RepoPrefix != repo || n.Kind != graph.KindType && n.Kind != graph.KindInterface ||
-					n.Meta["rust_block_local"] == true || n.Meta["rust_in_impl"] == true || n.Meta["type_flavor"] == "associated_type" {
+					n.Meta["synthetic"] == true || n.Meta["rust_block_local"] == true || n.Meta["rust_in_impl"] == true || n.Meta["type_flavor"] == "associated_type" {
 					continue
 				}
 				scope, _ := n.Meta["scope_mod"].(string)

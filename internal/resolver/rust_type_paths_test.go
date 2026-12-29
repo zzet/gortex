@@ -103,6 +103,17 @@ pub struct Other;
 		rustTypePathTarget(t, g, "src/lib.rs::Statement.row", graph.EdgeTypedAs))
 }
 
+// An attribute use is not a declaration in its file's module.
+func TestRustQualifiedTypeIgnoresSyntheticAttribute(t *testing.T) {
+	g := rustTypePathGraph(t, map[string]string{
+		"src/lib.rs": `#[derive(Debug)]
+pub struct S;
+pub struct Holder { pub value: crate::Debug }
+`,
+	})
+	require.Equal(t, "unresolved::Debug", rustTypePathTarget(t, g, "src/lib.rs::Holder.value", graph.EdgeTypedAs))
+}
+
 // A module-private type used inside its own module binds there, not
 // to an exported same-named type elsewhere.
 func TestRustModulePrivateTypeBindsInSameModule(t *testing.T) {
