@@ -559,8 +559,8 @@ func (r *VerifyResult) checkRustTrait(g graph.Reader, node *graph.Node, oldSig, 
 		declaration = ""
 		var unresolved string
 		for _, e := range g.GetOutEdges(node.ID) {
-			if e.Kind == graph.EdgeOverrides && graph.IsUnresolvedTarget(e.To) {
-				unresolved = e.To
+			if target := graph.RustOverrideOpenTarget(e); target != "" {
+				unresolved = target
 			} else if isRustTraitOverride(e) {
 				declaration = e.To
 				break

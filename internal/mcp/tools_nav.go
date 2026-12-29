@@ -380,7 +380,7 @@ func (s *Server) navRead(ctx context.Context, req mcp.CallToolRequest, eng engin
 	// no editable line range; serve their source read-only instead of the
 	// "no line range" note.
 	if externalNode(node) {
-		src := externalDeclarationSource(ctx, node, 0)
+		src := s.externalDeclarationSource(ctx, node, 0, false)
 		// The root lookup waits on the request context; if the
 		// deadline fired there, surface it rather than answering a
 		// dead request.
@@ -410,11 +410,11 @@ func (s *Server) navRead(ctx context.Context, req mcp.CallToolRequest, eng engin
 	if resolveErr != nil {
 		return mcp.NewToolResultError(resolveErr.Error()), nil
 	}
-	source, startLine, _, err := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0)
+	source, startLine, _, err := s.readServedNodeLines(ctx, node, absPath)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("nav read: could not read source: %v", err)), nil
 	}
-	payload["source"] = source
+	payload["source"] = s.redactNodeForRead(node, source)
 	payload["start_line"] = startLine
 	payload["end_line"] = node.EndLine
 	return s.respondJSONOrTOON(ctx, req, payload)

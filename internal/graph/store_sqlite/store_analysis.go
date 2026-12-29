@@ -329,11 +329,11 @@ func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 
 // StructuralParentEdges returns every Extends / Implements / Composes
 // edge whose endpoints are both Type / Interface, projected as (FromID,
-// ToID, FromKind, ToKind, Origin). Endpoints that aren't both type /
+// ToID, FromKind, ToKind, FromLanguage, Origin). Endpoints that aren't both type /
 // interface are filtered server-side. Empty graph or no matching edges
 // returns nil.
 func (s *Store) StructuralParentEdges() []graph.StructuralParentEdgeRow {
-	q := `SELECT nf.id, nt.id, nf.kind, nt.kind, e.origin
+	q := `SELECT nf.id, nt.id, nf.kind, nt.kind, nf.language, e.origin
 FROM edges e` + edgesByKindHint + `
 CROSS JOIN nodes nf ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
 CROSS JOIN nodes nt ON nt.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND nt.view_gen = e.view_gen
@@ -356,16 +356,17 @@ ORDER BY e.id`
 
 	var out []graph.StructuralParentEdgeRow
 	for rows.Next() {
-		var fromID, toID, fromKind, toKind, origin string
-		if err := rows.Scan(&fromID, &toID, &fromKind, &toKind, &origin); err != nil {
+		var fromID, toID, fromKind, toKind, fromLanguage, origin string
+		if err := rows.Scan(&fromID, &toID, &fromKind, &toKind, &fromLanguage, &origin); err != nil {
 			continue
 		}
 		out = append(out, graph.StructuralParentEdgeRow{
-			FromID:   fromID,
-			ToID:     toID,
-			FromKind: graph.NodeKind(fromKind),
-			ToKind:   graph.NodeKind(toKind),
-			Origin:   origin,
+			FromID:       fromID,
+			ToID:         toID,
+			FromKind:     graph.NodeKind(fromKind),
+			ToKind:       graph.NodeKind(toKind),
+			FromLanguage: fromLanguage,
+			Origin:       origin,
 		})
 	}
 	if rows.Err() != nil {

@@ -4,11 +4,14 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/zzet/gortex/internal/artifacts"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/secretredact"
 )
 
 // maxArtifactContentBytes caps the file body get_artifact inlines.
@@ -132,17 +135,39 @@ func (s *Server) handleGetArtifact(ctx context.Context, req mcp.CallToolRequest)
 	// required here too before the bytes go into the response.
 	if abs, _, err := s.resolveFilePath(ctx, art.Path); err == nil && s.guardSymlinkWithinRepo(ctx, abs) == nil {
 		if data, err := readRegularFile(abs); err == nil { //nolint:gosec // path resolved from the indexed manifest
-			content := data
-			truncated := false
-			if len(content) > maxArtifactContentBytes {
-				content = content[:maxArtifactContentBytes]
-				truncated = true
+			content := string(indexer.DecodeUTF16Source(data))
+			truncated := len(content) > maxArtifactContentBytes
+			if truncated {
+				// Redact before the cut, which can split a secret.
+				if int64(len(content)) <= readFileWholeFileRedactionLimit() {
+					content = s.redactForRead("", art.Path, content)
+				} else if s.redactConfigSecretsEnabled(art.Path) &&
+					secretredact.NeedsWholeFileRedaction(art.Path, []byte(content), isConfigLeafContent("", art.Path, "")) {
+					content = ""
+					result["content_withheld"] = "the file is too large to withhold its multiline credentials here; read it with read_file"
+				}
+				content = cutArtifactText(content, maxArtifactContentBytes)
 			}
-			result["content"] = s.redactForRead("", art.Path, string(content))
+			result["content"] = s.redactForRead("", art.Path, content)
 			result["content_truncated"] = truncated
 		}
 	}
 	return s.respondJSONOrTOON(ctx, req, result)
+}
+
+// cutArtifactText shortens text to at most limit bytes, at the end of a line if one is
+// near, else between two characters.
+func cutArtifactText(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	if end := strings.LastIndexByte(text[:limit], '\n'); end >= limit-limit/8 {
+		return text[:end+1]
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
 }
 
 // findArtifact resolves an artifact by node ID or by path. A path is

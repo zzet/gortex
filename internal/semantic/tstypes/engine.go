@@ -2266,9 +2266,13 @@ func (a *applier) strongerEdge(from, to string, kind graph.EdgeKind, confidence 
 // claimable reports whether the engine may rewire this edge's target:
 // still-unresolved / external stub targets always are; resolved
 // targets only when their effective provenance ranks below AST-grade
-// (a name-locality guess this engine's type evidence outranks).
+// (a name-locality guess this engine's type evidence outranks), or when
+// the resolver knew the receiver's type but not which overload it is.
 func (a *applier) claimable(e *graph.Edge) bool {
 	if isStubTarget(e.To) {
+		return true
+	}
+	if e.Meta["resolution"] == graph.ResolutionFirstOverload && e.Meta["semantic_source"] == nil {
 		return true
 	}
 	// A member-call bind that never got an Origin stamp came from the
