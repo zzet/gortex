@@ -655,7 +655,8 @@ func sourceReader(src []byte) func(int, ts.Point) []byte {
 // ParseCtx parses src under ctx's deadline, returning a *Tree the
 // caller must Close. Cancellation is polled via a ProgressCallback;
 // exact-to-the-byte interruption isn't guaranteed — tree-sitter calls
-// the callback at its own cadence.
+// the callback at its own cadence. A tree nested too deeply is not
+// returned; the error is ErrTooDeep.
 func (p *Parser) ParseCtx(ctx context.Context, old *Tree, src []byte) (*Tree, error) {
 	var oldTree *ts.Tree
 	if old != nil {
@@ -680,6 +681,10 @@ func (p *Parser) ParseCtx(ctx context.Context, old *Tree, src []byte) (*Tree, er
 			return nil, errors.New("tree-sitter: parse cancelled")
 		}
 		return nil, fmt.Errorf("tree-sitter: parse returned nil")
+	}
+	if tooDeep(tree) {
+		tree.Close()
+		return nil, ErrTooDeep
 	}
 	return &Tree{inner: tree}, nil
 }
