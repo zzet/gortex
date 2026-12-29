@@ -73,6 +73,7 @@ func (mi *MultiIndexer) Close(ctx context.Context) error {
 	mi.indexers = make(map[string]*Indexer)
 	mi.mu.Unlock()
 
+	mi.masterLSP.Close()
 	for _, idx := range indexers {
 		idx.Close()
 	}
