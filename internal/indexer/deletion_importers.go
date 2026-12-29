@@ -268,7 +268,7 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 				// Plain reuse leaves a self-field call for the Rust scope pass.
 				// Line reuse would put the old target back even when this batch
 				// changed the file that declares the struct.
-				if idx.rustSelfFieldStructChanged(node, edge) {
+				if rustReceiverChain(edge) || idx.rustSelfFieldStructChanged(node, edge) {
 					continue
 				}
 				recv := lineReuseRecv(edge)
@@ -628,6 +628,15 @@ func (idx *Indexer) rustSelfFieldStructChanged(caller *graph.Node, edge *graph.E
 		}
 	}
 	return false
+}
+
+// rustReceiverChain reports a call on more than a field of self, such as cell.fg
+// or self.cell.fg. A field on the way can go with a deleted file while the method
+// stays, so the resolver has to walk the chain again (dropDeletionImporterChains).
+func rustReceiverChain(edge *graph.Edge) bool {
+	expr := stringMeta(edge.Meta, "rust_recv_expr")
+	field, ofSelf := strings.CutPrefix(expr, "self.")
+	return expr != "" && (!ofSelf || strings.ContainsAny(field, ".:(#"))
 }
 
 func rustGraphCrate(path string) string {
