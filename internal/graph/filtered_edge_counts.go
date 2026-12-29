@@ -44,7 +44,14 @@ func (g *Graph) CountEdgesAmong(ids []string, filter OutlineEdgeFilter) (int, er
 func (g *Graph) countAllowed(edges []*Edge, filter OutlineEdgeFilter, targets map[string]bool) int {
 	n := 0
 	for _, e := range edges {
-		if e != nil && (targets == nil || targets[e.To]) && filter.Allows(e, g.GetNode(e.From), g.GetNode(e.To)) {
+		if e == nil || targets != nil && !targets[e.To] {
+			continue
+		}
+		var from, to *Node
+		if len(filter.ExcludeNodeKinds) > 0 {
+			from, to = g.GetNode(e.From), g.GetNode(e.To)
+		}
+		if filter.Allows(e, from, to) {
 			n++
 		}
 	}

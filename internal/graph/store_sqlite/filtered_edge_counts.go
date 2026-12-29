@@ -10,7 +10,13 @@ import (
 var _ graph.FilteredEdgeCounter = (*Store)(nil)
 
 // edgeCountCTEs names the asked ids by key, and the keys whose edges the filter
-// hides. The returned predicate applies the filter to an edge aliased e.
+// hides. The returned predicate applies the filter to an edge aliased e, and
+// drops the structural rows that every read drops. A read also skips an edge
+// that names a text missing from the dictionary; these counts don't, but only a
+// damaged store has one.
+//
+// A bulk load can drop the indexes that the counts name. The count then fails
+// and its caller reads the edges, which is slower.
 func edgeCountCTEs(ids []string, generation int64, filter graph.OutlineEdgeFilter) (ctes string, cteArgs []any, predicate string, predicateArgs []any) {
 	data, _ := json.Marshal(ids)
 	ctes = `WITH asked AS MATERIALIZED (
@@ -25,6 +31,7 @@ func edgeCountCTEs(ids []string, generation int64, filter graph.OutlineEdgeFilte
 		predicate = ` AND +e.from_key NOT IN (SELECT key FROM hidden) AND +e.to_key NOT IN (SELECT key FROM hidden)`
 		filter.ExcludeNodeKinds = nil
 	}
+	predicate += ` AND NOT ` + structuralTargetInvalidSQL
 	edgeSQL, edgeArgs := outlineEdgePredicate(filter, "", "")
 	viaSQL, viaArgs := outlineViaPredicate(filter.ExcludeVia)
 	return ctes, cteArgs, predicate + edgeSQL + viaSQL, append(edgeArgs, viaArgs...)

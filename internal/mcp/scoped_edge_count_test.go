@@ -254,6 +254,10 @@ func TestAbandonedEdgeCountsDoNotReadTheEdges(t *testing.T) {
 			call(newContractCoreEdges(spy, ctx, nil))
 			require.Zero(t, spy.reads)
 			require.Error(t, contractCoreReadError(ctx))
+
+			// A store bound to the call has no context to ask here.
+			call(spy)
+			require.Zero(t, spy.reads)
 		})
 	}
 }

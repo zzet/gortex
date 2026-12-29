@@ -32,8 +32,11 @@ func edgeCounterFor(reader graph.Reader) (graph.FilteredEdgeCounter, graph.Outli
 }
 
 // abandoned reports, and records, that a count failed because its call ended.
+// ctx is nil for a reader that isn't wrapped, which may still be bound to the
+// call; then only the error tells.
 func abandoned(ctx context.Context, err error) bool {
-	if err == nil || ctx == nil || ctx.Err() == nil {
+	ended := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	if err == nil || !ended && (ctx == nil || ctx.Err() == nil) {
 		return false
 	}
 	recordContractCoreReadError(ctx, err)
