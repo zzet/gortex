@@ -198,6 +198,14 @@ func copyInitialFTSPage(ctx context.Context, tx *sql.Tx, m ftsDocidMap, to int64
 			last = []any{id}
 		}
 	}
+	// The prior map join returned each batch in source docid order even
+	// though a content cursor walks by file. Keep that order after saving
+	// the continuation key above.
+	if m.ids == "content_fts_rowid" {
+		for ids := range slices.Chunk(docids, generationCopyFTSChunk) {
+			slices.Sort(ids)
+		}
+	}
 	moved, err := copyFTSDocidsTx(ctx, tx, m, to, docids)
 	return moved, last, err
 }

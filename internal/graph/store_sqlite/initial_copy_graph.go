@@ -73,13 +73,25 @@ func (c initialGraphCursor) step(ctx context.Context, tx *sql.Tx, to int64, repo
 			moved.Rows, done, err = c.copyTargets(ctx, tx, to, limit)
 			return c, moved, done, err
 		}
+		if c.phase == initialSharedRoots && !c.started {
+			// Only links discovered after this point need the recursive walk.
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(id),0) FROM edges INDEXED BY edges_by_generation WHERE view_gen=?`, to).Scan(&c.visited); err != nil {
+				return c, moved, false, err
+			}
+		}
 		if err = c.readSources(ctx, tx, to, repo, limit); err != nil || len(c.sources) == 0 {
 			return c, moved, false, err
 		}
+		if c.phase == initialSharedRoots {
+			moved.Rows, err = c.copyReferencedRoots(ctx, tx, to)
+			return c, moved, false, err
+		}
 	}
-	moved.Rows, err = c.copyLinks(ctx, tx, to, repo, limit)
 	if c.phase == initialOwnedEdges {
+		moved.Rows, err = c.copyOwnedLinks(ctx, tx, to, limit)
 		moved.Edges = moved.Rows
+	} else {
+		moved.Rows, err = c.copyLinks(ctx, tx, to, repo, limit)
 	}
 	return c, moved, false, err
 }
@@ -97,32 +109,28 @@ func (c *initialGraphCursor) advance() {
 }
 
 func (c *initialGraphCursor) copyNodes(ctx context.Context, tx *sql.Tx, to int64, repo string, limit int) (int64, error) {
-	rows, err := tx.QueryContext(ctx, c.nodeInsert+`
+	result, err := tx.ExecContext(ctx, c.nodeInsert+`
  FROM nodes n INDEXED BY nodes_by_repo
  WHERE n.repo_prefix = ?2 AND n.view_gen = 0 AND n.id`+c.lowerBound()+`?3
- ORDER BY n.id LIMIT ?4 RETURNING id`, to, repo, c.after, limit)
+ ORDER BY n.id LIMIT ?4`, to, repo, c.after, limit)
+	noteTableRows("nodes", result, err)
 	if err != nil {
 		return 0, err
 	}
-	defer rows.Close()
-	var count int64
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return 0, err
-		}
-		// RETURNING need not preserve the SELECT order.
-		c.after, c.started = max(c.after, id), true
-		count++
-	}
-	if err := rows.Err(); err != nil {
+	count, err := result.RowsAffected()
+	if err != nil {
 		return 0, err
 	}
-	nodeRowsWritten.Add(count)
 	if count < int64(limit) {
 		c.advance()
+	} else {
+		// The destination contains just the prefix we have visited. One
+		// reverse index seek replaces RETURNING and scanning every node ID.
+		err = tx.QueryRowContext(ctx, `SELECT id FROM nodes INDEXED BY nodes_by_repo
+ WHERE repo_prefix=? AND view_gen=? ORDER BY id DESC LIMIT 1`, repo, to).Scan(&c.after)
+		c.started = true
 	}
-	return count, nil
+	return count, err
 }
 
 // Page the driving index before filtering. Even a repository full of
@@ -181,14 +189,58 @@ func (c *initialGraphCursor) readSources(ctx context.Context, tx *sql.Tx, to int
 // call site may have thousands of targets. On a split, finish just that
 // source by tuple seek before resuming the batch of complete sources.
 const (
-	initialEdgePageSQL = `SELECT e.id, e.from_key FROM edges e INDEXED BY edges_by_from_line_kind
+	initialEdgePageFrom = ` FROM edges e INDEXED BY edges_by_from_line_kind
  WHERE e.view_gen = 0 AND e.from_key IN (SELECT value FROM json_each(?))
  ORDER BY e.from_key, e.line, e.kind, e.to_key, e.file_key LIMIT ?`
-	initialEdgeTailSQL = `SELECT e.id, e.from_key FROM edges e INDEXED BY edges_by_from_line_kind
+	initialEdgeTailFrom = ` FROM edges e INDEXED BY edges_by_from_line_kind
  WHERE e.view_gen = 0 AND e.from_key = ? AND (e.line, e.kind, e.to_key, e.file_key) >
  (SELECT line, kind, to_key, file_key FROM edges WHERE id = ?)
  ORDER BY e.line, e.kind, e.to_key, e.file_key LIMIT ?`
+	initialEdgePageSQL = `SELECT e.id, e.from_key` + initialEdgePageFrom
+	initialEdgeTailSQL = `SELECT e.id, e.from_key` + initialEdgeTailFrom
 )
+
+// Every link of an owned source belongs in the destination. Keep the
+// selection and insertion together in SQLite: only a full page needs a
+// cursor, and its last inserted edge carries the exact seek tuple.
+func (c *initialGraphCursor) copyOwnedLinks(ctx context.Context, tx *sql.Tx, to int64, limit int) (int64, error) {
+	var result sql.Result
+	var err error
+	n := min(len(c.sources), limit)
+	if c.split != 0 {
+		n = 1
+		result, err = tx.ExecContext(ctx, c.edgeInsert+initialEdgeTailFrom, to, c.sources[0], c.split, limit)
+	} else {
+		var keys []byte
+		keys, err = json.Marshal(c.sources[:n])
+		if err != nil {
+			return 0, err
+		}
+		result, err = tx.ExecContext(ctx, c.edgeInsert+initialEdgePageFrom, to, string(keys), limit)
+	}
+	noteTableRows("edges", result, err)
+	if err != nil {
+		return 0, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	c.split = 0
+	if count == int64(limit) {
+		var from int64
+		c.split, err = result.LastInsertId()
+		if err != nil {
+			return 0, err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT from_key FROM edges WHERE view_gen=? AND id=?`, to, c.split).Scan(&from); err != nil {
+			return 0, err
+		}
+		n, _ = slices.BinarySearch(c.sources[:n], from)
+	}
+	c.sources = c.sources[n:]
+	return count, nil
+}
 
 func (c *initialGraphCursor) edgeIDs(ctx context.Context, tx *sql.Tx, limit int) ([]int64, error) {
 	var rows *sql.Rows
@@ -253,8 +305,6 @@ func (c *initialGraphCursor) copyLinks(ctx context.Context, tx *sql.Tx, to int64
 	var query string
 	table := "edges"
 	switch c.phase {
-	case initialOwnedEdges:
-		query = c.edgeInsert + links
 	case initialSourceless:
 		query = c.edgeInsert + links + source + ` WHERE (s.text >= ?3 || '/` + graph.UnresolvedMarker + `' AND s.text < ?3 || '/unresolved:;') OR ` + initialLinkInRepo
 	case initialSharedRoots:
@@ -268,6 +318,26 @@ func (c *initialGraphCursor) copyLinks(ctx context.Context, tx *sql.Tx, to int64
 	}
 	result, err := tx.ExecContext(ctx, query, to, baseViewGeneration, repo, string(page))
 	noteTableRows(table, result, err)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+// The graph phase already walks every shared source looking for links
+// recorded in this repository. Probe its incoming index at the same time,
+// rather than scanning every copied edge again to find shared targets.
+func (c *initialGraphCursor) copyReferencedRoots(ctx context.Context, tx *sql.Tx, to int64) (int64, error) {
+	keys, err := json.Marshal(c.sources)
+	if err != nil {
+		return 0, err
+	}
+	result, err := tx.ExecContext(ctx, c.nodeInsert+`
+ FROM json_each(?2) k CROSS JOIN symbol_ids s ON s.key=k.value
+ CROSS JOIN nodes n ON n.view_gen=0 AND n.id=s.text
+ WHERE EXISTS (SELECT 1 FROM edges e INDEXED BY edges_by_to
+   WHERE e.view_gen=?1 AND e.to_key=k.value)`, to, string(keys))
+	noteTableRows("nodes", result, err)
 	if err != nil {
 		return 0, err
 	}

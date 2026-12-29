@@ -90,7 +90,15 @@ func (c *initialCopyCursor) advance(ctx context.Context, tx *sql.Tx, to int64, r
 		counts.Nodes += page.Nodes
 		counts.Edges += page.Edges
 		counts.Rows += page.Rows
-		if c.done || counts.Rows >= int64(budget) || c.operation() == operation || time.Since(started) >= chainFoldStepTarget {
+		// Fill the remaining budget after a short adjacency tail. A page
+		// of filtered misses still consumes its input budget. Don't carry
+		// a large page estimate into the first write of a new operation.
+		if c.operation() != operation {
+			budget = min(budget, chainFoldFirstRows)
+		} else if page.Rows == 0 {
+			return counts, nil
+		}
+		if c.done || counts.Rows >= int64(budget) || time.Since(started) >= chainFoldStepTarget {
 			return counts, nil
 		}
 	}
