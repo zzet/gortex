@@ -212,3 +212,109 @@ func TestParseCtx_DeadlineAbortsPathologicalParse(t *testing.T) {
 	assert.Less(t, elapsed, 5*time.Second,
 		"the deadline must abort the parse, not merely be recorded")
 }
+
+// queryIsShared reports whether a compiled query is retained for pattern.
+func queryIsShared(pattern string) bool {
+	sharedQueries.Lock()
+	defer sharedQueries.Unlock()
+	return sharedQueries.byKey[queryKey{pattern: pattern, lang: *golang.GetLanguage()}] != nil
+}
+
+// TestPreparedQuery_CloseKeepsOtherHolders closes one holder of a shared
+// query, twice, and runs the query through the other one. Only the last
+// Close may release it.
+func TestPreparedQuery_CloseKeepsOtherHolders(t *testing.T) {
+	const pattern = `(function_declaration name: (identifier) @shared.func)`
+	src := []byte("package main\n\nfunc Hello() {}\nfunc World() {}\n")
+	tree, err := ParseFile(src, golang.GetLanguage())
+	require.NoError(t, err)
+	defer tree.Close()
+
+	first, err := NewPreparedQuery(pattern, golang.GetLanguage())
+	require.NoError(t, err)
+	second, err := NewPreparedQuery(pattern, golang.GetLanguage())
+	require.NoError(t, err)
+	require.Same(t, first.q, second.q, "the second holder must not compile the query again")
+
+	first.Close()
+	first.Close()
+	assert.Nil(t, RunPrepared(first, tree.RootNode(), src))
+
+	results := RunPrepared(second, tree.RootNode(), src)
+	require.Len(t, results, 2)
+	assert.Equal(t, "Hello", results[0].Captures["shared.func"].Text)
+	assert.Equal(t, "World", results[1].Captures["shared.func"].Text)
+
+	second.Close()
+	assert.False(t, queryIsShared(pattern), "the last Close must release the query")
+
+	again, err := NewPreparedQuery(pattern, golang.GetLanguage())
+	require.NoError(t, err)
+	defer again.Close()
+	assert.Len(t, RunPrepared(again, tree.RootNode(), src), 2)
+}
+
+// TestPreparedQuery_SharedConcurrent asks for one new query from many
+// goroutines at once and runs it in all of them. Run under -race, it
+// proves the holders can share the compiled query.
+func TestPreparedQuery_SharedConcurrent(t *testing.T) {
+	const pattern = `(function_declaration name: (identifier) @concurrent.func)`
+	srcs := [][]byte{
+		[]byte("package a\n\nfunc A() {}\n"),
+		[]byte("package b\n\nfunc A() {}\nfunc B() {}\n"),
+		[]byte("package c\n\nfunc A() {}\nfunc B() {}\nfunc C() {}\n"),
+	}
+	holders := make([]*PreparedQuery, 32)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range holders {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			<-start
+			pq, err := NewPreparedQuery(pattern, golang.GetLanguage())
+			if err != nil {
+				t.Errorf("concurrent query %d: %v", n, err)
+				return
+			}
+			holders[n] = pq
+			want := n%len(srcs) + 1
+			src := srcs[n%len(srcs)]
+			tree, err := ParseFile(src, golang.GetLanguage())
+			if err != nil {
+				t.Errorf("concurrent parse %d: %v", n, err)
+				return
+			}
+			defer tree.Close()
+			for range 20 {
+				got := 0
+				EachMatch(pq, tree.RootNode(), src, func(QueryResult) { got++ })
+				if got != want {
+					t.Errorf("concurrent query %d: %d matches, want %d", n, got, want)
+					return
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for _, pq := range holders {
+		require.NotNil(t, pq)
+		require.Same(t, holders[0].q, pq.q, "every holder must get the same compiled query")
+	}
+	for _, pq := range holders {
+		pq.Close()
+	}
+	assert.False(t, queryIsShared(pattern), "the last Close must release the query")
+}
+
+func TestNewPreparedQuery_CompileErrorIsNotKept(t *testing.T) {
+	const pattern = `(not_a_go_node) @bad`
+	for range 2 {
+		pq, err := NewPreparedQuery(pattern, golang.GetLanguage())
+		require.ErrorContains(t, err, "tree-sitter query compile")
+		assert.Nil(t, pq)
+		assert.False(t, queryIsShared(pattern))
+	}
+}
