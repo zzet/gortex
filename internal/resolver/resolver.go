@@ -5690,6 +5690,7 @@ func (r *Resolver) resolveIncomingLocked(filePath string, stats *ResolveStats) {
 		}
 		seen[n.Name] = struct{}{}
 		stubKeys = append(stubKeys, graph.UnresolvedNameCandidateIDs(n)...)
+		stubKeys = append(stubKeys, csharpAttributeAliasKeys(n)...)
 	}
 	if len(stubKeys) == 0 {
 		return
@@ -6131,6 +6132,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		if !r.resolveVueTemplateImport(e, target, stats) {
 			r.resolveTypeOrFunc(e, target, stats)
 		}
+	case e.Kind == graph.EdgeReferences && strings.HasSuffix(e.FilePath, ".cs") && e.Meta["ref_context"] == graph.RefContextAttribute:
+		r.resolveCSharpAttribute(e, target, stats)
 	case e.Kind == graph.EdgeRendersChild:
 		// A rendered child component (`<Button/>`) binds FIRST against the
 		// caller file's import bindings — ground truth that pins the exact
