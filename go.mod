@@ -227,7 +227,7 @@ require (
 	github.com/google/go-github/v88 v88.0.0
 	github.com/google/uuid v1.6.0
 	github.com/gortexhq/fsnotify v1.10.2
-	github.com/gortexhq/fswatcher/v2 v2.1.1
+	github.com/gortexhq/fswatcher/v2 v2.1.2-0.20261229122003-fde5277dd8e2
 	github.com/gortexhq/gcx-go v0.1.0
 	github.com/gortexhq/go-tree-sitter v0.25.1
 	github.com/gortexhq/tree-sitter-dart v0.1.0
