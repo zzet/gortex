@@ -8,48 +8,46 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
-	"github.com/zzet/gortex/internal/parser/forest"
+	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
-// Erlang migration: forest's walker (with the per-language
-// `fun_decl` mapping) catches function declarations. Erlang's
-// attribute idioms — `-module`, `-export`, `-import`, `-behaviour`,
-// `-type`, `-record` — don't fit any tags.scm convention and need
-// bespoke graph mapping (behaviours → EdgeImplements, exports →
-// Meta["exported"], records → KindType + Meta["type_kind"]
-// = "record"). Those stay regex.
+// Erlang's module attributes, `-module`, `-export`, `-import` and
+// `-behaviour`, are read with regexes. Functions, types, records and calls are
+// read from the parse tree.
 var (
 	erlangModuleRe    = regexp.MustCompile(`(?m)^-module\((\w+)\)`)
 	erlangExportRe    = regexp.MustCompile(`(?m)^-export\(\[([^\]]+)\]\)`)
 	erlangImportRe    = regexp.MustCompile(`(?m)^-import\((\w+),`)
 	erlangBehaviourRe = regexp.MustCompile(`(?m)^-behaviou?r\((\w+)\)`)
-	erlangTypeRe      = regexp.MustCompile(`(?m)^-type\s+(\w+)\(`)
-	erlangRecordRe    = regexp.MustCompile(`(?m)^-record\((\w+),`)
 )
 
 type ErlangExtractor struct {
-	forest *forest.Extractor
+	lang *sitter.Language
 }
 
 func NewErlangExtractor() *ErlangExtractor {
-	return &ErlangExtractor{
-		forest: forest.New("erlang", []string{".erl", ".hrl"}, erlang.Language, nil),
-	}
+	return &ErlangExtractor{lang: sitter.NewLanguage(erlang.Language())}
 }
 
 func (e *ErlangExtractor) Language() string     { return "erlang" }
 func (e *ErlangExtractor) Extensions() []string { return []string{".erl", ".hrl"} }
 
 func (e *ErlangExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	res, err := e.forest.Extract(filePath, src)
+	tree, err := parser.ParseFile(src, e.lang)
 	if err != nil {
 		return nil, err
 	}
+	defer tree.Close()
+	root := tree.RootNode()
 
+	res := &parser.ExtractionResult{}
+	res.Nodes = append(res.Nodes, &graph.Node{
+		ID: filePath, Kind: graph.KindFile, Name: filePath,
+		FilePath: filePath, StartLine: 1, EndLine: int(root.EndPoint().Row) + 1,
+		Language: "erlang",
+	})
 	seen := make(map[string]bool)
-	for _, n := range res.Nodes {
-		seen[n.ID] = true
-	}
+	extractErlangTree(root, filePath, src, res, seen)
 
 	if m := erlangModuleRe.FindSubmatchIndex(src); m != nil {
 		name := string(src[m[2]:m[3]])
@@ -106,44 +104,87 @@ func (e *ErlangExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		})
 	}
 
-	for _, m := range erlangTypeRe.FindAllSubmatchIndex(src, -1) {
-		name := string(src[m[2]:m[3]])
-		line := lineAt(src, m[0])
-		id := filePath + "::" + name
+	return res, nil
+}
+
+// extractErlangTree adds the functions, types, records and calls. A type is
+// named without its argument list, so `t(A)` and `t(A, B)` are one type t. A
+// function, a type and a record may share a name, so a type has the id `t()`
+// and a record `#t`, as Erlang writes them. Every
+// call in a function body is an EdgeCalls: `f(X)` calls f and `lists:map(F, L)`
+// calls any map. A module or function that is a variable is a call nobody can
+// name and gives none. Types and specs hold `integer()` and the like, which are
+// no calls, and stand outside a function.
+func extractErlangTree(root *sitter.Node, filePath string, src []byte, res *parser.ExtractionResult, seen map[string]bool) {
+	declare := func(n *sitter.Node, kind graph.NodeKind, id, name string, meta map[string]any) {
 		if seen[id] {
-			continue
+			return
 		}
 		seen[id] = true
+		start := int(n.StartPoint().Row) + 1
 		res.Nodes = append(res.Nodes, &graph.Node{
-			ID: id, Kind: graph.KindType, Name: name,
-			FilePath: filePath, StartLine: line, EndLine: line,
-			Language: "erlang",
+			ID: id, Kind: kind, Name: name,
+			FilePath: filePath, StartLine: start, EndLine: int(n.EndPoint().Row) + 1,
+			Language: "erlang", Meta: meta,
 		})
 		res.Edges = append(res.Edges, &graph.Edge{
 			From: filePath, To: id, Kind: graph.EdgeDefines,
-			FilePath: filePath, Line: line,
-		})
-	}
-	for _, m := range erlangRecordRe.FindAllSubmatchIndex(src, -1) {
-		name := string(src[m[2]:m[3]])
-		line := lineAt(src, m[0])
-		id := filePath + "::" + name
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		res.Nodes = append(res.Nodes, &graph.Node{
-			ID: id, Kind: graph.KindType, Name: name,
-			FilePath: filePath, StartLine: line, EndLine: line,
-			Language: "erlang", Meta: map[string]any{"type_kind": "record"},
-		})
-		res.Edges = append(res.Edges, &graph.Edge{
-			From: filePath, To: id, Kind: graph.EdgeDefines,
-			FilePath: filePath, Line: line,
+			FilePath: filePath, Line: start,
 		})
 	}
 
-	return res, nil
+	var walk func(n *sitter.Node, caller string)
+	walk = func(n *sitter.Node, caller string) {
+		switch n.Type() {
+		case "type_alias", "opaque":
+			if head := n.ChildByFieldName("name"); head != nil {
+				if name := head.ChildByFieldName("name"); name != nil {
+					declare(n, graph.KindType, filePath+"::"+name.Content(src)+"()", name.Content(src), nil)
+				}
+			}
+			return
+		case "record_decl":
+			if name := n.ChildByFieldName("name"); name != nil {
+				declare(n, graph.KindType, filePath+"::#"+name.Content(src), name.Content(src), map[string]any{"type_kind": "record"})
+			}
+			return
+		case "fun_decl":
+			caller = ""
+			for c := range n.NamedChildren() {
+				if c.Type() == "function_clause" {
+					if name := c.ChildByFieldName("name"); name != nil {
+						caller = filePath + "::" + name.Content(src)
+						declare(n, graph.KindFunction, caller, name.Content(src), nil)
+					}
+					break
+				}
+			}
+		case "call":
+			if to := erlangCallTarget(n, src); to != "" && caller != "" {
+				res.Edges = append(res.Edges, &graph.Edge{
+					From: caller, To: to, Kind: graph.EdgeCalls,
+					FilePath: filePath, Line: int(n.StartPoint().Row) + 1,
+				})
+			}
+		}
+		for c := range n.NamedChildren() {
+			walk(c, caller)
+		}
+	}
+	walk(root, "")
+}
+
+// erlangCallTarget returns the unresolved target of a call node, or "" when
+// the callee is not a name.
+func erlangCallTarget(call *sitter.Node, src []byte) string {
+	name := call.ChildByFieldName("expr")
+	if name == nil || name.Type() != "atom" {
+		return ""
+	}
+	if p := call.Parent(); p != nil && p.Type() == "remote" {
+		return "unresolved::*." + name.Content(src)
+	}
+	return "unresolved::" + name.Content(src)
 }
 
 var _ parser.Extractor = (*ErlangExtractor)(nil)

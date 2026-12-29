@@ -103,7 +103,7 @@ var extractorVersions = map[string]int{
 	"helm":       2,  // an include after an inner `{{ end }}` is called by the define around it, and actions quoted in a comment are not calls (was: unversioned, the implicit baseline 1)
 	"markdown":   4,  // link syntax inside a code span is literal and emits no edge; a link around an image keeps its own target, so badge links reach the page they point to (was: relative path links are marked so the resolver binds them to the linked file)
 	"orgmode":    2,  // an explicit relative file: link is marked so the resolver binds it to the linked file (was: unversioned, the implicit baseline 1)
-	"erlang":     2,  // the current grammar reads native records and other OTP 29 syntax, so the functions after them are indexed (was: unversioned, the implicit baseline 1)
+	"erlang":     3,  // calls are recorded, a type is named without its argument list, an opaque type is a type and a record is a type of its own beside a type of the same name (was: 2, the current grammar reads native records and other OTP 29 syntax, so the functions after them are indexed)
 	"rescript":   2,  // the current grammar reads dict, spread and other newer syntax and a last line without a newline (was: unversioned, the implicit baseline 1)
 	"fsharp":     3,  // the current grammar reads far more F#, among it types and functions the old one lost to parse errors (was: 2, a type with attributes is named after itself)
 	"gleam":      2,  // the current grammar (was: unversioned, the implicit baseline 1)

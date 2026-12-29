@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -94,4 +96,101 @@ make() -> #r{f = any_value}.
 		}
 	}
 	assert.Equal(t, []string{"make"}, names)
+}
+
+// A type is named by its bare name, not its head: `state()` and `t(A)` are
+// the types state and t, an opaque type is a type, and a record stands apart
+// from a type of the same name.
+func TestErlangExtractor_TypeAndRecordNames(t *testing.T) {
+	src := []byte(`-module(m).
+-type state() :: #{name => string()}.
+-type t(A) :: list(A).
+-type t(A, B) :: {A, B}.
+-  type   spaced ( ) :: integer().
+-type multi(
+    A
+) :: A.
+-opaque handle() :: integer().
+-type m() :: handle().
+-record(state, {count = 0 :: integer(), name}).
+-record( spaced_rec , {a}).
+%% -type in_comment() :: integer().
+-define(DOC, "
+-type in_string() :: integer().
+").
+handle() -> 1.
+`)
+	res, err := NewErlangExtractor().Extract("m.erl", src)
+	require.NoError(t, err)
+
+	got := map[string]string{}
+	for _, n := range nodesOfKind(res.Nodes, graph.KindType) {
+		assert.NotContains(t, n.Name, "(")
+		_, dup := got[n.ID]
+		assert.False(t, dup, "node %s emitted twice", n.ID)
+		got[n.ID], _ = n.Meta["type_kind"].(string)
+	}
+	assert.Equal(t, map[string]string{
+		"m.erl::state()":     "",
+		"m.erl::t()":         "",
+		"m.erl::spaced()":    "",
+		"m.erl::multi()":     "",
+		"m.erl::handle()":    "",
+		"m.erl::m()":         "",
+		"m.erl::#state":      "record",
+		"m.erl::#spaced_rec": "record",
+	}, got)
+
+	// The function handle and the module m stay beside the types of that name.
+	assert.Len(t, nodesOfKind(res.Nodes, graph.KindFunction), 1)
+	assert.Len(t, nodesOfKind(res.Nodes, graph.KindPackage), 1)
+
+	// Every edge into a type points at a node that exists.
+	ids := map[string]bool{}
+	for _, n := range res.Nodes {
+		ids[n.ID] = true
+	}
+	for _, e := range edgesOfKind(res.Edges, graph.EdgeDefines) {
+		assert.True(t, ids[e.To], "defines edge to missing node %s", e.To)
+	}
+}
+
+// Every call in a function body is a call edge from that function: a local
+// call, a module call, one in a fun, and one on a line of its own among
+// several. Types, strings, comments and calls of a variable are none.
+func TestErlangExtractor_Calls(t *testing.T) {
+	src := []byte(`-module(m).
+-spec f(integer()) -> ok.
+f(X) when is_integer(X) ->
+    g(),
+    lists:map(fun(Y) -> h(Y) end, [X]),
+    io:format("not_a_call(1)~p", [X]), % ignored(2)
+    ok;
+f(X) ->
+    other(
+        %% commented(3)
+        X
+    ).
+g() -> ok. h(_) -> g(), ?MODULE:g().
+k(M, F) -> M:run(1), erlang:F(1), Fn = fun() -> z() end, Fn().
+`)
+	res, err := NewErlangExtractor().Extract("m.erl", src)
+	require.NoError(t, err)
+
+	var got []string
+	for _, e := range edgesOfKind(res.Edges, graph.EdgeCalls) {
+		got = append(got, strings.TrimPrefix(e.From, "m.erl::")+" -> "+strings.TrimPrefix(e.To, "unresolved::")+" L"+strconv.Itoa(e.Line))
+	}
+	assert.ElementsMatch(t, []string{
+		"f -> is_integer L3",
+		"f -> g L4",
+		"f -> *.map L5",
+		"f -> h L5",
+		"f -> *.format L6",
+		"f -> other L9",
+		"h -> g L13",
+		"h -> *.g L13",
+		"k -> *.run L14",
+		"k -> z L14",
+	}, got)
 }
