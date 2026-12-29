@@ -36,6 +36,7 @@ func openRustOverride(g graph.Reader, e *graph.Edge, target *graph.Node) *graph.
 	e.CrossRepo = false
 	e.Origin, e.Tier, e.Confidence, e.ConfidenceLabel = "", "", 0, ""
 	delete(e.Meta, "rust_resolution")
+	delete(e.Meta, graph.MetaRustOverrideFallback)
 	return move
 }
 
