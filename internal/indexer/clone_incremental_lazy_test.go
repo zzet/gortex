@@ -95,7 +95,9 @@ func TestLazyIncrementalCloneIndexDefersDirectMutationUntilReady(t *testing.T) {
 	}
 
 	evictIndex := newIncrementalCloneIndex()
-	evictIndex.EvictFuncs(graph.New(), []string{"file.go::old"})
+	if err := evictIndex.EvictFuncs(graph.New(), []string{"file.go::old"}); err != nil {
+		t.Fatal(err)
+	}
 	if !evictIndex.Pending() || evictIndex.Ready() {
 		t.Fatal("unready clone eviction was not deferred")
 	}

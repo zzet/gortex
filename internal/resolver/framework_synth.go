@@ -284,6 +284,15 @@ func ValidateFrameworkSynthesizers(names []string) error {
 	return err
 }
 
+// Only narrows the selection to one pass. A pass that is switched off stays off.
+func (s FrameworkSynthesizerSelection) Only(name string) FrameworkSynthesizerSelection {
+	names := make(map[string]struct{})
+	if s.allows(name) {
+		names[name] = struct{}{}
+	}
+	return FrameworkSynthesizerSelection{configured: true, names: names}
+}
+
 func (s FrameworkSynthesizerSelection) allows(name string) bool {
 	if !s.configured {
 		return true
@@ -688,6 +697,10 @@ func summarizeFrameworkCandidatesCensus(
 		}
 		if !fullCensus {
 			recordFrameworkNodeCandidates(summary.scopedMarkers, n, family)
+			// A target can enter or leave the Rust test graph without an .rs edit.
+			if len(filePaths) > 0 && n.Kind == graph.KindFile && filepath.Base(n.FilePath) == "Cargo.toml" {
+				summary.scoped["rust"]++
+			}
 			if len(filePaths) > 0 && strings.EqualFold(strings.TrimSpace(n.Language), "csharp") {
 				summary.frontierCSharp++
 			}

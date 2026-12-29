@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zeebo/blake3"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
@@ -86,4 +87,36 @@ func syntheticProjectionEntry(path, graphPath, hash string, seq uint64, stamp di
 	node := &graph.Node{ID: graphPath, Kind: graph.KindFile, FilePath: graphPath, StartLine: 1, EndLine: 1}
 	projection := &indexer.Projection{GraphPath: graphPath, Language: "go", ContentHash: hash, Nodes: []*graph.Node{node}}
 	return newProjectionEntry(path, "", projection, raw, seq, stamp)
+}
+
+// lookup returns the live projection of path, or nil when there is none. When
+// the file no longer holds the projected bytes the entry is dropped and
+// errProjectionExternalWrite returned. Only tests ask this way; tool reads go
+// through projectCurrentTrackedFile.
+func (p *pendingProjections) lookup(path string) (*projectionEntry, error) {
+	e := p.snap.Load().entries[pathkey.MutationKey(path)]
+	if e == nil {
+		return nil, nil
+	}
+	if !e.onDisk() {
+		p.drop(e)
+		return nil, errProjectionExternalWrite
+	}
+	return e, nil
+}
+
+func (e *projectionEntry) onDisk() bool {
+	stamp, err := statDiskStamp(e.absPath)
+	if err != nil || !e.disk.matches(stamp) {
+		return false
+	}
+	if e.tombstone || !e.suspect.Swap(false) {
+		return true
+	}
+	raw, err := readRegularFile(e.absPath)
+	return err == nil && blake3.Sum256(raw) == e.rawHash
+}
+
+func (p *pendingProjections) drop(e *projectionEntry) {
+	p.dropAll([]*projectionEntry{e})
 }

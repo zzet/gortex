@@ -137,13 +137,14 @@ func (l *CheckoutLifecycle) beginCheckoutMutation(ctx context.Context, checkoutI
 	}
 	checkout, found, err := l.catalog.GetCheckout(ctx, checkoutID)
 	if err != nil {
-		return nil, err
+		return nil, checkoutMutationDeadlineBusy(ctx, err)
 	}
 	if !found || !sameMutationRoot(checkout.RootPath, expectedRoot) {
 		return nil, fmt.Errorf("%w: checkout root changed", ErrCheckoutMutationStale)
 	}
 	witness := l.mutationRefusalWitness(checkout, expectedRouteEpoch)
 	defer func() {
+		resultErr = checkoutMutationDeadlineBusy(ctx, resultErr)
 		if selected != nil && selected.CheckoutID == checkoutID && checkout.Incarnation == incarnation {
 			// Deeper admission evidence wins over selection evidence. Never
 			// fetch a replacement row after the failure to fill this gap.
@@ -443,6 +444,17 @@ func checkoutMutationAdmissionError(ctx context.Context, stage string, err error
 	return err
 }
 
+// checkoutMutationDeadlineBusy reports the end of the caller's deadline during any
+// step of admission as the busy refusal a wait for the lock gives, so that the
+// caller can retry. A proof that the checkout moved on stays what it is.
+func checkoutMutationDeadlineBusy(ctx context.Context, err error) error {
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() == nil ||
+		errors.Is(err, ErrCheckoutMutationBusy) || errors.Is(err, ErrCheckoutMutationStale) {
+		return err
+	}
+	return checkoutMutationAdmissionError(ctx, "checkout admission", err)
+}
+
 // Refresh publishes the edited checkout through its sparse coordinator, never
 // through the primary's incremental indexer. Nil error promises an active route
 // containing both resulting generations. A failure leaves a retry to Close.
@@ -526,6 +538,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (out CheckoutCycle, err 
 		return out, ErrCheckoutMutationPending
 	}
 	m.route, m.fresh = route, true
+	m.coordinator.holdTypecheckRepair()
 	return out, nil
 }
 
@@ -841,6 +854,7 @@ func (c *CheckoutCoordinator) admitSourceMutation() bool {
 	if c.queuedMutationYield != nil {
 		c.queuedMutationYield()
 	}
+	c.interruptTypecheckRepair()
 	return true
 }
 

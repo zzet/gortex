@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/killpoint"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/progress"
 	"github.com/zzet/gortex/internal/semantic/lsp"
@@ -154,12 +155,12 @@ func buildDaemonStateWithUpgradeCheckpoint(logger *zap.Logger, checkpoint func(s
 			FlagModel:   daemonEmbeddingsModel,
 		},
 		// Workspace-global side-store layout: notes/memories partition
-		// under the "daemon" key in the shared DataDir sidecar; the
+		// under the daemon's own key in the shared DataDir sidecar; the
 		// notebook lives in a cache dir (no single repo git tree to
 		// anchor to); feedback/combo/frecency stay ephemeral.
 		SideStores: serverstack.SideStores{
 			NotesDir:     platform.DataDir(),
-			NotesRepo:    "daemon",
+			NotesRepo:    persistence.DaemonScope,
 			NotebookPath: filepath.Join(platform.DataDir(), "notebook-cache"),
 		},
 	}
@@ -825,9 +826,15 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				finishPurge := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
 				purge := purger.PurgeRepo
 				if scoped, ok := state.graph.(interface {
+					DrainRepoContractRowsContext(context.Context, string) error
 					PurgeRepoContext(context.Context, string) error
 				}); ok {
-					purge = func(prefix string) error { return scoped.PurgeRepoContext(ctx, prefix) }
+					purge = func(prefix string) error {
+						if err := scoped.DrainRepoContractRowsContext(ctx, prefix); err != nil {
+							return err
+						}
+						return scoped.PurgeRepoContext(ctx, prefix)
+					}
 				}
 				if err := purge(prefix); err != nil {
 					purgeFailures++

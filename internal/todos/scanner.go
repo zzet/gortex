@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -111,9 +112,7 @@ func Scan(source []byte, tags []string, maxText int) []Finding {
 		if loc := ticketRe.FindString(rest); loc != "" {
 			ticket = loc
 		}
-		if len(text) > maxText {
-			text = text[:maxText]
-		}
+		text = truncateText(text, maxText)
 		findings = append(findings, Finding{
 			Tag:      tag,
 			Assignee: assignee,
@@ -124,6 +123,19 @@ func Scan(source []byte, tags []string, maxText int) []Finding {
 		})
 	}
 	return findings
+}
+
+// truncateText caps text at maxText bytes. The cut moves back to the start of
+// a rune, so a multi-byte character is never split.
+func truncateText(text string, maxText int) string {
+	if len(text) <= maxText {
+		return text
+	}
+	cut := maxText
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut]
 }
 
 // containsAnyTag reports whether text contains any configured tag as a

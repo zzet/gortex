@@ -3,7 +3,7 @@ package indexer
 import (
 	"context"
 
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
+	"github.com/gortexhq/fswatcher/v2"
 )
 
 type startupBarrierFakeWatcher struct {

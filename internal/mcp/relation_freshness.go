@@ -107,6 +107,9 @@ func (s *Server) awaitScopedFreshnessMode(ctx context.Context, scope string, ids
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for {
+		if hook := s.freshnessWaitHook; hook != nil {
+			hook()
+		}
 		select {
 		case <-ticker.C:
 			// Optional impact reads may answer with the last observed pending
@@ -135,6 +138,9 @@ func (s *Server) awaitScopedFreshnessMode(ctx context.Context, scope string, ids
 	}
 }
 
+// releaseDispatchSlot is a test seam for daemon.ReleaseMCPDispatchSlot.
+var releaseDispatchSlot = daemon.ReleaseMCPDispatchSlot
+
 // awaitConsumerFreshness labels freshness-budget expiry while preserving caller
 // cancellation. No default wait or workspace-wide scope is introduced. The
 // optional shared deadline bounds a whole candidate pass.
@@ -153,7 +159,12 @@ func (s *Server) awaitConsumerFreshness(ctx context.Context, req mcp.CallToolReq
 	if deadline.IsZero() {
 		deadline = freshness.effectiveDeadline(time.Now(), ctx)
 	}
-	daemon.ReleaseMCPDispatchSlot(ctx)
+	// Give the dispatch slot back only for a real wait. What follows is the
+	// consumer's walk, heavy work that belongs under the dispatch cap.
+	if s.freshnessFor(ctx, scope, ids, files).state != "pending" || !deadline.After(time.Now()) {
+		return ctx.Err()
+	}
+	releaseDispatchSlot(ctx)
 	s.awaitScopedFreshness(ctx, scope, ids, files, deadline)
 	return ctx.Err()
 }

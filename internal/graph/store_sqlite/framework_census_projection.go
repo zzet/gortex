@@ -25,6 +25,7 @@ const (
 	frameworkCensusMetaReceiverType
 	frameworkCensusMetaRustRecvExpr
 	frameworkCensusMetaSynthesizedBy
+	frameworkCensusMetaRustAsyncRecvExpr
 )
 
 var frameworkCensusMetaKeys = [...]struct {
@@ -44,6 +45,7 @@ var frameworkCensusMetaKeys = [...]struct {
 	{name: "rust_recv", raw: []byte("rust_recv"), field: frameworkCensusMetaRustRecv},
 	{name: "receiver_type", raw: []byte("receiver_type"), field: frameworkCensusMetaReceiverType},
 	{name: "rust_recv_expr", raw: []byte("rust_recv_expr"), field: frameworkCensusMetaRustRecvExpr},
+	{name: "rust_async_recv_expr", raw: []byte("rust_async_recv_expr"), field: frameworkCensusMetaRustAsyncRecvExpr},
 	{name: "synthesized_by", raw: []byte("synthesized_by"), field: frameworkCensusMetaSynthesizedBy},
 }
 
@@ -240,6 +242,8 @@ func assignFrameworkCensusMeta(
 		row.ReceiverType = text
 	case frameworkCensusMetaRustRecvExpr:
 		row.RustRecvExpr = text
+	case frameworkCensusMetaRustAsyncRecvExpr:
+		row.RustAsyncRecvExpr = text
 	case frameworkCensusMetaSynthesizedBy:
 		row.SynthesizedBy = text
 	}

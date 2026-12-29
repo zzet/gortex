@@ -94,7 +94,7 @@ const (
 // diffImpactBudgetCap returns the per-call cap for shared impact walks,
 // falling back to defaultDiffImpactBudget in production.
 func (s *Server) diffImpactBudgetCap() time.Duration {
-	if s != nil && s.diffImpactBudget > 0 {
+	if s != nil && s.diffImpactBudget != 0 {
 		return s.diffImpactBudget
 	}
 	return defaultDiffImpactBudget

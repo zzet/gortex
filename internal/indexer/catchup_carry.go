@@ -131,6 +131,7 @@ type catchupWork struct {
 	// moved in an earlier hold.
 	parked       bool
 	goModChanged bool
+	wholeRepo    bool // the pass named no paths
 	// callerReads are the reads the resolver waits for, until callersUntil at
 	// most. Neither changes once the work is on the Indexer.
 	callerReads  []<-chan struct{}
@@ -367,6 +368,7 @@ func (idx *Indexer) applyAndRunCatchup(
 				prior.result.DerivedInvalidation.Files = appendUniqueSorted(prior.result.DerivedInvalidation.Files, idx.prefixPath(idx.relKey(path)))
 			}
 			prior.goModChanged = prior.goModChanged || touchesGoModule(paths)
+			prior.wholeRepo = prior.wholeRepo || len(paths) == 0
 			// What the failed apply evicted is unknown: derive it all again.
 			prior.result.DerivedInvalidation.structuralFiles = prior.result.DerivedInvalidation.Files
 			prior.result.DerivedInvalidation.HierarchyUnchanged = nil
@@ -377,7 +379,7 @@ func (idx *Indexer) applyAndRunCatchup(
 	}
 	mode.carried, mode.overtaken = nil, nil
 	work := &catchupWork{result: result, receipt: receipt, batch: batch, mode: mode, since: time.Now(), start: start, fanout: fanout,
-		goModChanged: touchesGoModule(paths)}
+		goModChanged: touchesGoModule(paths), wholeRepo: len(paths) == 0}
 	if hold != nil && hold.landing != nil {
 		if since, open := hold.landing.watcher.oldestOpenTicket(hold.landing.path, hold.landing.generation); open {
 			work.since = since // the bound counts from the save
@@ -452,6 +454,7 @@ func (work *catchupWork) absorb(prior *catchupWork) {
 		work.bodies[path] = max(work.bodies[path], generation)
 	}
 	work.goModChanged = work.goModChanged || prior.goModChanged
+	work.wholeRepo = work.wholeRepo || prior.wholeRepo
 	work.fanout = mergeDerivedFanout(prior.fanout, work.fanout)
 	work.receipt = mergeCatchupReceipts(prior.receipt, work.receipt)
 	work.batch.resolutionFenced = work.batch.resolutionFenced || prior.batch.resolutionFenced
@@ -535,6 +538,7 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.deletedNames = from.deletedNames
 	b.deferredResolverFiles = from.deferredResolverFiles
 	b.deferredAffectedFiles = from.deferredAffectedFiles
+	b.deferredAddedDeclarations = from.deferredAddedDeclarations
 	b.npmConsumerFiles = from.npmConsumerFiles
 	b.bindingCallers = from.bindingCallers
 	b.exportsChanged = from.exportsChanged
@@ -799,7 +803,7 @@ func (idx *Indexer) settleCatchupRecord() {
 	idx.catchup.recordMu.Lock()
 	defer idx.catchup.recordMu.Unlock()
 	idx.catchup.owed = false
-	if !idx.catchup.recorded || idx.hasPendingResolutionRetry() || idx.deferResolve.Load() || idx.deferGlobalPasses.Load() {
+	if !idx.catchup.recorded || idx.owesResolution() || idx.deferResolve.Load() || idx.deferGlobalPasses.Load() {
 		return
 	}
 	idx.catchup.recorded = false

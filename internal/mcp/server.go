@@ -31,6 +31,7 @@ import (
 	"github.com/zzet/gortex/internal/llm/registry"
 	"github.com/zzet/gortex/internal/llm/svc"
 	"github.com/zzet/gortex/internal/modelhint"
+	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/profiles"
 	"github.com/zzet/gortex/internal/query"
@@ -439,7 +440,7 @@ type Server struct {
 	// no receipt-history scan when there is no batch gap to repair.
 	batchRepairCandidates atomic.Int64
 	// diffImpactBudget overrides defaultDiffImpactBudget on test servers;
-	// zero selects defaultDiffImpactBudget.
+	// zero selects the default, and a negative value exhausts the budget immediately.
 	diffImpactBudget time.Duration
 	// mutationReceiptAfterFunc replaces retention scheduling in deterministic
 	// tests. Nil uses time.AfterFunc with the unchanged retention windows.
@@ -447,6 +448,10 @@ type Server struct {
 	// mutationRouteWaitEntered observes a real pending source-mutation route
 	// after selection and before polling. Nil outside deterministic tests.
 	mutationRouteWaitEntered func(context.Context)
+	// freshnessWaitHook runs each time a freshness wait found its scope still
+	// pending, just before it waits for the next poll. Tests publish the change
+	// there, once the call is waiting. Nil in production.
+	freshnessWaitHook func()
 	// viewRouteGatePassed runs after materializeRequestView's readiness gate
 	// passes and before MaterializeCheckout reads the route again, with the
 	// checkout id. A writer that moves the route inside that window is a race
@@ -750,6 +755,8 @@ type Server struct {
 	// redaction changes it (redactNodeFileContext); bounded by count.
 	nodeFileRedactions     sync.Map
 	nodeFileRedactionCount atomic.Int64
+	// lastReadable is the last result of readableFile for a config file.
+	lastReadable atomic.Pointer[readableText]
 
 	// toolBudgetOnce / toolBudgetCached memoise the project-size-scaled
 	// exploration-call budget appended to navigation tools' descriptions
@@ -2516,7 +2523,10 @@ func (s *Server) InitMemories(cacheDir, repoPath string) {
 	// home) leave globalMemories nil; tools detect that and surface a
 	// clear error rather than silently dropping global writes.
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		s.globalMemories = newMemoryManager(platform.MemoriesDir(), "global", s.logger)
+		if err := persistence.JoinGlobalMemories(platform.MemoriesDir()); err != nil && s.logger != nil {
+			s.logger.Warn("could not take over the global memories of an earlier version", zap.Error(err))
+		}
+		s.globalMemories = newMemoryManager(platform.MemoriesDir(), persistence.GlobalMemoryScope, s.logger)
 	}
 }
 

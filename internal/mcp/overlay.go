@@ -354,6 +354,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Publishing is a no-op when no firewall frame is above us (an
 		// unbounded call).
 		noteRetainedRequest(ctx, view, scope)
+		ctx = withConsumerWaitDeadline(ctx, legacyName, freshness)
 		if refusal := s.awaitWatchedFreshness(ctx, legacyName, req, freshness); refusal != nil {
 			return refusal, nil
 		}

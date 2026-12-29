@@ -137,6 +137,7 @@ func (c *CheckoutCoordinator) wantRebase(reason string, signal bool) {
 	if c == nil {
 		return
 	}
+	c.used.Store(true)
 	c.propagation.mu.Lock()
 	pending := c.propagation.pendingGeneration > 0 || c.propagation.pendingTree != ""
 	already := c.propagation.wanted

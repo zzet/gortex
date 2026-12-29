@@ -166,16 +166,20 @@ func followupMarkerParity(t *testing.T, label string, view kindParityRows, clean
 		for _, r := range rows {
 			inPrimary[r] = true
 		}
-		for _, r := range append(append([]string(nil), l.onlyView...), l.onlyClean...) {
-			switch {
-			case named(r):
-				excused++
-			case inPrimary[r]:
-				// an engine residual: the primary per-save path holds it too
-			default:
-				failing = append(failing, fmt.Sprintf("%s %s: %s", l.class, l.kind, r))
+		check := func(rows []string, inView bool) {
+			for _, r := range rows {
+				switch {
+				case named(r):
+					excused++
+				case inPrimary[r] == inView:
+					// an engine residual: the primary per-save path agrees with the view
+				default:
+					failing = append(failing, fmt.Sprintf("%s %s: %s", l.class, l.kind, r))
+				}
 			}
 		}
+		check(l.onlyView, true)
+		check(l.onlyClean, false)
 	}
 	t.Logf("%s: %d differences named by the marker (%d owed paths)", label, excused, len(owed))
 	if len(failing) > 0 {
