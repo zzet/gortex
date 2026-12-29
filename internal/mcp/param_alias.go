@@ -185,29 +185,26 @@ func resolveParamAlias(key string, real toolParams, args map[string]any, scope a
 	if c, ok := scope.plurals[keyLower]; ok {
 		candidates[c] = struct{}{}
 	}
-	// Edit-distance typo match against the tool's real parameters.
-	realName := scope.declared != nil && scope.declared(keyLower)
-	for r := range real {
-		if len(r) < 4 {
-			continue // too short to typo-match safely
-		}
-		// A key that some registered tool declares is a real name, not a
-		// typo, so it is renamed only through aliasCanonicals above: source
-		// is two edits from force, and track_repository used to take
-		// another tool's source as force. listPluralAliases names the
-		// plurals that stay.
-		if realName {
-			continue
-		}
-		candidate := strings.ToLower(r)
-		if invertsMeaning(keyLower, candidate) {
-			continue
-		}
-		if distinctScopeSelectors(keyLower, candidate) {
-			continue
-		}
-		if d := levenshtein(keyLower, candidate); d > 0 && d <= 2 {
-			candidates[r] = struct{}{}
+	// Edit-distance typo match against the tool's real parameters. A key
+	// that some registered tool declares is a real name, not a typo, so it is
+	// renamed only through aliasCanonicals above: source is two edits from
+	// force, and track_repository used to take another tool's source as
+	// force. listPluralAliases names the plurals that stay.
+	if scope.declared == nil || !scope.declared(keyLower) {
+		for r := range real {
+			if len(r) < 4 {
+				continue // too short to typo-match safely
+			}
+			candidate := strings.ToLower(r)
+			if invertsMeaning(keyLower, candidate) {
+				continue
+			}
+			if distinctScopeSelectors(keyLower, candidate) {
+				continue
+			}
+			if d := levenshtein(keyLower, candidate); d > 0 && d <= 2 {
+				candidates[r] = struct{}{}
+			}
 		}
 	}
 	var viable []string

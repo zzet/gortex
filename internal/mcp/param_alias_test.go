@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -252,36 +253,34 @@ func TestNoToolTypoMatchesAnotherToolsParameter(t *testing.T) {
 	srv.registerProxyTools()
 	registered := srv.mcpServer.ListTools()
 
-	// Each name is sent with a value of the type its declaring tool gives it,
-	// since the matcher never moves a container into a scalar parameter.
-	values := map[string]any{}
+	// Each name is sent once for every type that a tool declares it with,
+	// since the matcher never moves a container into a scalar parameter: a
+	// name that is a string on one tool and an array on another is tested as
+	// both, the same way on every run.
+	values := map[string]map[string]any{}
 	for _, st := range registered {
 		for key, raw := range st.Tool.InputSchema.Properties {
 			require.True(t, srv.isDeclaredParamName(key),
 				"%s declares %s, but the alias matcher does not know it", st.Tool.Name, key)
-			if _, seen := values[key]; seen {
-				continue
+			if values[key] == nil {
+				values[key] = map[string]any{}
 			}
 			property, _ := raw.(map[string]any)
 			switch property["type"] {
 			case "boolean":
-				values[key] = true
+				values[key]["boolean"] = true
 			case "integer", "number":
-				values[key] = 1
+				values[key]["number"] = 1
 			case "array":
-				values[key] = []any{"x"}
+				values[key]["array"] = []any{"x"}
 			case "object":
-				values[key] = map[string]any{}
+				values[key]["object"] = map[string]any{}
 			default:
-				values[key] = "x"
+				values[key]["string"] = "x"
 			}
 		}
 	}
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(values))
 
 	var problems []string
 	pairs := 0
@@ -291,23 +290,25 @@ func TestNoToolTypoMatchesAnotherToolsParameter(t *testing.T) {
 			if real.declares(key) {
 				continue
 			}
-			pairs++
-			req := mcplib.CallToolRequest{}
-			req.Params.Name = name
-			req.Params.Arguments = map[string]any{key: values[key]}
-			srv.reconcileToolParams(&req)
-			args := req.GetArguments()
-			if _, kept := args[key]; kept {
-				continue
-			}
-			for to := range args {
-				if !slices.Contains(aliasCanonicals[key], to) && listPluralAliases[name][key] != to {
-					problems = append(problems, name+": "+key+" -> "+to)
+			for _, kind := range slices.Sorted(maps.Keys(values[key])) {
+				pairs++
+				req := mcplib.CallToolRequest{}
+				req.Params.Name = name
+				req.Params.Arguments = map[string]any{key: values[key][kind]}
+				srv.reconcileToolParams(&req)
+				args := req.GetArguments()
+				if _, kept := args[key]; kept {
+					continue
+				}
+				for to := range args {
+					if !slices.Contains(aliasCanonicals[key], to) && listPluralAliases[name][key] != to {
+						problems = append(problems, name+": "+key+" ("+kind+") -> "+to)
+					}
 				}
 			}
 		}
 	}
-	t.Logf("%d tools, %d declared names, %d undeclared (tool, name) pairs", len(registered), len(keys), pairs)
+	t.Logf("%d tools, %d declared names, %d calls with an undeclared name", len(registered), len(keys), pairs)
 	require.Greater(t, len(registered), 150, "the full tool surface must be what this test covered")
 	sort.Strings(problems)
 	require.Empty(t, problems, "declared names renamed by edit distance:\n  %s", strings.Join(problems, "\n  "))
