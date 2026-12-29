@@ -191,6 +191,13 @@ func incomingPageLog(logger *zap.Logger, leg string, pages, references, resolved
 		zap.Bool("write_refused", refused), zap.Duration("elapsed", time.Since(started)))
 }
 
+// incomingPageHooks are local to one pass. A backlog drain needs neither
+// a watcher stop check nor an observer of its mutex waits.
+type incomingPageHooks struct {
+	observe func(time.Time, time.Time)
+	stop    func() bool
+}
+
 // finishIncomingLeg resolves what the refused incoming leg of a pass left and
 // what earlier passes of the repository left in the backlog, and then does what
 // the pass puts off until its last leg. It resolves IncomingBacklog.pagesPerPass
@@ -204,7 +211,10 @@ func incomingPageLog(logger *zap.Logger, leg string, pages, references, resolved
 // A pass with a maxWait serves an unrelated backlog on the side of a save. It
 // resolves no pages and only notes what it owes. After a refused write the
 // caller owes the whole pass again, as after one in the leg itself.
-func (r *Resolver) finishIncomingLeg(stats *ResolveStats, files []string, takeOpts func() RetryTakeOpts, observe func(started, acquired time.Time), maxWait time.Duration, stop func() bool) {
+func (r *Resolver) finishIncomingLeg(stats *ResolveStats, files []string, takeOpts func() RetryTakeOpts, hooks *incomingPageHooks, maxWait time.Duration) {
+	if hooks == nil {
+		hooks = &incomingPageHooks{}
+	}
 	overflow := stats.incomingOverflow
 	stats.incomingOverflow = nil
 	leg := incomingLeg{repo: r.retryRepoPrefix}
@@ -253,11 +263,11 @@ func (r *Resolver) finishIncomingLeg(stats *ResolveStats, files []string, takeOp
 
 	var ownBound []string // files of the frontier with a reference that a page bound
 	page := func(read func() ([]string, map[string][]*graph.Edge, error)) (attempted int, ok bool) {
-		if stop != nil && stop() {
+		if hooks.stop != nil && hooks.stop() {
 			return 0, false
 		}
 		before := slices.Clone(pages.owed)
-		edges, ok := r.resolveIncomingPage(pages, read, stats, takeOpts, observe)
+		edges, ok := r.resolveIncomingPage(pages, read, stats, takeOpts, hooks.observe)
 		if !ok {
 			pages.owed = before
 		}

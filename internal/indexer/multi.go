@@ -3967,7 +3967,7 @@ func (mi *MultiIndexer) IncrementalReindexRepoObserved(repoPrefix string, paths 
 	return mi.reconcileRepo(repoPrefix, paths, observer, nil)
 }
 
-func (mi *MultiIndexer) reconcileRepo(repoPrefix string, paths []string, observer *ReadRepairObserver, stop context.Context) (*IndexResult, error) {
+func (mi *MultiIndexer) reconcileRepo(repoPrefix string, paths []string, observer *ReadRepairObserver, stop *watcherStop) (*IndexResult, error) {
 	var request *repositoryReadRepairRequest
 	if observer != nil && observer.Complete != nil {
 		request = &repositoryReadRepairRequest{

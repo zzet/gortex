@@ -74,7 +74,7 @@ var (
 type catchupHold struct {
 	began      time.Time
 	budget     time.Duration
-	stopped    func() bool
+	stopped    reindexStop
 	forceAfter time.Duration
 	// newer reports a queued edit of path past generation.
 	newer func(path string, generation uint64) bool
@@ -406,7 +406,7 @@ func (idx *Indexer) applyAndRunCatchup(
 		}
 		idx.logger.Debug("indexer: newer edit overtook a body", zap.String("repo", idx.repoPrefix), zap.Bool("covers_ticket", proven))
 	}
-	if mode.onRelations != nil && proven {
+	if mode.onRelations != nil && proven && !result.leftUnread {
 		work.onRelations = append(work.onRelations, mode.onRelations)
 	}
 	if hold != nil && hold.landing != nil {
@@ -579,7 +579,7 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 		idx.activeResolution.Store(work.batch.resolution.inputs)
 	}
 	park := func() bool {
-		if hold == nil || !idx.canPark(work, run != nil) || !idx.recordCatchupOwed() {
+		if hold == nil || hold.stopped.requested() || !idx.canPark(work, run != nil) || !idx.recordCatchupOwed() {
 			return false
 		}
 		idx.parkCatchup(work)
@@ -614,7 +614,7 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 	interrupted := false
 	if requested != nil && !work.result.leftUnread {
 		work.batch.stopCatchup = func() bool {
-			if requested != nil && requested() {
+			if requested != nil && requested.pastGrace() {
 				// If we cannot leave a durable record, finish this hold.
 				requested = nil
 				interrupted = idx.canPark(work, true) && idx.recordCatchupOwed()

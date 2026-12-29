@@ -150,9 +150,9 @@ type watcherMutationAdmission struct {
 	shedSample      string
 }
 
-// watcherStopKey carries the watcher's stop channel in a lane context, so the
-// work behind the lane can outlive the wait's limit but not the watcher.
-type watcherStopKey struct{}
+// watcherLaneKey identifies a wait whose cancellation is handled at safe
+// file and catch-up boundaries once the lane has been acquired.
+type watcherLaneKey struct{}
 
 // mutationLaneContext returns the context a watcher-driven patch uses to
 // wait for the repository mutation lane. It carries a deadline so a stuck
@@ -167,26 +167,22 @@ func (w *Watcher) mutationLaneContext() (context.Context, context.CancelFunc) {
 	if w != nil && w.done != nil {
 		var stop context.CancelFunc
 		base, stop = contextWithDoneChannel(base, w.done)
-		base = context.WithValue(base, watcherStopKey{}, (<-chan struct{})(w.done))
+		base = context.WithValue(base, watcherLaneKey{}, true)
 		ctx, cancel := context.WithTimeout(base, limit)
 		return ctx, func() { cancel(); stop() }
 	}
 	return context.WithTimeout(base, limit)
 }
 
-// laneWorkContext is the context of the work behind a lane that ctx waited
-// for: ctx without the limit of the wait. A batch that waited for most of that
-// limit still finishes. Were it cut off, its files would be written and their
-// contract inputs left pending, and until a repair accepts those, a new base
-// cannot copy this index and reads the whole repository again. A stop of the
-// watcher cancels the work, before the limit and after it. Any other context
-// is returned as it is. The caller must call the returned function.
-func laneWorkContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	stopped, ok := ctx.Value(watcherStopKey{}).(<-chan struct{})
-	if !ok {
-		return ctx, func() {}
+// After admission neither the wait deadline nor a watcher stop may split
+// a file write from its receipt. The parser leaves unclaimed files unread;
+// the catch-up either finishes or parks with a durable record. Other callers
+// keep their original cancellation semantics.
+func laneWorkContext(ctx context.Context) context.Context {
+	if ctx.Value(watcherLaneKey{}) != nil {
+		return context.WithoutCancel(ctx)
 	}
-	return contextWithDoneChannel(context.WithoutCancel(ctx), stopped)
+	return ctx
 }
 
 // contextWithDoneChannel bridges a plain done channel into a context so a

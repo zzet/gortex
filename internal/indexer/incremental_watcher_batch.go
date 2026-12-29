@@ -1280,7 +1280,7 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 		if !force && idx.deferGlobalPasses.Load() {
 			w.markDeferredMutationTiers(frontier)
 		}
-		mode := incrementalPathMode{stopped: w.catchupStopped, detectDeletions: true, forceExplicitFiles: force, returnResolutionRefusal: true, publication: stamps,
+		mode := incrementalPathMode{stopped: w.stopCtx.parkDeadline, detectDeletions: true, forceExplicitFiles: force, returnResolutionRefusal: true, publication: stamps,
 			onRelations: func(refused bool) {
 				if !refused {
 					w.markRelationsFrontier(frontier)
@@ -1296,15 +1296,17 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 			result, err = idx.incrementalWatcherPaths(idx.rootPath, paths, mode)
 		}
 		stamps.switchAttemptControlAt(patchAttemptFinalize, markPointPublication(ctx, PublicationPatchExecutionFinished))
-		if err == nil && result != nil && result.leftUnread {
-			return errReindexStopped
-		}
 		measured := observation.close()
 		if err == nil {
 			fanout = measured
 		}
 		return err
 	})
+	// As on the shared reconcile lane, the files we did read are complete.
+	// Accept those receipts before telling the watcher to retry the rest.
+	if err == nil && result != nil && result.leftUnread {
+		return result, DerivedFanoutCompleteness{}, errReindexStopped
+	}
 	return result, fanout, err
 }
 

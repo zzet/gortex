@@ -241,9 +241,8 @@ type Watcher struct {
 	mu                     sync.Mutex
 	stopping               bool
 	asyncWork              sync.WaitGroup
-	stopCtx                context.Context
-	cancelStop             context.CancelFunc
-	treeReindex            func(context.Context) (*IndexResult, error)
+	stopCtx                *watcherStop
+	treeReindex            func(*watcherStop) (*IndexResult, error)
 	readAhead              pointReadAhead
 	catchupDrain           // finishes parked catch-ups (watcher_catchup.go)
 	// patchMu serialises per-path patchGraph invocations so the
@@ -734,10 +733,8 @@ func NewWatcher(idx *Indexer, cfg config.WatchConfig, logger *zap.Logger) (*Watc
 		patterns = excludes.Builtin
 	}
 
-	stopCtx, cancelStop := context.WithCancel(context.Background())
 	return &Watcher{
-		stopCtx:           stopCtx,
-		cancelStop:        cancelStop,
+		stopCtx:           newWatcherStop(),
 		indexer:           idx,
 		config:            cfg,
 		excludes:          excludes.NewWithIncludes(patterns, cfg.Include),
@@ -2141,6 +2138,7 @@ func (w *Watcher) matchingInitialReplayReceipts(
 
 // Stop halts the watcher and cleans up resources.
 func (w *Watcher) Stop() error {
+	requested := time.Now()
 	// Close global admission first. Every point timer, exclude-policy check
 	// and auxiliary reconcile drainer takes an asyncWork token while holding
 	// this same gate, so no Add can race the Wait below. A timer whose Stop
@@ -2157,7 +2155,6 @@ func (w *Watcher) Stop() error {
 		w.asyncWork.Done()
 	}
 	w.pending = make(map[string]*time.Timer)
-	w.pendingGeneration = make(map[string]uint64)
 	w.heldNative = nil
 	w.mu.Unlock()
 	if w.stopAdmissionClosed != nil {
@@ -2179,8 +2176,8 @@ func (w *Watcher) Stop() error {
 	w.stormRetryAttempt = 0
 	w.stormMu.Unlock()
 
-	if w.cancelStop != nil {
-		w.cancelStop()
+	if w.stopCtx != nil {
+		w.stopCtx.request(requested)
 	}
 	close(w.done)
 
@@ -2213,6 +2210,11 @@ func (w *Watcher) Stop() error {
 	// be completely out of graph/SQLite work before backend teardown.
 	w.asyncWork.Wait()
 	w.stormWork.Wait()
+	// Do not mistake stop for a newer save. An admitted point patch that
+	// finished during the grace period still owns its contract receipts.
+	w.mu.Lock()
+	clear(w.pendingGeneration)
+	w.mu.Unlock()
 
 	w.backendMu.Lock()
 	fsCancel := w.fsCancel

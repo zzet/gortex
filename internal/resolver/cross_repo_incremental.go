@@ -102,14 +102,17 @@ func (cr *CrossRepoResolver) ResolveMutationFrontiersUntil(resolutionFiles, edge
 			cr.finishFrontiersLocked(frontiers, stats, &admission, allowedRepoint, drainRefused)
 		}
 	})
-	cr.finishIncomingPages(frontiers, stats, &admission, observe, maxWait, stop)
+	cr.finishIncomingPages(frontiers, stats, &admission, &incomingPageHooks{observe: observe, stop: stop}, maxWait)
 	return stats
 }
 
 // finishIncomingPages is Resolver.finishIncomingLeg for the cross-repository
 // pass: it resolves pages of what the refused incoming leg left and of the
 // backlog, and then runs the part of the pass that reads what they bound.
-func (cr *CrossRepoResolver) finishIncomingPages(frontiers mutationFrontiers, stats *CrossRepoStats, admission *CrossRepoIncomingAdmission, observe func(time.Time, time.Time), maxWait time.Duration, stop func() bool) {
+func (cr *CrossRepoResolver) finishIncomingPages(frontiers mutationFrontiers, stats *CrossRepoStats, admission *CrossRepoIncomingAdmission, hooks *incomingPageHooks, maxWait time.Duration) {
+	if hooks == nil {
+		hooks = &incomingPageHooks{}
+	}
 	leg := incomingLeg{repo: cr.mutationRepo, crossRepo: true}
 	refused := admission.Refused
 	if !refused && (stats.WriteRefused || maxWait > 0 || !cr.incomingBacklog.Owes(leg.repo)) {
@@ -133,11 +136,11 @@ func (cr *CrossRepoResolver) finishIncomingPages(frontiers mutationFrontiers, st
 	if maxWait == 0 {
 		limit := cr.incomingBacklog.pagesPerPass()
 		for ok := !stats.WriteRefused; ok && !pages.done() && (pageCount < limit || !pages.resumable()); pageCount++ {
-			if stop != nil && stop() {
+			if hooks.stop != nil && hooks.stop() {
 				break
 			}
 			before := slices.Clone(pages.owed)
-			cr.lockedMutationStep(frontiers, stats, observe, 0, func(func(graph.PlaceholderRepoint) bool, *bool) {
+			cr.lockedMutationStep(frontiers, stats, hooks.observe, 0, func(func(graph.PlaceholderRepoint) bool, *bool) {
 				keys, byKey, err := pages.next()
 				if err != nil {
 					cr.logger.Warn("cross-repo resolver: reading parked references failed", zap.Error(err))
@@ -160,14 +163,14 @@ func (cr *CrossRepoResolver) finishIncomingPages(frontiers mutationFrontiers, st
 	if pageCount > 0 || !pages.done() {
 		incomingPageLog(cr.logger, "cross_repo", pageCount, references, stats.Resolved-resolvedBefore, pages.owed, stats.WriteRefused, started)
 	}
-	if (stop != nil && stop()) || stats.WriteRefused || !refused && references == 0 {
+	if (hooks.stop != nil && hooks.stop()) || stats.WriteRefused || !refused && references == 0 {
 		return
 	}
 	frontiers.definitions = slices.Concat(frontiers.definitions, debt.definitions)
 	slices.Sort(frontiers.definitions)
 	frontiers.definitions = slices.Compact(frontiers.definitions)
 	*admission = CrossRepoIncomingAdmission{} // the leg is done, and the rest has a budget of its own
-	cr.lockedMutationStep(frontiers, stats, observe, maxWait, func(allowedRepoint func(graph.PlaceholderRepoint) bool, drainRefused *bool) {
+	cr.lockedMutationStep(frontiers, stats, hooks.observe, maxWait, func(allowedRepoint func(graph.PlaceholderRepoint) bool, drainRefused *bool) {
 		cr.finishFrontiersLocked(frontiers, stats, admission, allowedRepoint, drainRefused)
 	})
 }

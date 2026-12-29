@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -15,7 +16,48 @@ import (
 
 var errReindexStopped = fmt.Errorf("reindex stopped with work outstanding: %w", context.Canceled)
 
-func stoppedByAllWaiters(waiters []*repositoryMutationWaiter) func() bool {
+// Admission and parsing stop immediately. Give work on files already
+// written a chance to finish: parking even a short save costs a repository
+// resolve at the next start. No timer or sleep is needed on an idle stop.
+const catchupStopGrace = 2 * time.Second
+
+type watcherStop struct {
+	context.Context
+	cancel context.CancelFunc
+	grace  time.Duration
+	parkAt time.Time // published by cancel, read only after Done closes
+}
+
+func newWatcherStop() *watcherStop {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &watcherStop{Context: ctx, cancel: cancel, grace: catchupStopGrace}
+}
+
+func (s *watcherStop) request(at time.Time) {
+	s.parkAt = at.Add(s.grace)
+	s.cancel()
+}
+
+func (s *watcherStop) parkDeadline() time.Time {
+	if s == nil || s.Err() == nil {
+		return time.Time{}
+	}
+	return s.parkAt
+}
+
+// A zero deadline means at least one caller still wants the work.
+type reindexStop func() time.Time
+
+func (stop reindexStop) requested() bool {
+	return stop != nil && !stop().IsZero()
+}
+
+func (stop reindexStop) pastGrace() bool {
+	at := stop()
+	return !at.IsZero() && !time.Now().Before(at)
+}
+
+func stoppedByAllWaiters(waiters []*repositoryMutationWaiter) reindexStop {
 	if len(waiters) == 0 {
 		return nil
 	}
@@ -24,13 +66,21 @@ func stoppedByAllWaiters(waiters []*repositoryMutationWaiter) func() bool {
 			return nil
 		}
 	}
-	return func() bool {
+	if len(waiters) == 1 {
+		return waiters[0].stop.parkDeadline
+	}
+	return func() time.Time {
+		var latest time.Time
 		for _, waiter := range waiters {
-			if waiter.stop.Err() == nil {
-				return false
+			at := waiter.stop.parkDeadline()
+			if at.IsZero() {
+				return time.Time{}
+			}
+			if at.After(latest) {
+				latest = at
 			}
 		}
-		return true
+		return latest
 	}
 }
 
@@ -54,7 +104,7 @@ func reportStopsWaitingForPass(waiters []*repositoryMutationWaiter, logger *zap.
 	}
 }
 
-func (idx *Indexer) reconcileTreeUntil(stop context.Context) (*IndexResult, error) {
+func (idx *Indexer) reconcileTreeUntil(stop *watcherStop) (*IndexResult, error) {
 	if err := idx.ensureRepositoryMutationRoot(idx.rootPath); err != nil {
 		return nil, err
 	}
@@ -66,7 +116,7 @@ func (idx *Indexer) reconcileTreeUntil(stop context.Context) (*IndexResult, erro
 }
 
 func (idx *Indexer) leaveUnread(path string) bool {
-	if idx.passStopped == nil || !idx.passStopped() {
+	if !idx.passStopped.requested() {
 		return false
 	}
 	if _, required := idx.passMustRead[path]; required {

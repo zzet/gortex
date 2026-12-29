@@ -20,17 +20,8 @@ type catchupDrain struct {
 // still owns the parked work.
 const catchupDrainRecheck = 250 * time.Millisecond
 
-func (w *Watcher) catchupStopped() bool {
-	select {
-	case <-w.done:
-		return true
-	default:
-		return false
-	}
-}
-
 func (w *Watcher) newCatchupHold(landing *catchupLanding) *catchupHold {
-	hold := &catchupHold{stopped: w.catchupStopped, began: time.Now(), budget: w.catchupBudget, forceAfter: w.catchupForce, newer: w.newerGenerationQueued, landing: landing}
+	hold := &catchupHold{stopped: w.stopCtx.parkDeadline, began: time.Now(), budget: w.catchupBudget, forceAfter: w.catchupForce, newer: w.newerGenerationQueued, landing: landing}
 	if hold.budget == 0 {
 		hold.budget = catchupHoldBudget
 	}

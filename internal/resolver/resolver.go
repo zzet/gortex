@@ -4219,7 +4219,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	stats := &ResolveStats{pageIncoming: true}
 	r.resolveFileAndIncoming(filePath, stats)
 	files := []string{filePath}
-	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, nil, 0, nil)
+	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, nil, 0)
 	return stats
 }
 
@@ -4655,7 +4655,7 @@ func collectIncrementalFileFrontierKeys(
 func (r *Resolver) ResolveFilesAndIncomingUntil(filePaths []string, observe func(started, acquired time.Time), maxWait time.Duration, stop func() bool) *ResolveStats {
 	stats := &ResolveStats{pageIncoming: true}
 	r.resolveFilesAndIncomingPass(filePaths, stats, observe, maxWait)
-	r.finishIncomingLeg(stats, filePaths, func() RetryTakeOpts { return r.retryOptsForFilesLocked(filePaths) }, observe, maxWait, stop)
+	r.finishIncomingLeg(stats, filePaths, func() RetryTakeOpts { return r.retryOptsForFilesLocked(filePaths) }, &incomingPageHooks{observe: observe, stop: stop}, maxWait)
 	return stats
 }
 
@@ -5481,7 +5481,7 @@ func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
 	stats := &ResolveStats{pageIncoming: true}
 	r.resolveIncomingForFile(filePath, stats)
 	files := []string{filePath}
-	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, nil, 0, nil)
+	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, nil, 0)
 	return stats
 }
 
@@ -5527,7 +5527,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 		return stats
 	}
 	r.resolveIncomingForNames(names, repoPrefixes, stats)
-	r.finishIncomingLeg(stats, nil, func() RetryTakeOpts { return r.retryOptsForNamesLocked(repoPrefixes) }, nil, 0, nil)
+	r.finishIncomingLeg(stats, nil, func() RetryTakeOpts { return r.retryOptsForNamesLocked(repoPrefixes) }, nil, 0)
 	return stats
 }
 
