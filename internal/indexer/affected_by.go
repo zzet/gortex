@@ -99,6 +99,10 @@ type affectedByTruncation struct {
 	// Dropped lists, sorted, the referencing files the pass did NOT
 	// re-resolve. They still hold stale edges and stale durable facts.
 	Dropped []string
+	// Unnamed counts the dropped files the pass could not name, because it
+	// stopped before reading their references. It rides the receipt as a
+	// size without names (graph.ReceiptFanoutTruncation.Dropped).
+	Unnamed int
 }
 
 // boundAffectedByFiles applies the whole-batch bound to an already-sorted
@@ -155,7 +159,7 @@ func (idx *Indexer) reportAffectedByTruncation(scope string, fact affectedByTrun
 		zap.String("scope", scope),
 		zap.Int("affected", fact.Considered),
 		zap.Int("cap", fact.Cap),
-		zap.Int("dropped", len(fact.Dropped)))
+		zap.Int("dropped", len(fact.Dropped)+fact.Unnamed))
 	idx.observeIncrementalCatchup("affected_by_truncated", fact.Dropped)
 	idx.carryAffectedByTruncationOnReceipt(fact)
 }
@@ -223,7 +227,7 @@ func receiptFanoutTruncationFor(pass string, fact affectedByTruncation) graph.Re
 		Pass:         pass,
 		Cap:          fact.Cap,
 		Considered:   fact.Considered,
-		Dropped:      len(dropped),
+		Dropped:      len(dropped) + fact.Unnamed,
 		DroppedFiles: dropped,
 	}
 }
