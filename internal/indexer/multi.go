@@ -4008,6 +4008,10 @@ func (mi *MultiIndexer) incrementalPointRepoRawObserved(repoPrefix, path string,
 // the shared resolver, metadata, and derived tails inside the same topology
 // transaction.
 func (mi *MultiIndexer) incrementalEvictRepoRaw(repoPrefix, path string) (nodesRemoved, edgesRemoved int, err error) {
+	return mi.incrementalEvictRepoRawMode(repoPrefix, path, evictForDeletion)
+}
+
+func (mi *MultiIndexer) incrementalEvictRepoRawMode(repoPrefix, path string, reason fileEvictionReason) (nodesRemoved, edgesRemoved int, err error) {
 	mi.mu.RLock()
 	meta, ok := mi.repos[repoPrefix]
 	idx := mi.indexers[repoPrefix]
@@ -4030,7 +4034,7 @@ func (mi *MultiIndexer) incrementalEvictRepoRaw(repoPrefix, path string) (nodesR
 		finishTopologyMutation(topologyChanged, topologyFrontier)
 	}()
 
-	eviction := idx.evictFileIncrementalRaw(path)
+	eviction := idx.evictFileIncrementalRawMode(path, reason)
 	result := eviction.result
 	if result == nil {
 		return eviction.nodesRemoved, eviction.edgesRemoved, fmt.Errorf(
