@@ -3,7 +3,7 @@ package tsitter
 import (
 	"sort"
 
-	ts "github.com/tree-sitter/go-tree-sitter"
+	ts "github.com/gortexhq/go-tree-sitter"
 )
 
 // namedIndex holds the named nodes of a tree in source order, a node before its
