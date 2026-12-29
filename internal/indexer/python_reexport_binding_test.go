@@ -90,8 +90,8 @@ def unindexed_qual():
 	// name the source module doesn't define) stay where they land without
 	// the re-export lookup.
 	unindexed := map[string][]string{
-		"unindexed_bare": {"external-call::dep::mylib.loads", "external-call::dep::mylib.missing"},
-		"unindexed_qual": {"external-call::stdlib::mylib"},
+		"unindexed_bare": {"unresolved::extern::mylib.loads::loads", "unresolved::extern::mylib.missing::missing"},
+		"unindexed_qual": {"unresolved::extern::mylib::loads"},
 	}
 	for _, storeKind := range []string{"memory", "sqlite"} {
 		for _, root := range []string{"", "src/"} {
@@ -186,12 +186,12 @@ def cycle_qual():
 	// What each call resolves to without the re-export lookup; the qualified
 	// forms bind through resolveExtern's directory match.
 	want := map[string]string{
-		"same_bare":  "external-call::dep::mylib.get",
+		"same_bare":  "unresolved::extern::mylib.get::get",
 		"same_qual":  "repo/mylib/api.py::get",
-		"star_bare":  "external-call::dep::starpkg.fetch",
+		"star_bare":  "unresolved::extern::starpkg.fetch::fetch",
 		"star_qual":  "repo/other/starpkg/api.py::fetch",
-		"cycle_bare": "external-call::dep::a.x",
-		"cycle_qual": "external-call::stdlib::a",
+		"cycle_bare": "unresolved::extern::a.x::x",
+		"cycle_qual": "unresolved::extern::a::x",
 	}
 	for _, storeKind := range []string{"memory", "sqlite"} {
 		t.Run(storeKind, func(t *testing.T) {
@@ -210,7 +210,7 @@ def cycle_qual():
 // Known gap, closed by #3062: a save that removes a re-export doesn't
 // re-resolve the calls bound through it, so they keep their old target,
 // while a fresh index of the same files leaves the call on
-// `external-call::dep::pkg.fetch`. #3062 flips the first assertion after the
+// `unresolved::extern::pkg.fetch::fetch`. #3062 flips the first assertion after the
 // save to match the fresh index.
 func TestPythonReexportRemovedBySaveKeepsOldTarget(t *testing.T) {
 	files := map[string]string{
@@ -236,7 +236,7 @@ func TestPythonReexportRemovedBySaveKeepsOldTarget(t *testing.T) {
 				"known gap (#3062): the save keeps the old target")
 
 			fresh, _ := indexPythonRepo(t, storeKind, dir)
-			assert.Equal(t, []string{"external-call::dep::pkg.fetch"}, pythonCallTargets(fresh, caller),
+			assert.Equal(t, []string{"unresolved::extern::pkg.fetch::fetch"}, pythonCallTargets(fresh, caller),
 				"the target #3062 has to reach")
 		})
 	}

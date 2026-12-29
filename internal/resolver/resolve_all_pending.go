@@ -423,7 +423,9 @@ func (p *resolveAllPassIndexes) ensureDir(prefixes []string) {
 	for dir := range touchedDirs {
 		sortFileIdentities(p.resolver.dirIndex[dir])
 	}
-	p.resolver.pythonInitMemo = &sync.Map{} // the index grew
+	p.resolver.pythonInitMemo = &sync.Map{}        // the index grew
+	p.resolver.pythonDottedMemo = &sync.Map{}      // the index grew
+	p.resolver.pythonImportedDirMemo = &sync.Map{} // the index grew
 
 	for last := range touchedLast {
 		sortFileIdentities(p.resolver.lastDirIndex[last])

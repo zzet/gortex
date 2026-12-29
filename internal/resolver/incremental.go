@@ -105,6 +105,9 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 	}
 	if imp, _ := e.Meta["py_import_path"].(string); imp != "" {
 		recv += "\x1fpy:" + imp
+		if attrPath, _ := e.Meta["py_attr_path"].(string); attrPath != "" {
+			recv += "\x1fpyattr:" + attrPath
+		}
 		if attr, _ := e.Meta["py_import_attr"].(bool); attr {
 			recv += "\x1fattr"
 		}

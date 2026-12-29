@@ -517,11 +517,14 @@ type Resolver struct {
 	// guard checks one batch of calls.
 	cppIncludeMemo map[string]cppIncludeSet
 	cppFileMemo    map[string]bool
-	// pythonInitMemo memoizes Python package __init__ lookups for re-export
-	// following; it is replaced whenever dirIndex is built, grown or cleared.
-	pythonInitMemo       *sync.Map
-	neluaByBase          map[string][]graph.FileNodeIdentity
-	buildPendingDirIndex func()
+	// pythonInitMemo, pythonDottedMemo, and pythonImportedDirMemo memoize
+	// Python package __init__, dotted-module, and imported-directory lookups;
+	// all three are replaced whenever dirIndex is built, grown or cleared.
+	pythonInitMemo        *sync.Map
+	pythonDottedMemo      *sync.Map
+	pythonImportedDirMemo *sync.Map
+	neluaByBase           map[string][]graph.FileNodeIdentity
+	buildPendingDirIndex  func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
 	// batch and the serial refinement tail (guard, attribution, dispatch
@@ -3642,6 +3645,8 @@ func (r *Resolver) buildDirIndexes() {
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.pythonInitMemo = &sync.Map{}
+	r.pythonDottedMemo = &sync.Map{}
+	r.pythonImportedDirMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
 		r.indexNeluaModule(file)
@@ -3664,6 +3669,8 @@ func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
 	r.pythonInitMemo = nil
+	r.pythonDottedMemo = nil
+	r.pythonImportedDirMemo = nil
 	r.neluaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
@@ -6322,6 +6329,14 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		return
 	}
 
+	// An unresolved Python call whose module is indexed under an import root
+	// of the caller's repository stays unresolved rather than becoming a
+	// stdlib:: or dep:: external call stub.
+	if r.pythonCallModuleInRepo(e, importPath, callerRepo) {
+		stats.Unresolved++
+		return
+	}
+
 	// Pass 2: classify the import path. "stdlib::" when the path looks
 	// like a Go stdlib package (no dot in the first segment and not a
 	// known module vendor prefix). "dep::" otherwise. Callers can treat
@@ -8825,6 +8840,71 @@ func (r *Resolver) noteImportTargetReindexes(batch []graph.UnresolvedEdgeTargetR
 // only a directory entry point counts for a bare specifier, and a declared
 // external npm dependency contributes no in-repo directory at all.
 func (r *Resolver) importedDirForSpec(callerFile, spec string) string {
+	if isPythonSourcePath(callerFile) && strings.Contains(spec, ".") && isDottedPythonModule(spec) {
+		callerRepo := ""
+		if n := r.cachedGetNode(callerFile); n != nil {
+			callerRepo = n.RepoPrefix
+		}
+		memo := r.pythonImportedDirMemo
+		memoKey := callerRepo + "\x00" + spec
+		if memo != nil {
+			if v, ok := memo.Load(memoKey); ok {
+				return v.(string)
+			}
+		}
+		dir := ""
+		if file, firstParty := r.resolvePythonDottedImport(spec, callerRepo); file != "" {
+			dir = filePathDir(file)
+		} else if !firstParty {
+			top, _, _ := strings.Cut(spec, ".")
+			if !isPythonStdlibTop(top) {
+				stem := strings.ReplaceAll(spec, ".", "/")
+				keys := []string{lastPathComponent(stem)}
+				if stemDir := filePathDir(stem); stemDir != "" && stemDir != "." && stemDir != "/" {
+					if parent := lastPathComponent(stemDir); parent != "" && parent != keys[0] {
+						keys = append(keys, parent)
+					}
+				}
+				matchedDir := ""
+				ambiguous := false
+				for _, key := range keys {
+					if key == "" {
+						continue
+					}
+					for _, files := range [][]graph.FileNodeIdentity{r.dirIndex[key], r.lastDirIndex[key]} {
+						for _, f := range files {
+							if callerRepo != "" && f.RepoPrefix != callerRepo {
+								continue
+							}
+							if !pythonModuleFileMatches(f.FilePath, spec) {
+								continue
+							}
+							d := filePathDir(f.FilePath)
+							if matchedDir == "" {
+								matchedDir = d
+							} else if matchedDir != d {
+								ambiguous = true
+								break
+							}
+						}
+						if ambiguous {
+							break
+						}
+					}
+					if ambiguous {
+						break
+					}
+				}
+				if !ambiguous {
+					dir = matchedDir
+				}
+			}
+		}
+		if memo != nil {
+			memo.Store(memoKey, dir)
+		}
+		return dir
+	}
 	bare := isJSTSBareSpecifier(callerFile, spec)
 	if bare && declaresExternalNpmDep(r.npmDep, callerFile, spec) {
 		return ""

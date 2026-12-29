@@ -428,3 +428,474 @@ func TestResolveExtern_PythonOverloadPrefersCallerRepo(t *testing.T) {
 	assert.Equal(t, 1, stats.Resolved)
 	assert.False(t, e.CrossRepo)
 }
+
+// seedPythonExternGraphWithFiles builds a caller in callerPath (plus KindFile
+// nodes so resolvePythonDottedImport / dirIndex see the indexed layout) and
+// returns a resolver with both dirIndex and lookup cache warm.
+func seedPythonExternGraphWithFiles(t *testing.T, callerPath, repoPrefix string, files []string, defs []*graph.Node, edges ...*graph.Edge) *Resolver {
+	t.Helper()
+	g := graph.New()
+	callerID := callerPath + "::test_it"
+	g.AddNode(&graph.Node{ID: callerPath, Kind: graph.KindFile, Name: callerPath, FilePath: callerPath, RepoPrefix: repoPrefix, Language: "python"})
+	g.AddNode(&graph.Node{ID: callerID, Kind: graph.KindFunction, Name: "test_it", FilePath: callerPath, RepoPrefix: repoPrefix, Language: "python"})
+	for _, fp := range files {
+		g.AddNode(&graph.Node{ID: fp, Kind: graph.KindFile, Name: fp, FilePath: fp, RepoPrefix: repoPrefix, Language: "python"})
+	}
+	for _, d := range defs {
+		if d.Language == "" {
+			d.Language = "python"
+		}
+		if d.RepoPrefix == "" {
+			d.RepoPrefix = repoPrefix
+		}
+		g.AddNode(d)
+	}
+	r := New(g)
+	r.buildDirIndexes()
+	require.NoError(t, r.warmLookupCache(edges))
+	return r
+}
+
+// `import flask; flask.json.dumps(dt)` carries Meta["py_attr_path"]="json" on
+// `extern::flask::dumps` and resolves to `dumps` in `src/flask/json/__init__.py`
+// (directly or via __init__.py re-export).
+func TestResolveExtern_PythonSubmoduleAttrPath(t *testing.T) {
+	t.Run("direct definition in submodule package", func(t *testing.T) {
+		dumps := &graph.Node{ID: "src/flask/json/__init__.py::dumps", Kind: graph.KindFunction, Name: "dumps", FilePath: "src/flask/json/__init__.py"}
+		e := &graph.Edge{
+			From: "tests/test_json.py::test_it", To: "unresolved::extern::flask::dumps",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_json.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "flask", "py_attr_path": "json"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_json.py", "",
+			[]string{"src/flask/__init__.py", "src/flask/json/__init__.py"},
+			[]*graph.Node{dumps}, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "src/flask/json/__init__.py::dumps", e.To)
+		assert.Equal(t, 1, stats.Resolved)
+	})
+
+	t.Run("re-exported definition in submodule package", func(t *testing.T) {
+		dumps := &graph.Node{ID: "src/flask/json/provider.py::dumps", Kind: graph.KindFunction, Name: "dumps", FilePath: "src/flask/json/provider.py"}
+		e := &graph.Edge{
+			From: "tests/test_json.py::test_it", To: "unresolved::extern::flask::dumps",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_json.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "flask", "py_attr_path": "json"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_json.py", "",
+			[]string{"src/flask/__init__.py", "src/flask/json/provider.py"},
+			[]*graph.Node{dumps}, e)
+		r.graph.AddNode(&graph.Node{
+			ID: "src/flask/json/__init__.py", Kind: graph.KindFile, Name: "src/flask/json/__init__.py",
+			FilePath: "src/flask/json/__init__.py", Language: "python",
+			Meta: map[string]any{graph.PyReexportsMeta: map[string]any{"dumps": "./src/flask/json/provider#dumps"}},
+		})
+		r.buildDirIndexes()
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "src/flask/json/provider.py::dumps", e.To)
+		assert.Equal(t, 1, stats.Resolved)
+	})
+}
+
+// `pkg.Cls.method()` and `models.User.create()` must never bind to class Cls /
+// User via the `from a.b import f` second reading, and outside chains like
+// `datetime.datetime.now()`, `os.path.join()`, and `pd.DataFrame.from_dict()`
+// keep their original classification.
+func TestResolveExtern_PythonAttrPathGuards(t *testing.T) {
+	t.Run("pkg.Cls.method does not bind to class Cls", func(t *testing.T) {
+		cls := &graph.Node{ID: "pkg/__init__.py::Cls", Kind: graph.KindType, Name: "Cls", FilePath: "pkg/__init__.py"}
+		e := &graph.Edge{
+			From: "tests/test_use.py::test_it", To: "unresolved::extern::pkg::method",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_use.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "pkg", "py_attr_path": "Cls"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_use.py", "",
+			[]string{"pkg/__init__.py"},
+			[]*graph.Node{cls}, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.NotEqual(t, "pkg/__init__.py::Cls", e.To)
+		assert.Equal(t, "unresolved::extern::pkg::method", e.To)
+		assert.Zero(t, stats.Resolved)
+		assert.Equal(t, 1, stats.Unresolved)
+	})
+
+	t.Run("models.User.create does not bind to class User", func(t *testing.T) {
+		user := &graph.Node{ID: "app/models.py::User", Kind: graph.KindType, Name: "User", FilePath: "app/models.py"}
+		e := &graph.Edge{
+			From: "tests/test_use.py::test_it", To: "unresolved::extern::app.models::create",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_use.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "app.models", "py_attr_path": "User"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_use.py", "",
+			[]string{"app/__init__.py", "app/models.py"},
+			[]*graph.Node{user}, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.NotEqual(t, "app/models.py::User", e.To)
+		assert.Equal(t, "unresolved::extern::app.models::create", e.To)
+		assert.Zero(t, stats.Resolved)
+		assert.Equal(t, 1, stats.Unresolved)
+	})
+
+	t.Run("datetime.datetime.now stays stdlib", func(t *testing.T) {
+		e := &graph.Edge{
+			From: "tests/test_use.py::test_it", To: "unresolved::extern::datetime::now",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_use.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "datetime", "py_attr_path": "datetime"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_use.py", "", nil, nil, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "stdlib::datetime::now", e.To)
+		assert.Equal(t, 1, stats.External)
+	})
+
+	t.Run("os.path.join stays stdlib", func(t *testing.T) {
+		e := &graph.Edge{
+			From: "tests/test_use.py::test_it", To: "unresolved::extern::os::join",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_use.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "os", "py_attr_path": "path"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_use.py", "", nil, nil, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "stdlib::os::join", e.To)
+		assert.Equal(t, 1, stats.External)
+	})
+
+	t.Run("pd.DataFrame.from_dict keeps pandas module", func(t *testing.T) {
+		e := &graph.Edge{
+			From: "tests/test_use.py::test_it", To: "unresolved::extern::pandas::from_dict",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_use.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "pandas", "py_attr_path": "DataFrame"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_use.py", "", nil, nil, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "stdlib::pandas::from_dict", e.To)
+		assert.Equal(t, 1, stats.External)
+	})
+}
+
+// Narrow in-repo call check: unresolved calls into an indexed first-party
+// package/module stay unresolved, while a `json/` package, a sibling
+// `logging.py`, and `integrations/flask.py` keep their outside targets.
+func TestResolveExtern_PythonCallInRepoNarrowCheck(t *testing.T) {
+	t.Run("in-repo package call stays unresolved", func(t *testing.T) {
+		e := &graph.Edge{
+			From: "tests/test_use.py::test_it", To: "unresolved::extern::flask.missing::missing",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_use.py", Line: 5,
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_use.py", "",
+			[]string{"src/flask/__init__.py"}, nil, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "unresolved::extern::flask.missing::missing", e.To)
+		assert.Equal(t, 1, stats.Unresolved)
+		assert.Zero(t, stats.External)
+	})
+
+	t.Run("in-repo single-file module call stays unresolved", func(t *testing.T) {
+		e := &graph.Edge{
+			From: "tests/test_use.py::test_it", To: "unresolved::extern::mymod.missing::missing",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_use.py", Line: 5,
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_use.py", "",
+			[]string{"mymod.py"}, nil, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "unresolved::extern::mymod.missing::missing", e.To)
+		assert.Equal(t, 1, stats.Unresolved)
+		assert.Zero(t, stats.External)
+	})
+
+	t.Run("in-repo prefixed root-level single-file module stays unresolved", func(t *testing.T) {
+		e := &graph.Edge{
+			From: "repo/tests/test_use.py::test_it", To: "unresolved::extern::mymod.missing::missing",
+			Kind: graph.EdgeCalls, FilePath: "repo/tests/test_use.py", Line: 5,
+		}
+		r := seedPythonExternGraphWithFiles(t, "repo/tests/test_use.py", "repo",
+			[]string{"repo/mymod.py"}, nil, e)
+
+		file, firstParty := r.resolvePythonDottedImport("mymod", "repo")
+		assert.Equal(t, "repo/mymod.py", file)
+		assert.True(t, firstParty)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "unresolved::extern::mymod.missing::missing", e.To)
+		assert.Equal(t, 1, stats.Unresolved)
+		assert.Zero(t, stats.External)
+	})
+
+	t.Run("negative: json/ package keeps stdlib json target", func(t *testing.T) {
+		e := &graph.Edge{
+			From: "tests/test_use.py::test_it", To: "unresolved::extern::json::dumps",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_use.py", Line: 5,
+		}
+		r := seedPythonExternGraphWithFiles(t, "tests/test_use.py", "",
+			[]string{"json/__init__.py", "app/json/__init__.py"}, nil, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "stdlib::json::dumps", e.To)
+		assert.Equal(t, 1, stats.External)
+	})
+
+	t.Run("negative: sibling logging.py keeps stdlib logging target", func(t *testing.T) {
+		e := &graph.Edge{
+			From: "src/flask/app.py::test_it", To: "unresolved::extern::logging::getLogger",
+			Kind: graph.EdgeCalls, FilePath: "src/flask/app.py", Line: 5,
+		}
+		r := seedPythonExternGraphWithFiles(t, "src/flask/app.py", "",
+			[]string{"src/flask/__init__.py", "src/flask/logging.py"}, nil, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "stdlib::logging::getLogger", e.To)
+		assert.Equal(t, 1, stats.External)
+	})
+
+	t.Run("negative: integrations/flask.py keeps outside flask target", func(t *testing.T) {
+		eQual := &graph.Edge{
+			From: "integrations/flask.py::test_it", To: "unresolved::extern::flask::Flask",
+			Kind: graph.EdgeCalls, FilePath: "integrations/flask.py", Line: 5,
+		}
+		eFrom := &graph.Edge{
+			From: "integrations/flask.py::test_it", To: "unresolved::extern::flask.redirect::redirect",
+			Kind: graph.EdgeCalls, FilePath: "integrations/flask.py", Line: 6,
+		}
+		r := seedPythonExternGraphWithFiles(t, "integrations/flask.py", "",
+			[]string{"integrations/__init__.py", "integrations/flask.py"}, nil, eQual, eFrom)
+
+		stats := resolvePyExtern(r, eQual)
+		assert.Equal(t, "stdlib::flask::Flask", eQual.To)
+		assert.Equal(t, 1, stats.External)
+
+		stats = resolvePyExtern(r, eFrom)
+		assert.Equal(t, "dep::flask.redirect::redirect", eFrom.To)
+		assert.Equal(t, 1, stats.External)
+	})
+}
+
+func TestResolvePythonSubmoduleBelowLib(t *testing.T) {
+	t.Run("package below lib/ resolves submodule function and re-export", func(t *testing.T) {
+		resolveLambda := &graph.Node{
+			ID: "repo/lib/sqlalchemy/testing/util.py::resolve_lambda", Kind: graph.KindFunction,
+			Name: "resolve_lambda", FilePath: "repo/lib/sqlalchemy/testing/util.py", RepoPrefix: "repo",
+		}
+		skipTest := &graph.Node{
+			ID: "repo/lib/sqlalchemy/testing/config_impl.py::skip_test", Kind: graph.KindFunction,
+			Name: "skip_test", FilePath: "repo/lib/sqlalchemy/testing/config_impl.py", RepoPrefix: "repo",
+		}
+		configInit := &graph.Node{
+			ID: "repo/lib/sqlalchemy/testing/config/__init__.py", Kind: graph.KindFile,
+			Name: "__init__.py", FilePath: "repo/lib/sqlalchemy/testing/config/__init__.py", RepoPrefix: "repo",
+			Meta: map[string]any{
+				graph.PyReexportsMeta: map[string]any{
+					"skip_test": "sqlalchemy.testing.config_impl#skip_test",
+				},
+			},
+		}
+		eUtil := &graph.Edge{
+			From: "repo/test/test_suite.py::test_it", To: "unresolved::extern::sqlalchemy.testing::resolve_lambda",
+			Kind: graph.EdgeCalls, FilePath: "repo/test/test_suite.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "sqlalchemy.testing", "py_attr_path": "util"},
+		}
+		eConfig := &graph.Edge{
+			From: "repo/test/test_suite.py::test_it", To: "unresolved::extern::sqlalchemy.testing::skip_test",
+			Kind: graph.EdgeCalls, FilePath: "repo/test/test_suite.py", Line: 6,
+			Meta: map[string]any{"py_import_path": "sqlalchemy.testing", "py_attr_path": "config"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{
+				"repo/lib/sqlalchemy/__init__.py",
+				"repo/lib/sqlalchemy/testing/__init__.py",
+				"repo/lib/sqlalchemy/testing/util.py",
+				"repo/lib/sqlalchemy/testing/config_impl.py",
+			},
+			[]*graph.Node{resolveLambda, skipTest, configInit}, eUtil, eConfig)
+
+		stats := resolvePyExtern(r, eUtil)
+		assert.Equal(t, resolveLambda.ID, eUtil.To)
+		assert.Equal(t, 1, stats.Resolved)
+
+		stats = resolvePyExtern(r, eConfig)
+		assert.Equal(t, skipTest.ID, eConfig.To)
+		assert.Equal(t, 1, stats.Resolved)
+	})
+
+	t.Run("negative: stdlib chain does not fall back to lib/ file", func(t *testing.T) {
+		fakeJoin := &graph.Node{
+			ID: "repo/lib/os/path/__init__.py::join", Kind: graph.KindFunction,
+			Name: "join", FilePath: "repo/lib/os/path/__init__.py", RepoPrefix: "repo",
+		}
+		e := &graph.Edge{
+			From: "repo/test/test_suite.py::test_it", To: "unresolved::extern::os::join",
+			Kind: graph.EdgeCalls, FilePath: "repo/test/test_suite.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "os", "py_attr_path": "path"},
+		}
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{"repo/lib/os/path/__init__.py"}, []*graph.Node{fakeJoin}, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "repo::stdlib::os::join", e.To)
+		assert.Equal(t, 1, stats.External)
+	})
+}
+
+func TestResolvePythonNestedClassInModule(t *testing.T) {
+	collector := &graph.Node{
+		ID: "repo/src/_pytest/nodes.py::Collector", Kind: graph.KindType,
+		Name: "Collector", FilePath: "repo/src/_pytest/nodes.py", RepoPrefix: "repo",
+		StartLine: 10, EndLine: 30,
+	}
+	collectError := &graph.Node{
+		ID: "repo/src/_pytest/nodes.py::CollectError", Kind: graph.KindType,
+		Name: "CollectError", FilePath: "repo/src/_pytest/nodes.py", RepoPrefix: "repo",
+		StartLine: 12, EndLine: 15,
+	}
+	otherCls := &graph.Node{
+		ID: "repo/src/_pytest/nodes.py::Other", Kind: graph.KindType,
+		Name: "Other", FilePath: "repo/src/_pytest/nodes.py", RepoPrefix: "repo",
+		StartLine: 35, EndLine: 45,
+	}
+	collectMethod := &graph.Node{
+		ID: "repo/src/_pytest/nodes.py::Collector.collect", Kind: graph.KindMethod,
+		Name: "collect", FilePath: "repo/src/_pytest/nodes.py", RepoPrefix: "repo",
+		StartLine: 18, EndLine: 22,
+	}
+
+	eNested := &graph.Edge{
+		From: "repo/testing/test_nodes.py::test_it", To: "unresolved::extern::_pytest.nodes::CollectError",
+		Kind: graph.EdgeCalls, FilePath: "repo/testing/test_nodes.py", Line: 5,
+		Meta: map[string]any{"py_import_path": "_pytest.nodes", "py_attr_path": "Collector"},
+	}
+	eWrongOuter := &graph.Edge{
+		From: "repo/testing/test_nodes.py::test_it", To: "unresolved::extern::_pytest.nodes::CollectError",
+		Kind: graph.EdgeCalls, FilePath: "repo/testing/test_nodes.py", Line: 6,
+		Meta: map[string]any{"py_import_path": "_pytest.nodes", "py_attr_path": "Other"},
+	}
+	eMethod := &graph.Edge{
+		From: "repo/testing/test_nodes.py::test_it", To: "unresolved::extern::_pytest.nodes::collect",
+		Kind: graph.EdgeCalls, FilePath: "repo/testing/test_nodes.py", Line: 7,
+		Meta: map[string]any{"py_import_path": "_pytest.nodes", "py_attr_path": "Collector"},
+	}
+	r := seedPythonExternGraphWithFiles(t, "repo/testing/test_nodes.py", "repo",
+		[]string{"repo/src/_pytest/__init__.py", "repo/src/_pytest/nodes.py"},
+		[]*graph.Node{collector, collectError, otherCls, collectMethod},
+		eNested, eWrongOuter, eMethod)
+
+	stats := resolvePyExtern(r, eNested)
+	assert.Equal(t, collectError.ID, eNested.To)
+	assert.Equal(t, 1, stats.Resolved)
+
+	stats = resolvePyExtern(r, eWrongOuter)
+	assert.Equal(t, "unresolved::extern::_pytest.nodes::CollectError", eWrongOuter.To)
+	assert.Equal(t, 1, stats.Unresolved)
+
+	stats = resolvePyExtern(r, eMethod)
+	assert.Equal(t, "unresolved::extern::_pytest.nodes::collect", eMethod.To)
+	assert.Equal(t, 1, stats.Unresolved)
+}
+
+func TestEdgeShapeSeparatesPythonAttrPath(t *testing.T) {
+	r := New(graph.New())
+	mk := func(attrPath string) *graph.Edge {
+		meta := map[string]any{"py_import_path": "flask"}
+		if attrPath != "" {
+			meta["py_attr_path"] = attrPath
+		}
+		return &graph.Edge{
+			From: "repo/app.py::use", To: "unresolved::extern::flask::dumps",
+			Kind: graph.EdgeCalls, FilePath: "repo/app.py", Line: 5, Meta: meta,
+		}
+	}
+	sBare := r.edgeShape(mk(""))
+	sJSON := r.edgeShape(mk("json"))
+	sOther := r.edgeShape(mk("other"))
+	assert.NotEqual(t, sBare, sJSON)
+	assert.NotEqual(t, sJSON, sOther)
+	assert.NotEqual(t, sBare, sOther)
+}
+
+func TestResolvePythonFirstPartySkipsSuffixFallback(t *testing.T) {
+	// When the top-level package lives under an import root (`django/` at repo
+	// root) and its submodule `checks.py` is absent, a suffix match under
+	// `build/lib/` must not be bound, while nested classes in an existing module
+	// still resolve.
+	buildCopy := &graph.Node{
+		ID: "repo/build/lib/django/contrib/admin/checks.py::check_dependencies", Kind: graph.KindFunction,
+		Name: "check_dependencies", FilePath: "repo/build/lib/django/contrib/admin/checks.py", RepoPrefix: "repo",
+	}
+	e := &graph.Edge{
+		From: "repo/tests/test_admin.py::test_it", To: "unresolved::extern::django.contrib.admin::check_dependencies",
+		Kind: graph.EdgeCalls, FilePath: "repo/tests/test_admin.py", Line: 5,
+		Meta: map[string]any{"py_import_path": "django.contrib.admin", "py_attr_path": "checks"},
+	}
+	r := seedPythonExternGraphWithFiles(t, "repo/tests/test_admin.py", "repo",
+		[]string{
+			"repo/django/__init__.py",
+			"repo/django/contrib/__init__.py",
+			"repo/django/contrib/admin/__init__.py",
+			"repo/build/lib/django/contrib/admin/checks.py",
+		},
+		[]*graph.Node{buildCopy}, e)
+
+	stats := resolvePyExtern(r, e)
+	assert.Equal(t, "unresolved::extern::django.contrib.admin::check_dependencies", e.To)
+	assert.Equal(t, 1, stats.Unresolved)
+}
+
+func TestImportedDirForSpecPython(t *testing.T) {
+	t.Run("unique lib/ match returns dir and memoizes", func(t *testing.T) {
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{
+				"repo/lib/sqlalchemy/__init__.py",
+				"repo/lib/sqlalchemy/testing/__init__.py",
+				"repo/lib/sqlalchemy/testing/util.py",
+			}, nil)
+		assert.Equal(t, "repo/lib/sqlalchemy/testing", r.importedDirForSpec("repo/test/test_suite.py", "sqlalchemy.testing.util"))
+		v, ok := r.pythonImportedDirMemo.Load("repo\x00sqlalchemy.testing.util")
+		require.True(t, ok)
+		assert.Equal(t, "repo/lib/sqlalchemy/testing", v)
+
+		// Third-party miss also memoizes empty result.
+		assert.Equal(t, "", r.importedDirForSpec("repo/test/test_suite.py", "thirdparty.missing.mod"))
+		v, ok = r.pythonImportedDirMemo.Load("repo\x00thirdparty.missing.mod")
+		require.True(t, ok)
+		assert.Equal(t, "", v)
+	})
+
+	t.Run("multiple suffix copies return empty instead of picking first", func(t *testing.T) {
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{
+				"repo/lib/pkg/sub.py",
+				"repo/tests/fixtures/pkg/sub.py",
+			}, nil)
+		assert.Equal(t, "", r.importedDirForSpec("repo/test/test_suite.py", "pkg.sub"))
+	})
+
+	t.Run("pyi stub beside module or __init__ in same folder is not ambiguous", func(t *testing.T) {
+		r := seedPythonExternGraphWithFiles(t, "repo/test/test_suite.py", "repo",
+			[]string{
+				"repo/lib/pkg/sub.py",
+				"repo/lib/pkg/sub.pyi",
+				"repo/lib/pkg/subpkg/__init__.py",
+				"repo/lib/pkg/subpkg/__init__.pyi",
+			}, nil)
+		assert.Equal(t, "repo/lib/pkg", r.importedDirForSpec("repo/test/test_suite.py", "pkg.sub"))
+		assert.Equal(t, "repo/lib/pkg/subpkg", r.importedDirForSpec("repo/test/test_suite.py", "pkg.subpkg"))
+	})
+
+	t.Run("firstParty package misses do not fall back to build copy", func(t *testing.T) {
+		r := seedPythonExternGraphWithFiles(t, "repo/tests/test_admin.py", "repo",
+			[]string{
+				"repo/django/__init__.py",
+				"repo/django/contrib/__init__.py",
+				"repo/django/contrib/admin/__init__.py",
+				"repo/build/lib/django/contrib/admin/checks.py",
+			}, nil)
+		assert.Equal(t, "", r.importedDirForSpec("repo/tests/test_admin.py", "django.contrib.admin.checks"))
+	})
+}

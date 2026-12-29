@@ -142,6 +142,11 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			}
 		}
 	}
+	for _, abs := range idx.pythonExternCallersOfAdded(names) {
+		if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+			importers[abs] = struct{}{}
+		}
+	}
 	return idx.forceImporterReads(importers)
 }
 
@@ -360,4 +365,197 @@ func lastTwoNames(name string) (folder, last string) {
 func externalSpecifier(target string) string {
 	specifier, _, _ := strings.Cut(strings.TrimPrefix(target, "external::"), "::")
 	return specifier
+}
+
+// pythonExternCallersOfAdded finds surviving Python files in this repository
+// that hold open extern:: or submodule py_attr_path edges into a newly added
+// (or restored) Python module. When a submodule file is deleted while its
+// parent package remains in the repository (for example
+// `django/contrib/admin/checks.py`), its callers' imports stay inside the
+// repository (`django/contrib/admin/__init__.py`) and their calls stay on
+// `unresolved::extern::` stubs rather than `external::` / `module::pypi:`
+// targets, so ExternalImportTargets and pythonImports do not see them.
+func (idx *Indexer) pythonExternCallersOfAdded(names addedFileNames) []string {
+	type externExpect struct {
+		file       string
+		tail       string // empty for exact (import-root) readings; non-empty for shorter-tail guesses
+		wantAttr   string
+		importOnly bool
+	}
+	expect := map[string][]externExpect{}
+	addExpect := func(target string, ex externExpect) {
+		for _, cur := range expect[target] {
+			if cur == ex {
+				return
+			}
+		}
+		expect[target] = append(expect[target], ex)
+	}
+	prefix := idx.prefixPath("")
+	pkgInitCache := map[string]bool{}
+	hasPkgInit := func(dir string) bool {
+		if dir == "" {
+			return false
+		}
+		if v, ok := pkgInitCache[dir]; ok {
+			return v
+		}
+		v := idx.graph.GetNode(idx.prefixPath(dir+"/__init__.py")) != nil ||
+			idx.graph.GetNode(idx.prefixPath(dir+"/__init__.pyi")) != nil
+		pkgInitCache[dir] = v
+		return v
+	}
+	for file := range names.files {
+		rel, own := strings.CutPrefix(file, prefix)
+		if !own || !pythonSourcePath(rel) {
+			continue
+		}
+		rawStem := strings.TrimSuffix(strings.TrimSuffix(rel, ".pyi"), ".py")
+		if rawStem == "__init__" || rawStem == "" {
+			continue
+		}
+		stem, isInitFile := strings.CutSuffix(rawStem, "/__init__")
+		parts := strings.Split(stem, "/")
+		if len(parts) == 0 {
+			continue
+		}
+		symSet := map[string]struct{}{}
+		filePrefix := file + "::"
+		for _, n := range idx.graph.GetFileNodes(file) {
+			if n == nil {
+				continue
+			}
+			if n.Kind == graph.KindFile && n.Meta != nil {
+				if reexports, _ := n.Meta[graph.PyReexportsMeta].(map[string]any); len(reexports) > 0 {
+					for name := range reexports {
+						if name != "" && name != graph.PyReexportStar {
+							symSet[name] = struct{}{}
+						}
+					}
+				}
+				continue
+			}
+			switch n.Kind {
+			case graph.KindFunction, graph.KindType, graph.KindVariable, graph.KindConstant:
+				// Only module-level symbols (no enclosing class) can follow `mod.`.
+				if n.Name != "" && !strings.Contains(strings.TrimPrefix(n.ID, filePrefix), ".") {
+					symSet[n.Name] = struct{}{}
+				}
+			}
+		}
+		last := parts[len(parts)-1]
+		for i := range parts {
+			mod := strings.Join(parts[i:], ".")
+			// Treat the repository root, a non-package `src/`, and any regular package
+			// directory whose parent is not a package (Python's import root, e.g. `lib/pkg`)
+			// as exact readings; shorter tails remain bounded guesses.
+			exact := i == 0 || (i == 1 && parts[0] == "src" && !hasPkgInit("src"))
+			if !exact && (i < len(parts)-1 || isInitFile) {
+				curDir := strings.Join(parts[:i+1], "/")
+				parentDir := strings.Join(parts[:i], "/")
+				exact = hasPkgInit(curDir) && !hasPkgInit(parentDir)
+			}
+			tail := ""
+			if !exact {
+				if resolver.IsStdlibImport(file, parts[i]) {
+					continue
+				}
+				tail = mod
+			}
+			addExpect("unresolved::extern::"+mod+"::"+last, externExpect{file: file, tail: tail, importOnly: true})
+			for sym := range symSet {
+				addExpect("unresolved::extern::"+mod+"::"+sym, externExpect{file: file, tail: tail})
+				addExpect("unresolved::extern::"+mod+"."+sym+"::"+sym, externExpect{file: file, tail: tail})
+			}
+			for j := i + 1; j < len(parts); j++ {
+				parentMod := strings.Join(parts[i:j], ".")
+				attrPath := strings.Join(parts[j:], ".")
+				singleSegment := j == i+1
+				addExpect("external-call::dep::"+parentMod, externExpect{file: file, tail: tail, wantAttr: attrPath})
+				if singleSegment {
+					addExpect("external-call::stdlib::"+parentMod, externExpect{file: file, tail: tail, wantAttr: attrPath})
+				}
+				for sym := range symSet {
+					addExpect("unresolved::extern::"+parentMod+"::"+sym, externExpect{file: file, tail: tail, wantAttr: attrPath})
+					addExpect("dep::"+parentMod+"::"+sym, externExpect{file: file, tail: tail, wantAttr: attrPath})
+					if singleSegment {
+						addExpect(graph.StubID(idx.repoPrefix, graph.StubKindStdlib, parentMod, sym), externExpect{file: file, tail: tail, wantAttr: attrPath})
+						if idx.repoPrefix != "" {
+							addExpect("stdlib::"+parentMod+"::"+sym, externExpect{file: file, tail: tail, wantAttr: attrPath})
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(expect) == 0 {
+		return nil
+	}
+	type guessKey struct {
+		file string
+		tail string
+	}
+	exactCallers := map[string]struct{}{}
+	guessedFound := map[guessKey]map[string]struct{}{}
+	for target, edges := range idx.graph.GetInEdgesByNodeIDs(slices.Collect(maps.Keys(expect))) {
+		allowed := expect[target]
+		for _, e := range edges {
+			if e == nil || !pythonSourcePath(e.FilePath) {
+				continue
+			}
+			relCaller, own := strings.CutPrefix(e.FilePath, prefix)
+			if !own {
+				continue
+			}
+			abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(relCaller)))
+			for _, ex := range allowed {
+				if ex.importOnly {
+					if e.Kind != graph.EdgeImports {
+						continue
+					}
+				} else {
+					switch e.Kind {
+					case graph.EdgeCalls, graph.EdgeImports, graph.EdgeInstantiates, graph.EdgeReferences, graph.EdgeExtends:
+					default:
+						continue
+					}
+					if stringMeta(e.Meta, "py_attr_path") != ex.wantAttr {
+						continue
+					}
+				}
+				if ex.tail == "" {
+					exactCallers[abs] = struct{}{}
+					continue
+				}
+				k := guessKey{file: ex.file, tail: ex.tail}
+				if guessedFound[k] == nil {
+					guessedFound[k] = map[string]struct{}{}
+				}
+				guessedFound[k][abs] = struct{}{}
+			}
+		}
+	}
+	selected := maps.Clone(exactCallers)
+	guessedCount := map[string]int{}
+	for _, k := range slices.SortedFunc(maps.Keys(guessedFound), func(a, b guessKey) int {
+		return cmp.Or(len(guessedFound[a])-len(guessedFound[b]), strings.Compare(a.file, b.file), strings.Compare(a.tail, b.tail))
+	}) {
+		var fresh []string
+		for abs := range guessedFound[k] {
+			if _, ok := selected[abs]; !ok {
+				fresh = append(fresh, abs)
+			}
+		}
+		if len(fresh) == 0 {
+			continue
+		}
+		if guessedCount[k.file]+len(fresh) > maxGuessedImporters {
+			continue
+		}
+		guessedCount[k.file] += len(fresh)
+		for _, abs := range fresh {
+			selected[abs] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(selected))
 }

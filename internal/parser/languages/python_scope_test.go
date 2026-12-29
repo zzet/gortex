@@ -218,3 +218,43 @@ def d():
 		24: "unresolved::tag",
 	}, got)
 }
+
+// Trailing dotted attribute segments after the matched import prefix go into
+// Meta["py_attr_path"] while keeping the edge target unchanged, so the resolver
+// can resolve submodule calls (`flask.json.dumps`) without misclassifying
+// `datetime.datetime.now()` or binding `pkg.Cls.method()` to `Cls`.
+func TestPyScope_AttrPathMetadata(t *testing.T) {
+	cases := []struct {
+		name     string
+		src      string
+		wantTo   string
+		wantAttr string
+	}{
+		{"submodule on import", "import flask\nflask.json.dumps(x)\n", "unresolved::extern::flask::dumps", "json"},
+		{"submodule on aliased import", "import flask as f\nf.json.dumps(x)\n", "unresolved::extern::flask::dumps", "json"},
+		{"nested submodule", "import flask\nflask.json.provider.dumps(x)\n", "unresolved::extern::flask::dumps", "json.provider"},
+		{"attribute after dotted import", "import os.path\nos.path.sep.join(xs)\n", "unresolved::extern::os.path::join", "sep"},
+		{"exact dotted import has no attr path", "import os.path\nos.path.join(a, b)\n", "unresolved::extern::os.path::join", ""},
+		{"class method through module", "import pkg\npkg.Cls.method()\n", "unresolved::extern::pkg::method", "Cls"},
+		{"class method through from-imported module", "from app import models\nmodels.User.create()\n", "unresolved::extern::app.models::create", "User"},
+		{"stdlib class chain", "import datetime\ndatetime.datetime.now()\n", "unresolved::extern::datetime::now", "datetime"},
+		{"call expression in chain skipped", "import flask\nflask.get_app().run()\n", "unresolved::extern::flask::run", ""},
+	}
+	e := NewPythonExtractor()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res, err := e.Extract("m.py", []byte(c.src))
+			require.NoError(t, err)
+			var matched *graph.Edge
+			for _, edge := range res.Edges {
+				if edge.Kind == graph.EdgeCalls && edge.To == c.wantTo {
+					matched = edge
+					break
+				}
+			}
+			require.NotNil(t, matched, "expected edge %s in %v", c.wantTo, res.Edges)
+			gotAttr, _ := matched.Meta["py_attr_path"].(string)
+			assert.Equal(t, c.wantAttr, gotAttr)
+		})
+	}
+}

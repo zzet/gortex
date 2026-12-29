@@ -367,7 +367,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		// of its own, without the import path. It still holds if the caller
 		// used the same import before.
 		if _, same := reuse[pythonImportSeenKey(e, q)]; same {
-			q.pythonImport, q.pythonAttr = "", false
+			q.pythonImport, q.pythonAttrPath, q.pythonAttr = "", "", false
 			key.qualifier = q.reuseKey()
 			v = reuse[key]
 		}
@@ -878,9 +878,11 @@ type bindingQualifier struct {
 	swiftImports                                      string
 	rustParentGlob                                    bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
-	// import path so a different module's same-named symbol gets a fresh lookup.
-	pythonImport string
-	pythonAttr   bool
+	// import path and trailing attribute path so a different module's or
+	// submodule's same-named symbol gets a fresh lookup.
+	pythonImport   string
+	pythonAttrPath string
+	pythonAttr     bool
 	// The class name and source line can stay identical while its import moves.
 	// Compare the module for both same-line carry and resolved-edge reuse.
 	parentImport string
@@ -903,6 +905,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		staticReceiver:   staticReceiver(e),
 		swiftImports:     stringMeta(e.Meta, "swift_imports"),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
+		pythonAttrPath:   stringMeta(e.Meta, "py_attr_path"),
 		parentImport:     stringMeta(e.Meta, graph.ParentImportMeta),
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
@@ -943,7 +946,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.pythonAttrPath, q.swiftImports, q.parentImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}
