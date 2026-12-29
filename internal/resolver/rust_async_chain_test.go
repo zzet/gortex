@@ -431,7 +431,6 @@ async fn unwrap(client: Option<Client>) {
 // the lexically nearest preceding let, not a file-wide name guess. An
 // explicitly typed let binds; an inner shadow with no proven type
 // stops the lookup instead of falling back to the outer binding.
-
 func TestRustAsyncChainLexicalVarBase(t *testing.T) {
 	const file = "src/lib.rs"
 	g := rustAsyncResolvedGraph(t, map[string]string{file: `
