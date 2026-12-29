@@ -173,7 +173,9 @@ import (
 // another file that the block names, if only one type fits.
 // A Go use of a root package without a go.mod keeps its import path, so a save
 // that moves the declaration to another file of the package links it again.
-const ResolutionSemanticsVersion = 44
+// A save binds the callers waiting on a name that more references wait on than one
+// admission takes; a layer built before that has them unresolved.
+const ResolutionSemanticsVersion = 45
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
