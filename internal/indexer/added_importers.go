@@ -142,6 +142,7 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			}
 		}
 	}
+	idx.markAddedImporters(importers, names.files)
 	return idx.forceImporterReads(importers)
 }
 
@@ -172,6 +173,49 @@ func rustSpecifierMeansModule(modules map[string]struct{}, specifier string) boo
 			return false
 		}
 		name = name[:i]
+	}
+}
+
+// markAddedImporters notes the importers of the added files that the batch reads for no other
+// reason. Rust has rules of its own for calls whose target was away.
+func (idx *Indexer) markAddedImporters(importers, added map[string]struct{}) {
+	for abs := range importers {
+		if _, other := idx.forcedReparse[abs]; other || strings.HasSuffix(abs, ".rs") {
+			continue
+		}
+		if idx.addedImporters == nil {
+			idx.addedImporters, idx.addedNodes = map[string]struct{}{}, map[string][]*graph.Node{}
+		}
+		idx.addedImporters[abs] = struct{}{}
+	}
+	if len(idx.addedImporters) > 0 {
+		maps.Copy(idx.addedNodes, idx.graph.GetFileNodesByPaths(slices.Collect(maps.Keys(added))))
+	}
+}
+
+func (idx *Indexer) isAddedImporter(filePath string) bool {
+	_, ok := idx.addedImporters[filepath.Clean(filePath)]
+	return ok
+}
+
+// poisonAddedImporterReuse makes the resolver decide the references of an importer that the
+// added files can move, besides the names that they declare (addedDeclarations.dropReuse): those
+// on a type of theirs, and those that only a rule for names has linked, because it did not know
+// the type or had other declarations to choose from. A JavaScript or TypeScript import binds its
+// names again anyway.
+func (idx *Indexer) poisonAddedImporterReuse(filePath string, reuse map[reuseKey]*reuseVal, added *addedDeclarations) {
+	if !idx.isAddedImporter(filePath) {
+		return
+	}
+	for key, val := range reuse {
+		if val == nil {
+			continue
+		}
+		_, ofAdded := added.owners[goReceiverBaseName(key.recv)]
+		if ofAdded || key.jsScope != jsScopeNone || val.origin == graph.OriginLSPDispatch ||
+			graph.OriginRank(val.origin) < graph.OriginRank(graph.OriginASTResolved) {
+			poisonReuse(reuse, key)
+		}
 	}
 }
 

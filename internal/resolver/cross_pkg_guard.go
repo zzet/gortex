@@ -929,7 +929,8 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 	if len(jobs) == 0 {
 		return 0
 	}
-	r.cppIncludeMemo, r.cppFileMemo = nil, nil
+	r.cppIncludeMemo.Clear()
+	r.cppFileMemo.Clear()
 	var liveJobs resolveJobLiveness
 	if r.validateLiveness {
 		edges := make([]*graph.Edge, 0, len(jobs))

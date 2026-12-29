@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -18,6 +19,10 @@ import (
 // than binding the wrong overload.
 
 const cppRankInf = 1 << 30
+
+// cppArgPack is the hint of an argument like `args...`, which can be any number
+// of arguments, or none.
+const cppArgPack = "..."
 
 // cppArithmetic is the set of normalized arithmetic base types eligible for
 // standard arithmetic conversions (rank 2).
@@ -150,8 +155,9 @@ func cppMetaInt(m map[string]any, k string) int {
 // ResolveCppOverload selects the best-viable overload among same-name
 // candidates, or nil to degrade to the caller's namespace cascade.
 func ResolveCppOverload(argHints []string, candidates []*graph.Node) *graph.Node {
+	pack := slices.Index(argHints, cppArgPack)
 	var sigs []cppCandSig
-	for _, c := range candidates {
+	for _, c := range cppTakingArgs(argHints, candidates) {
 		if c == nil || (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) {
 			continue
 		}
@@ -159,7 +165,7 @@ func ResolveCppOverload(argHints []string, candidates []*graph.Node) *graph.Node
 		if !ok {
 			continue // no signature → not rankable; leave to the cascade
 		}
-		if !cppArityCompatible(s, len(argHints)) {
+		if pack < 0 && len(argHints) < s.reqParams {
 			continue
 		}
 		sigs = append(sigs, s)
@@ -176,6 +182,9 @@ func ResolveCppOverload(argHints []string, candidates []*graph.Node) *graph.Node
 	}
 	normArgs := make([]string, len(argHints))
 	for i, a := range argHints {
+		if i == pack {
+			break // where the arguments behind it end up isn't known
+		}
 		normArgs[i] = graph.NormalizeCppType(a)
 	}
 	argShapes := make([]cppShape, len(argHints)) // literal/value args; unknown = value
@@ -253,6 +262,62 @@ func cppArityCompatible(s cppCandSig, argCount int) bool {
 		return argCount >= s.reqParams
 	}
 	return argCount >= s.reqParams && argCount <= len(s.paramTypes)
+}
+
+// cppTakingArgs returns the candidates that can take that many arguments. One
+// without a known signature stays, and so does one with too few: a definition
+// outside the class or in a source file doesn't repeat the default ones. It
+// comes last, so that a tie goes to one that surely takes them.
+func cppTakingArgs(args []string, candidates []*graph.Node) []*graph.Node {
+	pack := slices.Contains(args, cppArgPack)
+	count := 0
+	for _, arg := range args {
+		if arg != cppArgPack {
+			count++
+		}
+	}
+	if count == 0 {
+		return candidates
+	}
+	const takes, needsMore, takesFewer = 0, 1, 2
+	// The counts are enough here, and this runs for every call.
+	compare := func(c *graph.Node) int {
+		if c == nil || c.Meta["cpp_sig"] == nil || (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) {
+			return takes
+		}
+		if !pack && count < cppMetaInt(c.Meta, "cpp_req_params") {
+			return needsMore
+		}
+		if c.Meta["cpp_variadic"] != nil {
+			return takes
+		}
+		params := 0
+		if types, _ := c.Meta["cpp_param_types"].(string); types != "" {
+			params = strings.Count(types, ",") + 1
+		}
+		if count > params {
+			return takesFewer
+		}
+		return takes
+	}
+	last := takes
+	if !slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+		before := last
+		last = compare(c)
+		return last == takesFewer || last < before
+	}) {
+		return candidates // none to drop or to move
+	}
+	var taking, tooFew []*graph.Node
+	for _, c := range candidates {
+		switch compare(c) {
+		case takes:
+			taking = append(taking, c)
+		case needsMore:
+			tooFew = append(tooFew, c)
+		}
+	}
+	return append(taking, tooFew...)
 }
 
 // cppDominates: a is not-worse-everywhere and strictly-better-somewhere than b.

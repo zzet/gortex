@@ -291,6 +291,10 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 					out.refused = true
 				}
 			}
+			if batch != nil && len(batch.phpDeletionDispatchFiles) > 0 && (stats == nil || !stats.WriteRefused) {
+				idx.dispatchDeletionImporterPHPFiles(batch.phpDeletionDispatchFiles)
+				batch.phpDeletionDispatchFiles = nil
+			}
 		})
 		resolve.end()
 		resolveRefused = out.refused

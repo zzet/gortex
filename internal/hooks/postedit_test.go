@@ -164,6 +164,37 @@ func TestPostEditIsSilent(t *testing.T) {
 	})
 }
 
+// A caller built only where another variant of the function is keeps compiling.
+func TestPostEditRespectsBuildConstraints(t *testing.T) {
+	const (
+		tag    = "//go:build unix\n\n"
+		before = tag + "package sys\n\ntype P struct{}\n\nfunc Open() {}\n\nfunc (P) Kill() {}\n"
+		after  = tag + "package sys\n\ntype P struct{}\n\nfunc Open(mode int) {}\n\nfunc (P) Kill(sig int) {}\n"
+		caller = "package sys\n\nfunc f(p P) {\n\tOpen()\n\tp.Kill()\n}\n"
+	)
+	root := editRepo(t, map[string]string{
+		"sys_unix.go":    after,
+		"use.go":         caller,
+		"use_linux.go":   caller,
+		"use_windows.go": caller,
+		"use_other.go":   "//go:build !unix\n\n" + caller,
+	})
+	callers := func(names ...string) string {
+		files := make(map[string][]int)
+		for _, name := range names {
+			files[name] = []int{4, 5}
+		}
+		stubCallers(t, root, files)
+		return postEdit(editInput(root, "sys_unix.go", before))
+	}
+
+	assert.Empty(t, callers("use_windows.go", "use_other.go"))
+	for _, name := range []string{"use.go", "use_linux.go"} {
+		assert.Equal(t, "[Gortex] Open now takes 1 argument; 1 call doesn't match: "+name+":4 (passes 0)\n"+
+			"[Gortex] P.Kill now takes 1 argument; 1 call doesn't match: "+name+":5 (passes 0)\n", callers(name))
+	}
+}
+
 func TestPostEditWordsASpread(t *testing.T) {
 	root := editRepo(t, map[string]string{
 		"sum.go":  "package main\n\nfunc Sum(ns []int) {}\n",

@@ -1,0 +1,57 @@
+package goarity
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestBuildTogether(t *testing.T) {
+	const (
+		none = ""
+		cgo  = "package p\n\nimport \"C\"\n"
+	)
+	cases := []struct {
+		name         string
+		aName, aTags string
+		bName, bTags string
+		want         bool
+	}{
+		{"no constraints", "a.go", none, "b.go", none, true},
+		{"one is constrained", "a_windows.go", none, "b.go", none, true},
+		{"two systems by name", "a_linux.go", none, "b_windows.go", none, false},
+		{"two architectures by name", "a_amd64.go", none, "b_arm64.go", none, false},
+		{"system and architecture", "a_linux.go", none, "b_arm64.go", none, true},
+		{"no such port", "a_windows.go", none, "b_s390x.go", none, false},
+		{"unix is not a file name suffix", "a_unix.go", none, "b_windows.go", none, true},
+		{"unix tag and windows name", "a_unix.go", "//go:build unix", "b_windows.go", none, false},
+		{"unix tag and darwin name", "a.go", "//go:build unix", "b_darwin.go", none, true},
+		{"opposite tags", "a.go", "//go:build unix", "b.go", "//go:build !unix", false},
+		{"android builds linux files", "a_linux.go", none, "b_android.go", none, true},
+		{"name and tag of one file conflict", "a_linux.go", "//go:build windows", "b.go", none, false},
+		{"test files", "a_linux_test.go", none, "b_windows_test.go", none, false},
+		{"custom tag", "a.go", "//go:build llama", "b.go", none, true},
+		{"custom tag negated", "a.go", "//go:build llama", "b.go", "//go:build !llama", false},
+		{"two custom tags", "a.go", "//go:build llama", "b.go", "//go:build onnx && !cuda", true},
+		{"more custom tags than are tried", "a.go", "//go:build a && b", "b.go", "//go:build c && d", true},
+		{"old syntax", "a.go", "// +build linux", "b.go", "// +build windows", false},
+		{"release", "a.go", "//go:build go1.22", "b.go", "//go:build !go1.22", false},
+		{"releases that cannot both hold", "a.go", "//go:build go1.25", "b.go", "//go:build !go1.21", false},
+		{"releases that can", "a.go", "//go:build go1.21", "b.go", "//go:build !go1.25", true},
+		{"cgo by import", "a.go", cgo, "b.go", "//go:build !cgo", false},
+		{"cgo by tag", "a.go", "//go:build cgo", "b.go", cgo, true},
+	}
+	source := func(name, text string) Source {
+		if text != cgo {
+			text += "\n\npackage p\n"
+		}
+		return Source{Name: "/repo/p/" + name, Text: []byte(text)}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := source(tc.aName, tc.aTags), source(tc.bName, tc.bTags)
+			assert.Equal(t, tc.want, BuildTogether(a, b))
+			assert.Equal(t, tc.want, BuildTogether(b, a), "order must not matter")
+		})
+	}
+}

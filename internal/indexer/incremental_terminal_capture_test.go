@@ -15,7 +15,7 @@ func TestIncrementalCaptureRetainsExactPriorTerminalPayload(t *testing.T) {
 	edge := &graph.Edge{From: node.ID, To: "unresolved::Missing", Kind: graph.EdgeCalls, FilePath: "a.go", Line: 12, Confidence: .25, Alias: "original", Origin: graph.OriginASTInferred, Meta: map[string]any{graph.EdgeMetaResolveTerminal: true, graph.EdgeMetaResolveTerminalReason: "no_definition", "keep": "original"}}
 	g.AddBatch([]*graph.Node{node}, []*graph.Edge{edge})
 	_, point, _ := captureIncrementalState(g, "a.go")
-	_, batch := captureIncrementalStateFromView([]*graph.Node{node}, map[string][]*graph.Edge{node.ID: {edge}}, map[string]*graph.Node{node.ID: node})
+	_, batch := captureIncrementalStateFromView([]*graph.Node{node}, map[string][]*graph.Edge{node.ID: {edge}}, map[string]*graph.Node{node.ID: node}, nil)
 	require.Len(t, point, 1)
 	require.Len(t, batch, 1)
 	require.Equal(t, edge, point[0])
