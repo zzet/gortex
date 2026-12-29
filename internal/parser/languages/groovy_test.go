@@ -66,3 +66,26 @@ func TestGroovyExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestGroovyExtractor_TypedMethodsKeepTheirOwnName(t *testing.T) {
+	src := []byte(`class Repo {
+    String first() { 'a' }
+    String second() { 'b' }
+    List<String> names() { [] }
+    Map<String, Integer> counts(int limit) { [:] }
+    def plain() { 1 }
+}
+
+Set<Long> ids(int n) { [] as Set }
+`)
+	res, err := NewGroovyExtractor().Extract("Repo.groovy", src)
+	require.NoError(t, err)
+
+	var funcs []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindFunction {
+			funcs = append(funcs, n.Name)
+		}
+	}
+	assert.ElementsMatch(t, []string{"first", "second", "names", "counts", "plain", "ids"}, funcs)
+}
