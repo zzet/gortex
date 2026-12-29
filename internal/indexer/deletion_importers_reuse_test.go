@@ -1099,6 +1099,9 @@ func TestDeletionImporterSingleFileFallbackKeepsConfirmedLink(t *testing.T) {
 	require.NotZero(t, removed)
 
 	runner := filepath.Join(repo, "App/Run/Runner0.php")
+	// As in a batch, which reads this file for no other reason.
+	idx.forcedReparse = map[string]struct{}{runner: {}}
+	t.Cleanup(func() { idx.forcedReparse = nil })
 	graphPath := idx.prefixPath("App/Run/Runner0.php")
 	prior := idx.graph.GetFileNodes(graphPath)
 	plan := DerivedInvalidationPlan{}

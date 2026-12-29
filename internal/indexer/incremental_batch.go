@@ -57,6 +57,7 @@ type incrementalBatchStage struct {
 	edgeRefreshes          []graph.EdgeReindex
 	abSnap                 *affectedBySnapshot
 	deletedReuseKeys       map[reuseKey]struct{}
+	importsAdded           bool // read again because it imports an added file (added_importers.go)
 	reuse                  map[reuseKey]*reuseVal
 	priorPending           []*graph.Edge
 	// rustMount records prior Rust #[path] mount edges observed in this
@@ -231,7 +232,10 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	}
 	// The importers of an added file join the forced files until the batch ends
 	// (added_importers.go).
-	defer func(prior map[string]struct{}) { idx.forcedReparse, idx.addedFiles, idx.passMustRead = prior, nil, nil }(idx.forcedReparse)
+	defer func(prior map[string]struct{}) {
+		idx.forcedReparse, idx.addedFiles, idx.passMustRead = prior, nil, nil
+		idx.addedImporters, idx.addedNodes = nil, nil
+	}(idx.forcedReparse)
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
@@ -1107,6 +1111,9 @@ func (idx *Indexer) commitIncrementalStages(
 	nuxtCheck := idx.nuxtBindingChecker()
 	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.resolver.GoModules)
 	stagedFiles := make([]string, 0, len(stages))
+	if slices.ContainsFunc(stages, func(stage *incrementalBatchStage) bool { return idx.isAddedImporter(stage.absPath) }) {
+		added.addStored(idx.addedNodes)
+	}
 	for _, stage := range stages {
 		added.addFile(stage.graphPath, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result))
 		stagedFiles = append(stagedFiles, stage.graphPath)
@@ -1157,26 +1164,19 @@ func (idx *Indexer) commitIncrementalStages(
 			stage.metadataOnly = false
 		}
 		if idx.forceReparse(stage.absPath) {
-			if idx.forceReparseDropsResolutions(stage.absPath) {
-				open := stage.priorPending
-				if idx.isDeletionImporter(stage.absPath) && !strings.HasSuffix(stage.graphPath, ".rs") {
-					idx.poisonDeletionImporterReuse(stage.absPath, stage.reuse)
-					stage.priorPending = nil
-					pruneBuiltinReuse(stage.reuse)
-					if !idx.keepsReparseResolutions(stage.absPath) && idx.inertReparsed == nil {
-						stripReuseSemanticMeta(stage.reuse)
-						stripLineReuseSemanticMeta(idx.deletionImporterLines[filepath.Clean(stage.absPath)])
-					}
-				} else {
-					stage.reuse, stage.priorPending = idx.linksOfDeletionImporter(stage), nil
-				}
-				if _, saved := idx.savedImporters[stage.graphPath]; saved {
-					stage.priorPending = open
-				}
+			if idx.forceReparseDropsResolutions(stage.absPath) && !idx.importerKeepsLinks(stage.absPath) {
+				stage.reuse, stage.priorPending = idx.linksOfDeletionImporter(stage), nil
 			} else {
 				if idx.isDeletionImporter(stage.absPath) {
 					idx.poisonDeletionImporterReuse(stage.absPath, stage.reuse)
 					stage.priorPending = nil
+				}
+				if idx.isAddedImporter(stage.absPath) {
+					idx.poisonAddedImporterReuse(stage.absPath, stage.reuse, added)
+					if idx.IndexedContentMatches(stage.relPath, stage.src) {
+						keepOpenLines(stage.reuse, stage.priorPending, view.outByNode)
+					}
+					stage.priorPending, stage.importsAdded = nil, true
 				}
 				// A per-file delta keeps confirmation provenance on its change
 				// set. This forced branch re-reads a file whose prior

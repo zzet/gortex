@@ -104,6 +104,23 @@ func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node
 	}
 }
 
+// addStored notes the names that added files, which are in the store already,
+// declare or import for others.
+func (a *addedDeclarations) addStored(files map[string][]*graph.Node) {
+	for file, nodes := range files {
+		a.addFile(file, nil, nodes, nil)
+		for _, n := range nodes {
+			if n == nil || n.Kind != graph.KindFile {
+				continue
+			}
+			passed, _ := n.Meta[graph.PyReexportsMeta].(map[string]any)
+			for name := range passed {
+				a.owners[name] = append(a.owners[name], goTypeKey{})
+			}
+		}
+	}
+}
+
 // dropReuse makes the resolver decide every reference whose name gained a
 // declaration in the reparse. The captured target may have been a guess: a call
 // to a method its type did not declare yet binds to another type's method of

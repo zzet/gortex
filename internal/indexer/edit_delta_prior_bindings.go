@@ -93,8 +93,9 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 		// a using-stamp change re-prices every visibility-narrowed binding of
 		// the file, and a forced re-parse that drops resolutions must not
 		// short-cut its resolution. A deletion importer keeps the reuse of
-		// keys the deletion did not poison.
-		if stage.reuse == nil ||
+		// keys the deletion did not poison. The importer of an added file has
+		// its confirmed links in the reuse and looks the others up again.
+		if stage.reuse == nil || stage.importsAdded ||
 			csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
 			continue
 		}

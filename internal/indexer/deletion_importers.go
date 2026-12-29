@@ -4,6 +4,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -854,12 +855,7 @@ func (idx *Indexer) importsDeleted(filePath string) bool {
 // retried failed JS/TS files, and the unchanged files a per-file delta
 // re-derives because the change can move their rows.
 func (idx *Indexer) forceReparseDropsResolutions(filePath string) bool {
-	if idx.inputsStaleForFile(idx.relKey(filePath)) {
-		return true
-	}
-	// An alias pass may stamp its policy while a failed file still holds rows
-	// bound under the previous one. Its retry must not reuse them.
-	if closureJSTSPath(filePath) && idx.hasFileIndexFailure(filePath) {
+	if idx.storedLinksOutdated(filePath) {
 		return true
 	}
 	if len(idx.forcedReparse) == 0 {
@@ -867,6 +863,25 @@ func (idx *Indexer) forceReparseDropsResolutions(filePath string) bool {
 	}
 	_, forced := idx.forcedReparse[filepath.Clean(filePath)]
 	return forced
+}
+
+// storedLinksOutdated reports a file whose stored links must not be reused,
+// whatever it is read again for.
+func (idx *Indexer) storedLinksOutdated(filePath string) bool {
+	// An alias pass may stamp its policy while a failed file still holds rows
+	// bound under the previous one. Its retry must not reuse them.
+	return idx.inputsStaleForFile(idx.relKey(filePath)) || closureJSTSPath(filePath) && idx.hasFileIndexFailure(filePath)
+}
+
+// importerKeepsLinks reports a file that is read again only because it imports
+// a deleted or an added file: the links that have nothing to do with that file
+// stay. A saved importer can be forced too, for example when its extractor has
+// changed, and keeps none then. Rust has rules of its own (linksOfDeletionImporter).
+func (idx *Indexer) importerKeepsLinks(filePath string) bool {
+	if _, saved := idx.savedImporters[filepath.Clean(filePath)]; saved || strings.HasSuffix(filePath, ".rs") || idx.storedLinksOutdated(filePath) {
+		return false
+	}
+	return idx.isDeletionImporter(filePath) || idx.isAddedImporter(filePath)
 }
 
 // linksOfDeletionImporter returns what the importer of a deleted file keeps of its reuse.
@@ -888,14 +903,24 @@ func (idx *Indexer) linksOfDeletionImporter(stage *incrementalBatchStage) map[re
 		_, read := idx.deletionReparsePaths[file]
 		return !strings.HasSuffix(file, ".rs") || read && !importer || graph.OriginRank(val.origin) < graph.OriginRank(graph.OriginASTResolved)
 	})
-	// The content is as it was, so the line tells an open call from a linked one of its name.
-	for _, open := range stage.priorPending {
+	keepOpenLines(stage.reuse, stage.priorPending, nil)
+	return stage.reuse
+}
+
+// keepOpenLines keeps the open calls of a file whose content is as it was from
+// taking the link of another call of their name: the line tells the two apart. A
+// line that prior, the links by source node, has the link on too is not open: the
+// type check adds the link of a call beside its open reference.
+func keepOpenLines(reuse map[reuseKey]*reuseVal, pending []*graph.Edge, prior map[string][]*graph.Edge) {
+	for _, open := range pending {
 		name := reuseIdentifier(graph.UnresolvedName(open.To))
-		if val := stage.reuse[reuseKey{from: open.From, kind: open.Kind, recv: edgeReceiverType(open), qualifier: edgeBindingQualifier(open).reuseKey(), name: name}]; val != nil {
+		val := reuse[reuseKey{from: open.From, kind: open.Kind, recv: edgeReceiverType(open), qualifier: edgeBindingQualifier(open).reuseKey(), name: name}]
+		if val != nil && !slices.ContainsFunc(prior[open.From], func(e *graph.Edge) bool {
+			return e != nil && e.Kind == open.Kind && e.Line == open.Line && e.To == val.to
+		}) {
 			val.openAt = append(val.openAt, open.Line)
 		}
 	}
-	return stage.reuse
 }
 
 // A field or a factory along a Rust receiver chain can disappear even

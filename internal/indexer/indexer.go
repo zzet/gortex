@@ -743,6 +743,11 @@ type Indexer struct {
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
 	addedFiles []string
+	// addedImporters are the unchanged files (absolute, cleaned) that the batch
+	// reads again because they import an added file, and addedNodes are the nodes
+	// of those added files by graph path (added_importers.go).
+	addedImporters map[string]struct{}
+	addedNodes     map[string][]*graph.Node
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6251,6 +6256,9 @@ func (idx *Indexer) indexFile(
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
 	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.resolver.GoModules)
+	if idx.isAddedImporter(absPath) {
+		added.addStored(idx.addedNodes)
+	}
 	added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
 	visCaptured := false
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
@@ -6287,10 +6295,11 @@ func (idx *Indexer) indexFile(
 		visCaptured = true
 		snapshotDuration = time.Since(snapshotStarted)
 	}
-	if idx.forceReparseDropsResolutions(absPath) {
+	if idx.forceReparseDropsResolutions(absPath) && !idx.importerKeepsLinks(absPath) {
 		reuseIdx, priorUnresolved = nil, nil
-	} else if idx.isDeletionImporter(absPath) {
+	} else if idx.isDeletionImporter(absPath) || idx.isAddedImporter(absPath) {
 		idx.poisonDeletionImporterReuse(absPath, reuseIdx)
+		idx.poisonAddedImporterReuse(absPath, reuseIdx, added)
 		pruneBuiltinReuse(reuseIdx)
 		priorUnresolved = nil
 	}
@@ -6396,7 +6405,7 @@ func (idx *Indexer) indexFile(
 	if len(legacyIDs) > 0 {
 		reuseIdx, priorUnresolved = nil, nil
 	}
-	if reuseIdx == nil {
+	if reuseIdx == nil || idx.forceReparseDropsResolutions(absPath) {
 		markerBatch.reopenFiles([]string{graphPath})
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
