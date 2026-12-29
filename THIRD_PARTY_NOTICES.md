@@ -300,6 +300,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/google/pprof` @ v0.0.0-20260802141513-ef3492d7dac3
 - `github.com/google/uuid` @ v1.6.0
 - `github.com/gortexhq/fsnotify` @ v1.10.2 (fork of `github.com/fsnotify/fsnotify` v1.10.1)
+- `github.com/gortexhq/fswatcher/v2` @ v2.1.1 (fork of `github.com/sgtdi/fswatcher/v2` v2.1.0)
 - `github.com/gortexhq/gcx-go` @ v0.1.0
 - `github.com/gortexhq/go-tree-sitter` @ v0.25.1 (fork of `github.com/tree-sitter/go-tree-sitter` v0.25.0)
 - `github.com/gortexhq/tree-sitter-dart` @ v0.1.0
@@ -360,7 +361,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/sahilm/fuzzy` @ v0.1.3
 - `github.com/santhosh-tekuri/jsonschema/v6` @ v6.0.2
 - `github.com/schollz/progressbar/v3` @ v3.19.0
-- `github.com/sgtdi/fswatcher` @ v1.3.0
 - `github.com/sourcegraph/conc` @ v0.3.1-0.20240121214520-5f936abd7ae8
 - `github.com/spf13/afero` @ v1.15.0
 - `github.com/spf13/cast` @ v1.10.0
