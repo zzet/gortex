@@ -89,11 +89,9 @@ func IsExternalOrStub(n *Node) bool {
 // We match by looking for one of the known kind segments
 // anywhere in the first two "::"-separated positions.
 func StubKind(id string) string {
-	for _, k := range stubKinds {
-		// Without repo prefix: "<kind>::..."
-		if strings.HasPrefix(id, k+"::") {
-			return k
-		}
+	// Without repo prefix: "<kind>::..."
+	if k := stubKindSegment(id); k != "" {
+		return k
 	}
 	// With repo prefix: "<repo>::<kind>::..."
 	// Find the second "::" segment.
@@ -101,23 +99,27 @@ func StubKind(id string) string {
 	if first < 0 {
 		return ""
 	}
-	rest := id[first+2:]
-	for _, k := range stubKinds {
-		if strings.HasPrefix(rest, k+"::") {
-			return k
-		}
-	}
-	return ""
+	return stubKindSegment(id[first+2:])
 }
 
-// stubKinds is the closed set of stub categories. Ordered by
-// expected frequency so the lookup loop bails early in the
-// common case.
-var stubKinds = []string{
-	StubKindStdlib,
-	StubKindExternalCall,
-	StubKindBuiltin,
-	StubKindModule,
+// stubKindSegment returns the stub kind s starts with as a whole
+// "<kind>::" segment, or "" if it starts with none. The resolver runs
+// IsStub on every name-lookup candidate, so each "<kind>::" is a
+// constant expression rather than a per-call k+"::" concatenation.
+// Cases are ordered by expected frequency so the common case bails
+// early.
+func stubKindSegment(s string) string {
+	switch {
+	case strings.HasPrefix(s, StubKindStdlib+"::"):
+		return StubKindStdlib
+	case strings.HasPrefix(s, StubKindExternalCall+"::"):
+		return StubKindExternalCall
+	case strings.HasPrefix(s, StubKindBuiltin+"::"):
+		return StubKindBuiltin
+	case strings.HasPrefix(s, StubKindModule+"::"):
+		return StubKindModule
+	}
+	return ""
 }
 
 // IsStdlibStub etc are convenience predicates that don't make
@@ -218,6 +220,24 @@ func IsUnresolvedTarget(id string) bool {
 		return true
 	}
 	return strings.Contains(id, "::"+UnresolvedMarker)
+}
+
+// MetaRustOverrideFallback retains the extractor's unresolved trait-method
+// target on an inferred Rust override. Its concrete endpoint is a fallback,
+// not a scope-proven trait declaration.
+const MetaRustOverrideFallback = "rust_override_fallback"
+
+// RustOverrideOpenTarget returns the still-unproven Rust trait-method spelling,
+// whether the edge is open or has a provisional type-level binding.
+func RustOverrideOpenTarget(e *Edge) string {
+	if e == nil || e.Kind != EdgeOverrides {
+		return ""
+	}
+	if IsUnresolvedTarget(e.To) {
+		return e.To
+	}
+	original, _ := e.Meta[MetaRustOverrideFallback].(string)
+	return original
 }
 
 // UnresolvedNameCandidateIDs returns every placeholder target id that a

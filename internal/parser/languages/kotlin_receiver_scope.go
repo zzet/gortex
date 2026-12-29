@@ -24,6 +24,8 @@ type kotlinScope struct {
 	// members marks a class body, closed a class or object that can't reach
 	// the instance around it.
 	members, closed bool
+	// inLambda is true inside a lambda, which can have a receiver of its own.
+	inLambda bool
 }
 
 // kotlinVar is a declared name. typ is "" when the declaration has no type
@@ -66,6 +68,7 @@ func walkKotlinScopes(n *sitter.Node, s *kotlinScope, src []byte, calls map[uint
 	case "lambda_literal", "object_literal":
 		s = s.nest()
 		s.extends = ""
+		s.inLambda = true
 	case "function_declaration", "anonymous_function", "secondary_constructor":
 		s = s.nest()
 		s.extends = ""
@@ -130,6 +133,7 @@ func (s *kotlinScope) nest() *kotlinScope {
 	inner := &kotlinScope{parent: s}
 	if s != nil {
 		inner.extends = s.extends
+		inner.inLambda = s.inLambda
 	}
 	return inner
 }

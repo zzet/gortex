@@ -23,18 +23,25 @@ func (r *Resolver) ResolveFilesAndIncoming(files []string) *ResolveStats {
 	return r.resolveFilesAndIncoming(files, nil, 0)
 }
 
+// ResolveFilesAndIncomingBounded is ResolveFilesAndIncoming that leaves a refused
+// incoming leg alone and reports it (IncomingAdmissionRefused), for a caller
+// that then resolves the whole graph.
+func (r *Resolver) ResolveFilesAndIncomingBounded(files []string) *ResolveStats {
+	stats := &ResolveStats{}
+	r.resolveFilesAndIncomingPass(files, stats, nil, 0)
+	return stats
+}
+
 // ResolveMutationFrontiersObserved observes the scoped cross-repository
 // execution's mutex acquisition. The callback has the same restrictions as
 // ResolveFilesAndIncomingObserved; it is never installed on a shared resolver.
 func (cr *CrossRepoResolver) ResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time)) *CrossRepoStats {
-	stats, _ := cr.resolveMutationFrontiersBounded(resolutionFiles, edgeSourceFiles, definitionFiles, observe, 0)
-	return stats
+	return cr.resolveMutationFrontiers(resolutionFiles, edgeSourceFiles, definitionFiles, observe, 0)
 }
 
 // ResolveMutationFrontiersObservedWithTimeout is ResolveMutationFrontiersObserved
 // with a bounded contention wait window applied strictly under cr.mu for
 // opportunistic catchup passes.
 func (cr *CrossRepoResolver) ResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time), maxWait time.Duration) *CrossRepoStats {
-	stats, _ := cr.resolveMutationFrontiersBounded(resolutionFiles, edgeSourceFiles, definitionFiles, observe, maxWait)
-	return stats
+	return cr.resolveMutationFrontiers(resolutionFiles, edgeSourceFiles, definitionFiles, observe, maxWait)
 }

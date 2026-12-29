@@ -88,6 +88,7 @@ func (r *Resolver) parkOverriddenCalls(frontier *incrementalFileFrontier, stats 
 	r.applyIncrementalReindexesLocked(parked, nil, stats)
 	for _, move := range parked {
 		frontier.pending = append(frontier.pending, move.Edge)
+		frontier.countParked(move.Edge.To) // the admission has counted before
 		if frontier.parkedKeys != nil && !slices.Contains(frontier.parkedKeys, move.Edge.To) {
 			frontier.parkedKeys = append(frontier.parkedKeys, move.Edge.To)
 		}

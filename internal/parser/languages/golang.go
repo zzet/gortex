@@ -489,7 +489,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			})
 
 		case m.Captures["typedef.def"] != nil:
-			e.emitTypeDecl(m, filePath, fileID, src, result, seenTypeName)
+			e.emitTypeDecl(imports, m, filePath, fileID, src, result, seenTypeName)
 
 		case m.Captures["alias.def"] != nil:
 			e.emitTypeAlias(m, filePath, fileID, src, result, seenTypeName)
@@ -1768,7 +1768,7 @@ func goTypeDoc(src []byte, decl, def *parser.CapturedNode) string {
 // emitTypeDecl handles the generic `type X <body>` form. The body node
 // discriminates struct vs interface vs named primitive — interfaces
 // carry their method-signature set in Meta for structural inference.
-func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *GoExtractor) emitTypeDecl(imports map[string]string, m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	name := m.Captures["typedef.name"].Text
 	if seen[name] {
 		return
@@ -1815,7 +1815,7 @@ func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
 	})
 	if isStruct {
-		emitGoStructFields(body.Node, src, id, name, filePath, fileID, result)
+		emitGoStructFields(imports, body.Node, src, id, name, filePath, fileID, result)
 		// ORM model attribution: emit EdgeModelsTable when the struct
 		// carries gorm tags or embeds gorm.Model. Runs after field
 		// emission so the field metadata is in place for downstream
@@ -1874,7 +1874,7 @@ func isExtendsNewtypeBody(t string) bool {
 // MemberOf edge to its owner type and a Defines edge from the file.
 // Embedded fields (anonymous struct/interface inclusion) emit a single
 // field node named after the embedded type.
-func emitGoStructFields(structNode *sitter.Node, src []byte, ownerID, ownerName, filePath, fileID string, result *parser.ExtractionResult) {
+func emitGoStructFields(imports map[string]string, structNode *sitter.Node, src []byte, ownerID, ownerName, filePath, fileID string, result *parser.ExtractionResult) {
 	if structNode == nil {
 		return
 	}
@@ -1943,14 +1943,18 @@ func emitGoStructFields(structNode *sitter.Node, src []byte, ownerID, ownerName,
 				// the field's MemberOf — gives blast-radius walks
 				// "what types are composed into X" in one hop.
 				if target := canonicalizeGoTypeRef(fieldType); target != "" {
-					result.Edges = append(result.Edges, &graph.Edge{
+					edge := &graph.Edge{
 						From:     ownerID,
 						To:       "unresolved::" + target,
 						Kind:     graph.EdgeComposes,
 						FilePath: filePath,
 						Line:     int(typeNode.StartPoint().Row) + 1,
 						Origin:   graph.OriginASTInferred,
-					})
+					}
+					if path, _ := goParamTypeImport(typeNode, src, target, imports); path != "" {
+						edge.Meta = map[string]any{graph.ParentImportMeta: path}
+					}
+					result.Edges = append(result.Edges, edge)
 				}
 			}
 		}

@@ -2,6 +2,7 @@ package languages
 
 import (
 	"bytes"
+	"path"
 	"strconv"
 	"strings"
 
@@ -62,6 +63,7 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 		"visibility":  rustVisibility(def, src),
 		"type_flavor": "module",
 	}
+	stampRustModuleRestriction(meta, def, src)
 	// `mod foo;` (no body) points at another file — worth distinguishing
 	// from an inline module because the resolver has to go find it.
 	if def.ChildByFieldName("body") == nil {
@@ -70,6 +72,7 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 			meta["rust_default_module_file"] = true
 		}
 	}
+	recordRustModulePath(meta, def, src)
 	if path := rustEnclosingModulePath(def, src); path != "" {
 		meta["scope_mod"] = path
 	}
@@ -84,8 +87,42 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 		From: fileID, To: id, Kind: graph.EdgeDefines,
 		FilePath: filePath, Line: int(def.StartPoint().Row) + 1,
 	})
+	first := len(result.Edges)
 	emitRustAnnotationEdges(rustCollectAttributes(def), id, filePath, src, result, annotationSeen)
+	recordRustPathHint(result.Edges[first:], meta, def, src)
 	return id
+}
+
+// A fixture save needs to find its declaring modules without opening every
+// annotated file. Give the reverse annotation index a relative lookup hint;
+// only walking from a Cargo root can prove the actual module directory.
+func recordRustPathHint(edges []*graph.Edge, meta map[string]any, def *sitter.Node, src []byte) {
+	target, _ := meta["rust_module_path"].(string)
+	if target == "" || meta["declaration_only"] != true {
+		return
+	}
+	inline := false
+	for p := findEnclosingRustContainer(def, "mod_item"); p != nil; p = findEnclosingRustContainer(p, "mod_item") {
+		parent := make(map[string]any)
+		recordRustModulePath(parent, p, src)
+		dir, _ := parent["rust_module_path"].(string)
+		inline = dir == ""
+		if inline {
+			dir = rustDeclName(p, src)
+		}
+		target = path.Join(dir, target)
+	}
+	for _, e := range edges {
+		if e.Kind == graph.EdgeAnnotated && e.To == AnnotationNodeID("rust", "path") {
+			if e.Meta == nil {
+				e.Meta = make(map[string]any)
+			}
+			e.Meta["rust_path_hint"] = target
+			if inline {
+				e.Meta["rust_path_inline"] = true
+			}
+		}
+	}
 }
 
 // emitRustTypeAlias mints a node for `type Alias<T> = Target;`. The alias
@@ -100,6 +137,9 @@ func emitRustTypeAlias(def *sitter.Node, name, filePath, fileID string, src []by
 	meta := map[string]any{
 		"visibility":  rustVisibility(def, src),
 		"type_flavor": "alias",
+	}
+	if findEnclosingRustContainer(def, "impl_item") != nil {
+		meta["rust_in_impl"] = true // no path leads to it, unlike to a type of the module
 	}
 	if t := def.ChildByFieldName("type"); t != nil {
 		target := strings.TrimSpace(t.Content(src))
@@ -259,6 +299,7 @@ func emitRustAssociatedType(def *sitter.Node, filePath string, src []byte, resul
 	meta := map[string]any{
 		"receiver":    ownerName,
 		"type_flavor": "associated_type",
+		"signature":   strings.Join(strings.Fields(strings.TrimSpace(def.Content(src))), " "),
 	}
 	// A bound on an associated type (`type Item: Display;`) is part of
 	// the contract callers can rely on.

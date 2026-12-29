@@ -25,7 +25,7 @@ func (s *resolveApplyPagerStore) BeginUnresolvedEdgeScan(context.Context) (graph
 
 func (s *resolveApplyPagerStore) ReadUnresolvedEdgePage(
 	_ context.Context,
-	_ graph.UnresolvedEdgeScan,
+	scan graph.UnresolvedEdgeScan,
 	afterID int64,
 	maxRows, _ int,
 ) (graph.UnresolvedEdgePage, error) {
@@ -37,8 +37,14 @@ func (s *resolveApplyPagerStore) ReadUnresolvedEdgePage(
 	if end > len(s.pending) {
 		end = len(s.pending)
 	}
+	edges := make([]*graph.Edge, 0, end-start)
+	for _, e := range s.pending[start:end] {
+		if edgeMatchesScanKinds(e, scan.Kinds) {
+			edges = append(edges, e)
+		}
+	}
 	return graph.UnresolvedEdgePage{
-		Edges:     s.pending[start:end],
+		Edges:     edges,
 		NextID:    int64(end),
 		Exhausted: end == len(s.pending),
 	}, nil

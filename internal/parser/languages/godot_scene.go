@@ -51,10 +51,11 @@ func (e *GodotSceneExtractor) Extensions() []string {
 
 var (
 	// godotSceneSectionRe matches a section header line — `[ext_resource …]`,
-	// `[node …]`. The body is parsed for quoted attributes. Distinct from
-	// godot_project.go's godotSectionRe, which scans whole-file for a
-	// section NAME only and does not carry the attribute tail.
-	godotSceneSectionRe = regexp.MustCompile(`^\s*\[([A-Za-z_]\w*)\b([^\]]*)\]\s*$`)
+	// `[node …]`. The body is parsed for quoted attributes and may hold
+	// quoted strings and one level of brackets, as in `groups=["enemies"]`.
+	// Distinct from godot_project.go's godotSectionRe, which scans whole-file
+	// for a section NAME only and does not carry the attribute tail.
+	godotSceneSectionRe = regexp.MustCompile(`^\s*\[([A-Za-z_]\w*)\b((?:[^\[\]"]|"(?:[^"\\]|\\.)*"|\[(?:[^\[\]"]|"(?:[^"\\]|\\.)*")*\])*)\]\s*$`)
 	// godotAttrRe matches one `key="value"` attribute inside a header.
 	godotAttrRe = regexp.MustCompile(`([A-Za-z_]\w*)\s*=\s*"([^"]*)"`)
 	// godotBareIDRe matches the Godot 3 form of a resource id, which is an

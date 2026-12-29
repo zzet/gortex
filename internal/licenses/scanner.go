@@ -41,8 +41,10 @@ var scanBufPool = sync.Pool{
 // whitespace + comment-opener prefix on the same line, mirroring the
 // TODO scanner's "comment context" rule. The captured group is the
 // SPDX expression — we keep it verbatim (including AND / OR / WITH)
-// so license-expression queries still see the structure.
-var spdxRe = regexp.MustCompile(`(?:^|[\s/#*\-]+)SPDX-License-Identifier:\s*([^\n\r*/]+?)\s*$`)
+// so license-expression queries still see the structure. The expression
+// ends at the end of the line or at the closer of a block comment, as
+// in `/* SPDX-License-Identifier: GPL-2.0 */`, which is not part of it.
+var spdxRe = regexp.MustCompile(`(?:^|[\s/#*\-]+)SPDX-License-Identifier:\s*([^\n\r*/]+?)\s*(?:\*/|\*\)|-->|-\}|$)`)
 
 // maxScanLines is the per-file scan window. SPDX guidance puts the
 // identifier on the first line after the optional shebang; ten is a

@@ -41,6 +41,7 @@ fn not_a_reference() {
 	for _, name := range []string{"checks_payload", "checks_pattern"} {
 		fn := requireRustNode(t, g, name, "demo/tests/oracle.rs", graph.KindFunction)
 		requireEdge(t, g, fn.ID, "demo/src/error.rs::Failure.TooOld", graph.EdgeReferences, "variant use names its declaration")
+		requireEdge(t, g, fn.ID, "demo/src/error.rs::Failure", graph.EdgeReferences, "variant use retains its parent enum")
 		requireEdge(t, g, fn.ID, "demo/src/error.rs::Failure.TooOld.required", graph.EdgeReferences, "payload use names its field")
 		for _, e := range g.GetOutEdges(fn.ID) {
 			require.NotEqual(t, "demo/src/error.rs::Other.TooOld", e.To)
@@ -110,13 +111,14 @@ fn ambiguous() { let _ = External::Present { x: 1 }; }`,
 	})
 	New(g).ResolveAll()
 	ResolveRustScopeCalls(g)
-	for _, tc := range []struct{ name, target, wrong string }{
-		{"relative", "demo/src/a/inner.rs::Payload.Present", "demo/src/inner.rs::Payload.Present"},
-		{"crate_relative", "demo/src/inner.rs::Payload.Present", "demo/src/a/inner.rs::Payload.Present"},
-		{"ambiguous", "unresolved::rust_variant::External::Present", "demo/src/foreign.rs::Payload.Present"},
+	for _, tc := range []struct{ name, target, wrong, enumTarget string }{
+		{"relative", "demo/src/a/inner.rs::Payload.Present", "demo/src/inner.rs::Payload.Present", "demo/src/a/inner.rs::Payload"},
+		{"crate_relative", "demo/src/inner.rs::Payload.Present", "demo/src/a/inner.rs::Payload.Present", "demo/src/inner.rs::Payload"},
+		{"ambiguous", "unresolved::rust_variant::External::Present", "demo/src/foreign.rs::Payload.Present", "unresolved::External"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fn := requireRustNode(t, g, tc.name, child, graph.KindFunction)
+			requireEdge(t, g, fn.ID, tc.enumTarget, graph.EdgeReferences, "the variant form retains its parent enum through the same import")
 			for _, suffix := range []string{"", ".x"} {
 				requireEdge(t, g, fn.ID, tc.target+suffix, graph.EdgeReferences, "a relative import must not be interpreted as a crate-root path")
 				for _, e := range g.GetOutEdges(fn.ID) {
@@ -152,6 +154,7 @@ fn local() {
 		}
 	}
 	local := requireRustNode(t, g, "local", lib, graph.KindFunction)
+	requireEdge(t, g, local.ID, "demo/src/foreign.rs::Payload", graph.EdgeReferences, "a qualified local macro use retains its parent enum")
 	requireEdge(t, g, local.ID, "demo/src/foreign.rs::Payload.Present", graph.EdgeReferences, "a qualified local macro use is still recognised")
 	requireEdge(t, g, local.ID, "demo/src/foreign.rs::Payload.Present.x", graph.EdgeReferences, "a qualified local macro payload is still recognised")
 }

@@ -65,3 +65,19 @@ func TestReScriptExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+// A file whose last line has no newline must still yield its declaration.
+func TestReScriptExtractor_LastDeclarationWithoutNewline(t *testing.T) {
+	src := []byte("let meh = (_: int) => {\n  true\n}")
+
+	res, err := NewReScriptExtractor().Extract("produce.res", src)
+	require.NoError(t, err)
+
+	var names []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindFunction {
+			names = append(names, n.Name)
+		}
+	}
+	assert.Equal(t, []string{"meh"}, names)
+}

@@ -468,7 +468,7 @@ func (h *HybridBackend) SearchChannelsTimedContextErr(ctx context.Context, query
 }
 
 // VectorChannelOnlyContext derives the existing five-second embedding budget
-// from the request context. The ANN implementation itself has no context API,
+// from the request context. The vector search itself has no context API,
 // so cancellation is checked immediately before and after that bounded call.
 func (h *HybridBackend) VectorChannelOnlyContext(ctx context.Context, query string, limit int) ([]string, ChannelTimings) {
 	var stats ChannelTimings

@@ -82,9 +82,18 @@ func TestReferencesGoBackToTheirTarget(t *testing.T) {
 					links := func() []string {
 						var out []string
 						for _, e := range w.store.AllEdges() {
-							if e.FilePath == tc.calls && graph.IsResolvableRefEdge(e.Kind) {
-								out = append(out, fmt.Sprintf("%d %s %s -> %s %s %s", e.Line, e.Kind, e.From, e.To, e.Origin, slices.Sorted(maps.Keys(e.Meta))))
+							if e.FilePath != tc.calls || !graph.IsResolvableRefEdge(e.Kind) {
+								continue
 							}
+							keys := slices.Sorted(maps.Keys(e.Meta))
+							if away == "" {
+								// A file that imports the missing one is read again when that is back. Its open
+								// calls have the note of a full pass again after the next one, as after any save.
+								keys = slices.DeleteFunc(keys, func(key string) bool {
+									return key == graph.EdgeMetaResolveTerminal || key == graph.EdgeMetaResolveTerminalReason
+								})
+							}
+							out = append(out, fmt.Sprintf("%d %s %s -> %s %s %s", e.Line, e.Kind, e.From, e.To, e.Origin, keys))
 						}
 						slices.Sort(out)
 						return out
@@ -130,7 +139,7 @@ func TestCallsGoBackToAMethodWithTheNameOfAField(t *testing.T) {
 				"app/shapes/Cargo.toml": "[package]\nname = \"shapes\"\n", "app/shapes/src/lib.rs": "pub mod area;\n", "app/shapes/src/area.rs": area,
 				"app/views/Cargo.toml": "[package]\nname = \"views\"\n\n[dependencies]\nshapes = { path = \"../shapes\" }\n", "app/views/src/lib.rs": "pub mod calls;\n",
 				"app/views/src/calls.rs": "use shapes::area::Rect;\npub fn typed(r: Rect) { r.width(); }\npub fn chained() { Rect::new(1).grow().width(); }\npub fn short() { Rect::new(1).width(); }\n",
-			}, languages.NewRustExtractor())
+			}, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 			calls := func() []string {
 				var out []string
 				for e := range w.store.EdgesByKind(graph.EdgeCalls) {
