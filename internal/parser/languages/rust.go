@@ -1709,7 +1709,10 @@ func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []b
 		"receiver":   ownerName,
 		"visibility": rustVisibility(def.Node, src),
 	}
-	applyRustScopeMod(meta, def.Node, src)
+	scope := rustEnclosingModulePath(def.Node, src)
+	if scope != "" {
+		meta["scope_mod"] = scope
+	}
 	if ownerNode.Type() == "struct_item" && rustAtFileRoot(ownerNode) {
 		meta["rust_file_root"] = true
 	}
@@ -1736,7 +1739,7 @@ func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []b
 	// and enum-variant payloads alike. The field node (not the file)
 	// owns the edge, and rust_type_path preserves any qualifier.
 	if fieldType != "" {
-		emitRustTypeUseEdges(fieldID, fieldType, filePath, def.StartLine+1, result, rustEnclosingModulePath(def.Node, src))
+		emitRustTypeUseEdges(fieldID, fieldType, filePath, def.StartLine+1, result, scope)
 	}
 }
 

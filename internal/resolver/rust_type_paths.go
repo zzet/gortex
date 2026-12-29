@@ -14,7 +14,8 @@ import (
 type rustMountEvidence struct {
 	children map[rustModuleUseKey]rustCallChild
 	uses     map[rustModuleUseKey]rustModuleUse
-	types    map[rustModuleUseKey]*graph.Node // present and nil means ambiguous
+	globs    map[rustModuleUseKey][]rustGlobPrefix // glob prefixes with per-binding visibility
+	types    map[rustModuleUseKey]*graph.Node      // present and nil means ambiguous
 }
 
 func (r *Resolver) rustMountEvidenceFor(repo, file string) *rustMountEvidence {
@@ -26,9 +27,11 @@ func (r *Resolver) rustMountEvidenceFor(repo, file string) *rustMountEvidence {
 			calls := rustModuleCalls{g: r.graph}
 			nodes := r.graph.GetFileNodes(file)
 			decls := calls.fileModuleDecls(repo, file, nodes)
+			fileUses := calls.fileUses(file)
 			ev := &rustMountEvidence{
 				children: make(map[rustModuleUseKey]rustCallChild, len(decls)),
-				uses:     calls.fileUses(file).named,
+				uses:     fileUses.named,
+				globs:    fileUses.prefixes,
 				types:    make(map[rustModuleUseKey]*graph.Node),
 			}
 			for k, decl := range decls {
@@ -109,10 +112,28 @@ func (r *Resolver) bindRustQualifiedTypePath(e *graph.Edge, raw string, stats *R
 	return false
 }
 
-// Follow the path from the spelling's own module. A named re-export
-// restarts lookup at its declaring module, not at the consumer. The same
-// hop bound as the call walker stops cycles without a visited-set scan.
+// Named re-exports restart lookup at the declaring module. Glob walks
+// share a bounded visit set, allocated only on the first glob.
+type rustGlobVisit struct {
+	module rustCallModule
+	name   string
+}
+
+type rustGlobWalk struct {
+	seen      map[rustGlobVisit]bool
+	ambiguous bool
+}
+
 func (c *rustModuleCalls) typePath(repo string, from rustCallModule, raw string) (*graph.Node, bool) {
+	var walk rustGlobWalk
+	target, settled := c.typePathSeen(repo, from, raw, &walk)
+	if walk.ambiguous {
+		return nil, true
+	}
+	return target, settled
+}
+
+func (c *rustModuleCalls) typePathSeen(repo string, from rustCallModule, raw string, walk *rustGlobWalk) (*graph.Node, bool) {
 	at := from
 	qualified := strings.Contains(raw, "::")
 	for range rustAliasDepthLimit {
@@ -130,7 +151,7 @@ func (c *rustModuleCalls) typePath(repo string, from rustCallModule, raw string)
 					// Cannot place this file by mounts: prefer the
 					// proven matching root derived directly, and
 					// stay unsettled when there is none.
-					root := c.crateRootFile(from.file)
+					root := c.crateRootFile(repo, from.file)
 					if root == "" {
 						return nil, false
 					}
@@ -152,6 +173,9 @@ func (c *rustModuleCalls) typePath(repo string, from rustCallModule, raw string)
 		default:
 			if !more {
 				if n, ok := c.evidence(at.file).types[rustModuleUseKey{scope: at.scope, name: part}]; ok {
+					if n == nil {
+						walk.ambiguous = true
+					}
 					return n, true
 				}
 			}
@@ -167,6 +191,9 @@ func (c *rustModuleCalls) typePath(repo string, from rustCallModule, raw string)
 				continue
 			}
 			if !more {
+				if n, settled := c.globTypeTarget(repo, from, at, part, walk); n != nil || settled {
+					return n, settled
+				}
 				return nil, qualified
 			}
 			child, declared := c.evidence(at.file).children[rustModuleUseKey{scope: at.scope, name: part}]
@@ -197,6 +224,42 @@ func (c *rustModuleCalls) typePath(repo string, from rustCallModule, raw string)
 	return nil, true
 }
 
+// Only one distinct target may be visible through all the glob paths.
+// A cycle contributes nothing; incomplete searches must not pick a winner.
+func (c *rustModuleCalls) globTypeTarget(repo string, from, at rustCallModule, name string, walk *rustGlobWalk) (*graph.Node, bool) {
+	entries := c.evidence(at.file).globs[rustModuleUseKey{scope: at.scope}]
+	if len(entries) == 0 {
+		return nil, false
+	}
+	key := rustGlobVisit{at, name}
+	if walk.seen[key] {
+		return nil, true
+	}
+	if len(walk.seen) >= rustAliasDepthLimit {
+		walk.ambiguous = true
+		return nil, true
+	}
+	if walk.seen == nil {
+		walk.seen = make(map[rustGlobVisit]bool)
+	}
+	walk.seen[key] = true
+	var hit *graph.Node
+	for _, entry := range entries {
+		if !c.visible(repo, from, at, entry.visibility, false) {
+			continue
+		}
+		n, _ := c.typePathSeen(repo, at, entry.source+"::"+name, walk)
+		if walk.ambiguous || (n != nil && hit != nil && hit.ID != n.ID) {
+			walk.ambiguous = true
+			return nil, true
+		}
+		if n != nil {
+			hit = n
+		}
+	}
+	return hit, hit != nil
+}
+
 // libraryEntry returns the entry file of the workspace crate the
 // written head names for the caller's package, through the shared
 // Cargo provider lookup (dependency renames included). Standard
@@ -212,7 +275,21 @@ func (c *rustModuleCalls) libraryEntry(repo, file, part string) string {
 // crateRootFile derives a file's crate root directly from its path
 // shape (library root, binary root), for when the mount climb cannot
 // place the file. "" when no root is in the graph.
-func (c *rustModuleCalls) crateRootFile(file string) string {
+func (c *rustModuleCalls) crateRootFile(repo, file string) string {
+	if c.typeProviders != nil {
+		key := rustAliasKey{repo: repo, file: file}
+		load, ok := c.typeProviders.typeRoots.Load(key)
+		if !ok {
+			load, _ = c.typeProviders.typeRoots.LoadOrStore(key, sync.OnceValue(func() string {
+				return c.crateRootFileDirect(file)
+			}))
+		}
+		return load.(func() string)()
+	}
+	return c.crateRootFileDirect(file)
+}
+
+func (c *rustModuleCalls) crateRootFileDirect(file string) string {
 	crate, _ := rustTraitCrateAndModule(file)
 	file = strings.Trim(strings.ReplaceAll(file, "\\", "/"), "/")
 	if rustNamedTypeInBinary(crate, file) {

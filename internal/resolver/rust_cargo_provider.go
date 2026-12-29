@@ -75,6 +75,7 @@ type rustCargoProviders struct {
 	roots         sync.Map // rustValuePlace -> rustValueRoot
 	answers       sync.Map // rustValuePlace -> rustValueAnswer
 	mountEvidence sync.Map // rustAliasKey{repo, file} -> func() *rustMountEvidence
+	typeRoots     sync.Map // rustAliasKey{repo, file} -> func() string (including a missing crate root)
 }
 
 type rustCargoDirectory struct {
@@ -157,11 +158,7 @@ func rustValueProviderFile(get func(string) *graph.Node, pkg *graph.Node, scope 
 			}
 			// With package= the dependency key becomes the extern name.
 			// Otherwise Cargo uses the provider's [lib] target name.
-			lib, _ := provider.Meta["cargo_library_name"].(string)
-			if dep["package"] != nil || provider.Meta["cargo_package_name"] != alias {
-				lib = strings.ReplaceAll(alias, "-", "_")
-			}
-			if lib != scope.name {
+			if rustDependencyName(provider, alias, dep) != scope.name {
 				continue
 			}
 			target := rustValueLibrary(provider)
@@ -172,4 +169,63 @@ func rustValueProviderFile(get func(string) *graph.Node, pkg *graph.Node, scope 
 		}
 	}
 	return file
+}
+
+func rustDependencyName(provider *graph.Node, alias string, dep map[string]any) string {
+	if dep["package"] != nil || provider.Meta["cargo_package_name"] != alias {
+		return strings.ReplaceAll(alias, "-", "_")
+	}
+	lib, _ := provider.Meta["cargo_library_name"].(string)
+	return lib
+}
+
+// RustChangedLibraries returns the old and new local targets of changed
+// Cargo dependencies, keyed by their name in Rust. Read no providers on
+// unrelated manifest edits. Workspace paths are relative to the workspace.
+func RustChangedLibraries(g graph.Reader, prior, fresh []*graph.Node) map[string][]string {
+	table := func(nodes []*graph.Node, name string) *graph.Node {
+		for _, n := range nodes {
+			if n != nil && n.Kind == graph.KindType && n.Name == name {
+				return n
+			}
+		}
+		return nil
+	}
+	var changed map[string][]string
+	collect := func(pkg, other *graph.Node) {
+		if pkg == nil {
+			return
+		}
+		for _, key := range []string{"cargo_dependencies", "cargo_dev_dependencies"} {
+			deps, _ := pkg.Meta[key].(map[string]any)
+			var unchanged map[string]any
+			if other != nil {
+				unchanged, _ = other.Meta[key].(map[string]any)
+			}
+			for alias, raw := range deps {
+				dep, _ := raw.(map[string]any)
+				before, _ := unchanged[alias].(map[string]any)
+				if before != nil && before["path"] == dep["path"] && before["package"] == dep["package"] {
+					continue
+				}
+				provider := rustValueDependency(g.GetNode, pkg, alias, dep, false)
+				if provider == nil {
+					continue
+				}
+				name, entry := rustDependencyName(provider, alias, dep), rustValueLibrary(provider)
+				if name != "" && entry != "" {
+					if changed == nil {
+						changed = make(map[string][]string)
+					}
+					changed[name] = append(changed[name], entry)
+				}
+			}
+		}
+	}
+	for _, name := range []string{"[package]", "[workspace]"} {
+		old, now := table(prior, name), table(fresh, name)
+		collect(old, now)
+		collect(now, old)
+	}
+	return changed
 }

@@ -161,15 +161,16 @@ func emitRustTypeAlias(def *sitter.Node, name, filePath, fileID string, src []by
 	if findEnclosingRustContainer(def, "impl_item") != nil {
 		meta["rust_in_impl"] = true // no path leads to it, unlike to a type of the module
 	}
+	scope := rustEnclosingModulePath(def, src)
 	if t := def.ChildByFieldName("type"); t != nil {
 		target := strings.TrimSpace(t.Content(src))
 		meta["aliases"] = target
-		emitRustTypeUseEdges(id, target, filePath, line, result, rustEnclosingModulePath(def, src))
+		emitRustTypeUseEdges(id, target, filePath, line, result, scope)
 	}
 	if doc := ExtractDocAbove(src, int(def.StartPoint().Row), DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
-	if scope := rustEnclosingModulePath(def, src); scope != "" {
+	if scope != "" {
 		meta["scope_mod"] = scope
 	}
 	emitRustDeclaration(result, def, src, annotationSeen, &graph.Node{
@@ -489,7 +490,10 @@ func emitRustTupleFields(list *sitter.Node, filePath string, src []byte, result 
 			"positional": true,
 			"visibility": rustVisibility(list.Parent(), src),
 		}
-		applyRustScopeMod(fieldMeta, c, src)
+		scope := rustEnclosingModulePath(c, src)
+		if scope != "" {
+			fieldMeta["scope_mod"] = scope
+		}
 		result.Nodes = append(result.Nodes, &graph.Node{
 			ID: id, Kind: graph.KindField, Name: name,
 			FilePath: filePath, Language: "rust",
@@ -500,7 +504,7 @@ func emitRustTupleFields(list *sitter.Node, filePath string, src []byte, result 
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: id, To: ownerID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: line,
 		})
-		emitRustTypeUseEdges(id, typeText, filePath, line, result, rustEnclosingModulePath(c, src))
+		emitRustTypeUseEdges(id, typeText, filePath, line, result, scope)
 	}
 }
 

@@ -16,6 +16,7 @@ func (c *rustCargoProviders) clear() {
 	c.roots.Clear()
 	c.answers.Clear()
 	c.mountEvidence.Clear()
+	c.typeRoots.Clear()
 }
 
 type rustItemKey struct {

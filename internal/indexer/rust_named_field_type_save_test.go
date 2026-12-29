@@ -27,24 +27,31 @@ pub fn pair() -> (crate::left::Row, crate::right::Row) { todo!() }
 `
 			files[left], files[right] = "// not yet declared\n", "// not yet declared\n"
 			w := newStartWorkspace(t, files, languages.NewRustExtractor())
-			links := func(from string, kind graph.EdgeKind) []string {
+			links := func(g graph.Store, from string, kind graph.EdgeKind) []string {
 				var bound []string
-				for _, e := range w.store.GetOutEdges(from) {
+				for _, e := range g.GetOutEdges(from) {
 					if e.Kind == kind && !graph.IsUnresolvedTarget(e.To) {
 						bound = append(bound, e.To)
 					}
 				}
 				return bound
 			}
-			require.Empty(t, links(caller+"::pair", graph.EdgeReturns))
+			checkParity := func() {
+				t.Helper()
+				fresh := newStartWorkspace(t, files, languages.NewRustExtractor())
+				require.ElementsMatch(t, links(fresh.store, caller+"::pair", graph.EdgeReturns), links(w.store, caller+"::pair", graph.EdgeReturns))
+			}
+			require.Empty(t, links(w.store, caller+"::pair", graph.EdgeReturns))
 			files = w.saveRustSteps(t, files, []map[string]string{{
 				right: "pub struct Row;\n",
 			}}, how)
-			require.Equal(t, []string{right + "::Row"}, links(caller+"::pair", graph.EdgeReturns))
-			w.saveRustSteps(t, files, []map[string]string{{
+			require.Equal(t, []string{right + "::Row"}, links(w.store, caller+"::pair", graph.EdgeReturns))
+			checkParity()
+			files = w.saveRustSteps(t, files, []map[string]string{{
 				left: "pub struct Row;\n",
 			}}, how)
-			require.ElementsMatch(t, []string{left + "::Row", right + "::Row"}, links(caller+"::pair", graph.EdgeReturns))
+			require.ElementsMatch(t, []string{left + "::Row", right + "::Row"}, links(w.store, caller+"::pair", graph.EdgeReturns))
+			checkParity()
 		})
 	}
 }
@@ -84,5 +91,61 @@ func TestRustNamedFieldTypeFollowsQualifierOnSave(t *testing.T) {
 			files = w.saveRustSteps(t, files, []map[string]string{{caller: source("left")}}, how)
 			require.Equal(t, "app/src/left.rs::Row", target(), "binding after saving back")
 		})
+	}
+}
+
+// Replacing the import surface doesn't change the consumer or its target
+// declarations. Both a bound and a pending type must follow the save.
+func TestRustQualifiedTypeProviderSaveParity(t *testing.T) {
+	const lib = "app/src/lib.rs"
+	const manifest = "app/Cargo.toml"
+	const consumer = "app/src/consumer.rs"
+	const decls = "mod model;\nmod consumer;\n"
+	const pkg = "[package]\nname = 'app'\nedition = '2021'\n[dependencies]\n"
+	for _, tc := range []struct {
+		name, changed, before, after, local, field, target string
+	}{
+		{"named", lib, decls + "pub use model::Row;\n", decls, "use crate::Row;\n", "Row", "app/src/model.rs::Row"},
+		{"glob", lib, decls + "pub use model::*;\n", decls, "", "crate::Row", "app/src/model.rs::Row"},
+		{"dependency rename", manifest, pkg + "old = { package='shared', path='shared' }\n", pkg + "new = { package='shared', path='shared' }\n", "", "old::Row", "app/shared/src/lib.rs::Row"},
+	} {
+		for _, how := range []string{"together", "while off"} {
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				files := map[string]string{
+					manifest:                pkg,
+					lib:                     decls,
+					consumer:                tc.local + "pub struct Holder { pub row: " + tc.field + " }\n",
+					"app/src/model.rs":      "pub struct Row;\n",
+					"app/shared/Cargo.toml": "[package]\nname='shared'\n",
+					"app/shared/src/lib.rs": "pub struct Row;\n",
+				}
+				files[tc.changed] = tc.before
+				build := func() *startWorkspace {
+					return newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
+				}
+				w := build()
+				targets := func(g graph.Store) []string {
+					var out []string
+					for _, e := range g.GetOutEdges(consumer + "::Holder.row") {
+						if e.Kind == graph.EdgeTypedAs {
+							out = append(out, e.To)
+						}
+					}
+					return out
+				}
+				require.Equal(t, []string{tc.target}, targets(w.store))
+				for _, body := range []string{tc.after, tc.before} {
+					files = w.saveRustSteps(t, files, []map[string]string{{tc.changed: body}}, how)
+					got := targets(w.store)
+					require.Equal(t, targets(build().store), got, "save must match a fresh index")
+					if body == tc.after {
+						require.Len(t, got, 1)
+						require.True(t, graph.IsUnresolvedTarget(got[0]), "removed path still binds: %s", got[0])
+					} else {
+						require.Equal(t, []string{tc.target}, got)
+					}
+				}
+			})
+		}
 	}
 }

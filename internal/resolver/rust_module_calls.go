@@ -88,11 +88,11 @@ func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, segments []string)
 // A glob can put the first module in scope. Compare module identities, not
 // the functions they contain: a competing module need not define the leaf.
 // A nil path with found=true is a conflict, not an invitation to try a crate.
-func (idx *rustScopeIndex) importedRustModule(repo string, from rustCallModule, segments []string, prefixes [][]string) ([]string, bool) {
+func (idx *rustScopeIndex) importedRustModule(repo string, from rustCallModule, segments []string, prefixes []rustGlobPrefix) ([]string, bool) {
 	var chosen rustCallModule
 	var path []string
 	for _, prefix := range prefixes {
-		probe := append(prefix, segments[0])
+		probe := append(prefix.parts, segments[0])
 		module, _ := idx.followRustModules(repo, from, probe, segments[len(segments)-1], 1)
 		if module.file == "" {
 			continue
@@ -279,7 +279,15 @@ type rustModuleUse struct {
 
 type rustModuleFileUses struct {
 	named    map[rustModuleUseKey]rustModuleUse
-	prefixes map[rustModuleUseKey][][]string // grouped by enclosing module or function
+	prefixes map[rustModuleUseKey][]rustGlobPrefix
+}
+
+// Keep visibility on each glob: one private glob must not inherit the
+// visibility of a public glob in the same scope.
+type rustGlobPrefix struct {
+	parts      []string
+	source     string
+	visibility string
 }
 
 func (c *rustModuleCalls) use(at rustCallModule, name string) (rustModuleUse, bool) {
@@ -344,10 +352,10 @@ func (c *rustModuleCalls) fileUses(file string) rustModuleFileUses {
 				binding.source = strings.TrimSuffix(binding.source, "::*")
 				if !absolute {
 					if uses.prefixes == nil {
-						uses.prefixes = make(map[rustModuleUseKey][][]string)
+						uses.prefixes = make(map[rustModuleUseKey][]rustGlobPrefix)
 					}
 					key.name = ""
-					uses.prefixes[key] = append(uses.prefixes[key], strings.Split(binding.source, "::"))
+					uses.prefixes[key] = append(uses.prefixes[key], rustGlobPrefix{strings.Split(binding.source, "::"), binding.source, rustModuleVisibility(edge.Meta)})
 				}
 				if edge.Meta["reexport"] != true {
 					continue

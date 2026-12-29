@@ -74,11 +74,24 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		return fileID
 	}
 
-	// curScope is the inline module enclosing the node currently being
-	// visited. File-owned edges (no enclosing function) carry it as
-	// rust_scope_mod so the resolver does not read their written paths
-	// against the file root instead of the nested module they sit in.
-	curScope := ""
+	// The inline module enclosing the node currently being visited,
+	// computed only when an edge is actually emitted (and memoized
+	// per node): file-owned edges carry it as rust_scope_mod so the
+	// resolver does not read their written paths against the file
+	// root instead of the nested module they sit in. Walking every
+	// node's parent chain would make extraction quadratic in depth.
+	var curNode, scopeNode *sitter.Node
+	scopeVal := ""
+	scopeNow := func() string {
+		if curNode == nil {
+			return ""
+		}
+		if scopeNode != curNode {
+			scopeNode = curNode
+			scopeVal = rustEnclosingModulePath(curNode, src)
+		}
+		return scopeVal
+	}
 
 	// emitInstantiate appends an EdgeInstantiates from the enclosing owner
 	// to the constructed type. typeName is the raw spelling; it is
@@ -101,15 +114,14 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			Line:     line,
 			Origin:   graph.OriginASTResolved,
 		}
-		if qual != "" || curScope != "" {
-			meta := map[string]any{}
-			if qual != "" {
-				meta["rust_type_path"] = qual
+		if qual != "" {
+			edge.Meta = map[string]any{"rust_type_path": qual}
+		}
+		if scope := scopeNow(); scope != "" {
+			if edge.Meta == nil {
+				edge.Meta = map[string]any{}
 			}
-			if curScope != "" {
-				meta["rust_scope_mod"] = curScope
-			}
-			edge.Meta = meta
+			edge.Meta["rust_scope_mod"] = scope
 		}
 		result.Edges = append(result.Edges, edge)
 	}
@@ -129,8 +141,8 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		if qual != "" {
 			meta["rust_type_path"] = qual
 		}
-		if curScope != "" {
-			meta["rust_scope_mod"] = curScope
+		if scope := scopeNow(); scope != "" {
+			meta["rust_scope_mod"] = scope
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     ownerID,
@@ -145,7 +157,7 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 
 	walkRustNodes(root, func(n *sitter.Node) bool {
 		line := int(n.StartPoint().Row) + 1
-		curScope = rustEnclosingModulePath(n, src)
+		curNode = n
 		switch n.Type() {
 
 		case "use_declaration":

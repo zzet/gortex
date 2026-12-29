@@ -156,7 +156,10 @@ func emitRustParamNodes(ownerID string, params *sitter.Node, src []byte, filePat
 		typeRaw := typ.Content(src)
 		paramID := ownerID + "#param:" + name + "@" + strconv.Itoa(pos)
 		meta := map[string]any{"position": pos}
-		applyRustScopeMod(meta, decl, src)
+		scope := rustEnclosingModulePath(decl, src)
+		if scope != "" {
+			meta["scope_mod"] = scope
+		}
 		if typeRaw != "" {
 			meta["type"] = typeRaw
 		}
@@ -178,7 +181,7 @@ func emitRustParamNodes(ownerID string, params *sitter.Node, src []byte, filePat
 			Line:     startLine,
 			Origin:   graph.OriginASTResolved,
 		})
-		emitRustTypeUseEdges(paramID, typeRaw, filePath, startLine, result, rustEnclosingModulePath(decl, src))
+		emitRustTypeUseEdges(paramID, typeRaw, filePath, startLine, result, scope)
 		pos++
 	}
 }
@@ -510,7 +513,9 @@ func disambiguateRustQualifiedTypeTargets(edges []*graph.Edge) {
 	}
 	for _, e := range edges {
 		if p, _ := e.Meta["rust_type_path"].(string); strings.Contains(p, "::") && paths[key{e.From, e.To, e.Kind, e.Line}] == "" {
-			e.To = "unresolved::" + p
+			e.To = graph.UnresolvedMarker + p
+			// A later save must restore this same key even after the edge binds.
+			e.Meta["rust_full_type_stub"] = true
 		}
 	}
 }

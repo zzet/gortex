@@ -39,6 +39,27 @@ func (s *rustMountSaveParity) checkTypedParity(from string) {
 		"typed targets for %s must match a fresh index", from)
 }
 
+func rustMountScopeReturnsTargets(t *testing.T, g graph.Store, from string) []string {
+	t.Helper()
+	var got []string
+	for _, e := range g.GetOutEdges(from) {
+		if e.Kind == graph.EdgeReturns {
+			got = append(got, e.To)
+		}
+	}
+	slices.Sort(got)
+	return got
+}
+
+func (s *rustMountSaveParity) checkReturnsParity(from string) {
+	s.t.Helper()
+	fresh := newRustMountIndexer(s.t, s.t.TempDir(), s.files).graph
+	require.Equal(s.t,
+		rustMountScopeReturnsTargets(s.t, fresh, from),
+		rustMountScopeReturnsTargets(s.t, s.idx.graph, from),
+		"return targets for %s must match a fresh index", from)
+}
+
 // Switching only the #[path] mount in lib.rs retargets the qualified type
 // link of an unchanged consumer file, in both directions. Saves go through
 // the standalone IndexFile path (the harness's idx), not a batch reindex.
@@ -175,6 +196,7 @@ func TestRustMountPendingBindsAfterChange(t *testing.T) {
 				"app/src/consumer.rs": "pub struct Holder {\n    pub row: crate::model::Row,\n}\npub fn call() { crate::model::f(); }\n",
 			})
 			require.Empty(t, rustMountScopeTypedTargets(t, s.idx.graph, field), "field starts open")
+			s.checkTypedParity(field)
 			require.Equal(t, []string{"unresolved::f"}, rustMountParityCalls(s.idx.graph, caller), "call starts open")
 
 			s.save(lib, tc.after)
@@ -352,4 +374,125 @@ func TestRustMountSwitchBatchRebindsCall(t *testing.T) {
 
 	save("#[path = \"a.rs\"]\nmod model;\nmod consumer;\n")
 	require.Equal(t, []string{"src/a.rs::f"}, calls(mi.graph))
+}
+
+// A bare type arriving through a named use (`use crate::model::Row`)
+// carries no written path on its edge, but a mount switch must still
+// retarget it — bound and pending alike — with fresh parity each step.
+func TestRustMountSwitchRebindsBareImportedType(t *testing.T) {
+	const lib = "app/src/lib.rs"
+	const field = "app/src/consumer.rs::Holder.row"
+	withPath := func(file string) string {
+		return "#[path = \"" + file + "\"]\nmod model;\nmod consumer;\n"
+	}
+	consumer := "use crate::model::Row;\npub struct Holder {\n    pub row: Row,\n}\n"
+	s := newRustMountSaveParity(t, map[string]string{
+		"app/Cargo.toml":      rustMountParityManifest,
+		lib:                   withPath("a.rs"),
+		"app/src/a.rs":        "pub struct Row;\n",
+		"app/src/b.rs":        "pub struct Row;\n",
+		"app/src/consumer.rs": consumer,
+	})
+	require.Equal(t, []string{"app/src/a.rs::Row"}, rustMountScopeTypedTargets(t, s.idx.graph, field))
+	s.checkTypedParity(field)
+
+	s.save(lib, withPath("b.rs"))
+	require.Equal(t, []string{"app/src/b.rs::Row"}, rustMountScopeTypedTargets(t, s.idx.graph, field),
+		"mount switch a->b must rebind the bare imported field")
+	s.checkTypedParity(field)
+
+	s.save(lib, "#[cfg(unix)]\n#[path = \"a.rs\"]\nmod model;\n#[cfg(not(unix))]\n#[path = \"b.rs\"]\nmod model;\nmod consumer;\n")
+	require.Empty(t, rustMountScopeTypedTargets(t, s.idx.graph, field), "competing mounts leave the bare field open")
+	s.checkTypedParity(field)
+
+	s.save(lib, withPath("a.rs"))
+	require.Equal(t, []string{"app/src/a.rs::Row"}, rustMountScopeTypedTargets(t, s.idx.graph, field),
+		"collapsing to one mount binds the bare field again")
+	s.checkTypedParity(field)
+}
+
+// Parking a same-line tuple pair must preserve the fresh extraction's
+// disambiguated full-path stub keys when one element goes open.
+func TestRustMountOpenTransitionPreservesTupleStub(t *testing.T) {
+	const lib = "app/src/lib.rs"
+	const pair = "app/src/consumer.rs::pair"
+	s := newRustMountSaveParity(t, map[string]string{
+		"app/Cargo.toml":      rustMountParityManifest,
+		lib:                   "#[path = \"a.rs\"]\nmod model;\nmod other;\nmod consumer;\n",
+		"app/src/a.rs":        "pub struct Row;\n",
+		"app/src/other.rs":    "pub struct Row;\n",
+		"app/src/consumer.rs": "pub fn pair() -> (crate::model::Row, crate::other::Row) { loop {} }\n",
+	})
+	require.Equal(t, []string{"app/src/a.rs::Row", "app/src/other.rs::Row"},
+		rustMountScopeReturnsTargets(t, s.idx.graph, pair))
+	s.checkReturnsParity(pair)
+
+	s.save(lib, "mod other;\nmod consumer;\n")
+	require.Equal(t, []string{"app/src/other.rs::Row", "unresolved::crate::model::Row"},
+		rustMountScopeReturnsTargets(t, s.idx.graph, pair),
+		"the opened tuple element keeps its full-path stub key")
+	s.checkReturnsParity(pair)
+}
+
+// In a nested crate mount, pending full-path stubs are written from the
+// candidate file's crate directory (crate::nested::model::Row), and a
+// mount collapse in the nested file binds them.
+func TestRustMountNestedPendingBindsAfterChange(t *testing.T) {
+	const lib = "app/src/lib.rs"
+	const nested = "app/src/nested/mod.rs"
+	const pair = "app/src/consumer.rs::pair"
+	const field = "app/src/consumer.rs::Holder.row"
+	s := newRustMountSaveParity(t, map[string]string{
+		"app/Cargo.toml":      rustMountParityManifest,
+		lib:                   "mod nested;\nmod other;\nmod consumer;\n",
+		nested:                "#[cfg(unix)]\n#[path = \"a.rs\"]\nmod model;\n#[cfg(not(unix))]\n#[path = \"b.rs\"]\nmod model;\n",
+		"app/src/nested/a.rs": "pub struct Row;\n",
+		"app/src/nested/b.rs": "pub struct Row;\n",
+		"app/src/other.rs":    "pub struct Row;\n",
+		"app/src/consumer.rs": "pub struct Holder {\n    pub row: crate::nested::model::Row,\n}\npub fn pair() -> (crate::nested::model::Row, crate::other::Row) { loop {} }\n",
+	})
+	require.Equal(t, []string{"app/src/other.rs::Row", "unresolved::crate::nested::model::Row"},
+		rustMountScopeReturnsTargets(t, s.idx.graph, pair), "nested tuple element starts open under its full-path stub")
+	require.Empty(t, rustMountScopeTypedTargets(t, s.idx.graph, field))
+	s.checkReturnsParity(pair)
+	s.checkTypedParity(field)
+
+	s.save(nested, "#[path = \"a.rs\"]\nmod model;\n")
+	require.Equal(t, []string{"app/src/nested/a.rs::Row", "app/src/other.rs::Row"},
+		rustMountScopeReturnsTargets(t, s.idx.graph, pair))
+	require.Equal(t, []string{"app/src/nested/a.rs::Row"}, rustMountScopeTypedTargets(t, s.idx.graph, field))
+	s.checkReturnsParity(pair)
+	s.checkTypedParity(field)
+}
+
+func TestRustMountReexportAndDependencySaves(t *testing.T) {
+	const lib = "app/src/lib.rs"
+	const manifest = "app/Cargo.toml"
+	const field = "app/src/consumer.rs::Holder.row"
+	const alias = "app/src/consumer.rs::Holder.shared"
+	const decls = "mod model;\nmod consumer;\n"
+	const pkg = rustMountParityManifest + "[dependencies]\n"
+	const dep = " = {package='shared',path='../shared'}\n"
+	s := newRustMountSaveParity(t, map[string]string{
+		manifest:              pkg + "original" + dep,
+		lib:                   decls,
+		"app/src/consumer.rs": "use crate::Row;\npub struct Holder { pub row: Row, pub shared: renamed::Row }\n",
+		"app/src/model.rs":    "pub struct Row;\n",
+		"shared/Cargo.toml":   "[package]\nname='shared'\n",
+		"shared/src/lib.rs":   "pub struct Row;\n",
+	})
+	require.Empty(t, rustMountScopeTypedTargets(t, s.idx.graph, field))
+	require.Empty(t, rustMountScopeTypedTargets(t, s.idx.graph, alias))
+	s.save(lib, decls+"pub use model::Row;\n")
+	require.Equal(t, []string{"app/src/model.rs::Row"}, rustMountScopeTypedTargets(t, s.idx.graph, field))
+	s.checkTypedParity(field)
+	s.save(manifest, pkg+"renamed"+dep)
+	require.Equal(t, []string{"shared/src/lib.rs::Row"}, rustMountScopeTypedTargets(t, s.idx.graph, alias))
+	s.checkTypedParity(alias)
+	s.save(lib, decls)
+	require.Empty(t, rustMountScopeTypedTargets(t, s.idx.graph, field))
+	s.checkTypedParity(field)
+	s.save(manifest, pkg+"original"+dep)
+	require.Empty(t, rustMountScopeTypedTargets(t, s.idx.graph, alias))
+	s.checkTypedParity(alias)
 }

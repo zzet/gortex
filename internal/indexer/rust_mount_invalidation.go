@@ -10,12 +10,12 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
-// rustMountChange is one module whose mount evidence differs between the
-// prior and fresh extractions of a changed file. paths are the candidate
-// target files from both sides' declarations.
+// A changed module or Cargo alias selects paths through that name. A
+// re-export selects type uses of the exported names ("*" for a glob).
 type rustMountChange struct {
-	module string
-	paths  []string
+	module  string
+	paths   []string
+	exports map[string]bool
 }
 
 // rustMountDecl is the mount evidence one declaration carries. It is a
@@ -180,6 +180,86 @@ func rustMountDescendantFiles(g graph.Reader, roots []string) []string {
 	return out
 }
 
+// A changed re-export can invalidate an already bound edge even when
+// the declaration it targets did not move. Compare just the file stamp
+// on ordinary saves. Only look up names that actually changed.
+func (idx *Indexer) appendRustExportChanges(changes []rustMountChange, file string, prior, fresh []*graph.Node) []rustMountChange {
+	stamp := func(nodes []*graph.Node) *graph.Node {
+		for _, n := range nodes {
+			if n != nil && n.Kind == graph.KindFile && n.ID == file {
+				return n
+			}
+		}
+		return nil
+	}
+	old, now := stamp(prior), stamp(fresh)
+	if old == nil || now == nil || stringMeta(old.Meta, "rust_reexports") == stringMeta(now.Meta, "rust_reexports") {
+		return changes
+	}
+	if resolver.RustGlobReexportSignature(old) != resolver.RustGlobReexportSignature(now) {
+		// The set of names behind a glob isn't in its declaration. Walk
+		// the indexed mounts of this crate, not every file in the repo.
+		root := rustCrateRoot(file)
+		return append(changes, rustMountChange{exports: map[string]bool{"*": true}, paths: []string{
+			file, path.Join(root, "lib.rs"), path.Join(root, "main.rs"),
+		}})
+	}
+	before, after := resolver.RustReexportedNames(old), resolver.RustReexportedNames(now)
+	names := make(map[string]bool)
+	collect := func(a, b map[string]string) {
+		for name, sources := range a {
+			if b[name] == sources {
+				continue
+			}
+			names[name] = true
+			for source := range strings.Lines(sources) {
+				source = strings.TrimSpace(source)
+				if i := strings.LastIndex(source, "::"); i >= 0 {
+					names[source[i+2:]] = true
+				}
+			}
+		}
+	}
+	collect(before, after)
+	collect(after, before)
+	if len(names) == 0 {
+		return changes
+	}
+	paths := make(map[string]bool)
+	for _, nodes := range nodesNamedInRepo(idx.graph, slices.Collect(maps.Keys(names)), idx.repoPrefix) {
+		for _, n := range nodes {
+			if n.RepoPrefix == idx.repoPrefix && n.Language == "rust" && namesItsOwner(n) {
+				paths[n.FilePath] = true
+			}
+		}
+	}
+	return append(changes, rustMountChange{exports: names, paths: slices.Sorted(maps.Keys(paths))})
+}
+
+// A disambiguated tuple stub uses the path as written, relative to
+// the consumer. Anchor it at the declaring module, not at a #[path]
+// destination whose physical directory can be unrelated.
+func rustMountStubForms(declaring, module, name string) []string {
+	stem := strings.TrimSuffix(strings.TrimPrefix(declaring, rustCrateRoot(declaring)+"/"), ".rs")
+	switch path.Base(stem) {
+	case "lib", "main", "mod":
+		stem = path.Dir(stem)
+	}
+	if stem != "." && path.Base(declaring) != "Cargo.toml" {
+		module = strings.ReplaceAll(stem, "/", "::") + "::" + module
+	}
+	var forms []string
+	for {
+		qualified := module + "::" + name
+		forms = append(forms, "crate::"+qualified, qualified, "self::"+qualified)
+		_, suffix, more := strings.Cut(module, "::")
+		if !more {
+			return forms
+		}
+		module = suffix
+	}
+}
+
 // parkRustMountLinks parks the qualified type links and calls in
 // other files bound through a changed mount's old or new target files,
 // and returns the files to re-resolve (the caller's rebindParkedCalls):
@@ -188,10 +268,18 @@ func rustMountDescendantFiles(g graph.Reader, roots []string) []string {
 // names own. Links in the changed file itself are fresh from its
 // re-parse and resolve with it, never parked.
 func (idx *Indexer) parkRustMountLinks(graphPath string, prior, fresh []*graph.Node, batch *reparsePendingEnrichmentBatch) []string {
-	if !strings.HasSuffix(graphPath, ".rs") {
+	var changes []rustMountChange
+	switch {
+	case strings.HasSuffix(graphPath, ".rs"):
+		changes = rustMountChangesBetween(prior, fresh)
+		changes = idx.appendRustExportChanges(changes, graphPath, prior, fresh)
+	case path.Base(graphPath) == "Cargo.toml":
+		for alias, roots := range resolver.RustChangedLibraries(idx.graph, prior, fresh) {
+			changes = append(changes, rustMountChange{module: alias, paths: roots})
+		}
+	default:
 		return nil
 	}
-	changes := rustMountChangesBetween(prior, fresh)
 	if len(changes) == 0 {
 		return nil
 	}
@@ -206,16 +294,25 @@ func (idx *Indexer) parkRustMountLinks(graphPath string, prior, fresh []*graph.N
 		}
 	}
 	for _, change := range changes {
-		for _, p := range rustMountDescendantFiles(idx.graph, change.paths) {
+		paths := change.paths
+		if change.exports == nil || change.exports["*"] {
+			paths = rustMountDescendantFiles(idx.graph, paths)
+		}
+		for _, p := range paths {
 			for _, n := range idx.graph.GetFileNodes(p) {
-				if n == nil || byID[n.ID] != nil {
+				if n == nil {
 					continue
 				}
 				if n.Kind != graph.KindType && n.Kind != graph.KindInterface && n.Kind != graph.KindFunction {
 					continue
 				}
-				byID[n.ID] = n
-				ids = append(ids, n.ID)
+				if change.exports != nil && (n.Kind == graph.KindFunction || !change.exports["*"] && !change.exports[n.Name]) {
+					continue
+				}
+				if byID[n.ID] == nil {
+					byID[n.ID] = n
+					ids = append(ids, n.ID)
+				}
 				for _, sid := range graph.UnresolvedNameCandidateIDs(n) {
 					addStub(sid)
 				}
@@ -227,7 +324,11 @@ func (idx *Indexer) parkRustMountLinks(graphPath string, prior, fresh []*graph.N
 				if prefix == "" {
 					prefix = graph.RepoPrefixOfID(n.ID)
 				}
-				for _, form := range []string{"crate::" + change.module + "::" + n.Name, change.module + "::" + n.Name} {
+				if change.module == "" {
+					addStub(graph.UnresolvedMarker + "crate::" + n.Name)
+					continue
+				}
+				for _, form := range rustMountStubForms(graphPath, change.module, n.Name) {
 					addStub(graph.UnresolvedMarker + form)
 					if prefix != "" {
 						addStub(prefix + "::" + graph.UnresolvedMarker + form)
@@ -241,18 +342,53 @@ func (idx *Indexer) parkRustMountLinks(graphPath string, prior, fresh []*graph.N
 	}
 	kinds := []graph.EdgeKind{graph.EdgeTypedAs, graph.EdgeReturns, graph.EdgeReferences, graph.EdgeInstantiates, graph.EdgeCalls}
 	aliasesByFile := make(map[string]map[string][]string)
-	through := func(e *graph.Edge) bool {
+	aliasesOf := func(file string) map[string][]string {
+		aliases, ok := aliasesByFile[file]
+		if !ok {
+			aliases = resolver.RustModuleAliasPaths(idx.graph, file)
+			aliasesByFile[file] = aliases
+		}
+		return aliases
+	}
+	writtenOf := func(e *graph.Edge) string {
 		written, _ := e.Meta["rust_type_path"].(string)
 		if written == "" {
 			written, _ = e.Meta["rust_path"].(string)
 		}
-		if written == "" {
-			return false
-		}
+		return written
+	}
+	// through reports whether e was written through a changed module —
+	// directly, through a use alias head, or (bare types) through the
+	// named use that brought its leaf name into the file. Export
+	// changes select type uses by leaf instead.
+	through := func(e *graph.Edge, leaf string) bool {
+		written := writtenOf(e)
 		for _, change := range changes {
-			if rustPathThroughModule(written, change.module) {
+			if change.exports != nil {
+				if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeReferences && written == "" && e.Meta["ref_context"] == nil {
+					continue
+				}
+				if change.exports["*"] || change.exports[leaf] {
+					return true
+				}
+				continue
+			}
+			if written != "" && rustPathThroughModule(written, change.module) {
 				return true
 			}
+		}
+		if written == "" {
+			if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeReferences && e.Meta["ref_context"] == nil {
+				return false
+			}
+			for _, source := range aliasesOf(e.FilePath)[leaf] {
+				for _, change := range changes {
+					if change.exports == nil && rustPathThroughModule(source, change.module) {
+						return true
+					}
+				}
+			}
+			return false
 		}
 		// `use crate::model as m; m::f()` writes the alias head, which
 		// the call walk follows to the same mount.
@@ -260,14 +396,9 @@ func (idx *Indexer) parkRustMountLinks(graphPath string, prior, fresh []*graph.N
 		if !qualified || head == "crate" || head == "self" || head == "super" {
 			return false
 		}
-		aliases, ok := aliasesByFile[e.FilePath]
-		if !ok {
-			aliases = resolver.RustModuleAliasPaths(idx.graph, e.FilePath)
-			aliasesByFile[e.FilePath] = aliases
-		}
-		for _, source := range aliases[head] {
+		for _, source := range aliasesOf(e.FilePath)[head] {
 			for _, change := range changes {
-				if rustPathThroughModule(source+"::"+tail, change.module) {
+				if change.exports == nil && rustPathThroughModule(source+"::"+tail, change.module) {
 					return true
 				}
 			}
@@ -285,17 +416,19 @@ func (idx *Indexer) parkRustMountLinks(graphPath string, prior, fresh []*graph.N
 			if _, dup := parked[e]; dup {
 				continue
 			}
-			if !through(e) {
+			if !through(e, byID[id].Name) {
 				continue
 			}
 			parked[e] = struct{}{}
 			moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: e.To})
 			if e.Kind == graph.EdgeCalls {
-				// A remembered former target must not win over the
-				// path the mount now denotes when the call is revisited.
 				graph.ClearReplacedTarget(e)
 			}
-			e.To = graph.UnresolvedMarker + byID[id].Name
+			stub := byID[id].Name
+			if e.Meta["rust_full_type_stub"] == true {
+				stub = writtenOf(e)
+			}
+			e.To = graph.UnresolvedMarker + stub
 			affected[e.FilePath] = struct{}{}
 		}
 	}
@@ -309,7 +442,11 @@ func (idx *Indexer) parkRustMountLinks(graphPath string, prior, fresh []*graph.N
 				idx.repoPrefix != "" && !strings.HasPrefix(e.FilePath, idx.repoPrefix+"/") {
 				continue
 			}
-			if !through(e) {
+			leaf := graph.UnresolvedName(e.To)
+			if i := strings.LastIndex(leaf, "::"); i >= 0 {
+				leaf = leaf[i+2:]
+			}
+			if !through(e, leaf) {
 				continue
 			}
 			affected[e.FilePath] = struct{}{}

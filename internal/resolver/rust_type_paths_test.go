@@ -668,6 +668,154 @@ pub fn g(y: super::Foo) {}
 		rustTypePathTarget(t, g, "src/unix.rs::g#param:y@0", graph.EdgeTypedAs))
 }
 
+// A glob re-export at the crate root supplies crate::Row: the
+// name is declared in model, re-exported by `pub use model::*`.
+func TestRustGlobReexportSuppliesCratePath(t *testing.T) {
+	g := rustTypePathGraph(t, map[string]string{
+		"src/lib.rs": `
+mod model;
+pub use model::*;
+pub fn f(x: crate::Row) {}
+`,
+		"src/model.rs": `
+pub struct Row;
+`,
+	})
+	require.Equal(t, "src/model.rs::Row",
+		rustTypePathTarget(t, g, "src/lib.rs::f#param:x@0", graph.EdgeTypedAs))
+}
+
+// A bare name behind a glob re-export at the root binds the
+// re-exported declaration.
+func TestRustBareNameThroughGlobReexport(t *testing.T) {
+	g := rustTypePathGraph(t, map[string]string{
+		"src/lib.rs": `
+mod model;
+pub use model::*;
+pub fn f(x: Row) {}
+`,
+		"src/model.rs": `
+pub struct Row;
+`,
+	})
+	require.Equal(t, "src/model.rs::Row",
+		rustTypePathTarget(t, g, "src/lib.rs::f#param:x@0", graph.EdgeTypedAs))
+}
+
+// `use crate::Row;` in another file reaches the root glob re-export.
+func TestRustUseOfGlobReexportedName(t *testing.T) {
+	g := rustTypePathGraph(t, map[string]string{
+		"src/lib.rs": `
+mod model;
+pub use model::*;
+mod other;
+`,
+		"src/model.rs": `
+pub struct Row;
+`,
+		"src/other.rs": `
+use crate::Row;
+pub fn f(x: Row) {}
+`,
+	})
+	require.Equal(t, "src/model.rs::Row",
+		rustTypePathTarget(t, g, "src/other.rs::f#param:x@0", graph.EdgeTypedAs))
+}
+
+// With two public globs, the one prefix that actually declares the
+// name supplies it — a blanket star verdict must not drop it.
+func TestRustUniqueGlobAmongTwoPublicGlobs(t *testing.T) {
+	g := rustTypePathGraph(t, map[string]string{
+		"src/lib.rs": `
+mod a;
+mod b;
+pub use a::*;
+pub use b::*;
+pub fn f(x: crate::Row) {}
+`,
+		"src/a.rs": `
+pub struct Other;
+`,
+		"src/b.rs": `
+pub struct Row;
+`,
+	})
+	require.Equal(t, "src/b.rs::Row",
+		rustTypePathTarget(t, g, "src/lib.rs::f#param:x@0", graph.EdgeTypedAs))
+}
+
+// A private glob in a sibling module does not publish its names at
+// the sibling's path; the public form does.
+func TestRustPrivateGlobNotReexported(t *testing.T) {
+	for _, tc := range []struct {
+		name, glob, want string
+	}{
+		{"private", "use crate::model::*;", "unresolved::Row"},
+		{"public", "pub use crate::model::*;", "src/model.rs::Row"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := rustTypePathGraph(t, map[string]string{
+				"src/lib.rs": `
+mod m;
+mod model;
+pub fn f(x: crate::m::Row) {}
+`,
+				"src/model.rs": `
+pub struct Row;
+`,
+				"src/m.rs": tc.glob + "\n",
+			})
+			require.Equal(t, tc.want,
+				rustTypePathTarget(t, g, "src/lib.rs::f#param:x@0", graph.EdgeTypedAs))
+		})
+	}
+}
+
+// Cyclic globs terminate through the shared visited guard, and a
+// type reachable past the cycle still binds.
+func TestRustCyclicGlobsWithExitBind(t *testing.T) {
+	g := rustTypePathGraph(t, map[string]string{
+		"src/lib.rs": `
+mod a;
+mod b;
+mod exit;
+pub use a::*;
+pub fn f(x: crate::Row) {}
+`,
+		"src/a.rs": `
+pub use crate::b::*;
+`,
+		"src/b.rs": `
+pub use crate::a::*;
+pub use crate::exit::*;
+`,
+		"src/exit.rs": `pub struct Row;`,
+	})
+	require.Equal(t, "src/exit.rs::Row",
+		rustTypePathTarget(t, g, "src/lib.rs::f#param:x@0", graph.EdgeTypedAs))
+}
+
+// Two glob prefixes supplying different Rows fail closed.
+func TestRustAmbiguousGlobReexportStaysUnresolved(t *testing.T) {
+	g := rustTypePathGraph(t, map[string]string{
+		"src/lib.rs": `
+mod model;
+mod other;
+pub use model::*;
+pub use other::*;
+pub fn f(x: crate::Row) {}
+`,
+		"src/model.rs": `
+pub struct Row;
+`,
+		"src/other.rs": `
+pub struct Row;
+`,
+	})
+	require.Equal(t, "unresolved::Row",
+		rustTypePathTarget(t, g, "src/lib.rs::f#param:x@0", graph.EdgeTypedAs))
+}
+
 // A self-referential re-export cycle terminates unresolved.
 func TestRustCyclicCrateReexportStaysUnresolved(t *testing.T) {
 	g := rustTypePathGraph(t, map[string]string{
