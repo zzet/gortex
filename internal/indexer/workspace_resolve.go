@@ -886,6 +886,19 @@ func (mi *MultiIndexer) runCrossRepoResolveMutation(repoPrefix string, evidence 
 	return stats
 }
 
+// runCrossRepoResolveOwed runs a cross-repository pass over what earlier ones
+// left in the incoming backlog, and reports whether the store refused a write.
+func (mi *MultiIndexer) runCrossRepoResolveOwed() (refused bool) {
+	cr := mi.newCrossRepoResolver()
+	if cr == nil {
+		return false
+	}
+	stats := cr.ResolveOwedIncoming()
+	mi.finishGoModuleCalls(cr)
+	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
+	return stats.WriteRefused
+}
+
 // crossWorkspaceLookup builds a resolver.CrossWorkspaceDepLookup from
 // the MultiIndexer's per-repo configs. The closure captures `mi` so a
 // post-construction config reload (`Reload` on the ConfigManager) is

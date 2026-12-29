@@ -3,12 +3,16 @@
 package indexer
 
 import (
+	"fmt"
 	"iter"
 	"sync/atomic"
 	"testing"
 
-	"github.com/zzet/gortex/internal/graph"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 type deferredScanCountingStore struct {
@@ -335,4 +339,105 @@ func TestResolveDeferredMutationsExactReceiptNamePassIgnoresAddedNames(t *testin
 	if edge.To != graph.UnresolvedMarker+"Target" {
 		t.Fatalf("name-parked pending edge target = %q, want it untouched by the name pass", edge.To)
 	}
+}
+
+// deferredFanInFixture has callers in one repository of a function that the
+// enrichment of another, or of the same one, has just added. The store reads a
+// name's references in pages, and a pass resolves one page.
+func deferredFanInFixture(t *testing.T, callers int, callerRepo string) (*MultiIndexer, *store_sqlite.Store, *graph.MutationReceipt) {
+	t.Helper()
+	store := builderOpenStore(t, "fanin")
+	caller, target := callerRepo+"/call.go", "lib/serve.go"
+	nodes := []*graph.Node{
+		{ID: target, Kind: graph.KindFile, Name: "serve.go", FilePath: target, RepoPrefix: "lib", WorkspaceID: "ws", Language: "go"},
+		{ID: target + "::Serve", Kind: graph.KindFunction, Name: "Serve", FilePath: target, RepoPrefix: "lib", WorkspaceID: "ws", Language: "go"},
+		{ID: caller, Kind: graph.KindFile, Name: "call.go", FilePath: caller, RepoPrefix: callerRepo, WorkspaceID: "ws", Language: "go"},
+		{ID: caller + "::Call", Kind: graph.KindFunction, Name: "Call", FilePath: caller, RepoPrefix: callerRepo, WorkspaceID: "ws", Language: "go"},
+	}
+	// The import makes the calls bindable from another repository.
+	edges := []*graph.Edge{{From: caller, To: target, Kind: graph.EdgeImports, FilePath: caller, Line: 1}}
+	for i := range callers {
+		edges = append(edges, &graph.Edge{From: caller + "::Call", To: graph.UnresolvedMarker + "Serve", Kind: graph.EdgeCalls, FilePath: caller, Line: i + 3})
+	}
+	store.AddBatch(nodes, edges)
+	mi := &MultiIndexer{graph: store, logger: zap.NewNop()}
+	mi.incomingBacklog.SetPagesForTest(1)
+	return mi, store, &graph.MutationReceipt{
+		Complete:           true,
+		ResolutionRelevant: true,
+		ChangedFiles:       []string{target},
+		DefinitionFiles:    []string{target},
+		TargetNames:        []string{"Serve"},
+		TargetIDs:          []string{target + "::Serve"},
+	}
+}
+
+func deferredEdges(store graph.Store) map[string]int {
+	edges := make(map[string]int)
+	for _, e := range store.AllEdges() {
+		edges[fmt.Sprintf("%s -%s-> %s @%d %s %v", e.From, e.Kind, e.To, e.Line, e.Origin, e.Confidence)]++
+	}
+	return edges
+}
+
+// The start skips the whole-graph pass after a catch-up that reports completion,
+// and nothing looks at the rest again. So the catch-up may not leave callers to
+// a later pass, whether they are of the same repository or of another.
+func TestResolveDeferredMutationsLeavesNoCallersToALaterPass(t *testing.T) {
+	const page = graph.MaxIncomingSourceCandidateRows
+	for _, tc := range []struct {
+		name    string
+		callers int
+		want    deferredResolveMode
+	}{
+		{"within one pass", page, deferredResolveExact},
+		{"more than one pass", page + 1, deferredResolveExact},
+		{"more than all passes", (1+maxBacklogPasses)*page + 1, deferredResolveFallback},
+	} {
+		for _, callerRepo := range []string{"lib", "app"} {
+			t.Run(tc.name+"/"+callerRepo, func(t *testing.T) {
+				t.Parallel()
+				mi, store, receipt := deferredFanInFixture(t, tc.callers, callerRepo)
+				mode, complete := mi.resolveDeferredMutations(receipt, true, nil, false)
+				require.True(t, complete)
+				require.Empty(t, store.GetInEdges(graph.UnresolvedMarker+"Serve"), "callers stayed unresolved")
+				require.Equal(t, tc.want, mode)
+				if mode == deferredResolveFallback {
+					return
+				}
+				whole, wholeStore, _ := deferredFanInFixture(t, tc.callers, callerRepo)
+				mode, complete = whole.resolveDeferredMutations(&graph.MutationReceipt{}, true, nil, false)
+				require.Equal(t, deferredResolveFallback, mode)
+				require.True(t, complete)
+				require.Equal(t, deferredEdges(wholeStore), deferredEdges(store))
+			})
+		}
+	}
+}
+
+// oneWriteStore refuses every resolver write after the first.
+type oneWriteStore struct {
+	*store_sqlite.Store
+	written bool
+}
+
+func (s *oneWriteStore) ReindexEdges(batch []graph.EdgeReindex) { s.ReindexEdgesApplied(batch) }
+
+func (s *oneWriteStore) ReindexEdgesApplied(batch []graph.EdgeReindex) bool {
+	if s.written {
+		return false
+	}
+	s.written = true
+	return s.Store.ReindexEdgesApplied(batch)
+}
+
+// A catch-up that cannot write the rest reports that, and the rest stays owed.
+func TestResolveDeferredMutationsReportsARefusedRest(t *testing.T) {
+	mi, store, receipt := deferredFanInFixture(t, graph.MaxIncomingSourceCandidateRows+1, "lib")
+	mi.graph = &oneWriteStore{Store: store}
+	mode, complete := mi.resolveDeferredMutations(receipt, true, nil, false)
+	require.Equal(t, deferredResolveFailed, mode)
+	require.False(t, complete)
+	require.Len(t, store.GetInEdges(graph.UnresolvedMarker+"Serve"), 1)
+	require.True(t, mi.incomingBacklog.OwesAny(false))
 }

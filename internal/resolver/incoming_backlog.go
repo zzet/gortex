@@ -146,6 +146,19 @@ func (b *IncomingBacklog) Owes(repo string) bool {
 	return false
 }
 
+// OwesAny reports whether a pass of any repository left references to a later
+// one, among the cross-repository passes or among the others.
+func (b *IncomingBacklog) OwesAny(crossRepo bool) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for leg := range b.debt {
+		if leg.crossRepo == crossRepo {
+			return true
+		}
+	}
+	return false
+}
+
 // Drop forgets what repo owes, for a repository that is not tracked any more.
 func (b *IncomingBacklog) Drop(repo string) {
 	b.mu.Lock()
@@ -181,6 +194,22 @@ func (r *Resolver) SetIncomingBacklog(backlog *IncomingBacklog) { r.incomingBack
 // to a later pass.
 func (r *Resolver) OwesIncoming() bool {
 	return r != nil && r.incomingBacklog.Owes(r.retryRepoPrefix)
+}
+
+// ResolveOwedIncoming is a pass over nothing but what earlier passes left in the
+// backlog, for a caller that cannot leave it to the next save.
+func (r *Resolver) ResolveOwedIncoming() *ResolveStats {
+	stats := &ResolveStats{pageIncoming: true}
+	r.finishIncomingLeg(stats, nil, func() RetryTakeOpts { return r.retryOptsForNamesLocked(nil) }, nil, 0)
+	return stats
+}
+
+// ResolveOwedIncoming is Resolver.ResolveOwedIncoming for the cross-repository
+// passes.
+func (cr *CrossRepoResolver) ResolveOwedIncoming() *CrossRepoStats {
+	stats := newCrossRepoStats()
+	cr.finishIncomingPages(mutationFrontiers{}, stats, &CrossRepoIncomingAdmission{}, nil, 0)
+	return stats
 }
 
 // SetIncomingBacklog makes cr share the backlog of a workspace.

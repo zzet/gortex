@@ -29,6 +29,7 @@ import (
 // was asked to enrich.
 type rootsEnrichProvider struct {
 	partial bool
+	enrich  func(g graph.Store, root string)
 	mu      sync.Mutex
 	roots   []string
 }
@@ -37,9 +38,12 @@ func (*rootsEnrichProvider) Name() string        { return "roots" }
 func (*rootsEnrichProvider) Languages() []string { return []string{"go"} }
 func (*rootsEnrichProvider) Available() bool     { return true }
 func (*rootsEnrichProvider) Close() error        { return nil }
-func (p *rootsEnrichProvider) Enrich(_ graph.Store, root string) (*semantic.EnrichResult, error) {
+func (p *rootsEnrichProvider) Enrich(g graph.Store, root string) (*semantic.EnrichResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.enrich != nil {
+		p.enrich(g, root)
+	}
 	p.roots = append(p.roots, filepath.Base(root))
 	result := &semantic.EnrichResult{Provider: "roots", Language: "go", Partial: p.partial}
 	if p.partial {
