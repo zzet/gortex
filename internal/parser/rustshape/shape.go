@@ -78,16 +78,16 @@ func canonicalDigests(item *sitter.Node, src []byte) (full, noVis, vis string) {
 	var vb strings.Builder
 	lastVis := ""
 	write := func(leaf *sitter.Node, inVis bool) {
-		text := leaf.Content(src)
+		text := src[leaf.StartByte():leaf.EndByte()]
 		writeLeaf(fullHash, text)
 		if inVis {
 			// Keep word tokens apart (`in crate` must not fuse into
 			// `incrate`); punctuation leaves need no separator.
-			if lastVis != "" && text != "" && isVisWordByte(lastVis[len(lastVis)-1]) && isVisWordByte(text[0]) {
+			if lastVis != "" && len(text) > 0 && isVisWordByte(lastVis[len(lastVis)-1]) && isVisWordByte(text[0]) {
 				vb.WriteByte(' ')
 			}
-			vb.WriteString(text)
-			lastVis = text
+			vb.Write(text)
+			lastVis = string(text)
 		} else {
 			writeLeaf(noVisHash, text)
 		}
@@ -116,8 +116,8 @@ func isVisWordByte(b byte) bool {
 	return b == '_' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9'
 }
 
-func writeLeaf(h hash.Hash, text string) {
-	h.Write([]byte(text))
+func writeLeaf(h hash.Hash, text []byte) {
+	h.Write(text)
 	h.Write([]byte{0})
 }
 
@@ -134,10 +134,14 @@ func walkLeaves(n *sitter.Node, visNode *sitter.Node, fn func(leaf *sitter.Node,
 		if visNode != nil && n.Equal(visNode) {
 			inVis = true
 		}
+		// Comments may be subtrees (doc-comment markers) rather than
+		// leaves depending on grammar version; skip the whole subtree.
+		switch n.Type() {
+		case "line_comment", "block_comment", "doc_comment":
+			return
+		}
 		if int(n.ChildCount()) == 0 {
-			if n.Type() != "line_comment" && n.Type() != "block_comment" {
-				fn(n, inVis)
-			}
+			fn(n, inVis)
 			return
 		}
 		for i := 0; i < int(n.ChildCount()); i++ {
@@ -192,7 +196,7 @@ func canonicalTypeText(text string) (string, bool) {
 			}
 			var b strings.Builder
 			walkLeaves(typ, nil, func(leaf *sitter.Node, _ bool) {
-				b.WriteString(leaf.Content(src))
+				b.Write(src[leaf.StartByte():leaf.EndByte()])
 				b.WriteByte(0)
 			})
 			return b.String(), true

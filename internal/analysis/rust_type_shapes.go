@@ -261,15 +261,25 @@ func (r *VerifyResult) checkRustShape(g graph.Reader, n *graph.Node, proposal st
 		// other proven change was found. It is still reported as
 		// unverified below: narrowing must never read as safe, and
 		// shape facts never prove a change safe.
-		if noVis, _ := n.Meta["rust_no_vis_hash"].(string); noVis != "" && noVis == decl.NoVisDigest &&
-			!check.otherChanges && len(check.sites) == 0 {
+		noVis, _ := n.Meta["rust_no_vis_hash"].(string)
+		visibilityOnly := noVis != "" && noVis == decl.NoVisDigest && !check.otherChanges && len(check.sites) == 0
+		if visibilityOnly {
 			category := "scope-undetermined"
 			if visDir == "widened" || visDir == "narrowed" {
 				category = visDir + " only"
 			}
 			visNote = "visibility-only change (" + category + "): " + visNote
 		}
+		onlyNote := len(check.notes) == 0 && len(check.sites) == 0
 		check.notes = append(check.notes, visNote)
+		if onlyNote && !visibilityOnly && noVis != "" && noVis != decl.NoVisDigest {
+			// The stripped forms differ, so something beyond the
+			// modifier moved (generics, bounds, attributes, …)
+			// even though no field change was proven; say so
+			// instead of letting the visibility line read as the
+			// whole change.
+			check.notes = append(check.notes, "other declaration text changed (generics, bounds or attributes)")
+		}
 	}
 	if len(check.notes) == 0 {
 		check.notes = append(check.notes, "no proven field or variant changes; types, visibility and bounds may differ")
@@ -376,9 +386,11 @@ func (c *rustShapeCheck) payload(n *graph.Node, proposed rustshape.Payload, memb
 	// Tuple slots are fields named by position in both the graph and
 	// the proposal, so the field diff below covers them: an unchanged
 	// slot is equal, a retyped slot is a type needs-review note, and
-	// neither is a removal. Across a form (arity) change that diff
-	// would invent added/removed fields, so it is skipped and the
-	// form change above carries the finding.
+	// neither is a removal. Across a tuple-to-tuple arity change that
+	// diff would invent added/removed slots, so it is skipped there
+	// and the form change above carries the finding; across other
+	// form changes (tuple to named, unit to named, …) the added and
+	// removed named fields are real and stay in the diff.
 	oldFields := make(map[string]string)
 	for _, e := range incoming {
 		if e.Kind == graph.EdgeMemberOf {
@@ -388,7 +400,8 @@ func (c *rustShapeCheck) payload(n *graph.Node, proposed rustshape.Payload, memb
 		}
 	}
 	var added, removed []string
-	if formChange == "" {
+	bothTuples := strings.HasPrefix(oldForm, "tuple/") && strings.HasPrefix(proposed.Form, "tuple/")
+	if formChange == "" || !bothTuples {
 		for name, typ := range proposed.Fields {
 			old, exists := oldFields[name]
 			if !exists {
