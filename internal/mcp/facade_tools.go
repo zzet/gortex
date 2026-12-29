@@ -336,6 +336,7 @@ func (s *Server) registerFacadeTools() {
 		// filter hides these from legacy clients; facade clients need every
 		// dispatcher callable immediately.
 		scrubToolText(&tool)
+		s.recordDeclaredParams(tool)
 		s.mcpServer.AddTool(tool, s.wrapControlToolHandler(handler))
 	}
 }

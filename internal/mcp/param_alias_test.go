@@ -4,6 +4,9 @@ package mcp
 
 import (
 	"context"
+	"slices"
+	"sort"
+	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -200,4 +203,149 @@ func TestReconcileArgKeys_NeverInvertsMeaning(t *testing.T) {
 		require.NotEmpty(t, reconcileArgKeys(args, real))
 		require.Equal(t, true, args["include_tests"])
 	})
+}
+
+// A key that some registered tool declares is a real parameter name, not a
+// typo, so the edit-distance matcher leaves it alone and only aliasCanonicals
+// may rename it. source is two edits from force: track_repository used to
+// take a source meant for another tool as force.
+func TestReconcileArgKeys_NeverTypoMatchesADeclaredName(t *testing.T) {
+	real := toolParams{"path": "string", "force": "boolean", "name": "string"}
+	declared := func(key string) bool {
+		return slices.Contains([]string{"source", "base", "file", "path", "force", "name"}, key)
+	}
+
+	// Positive control: without the registry the matcher does take source.
+	args := map[string]any{"source": "x"}
+	require.Equal(t, []paramRewrite{{from: "source", to: "force"}}, reconcileArgKeys(args, real),
+		"the matcher no longer rewrites source, so this test proves nothing")
+
+	for _, key := range []string{"source", "base"} {
+		args := map[string]any{key: "x"}
+		require.Empty(t, reconcileScopedArgKeys(args, real, aliasScope{declared: declared}), "%s is declared by another tool", key)
+		require.Equal(t, map[string]any{key: "x"}, args)
+	}
+
+	// An explicit alias still applies to a declared name.
+	args = map[string]any{"file": "main.go"}
+	require.Equal(t, []paramRewrite{{from: "file", to: "path"}}, reconcileScopedArgKeys(args, real, aliasScope{declared: declared}))
+	require.Equal(t, map[string]any{"path": "main.go"}, args)
+
+	// A typo that no tool declares is still corrected.
+	args = map[string]any{"forse": true}
+	require.Equal(t, []paramRewrite{{from: "forse", to: "force"}}, reconcileScopedArgKeys(args, real, aliasScope{declared: declared}))
+}
+
+// Every registered tool, sent every name that any registered tool declares:
+// the only renames left are the explicit aliasCanonicals and
+// listPluralAliases entries. A new tool
+// whose parameter is a near-miss of another tool's parameter cannot bring the
+// track_repository source -> force rewrite back without failing here.
+func TestNoToolTypoMatchesAnotherToolsParameter(t *testing.T) {
+	t.Setenv("GORTEX_LAZY_TOOLS", "0")
+	t.Setenv("GORTEX_TOOLS", "full")
+	t.Setenv("GORTEX_TOOLS_MODE", "hide")
+	srv := newFullTestServer(t)
+	srv.registerMultiRepoTools()
+	srv.registerCheckoutAdminTools()
+	srv.registerOverlayTools()
+	srv.registerProxyTools()
+	registered := srv.mcpServer.ListTools()
+
+	// Each name is sent with a value of the type its declaring tool gives it,
+	// since the matcher never moves a container into a scalar parameter.
+	values := map[string]any{}
+	for _, st := range registered {
+		for key, raw := range st.Tool.InputSchema.Properties {
+			require.True(t, srv.isDeclaredParamName(key),
+				"%s declares %s, but the alias matcher does not know it", st.Tool.Name, key)
+			if _, seen := values[key]; seen {
+				continue
+			}
+			property, _ := raw.(map[string]any)
+			switch property["type"] {
+			case "boolean":
+				values[key] = true
+			case "integer", "number":
+				values[key] = 1
+			case "array":
+				values[key] = []any{"x"}
+			case "object":
+				values[key] = map[string]any{}
+			default:
+				values[key] = "x"
+			}
+		}
+	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var problems []string
+	pairs := 0
+	for name := range registered {
+		real := srv.toolParamNames(name)
+		for _, key := range keys {
+			if real.declares(key) {
+				continue
+			}
+			pairs++
+			req := mcplib.CallToolRequest{}
+			req.Params.Name = name
+			req.Params.Arguments = map[string]any{key: values[key]}
+			srv.reconcileToolParams(&req)
+			args := req.GetArguments()
+			if _, kept := args[key]; kept {
+				continue
+			}
+			for to := range args {
+				if !slices.Contains(aliasCanonicals[key], to) && listPluralAliases[name][key] != to {
+					problems = append(problems, name+": "+key+" -> "+to)
+				}
+			}
+		}
+	}
+	t.Logf("%d tools, %d declared names, %d undeclared (tool, name) pairs", len(registered), len(keys), pairs)
+	require.Greater(t, len(registered), 150, "the full tool surface must be what this test covered")
+	sort.Strings(problems)
+	require.Empty(t, problems, "declared names renamed by edit distance:\n  %s", strings.Join(problems, "\n  "))
+}
+
+// listPluralAliases keeps a plural only where the tool's singular parameter
+// takes a comma-separated list, so the plural means the same thing. On a tool
+// whose singular takes one value the plural is reported, not renamed.
+func TestListPluralAliasesNameListParameters(t *testing.T) {
+	t.Setenv("GORTEX_LAZY_TOOLS", "0")
+	t.Setenv("GORTEX_TOOLS", "full")
+	srv := newFullTestServer(t)
+	registered := srv.mcpServer.ListTools()
+
+	for tool, plurals := range listPluralAliases {
+		st, ok := registered[tool]
+		require.True(t, ok, "listPluralAliases names %s, which is not registered", tool)
+		for plural, singular := range plurals {
+			_, declaresPlural := st.Tool.InputSchema.Properties[plural]
+			require.False(t, declaresPlural, "%s declares %s itself", tool, plural)
+			property, ok := st.Tool.InputSchema.Properties[singular].(map[string]any)
+			require.True(t, ok, "%s does not declare %s", tool, singular)
+			description, _ := property["description"].(string)
+			require.Contains(t, strings.ToLower(description), "comma-separated",
+				"%s.%s does not say it takes a list, so %s is not a spelling of it", tool, singular, plural)
+
+			req := mcplib.CallToolRequest{}
+			req.Params.Name = tool
+			req.Params.Arguments = map[string]any{plural: "a,b"}
+			srv.reconcileToolParams(&req)
+			require.Equal(t, map[string]any{singular: "a,b"}, req.GetArguments(), "%s with %s", tool, plural)
+		}
+	}
+
+	// read_file takes one path, so paths stays unknown there.
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "read_file"
+	req.Params.Arguments = map[string]any{"paths": "a.go,b.go"}
+	srv.reconcileToolParams(&req)
+	require.Equal(t, map[string]any{"paths": "a.go,b.go"}, req.GetArguments())
 }

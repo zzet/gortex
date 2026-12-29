@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"go.uber.org/zap"
@@ -46,6 +47,36 @@ var aliasCanonicals = map[string][]string{
 	"prompt":      {"task"},
 	"goal":        {"task"},
 	"instruction": {"task"},
+}
+
+// listPluralAliases maps, per tool, the plural spelling of a parameter that
+// already takes a comma-separated list to that parameter: a plural sent to it
+// means the same list. It is per tool because aliasCanonicals applies to every
+// tool, and on most tools the singular takes one value, so a global entry
+// would rename paths into a single file path. The edit-distance matcher no
+// longer makes these renames, since paths, kinds and languages are names
+// other tools declare.
+var listPluralAliases = map[string]map[string]string{
+	"analyze":          {"languages": "language"},
+	"explore":          {"paths": "path"},
+	"export_context":   {"paths": "path"},
+	"find_declaration": {"kinds": "kind"},
+	"find_files":       {"paths": "path"},
+	"search_symbols":   {"kinds": "kind", "paths": "path"},
+	"search_text":      {"paths": "path"},
+	"smart_context":    {"paths": "path"},
+	"winnow_symbols":   {"kinds": "kind"},
+}
+
+// aliasScope is what the alias matcher knows beyond the tool's own
+// parameters. The zero value knows nothing more.
+type aliasScope struct {
+	// declared reports whether some registered tool declares a lower-cased
+	// key. Such a key is a real parameter name, not a typo, so the
+	// edit-distance matcher leaves it alone.
+	declared func(string) bool
+	// plurals is the tool's entry in listPluralAliases.
+	plurals map[string]string
 }
 
 // paramRewrite records one applied alias rewrite, for debug logging.
@@ -112,6 +143,12 @@ func isContainerValue(value any) bool {
 // only when it confidently resolves to exactly one real, not-yet-supplied
 // parameter that can hold the supplied value. Returns the rewrites applied.
 func reconcileArgKeys(args map[string]any, real toolParams) []paramRewrite {
+	return reconcileScopedArgKeys(args, real, aliasScope{})
+}
+
+// reconcileScopedArgKeys is reconcileArgKeys with what the matcher knows
+// beyond the tool's own parameters (see aliasScope).
+func reconcileScopedArgKeys(args map[string]any, real toolParams, scope aliasScope) []paramRewrite {
 	if len(args) == 0 || len(real) == 0 {
 		return nil
 	}
@@ -123,7 +160,7 @@ func reconcileArgKeys(args map[string]any, real toolParams) []paramRewrite {
 	}
 	var rewrites []paramRewrite
 	for _, k := range unknown {
-		target := resolveParamAlias(k, real, args)
+		target := resolveParamAlias(k, real, args, scope)
 		if target == "" {
 			continue
 		}
@@ -139,16 +176,28 @@ func reconcileArgKeys(args map[string]any, real toolParams) []paramRewrite {
 // candidate qualifies only if it is a real parameter of the tool, is not
 // already present in args (so an explicit value is never displaced), and
 // declares a type that can hold the value being moved.
-func resolveParamAlias(key string, real toolParams, args map[string]any) string {
+func resolveParamAlias(key string, real toolParams, args map[string]any, scope aliasScope) string {
 	keyLower := strings.ToLower(strings.TrimSpace(key))
 	candidates := map[string]struct{}{}
 	for _, c := range aliasCanonicals[keyLower] {
 		candidates[c] = struct{}{}
 	}
+	if c, ok := scope.plurals[keyLower]; ok {
+		candidates[c] = struct{}{}
+	}
 	// Edit-distance typo match against the tool's real parameters.
+	realName := scope.declared != nil && scope.declared(keyLower)
 	for r := range real {
 		if len(r) < 4 {
 			continue // too short to typo-match safely
+		}
+		// A key that some registered tool declares is a real name, not a
+		// typo, so it is renamed only through aliasCanonicals above: source
+		// is two edits from force, and track_repository used to take
+		// another tool's source as force. listPluralAliases names the
+		// plurals that stay.
+		if realName {
+			continue
 		}
 		candidate := strings.ToLower(r)
 		if invertsMeaning(keyLower, candidate) {
@@ -268,6 +317,37 @@ func levenshtein(a, b string) int {
 	return prev[len(rb)]
 }
 
+// declaredParamNames is the set of parameter names, lower-cased, that the
+// tools registered through prepareTool declare. The alias matcher consults it
+// so that one tool's real parameter is never taken for a typo of another's.
+type declaredParamNames struct {
+	mu    sync.RWMutex
+	names map[string]struct{}
+}
+
+// recordDeclaredParams adds tool's parameter names to the server's set.
+func (s *Server) recordDeclaredParams(tool mcp.Tool) {
+	if len(tool.InputSchema.Properties) == 0 {
+		return
+	}
+	s.paramNames.mu.Lock()
+	defer s.paramNames.mu.Unlock()
+	if s.paramNames.names == nil {
+		s.paramNames.names = make(map[string]struct{})
+	}
+	for k := range tool.InputSchema.Properties {
+		s.paramNames.names[strings.ToLower(k)] = struct{}{}
+	}
+}
+
+// isDeclaredParamName reports whether some registered tool declares key.
+func (s *Server) isDeclaredParamName(key string) bool {
+	s.paramNames.mu.RLock()
+	defer s.paramNames.mu.RUnlock()
+	_, ok := s.paramNames.names[strings.ToLower(key)]
+	return ok
+}
+
 // toolParamNames returns the real parameters declared by the named tool's
 // input schema keyed by name, each carrying its declared JSON Schema type
 // ("" when the schema omits one). Returns nil when the tool or its schema is
@@ -311,7 +391,8 @@ func (s *Server) reconcileToolParams(req *mcp.CallToolRequest) {
 	if len(real) == 0 {
 		return
 	}
-	for _, rw := range reconcileArgKeys(args, real) {
+	scope := aliasScope{declared: s.isDeclaredParamName, plurals: listPluralAliases[req.Params.Name]}
+	for _, rw := range reconcileScopedArgKeys(args, real, scope) {
 		if s.logger != nil {
 			s.logger.Debug("tool_param_alias: accepted aliased parameter",
 				zap.String("tool", req.Params.Name),

@@ -150,6 +150,9 @@ type Server struct {
 	editOperations editOperationCounters
 	editCPU        *editCPUObservation
 	mcpServer      *server.MCPServer
+	// paramNames holds every parameter name a registered tool declares, for
+	// the alias matcher (see recordDeclaredParams).
+	paramNames declaredParamNames
 	// connSessions tracks daemon-socket connections registered as live
 	// mcp-go client sessions so server-initiated notifications reach
 	// them (ConnectSession / DisconnectSession / WithClientSession in
@@ -3837,6 +3840,9 @@ func (s *Server) prepareTool(tool *mcp.Tool, handler server.ToolHandlerFunc) ser
 	// View selection is handled and stripped by universal request middleware,
 	// but it is still part of every callable tool's public input contract.
 	publishViewSelectorSchema(tool)
+	// The alias matcher must know every name any tool declares, deferred
+	// and facade tools included, so record the finished schema here.
+	s.recordDeclaredParams(*tool)
 	// #597: dispatch reads only the keys it knows, so an unknown option
 	// used to vanish silently — the caller paid the full un-windowed
 	// response with no signal to self-correct. Close any structured schema
