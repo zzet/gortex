@@ -5146,10 +5146,18 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 		}
 		oldKind := edge.Kind
 		attempted++
-		stashed, former := graph.HasRestubProvenance(edge), len(graph.FormerTargets(edge)) > 0
+		stashed, prevTo := restubStash(edge)
+		former := len(graph.FormerTargets(edge)) > 0
 		oldTo, changed := r.resolveEdge(edge, stats)
 		if !changed {
 			return
+		}
+		// A provider save can revisit an unchanged caller before the
+		// incoming pass. Once this leg binds the edge the incoming pass
+		// won't see its stub, so finish the same provenance round trip here.
+		followed := linkedByMemory(edge, stashed, former)
+		if stashed && !graph.IsUnresolvedTarget(edge.To) {
+			graph.RestoreRestubProvenance(edge)
 		}
 		reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
 		jobs = append(jobs, reindexJob{
@@ -5161,7 +5169,7 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 			confidence: edge.Confidence,
 			origin:     edge.Origin,
 
-			restubRoundTrip: linkedByMemory(edge, stashed, former),
+			restubRoundTrip: followed || (stashed && prevTo != "" && prevTo == edge.To),
 		})
 	}
 	pageEdges := append([]*graph.Edge(nil), detached...)
