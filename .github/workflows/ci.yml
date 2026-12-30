@@ -349,7 +349,7 @@ jobs:
           GOGC: '50'
         with:
           version: v2.14.0
-          args: --timeout=15m
+          args: --timeout=30m
           # Let PRs restore the lint cache without saving a PR-scoped entry on a miss.
           skip-save-cache: ${{ env.CI_CACHE_WRITE != 'true' || job.status != 'success' }}
 
