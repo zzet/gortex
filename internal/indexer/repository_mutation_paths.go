@@ -50,8 +50,8 @@ func readFileWithinRoot(root, absPath string) ([]byte, error) {
 // canonicalRepositoryMutationPaths validates one caller's explicit scope before
 // it can join a coalesced coordinator generation. Returned paths are
 // repository-relative, slash-separated NFC keys, so absolute/relative and
-// Unicode-normalization aliases occupy one coordinator slot. A nil/empty input
-// remains the sole spelling of a full-tree request.
+// Unicode-normalization aliases occupy one coordinator slot. A root-only
+// request becomes nil; a mixed request keeps "." alongside the explicit paths.
 func canonicalRepositoryMutationPaths(root string, paths []string) ([]string, error) {
 	if len(paths) == 0 {
 		return nil, nil
@@ -66,7 +66,6 @@ func canonicalRepositoryMutationPaths(root string, paths []string) ([]string, er
 	absRoot = filepath.Clean(absRoot)
 
 	canonical := make(map[string]struct{}, len(paths))
-	full := false
 	for _, path := range paths {
 		if path == "" {
 			return nil, errEmptyRepositoryMutationPath
@@ -93,13 +92,9 @@ func canonicalRepositoryMutationPaths(root string, paths []string) ([]string, er
 		if _, statErr := os.Stat(absPath); statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 			return nil, fmt.Errorf("repository mutation stat %q: %w", path, statErr)
 		}
-		if rel == "." {
-			full = true
-			continue
-		}
 		canonical[pathkey.Normalize(filepath.ToSlash(rel))] = struct{}{}
 	}
-	if full {
+	if _, full := canonical["."]; full && len(canonical) == 1 {
 		return nil, nil
 	}
 	result := make([]string, 0, len(canonical))
