@@ -87,6 +87,8 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, scope rust
 	matchInfo := rustMacroMatchBodyInfo(tt, src, macroName)
 	ownBindings := false
 	pendingLet := 0
+	block, armStart := 0, 1
+	var beforeArm *rustMacroScope
 	for i := 0; i < n; i++ {
 		if i >= matchInfo.patLo && i < matchInfo.patHi {
 			continue
@@ -97,7 +99,24 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, scope rust
 		}
 		switch c.Type() {
 		case "token_tree":
-			scanRustTokenTree(c, src, macroName, scope, out)
+			child := scope
+			if c.Child(0).Type() == "{" {
+				if block != 0 {
+					// Nested functions cannot capture locals. A loop
+					// shadows its pattern only inside the body.
+					child = rustMacroScope{}
+					if tt.Child(block).Type() == "for" {
+						child = scope.withPattern(tt, block+1, i, src)
+					}
+					block = 0
+				}
+				// A block arm need not have a trailing comma.
+				if i > 0 && tt.Child(i-1).Type() == "=>" && beforeArm != nil {
+					scope, beforeArm = *beforeArm, nil
+					armStart = i + 1
+				}
+			}
+			scanRustTokenTree(c, src, macroName, child, out)
 			continue
 		case "|":
 			if body, params := rustMacroClosure(tt, i, src); body != 0 {
@@ -127,8 +146,22 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, scope rust
 				scope = scope.afterLet(tt, pendingLet, i, src)
 				pendingLet = 0
 			}
-		case "for", "fn", "match", "=>":
-			scope = rustMacroScope{}
+		case "for", "fn":
+			block = i
+		case "=>":
+			// Keep the invocation site for names the arm does not bind.
+			outer := scope
+			beforeArm = &outer
+			scope = scope.withPattern(tt, armStart, i, src)
+		case ",":
+			// select! permits a precondition between the future and =>.
+			if beforeArm == nil && i+1 < n && tt.Child(i+1).Type() == "if" {
+				continue
+			}
+			if beforeArm != nil {
+				scope, beforeArm = *beforeArm, nil
+			}
+			armStart = i + 1
 		}
 		if c.Type() != "identifier" {
 			continue
@@ -271,6 +304,30 @@ func rustMacroClosure(tt *sitter.Node, pipe int, src []byte) (int, map[string]st
 	return body, params
 }
 
+// withPattern hides the names bound by a match arm, select! arm or loop.
+// The expression after '=' or 'in' is evaluated in the enclosing scope.
+func (s rustMacroScope) withPattern(tt *sitter.Node, start, end int, src []byte) rustMacroScope {
+	for i := start; i < end; i++ {
+		switch tt.Child(i).Type() {
+		case "=", "if", "in":
+			end = i
+		}
+	}
+	bound := make(map[string]bool)
+	rustMacroCollectBindings(tt, src, start, end, bound)
+	if len(bound) == 0 {
+		return s
+	}
+	params := make(map[string]string, len(s.params)+len(bound))
+	maps.Copy(params, s.params)
+	s.params, s.chains = params, maps.Clone(s.chains)
+	for name := range bound {
+		s.params[name] = ""
+		delete(s.chains, name)
+	}
+	return s
+}
+
 // Only a simple let pattern lets us retain evidence for other parameters.
 // A shadow in a nested token tree must not affect its enclosing scope.
 func (s rustMacroScope) afterLet(tt *sitter.Node, i, end int, src []byte) rustMacroScope {
@@ -341,6 +398,10 @@ func (s rustMacroScope) setReceiver(call *rustDeferredCall, root, tail string) {
 		if typ, local := s.params[strings.TrimPrefix(root, "r#")]; local {
 			call.site = nil
 			call.macroReceiverType = typ
+			if typ == "" {
+				// A known shadow cannot borrow a unique method by name.
+				call.receiver = ""
+			}
 		}
 	}
 }

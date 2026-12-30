@@ -1834,7 +1834,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			changedDeltas = append(changedDeltas, delta)
 		}
 		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
-		bindingCallers = append(bindingCallers, idx.filesOverridingAdded(stage.graphPath, stage.priorNodes, stage.result.Nodes)...)
+		bindingCallers = append(bindingCallers, idx.filesWaitingForRustMethods(stage.graphPath, stage.priorNodes, stage.result.Nodes)...)
 	}
 	// A forwarding module reparsed in this mutation has lost its bound
 	// forwarding edges until the catch-up re-resolves it. Keep the evicted
@@ -2164,6 +2164,9 @@ func parkSQLCallsite(e *graph.Edge) bool {
 // follows only these rules.
 func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
+		if stub, _ := edge.Meta["rust_macro_selector"].(string); strings.HasPrefix(stub, graph.RustOpaqueMacroSelectorPrefix) {
+			return graph.UnresolvedMarker + stub, false
+		}
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
 			return graph.UnresolvedMarker + local, local != node.Name
 		}
@@ -2881,7 +2884,10 @@ func planIncomingRestub(
 					reindexes = append(reindexes, graph.EdgeReindex{Edge: edge, OldTo: oldTo})
 					continue
 				}
-				if !restub {
+				// A macro chain can lose a step while its terminal method
+				// survives unchanged in this file. Recheck that proof too.
+				macro := edge.Meta["rust_macro_selector"] != nil
+				if !restub && (!macro || len(frontier.changedNames) == 0) {
 					if _, duplicate := carriedSeen[edge]; duplicate {
 						continue
 					}
@@ -2894,7 +2900,15 @@ func planIncomingRestub(
 					continue
 				}
 				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)
-				if isRenamed {
+				if macro {
+					// The name pass never sees opaque stubs. Let Rust scope
+					// re-prove the chain without a prior-target shortcut.
+					stage.bindingCallers = append(stage.bindingCallers, edge.FilePath)
+					edge.To = edgeStub
+					edge.CrossRepo = false
+					edge.Origin, edge.Tier, edge.Confidence, edge.ConfidenceLabel = "", "", 0, ""
+					delete(edge.Meta, "rust_resolution")
+				} else if isRenamed {
 					edge.To = edgeStub
 					edge.CrossRepo = false
 					edge.Origin, edge.Tier, edge.Confidence, edge.ConfidenceLabel = "", "", 0, ""

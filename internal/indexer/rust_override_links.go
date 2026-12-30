@@ -40,9 +40,9 @@ func openRustOverride(g graph.Reader, e *graph.Edge, target *graph.Node) *graph.
 	return move
 }
 
-// filesOverridingAdded returns the other files with an open link to a trait
-// method that this file adds. The Rust scope pass then binds them.
-func (idx *Indexer) filesOverridingAdded(graphPath string, prior, fresh []*graph.Node) []string {
+// filesWaitingForRustMethods finds callers to revisit in Rust scope when
+// a new method can satisfy an override or a missing hop in a macro chain.
+func (idx *Indexer) filesWaitingForRustMethods(graphPath string, prior, fresh []*graph.Node) []string {
 	if !strings.HasSuffix(graphPath, ".rs") {
 		return nil
 	}
@@ -54,20 +54,30 @@ func (idx *Indexer) filesOverridingAdded(graphPath string, prior, fresh []*graph
 	}
 	var open []string
 	for _, n := range fresh {
-		if n == nil || stringMeta(n.Meta, "trait_decl") != "true" {
+		if n == nil {
 			continue
 		}
-		if _, was := known[n.ID]; !was {
+		if _, was := known[n.ID]; was {
+			continue
+		}
+		if stringMeta(n.Meta, "trait_decl") == "true" {
 			open = append(open, graph.UnresolvedMarker+stringMeta(n.Meta, "receiver")+"."+n.Name)
+		}
+		if n.Kind == graph.KindMethod {
+			// The first call in x.first().size() waits under *.first.
+			open = append(open, graph.UnresolvedMarker+"*."+n.Name, graph.UnresolvedMarker+graph.RustOpaqueMacroSelectorPrefix+n.Name)
 		}
 	}
 	if len(open) == 0 {
 		return nil
 	}
 	files := make(map[string]struct{})
-	for _, edges := range graph.InEdgesByNodeIDsOfKinds(idx.graph, open, []graph.EdgeKind{graph.EdgeOverrides}) {
+	for _, edges := range graph.InEdgesByNodeIDsOfKinds(idx.graph, open, []graph.EdgeKind{graph.EdgeOverrides, graph.EdgeCalls}) {
 		for _, e := range edges {
-			if e != nil && e.FilePath != graphPath && (idx.repoPrefix == "" || strings.HasPrefix(e.FilePath, idx.repoPrefix+"/")) {
+			if e == nil || e.FilePath == graphPath || e.Kind == graph.EdgeCalls && e.Meta["via_macro"] == nil {
+				continue
+			}
+			if idx.repoPrefix == "" || strings.HasPrefix(e.FilePath, idx.repoPrefix+"/") {
 				files[e.FilePath] = struct{}{}
 			}
 		}

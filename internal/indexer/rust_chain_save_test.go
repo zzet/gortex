@@ -12,6 +12,54 @@ import (
 	"github.com/zzet/gortex/internal/parser/languages"
 )
 
+func TestRustMacroChainOnSave(t *testing.T) {
+	const caller = "app/src/lib.rs"
+	const model = "app/src/model.rs"
+	const types = `pub struct Source;
+impl Source { pub fn %s(&self) -> Item { Item } }
+pub struct Item;
+impl Item { pub fn %s(&self) -> u32 { 1 } }
+`
+	for _, how := range []string{"together", "while off"} {
+		t.Run(how, func(t *testing.T) {
+			files := unrelatedRustFiles()
+			files[caller] = `mod model;
+use crate::model::Source;
+fn check(x: &Source) { assert_eq!(x.first().size(), 1); }
+`
+			files[model] = fmt.Sprintf(types, "first", "size")
+			w := newStartWorkspace(t, files, languages.NewRustExtractor())
+			const linked = model + "::Item.size"
+			const open = graph.UnresolvedMarker + graph.RustOpaqueMacroSelectorPrefix + "size"
+			check := func(ws *startWorkspace, want string) {
+				t.Helper()
+				var got []string
+				for _, e := range ws.store.GetOutEdges(caller + "::check") {
+					if e.Kind == graph.EdgeCalls && e.Meta["rust_recv_expr"] == "x.first" {
+						require.False(t, graph.HasRestubProvenance(e))
+						if want == open {
+							require.NotContains(t, e.Meta, "rust_resolution")
+						}
+						got = append(got, e.To)
+					}
+				}
+				require.Equal(t, []string{want}, got)
+			}
+			check(w, linked)
+			for _, step := range []struct{ first, size, want string }{
+				{"renamed", "size", open},
+				{"first", "size", linked},
+				{"first", "other", open},
+				{"first", "size", linked},
+			} {
+				files = w.saveRustSteps(t, files, []map[string]string{{model: fmt.Sprintf(types, step.first, step.size)}}, how)
+				check(newStartWorkspace(t, files, languages.NewRustExtractor()), step.want)
+				check(w, step.want)
+			}
+		})
+	}
+}
+
 // A binding's type can change while the caller, line and entire chain stay put.
 // A use-only edit can even leave the type's spelling unchanged.
 func TestRustChainFollowsReceiverOnSave(t *testing.T) {

@@ -72,6 +72,35 @@ fn check(pair: &Pair) {
 	require.Contains(t, targets, file+"::B.size")
 }
 
+func TestRustMacroArmShadow(t *testing.T) {
+	const file = "demo/src/lib.rs"
+	g := rustReceiverChainGraph(t, map[string]string{file: `struct Handle;
+impl Handle { fn process(&self, v: u8) {} }
+fn run(handle: &Handle) {
+    select! {
+        v = rx.recv() => { handle.process(v) },
+        Some(handle) = rx.recv() => { handle.process(0) },
+    }
+}`})
+	targets := callTargetsFromRust(g, file+"::run")
+	require.Contains(t, targets, file+"::Handle.process")
+	require.Contains(t, targets, graph.UnresolvedMarker+graph.RustOpaqueMacroSelectorPrefix+"process")
+}
+
+func TestRustMacroSelectorSameLineOpen(t *testing.T) {
+	const file = "demo/src/lib.rs"
+	g := rustReceiverChainGraph(t, map[string]string{file: `struct Item;
+impl Item { fn size(&self) -> usize { 1 } }
+fn check(x: &Item) {
+    assert_ne!(x.left().size(), x.right().size());
+}`})
+	targets := callTargetsFromRust(g, file+"::check")
+	const prefix = graph.UnresolvedMarker + graph.RustOpaqueMacroSelectorPrefix
+	require.Contains(t, targets, prefix+"size")
+	require.Contains(t, targets, prefix+"1.size")
+	require.NotContains(t, targets, file+"::Item.size")
+}
+
 func TestRustMacroSelectorRejectsUnprovenChains(t *testing.T) {
 	const file = "demo/src/lib.rs"
 	g := rustReceiverChainGraph(t, map[string]string{file: `struct Item;

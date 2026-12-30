@@ -37,6 +37,32 @@ other![move |_: Context, item: &mut Entry| { item.reset(); }];`)
 	assert.NotContains(t, forward.Meta, "rust_recv_expr")
 }
 
+func TestRsExtractor_MacroArmReceiverScope(t *testing.T) {
+	calls := rustCallTargets(t, `fn run(handle: Handle) {
+    select! {
+        v = rx.recv() => { handle.process(v) },
+        Some(handle) = rx.recv(), if enabled => { handle.shadowed() },
+        _ = handle.ready() => handle.next(),
+    }
+    check!({
+        for v in values { handle.visit(v); }
+        for handle in values { handle.hidden(); }
+        handle.restored();
+        match input { Some(handle) => handle.bound(), _ => handle.fallback() }
+    });
+}`)
+	for _, name := range []string{"process", "ready", "next", "visit", "restored", "fallback"} {
+		call := calls["unresolved::*."+name]
+		require.NotNil(t, call, name)
+		assert.Equal(t, "Handle", call.Meta["receiver_type"], name)
+	}
+	for _, name := range []string{"shadowed", "hidden", "bound"} {
+		call := calls[graph.UnresolvedMarker+graph.RustOpaqueMacroSelectorPrefix+name]
+		require.NotNil(t, call, name)
+		assert.NotContains(t, call.Meta, "receiver_type", name)
+	}
+}
+
 func TestRsExtractor_MacroClosureReceiverScope(t *testing.T) {
 	calls := rustCallTargets(t, `fn run(item: Outer) {
     visit!(|item: Inner, other: Peer| {
@@ -62,7 +88,12 @@ func TestRsExtractor_MacroClosureReceiverScope(t *testing.T) {
 		"shadowed": "", "untyped": "", "rebound": "", "destructured": "", "iterated": "", "matched": "",
 		"pattern": "", "generic": "", "expression": "", "not_closure": "",
 	} {
-		call := calls["unresolved::*."+method]
+		prefix := "unresolved::*."
+		switch method {
+		case "shadowed", "untyped", "rebound", "iterated", "matched":
+			prefix = graph.UnresolvedMarker + graph.RustOpaqueMacroSelectorPrefix
+		}
+		call := calls[prefix+method]
 		require.NotNil(t, call, method)
 		assert.Equal(t, "probe.rs::run", call.From, method)
 		got, _ := call.Meta["receiver_type"].(string)

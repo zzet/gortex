@@ -193,7 +193,9 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		}
 		// Token-only receivers must prove every hop, even if the method
 		// has a unique name in this repository.
-		if targetID == "" && !strings.HasPrefix(graph.UnresolvedName(e.To), graph.RustOpaqueMacroSelectorPrefix) {
+		stub := graph.UnresolvedName(e.To)
+		opaque := strings.HasPrefix(stub, graph.RustOpaqueMacroSelectorPrefix)
+		if targetID == "" && !opaque {
 			targetID = idx.onlyNamed(e, caller)
 		}
 		if targetID == "" || targetID == e.To {
@@ -209,6 +211,11 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		e.ConfidenceLabel = graph.ConfidenceLabelFor(graph.EdgeCalls, idx.lastConfidence)
 		if e.Meta == nil {
 			e.Meta = map[string]any{}
+		}
+		if opaque {
+			// A save must retry the full chain, including its same-line
+			// ordinal, rather than looking up the bare method name.
+			e.Meta["rust_macro_selector"] = stub
 		}
 		e.Meta["rust_resolution"] = idx.lastReason
 		reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
