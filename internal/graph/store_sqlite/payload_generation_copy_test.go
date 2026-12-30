@@ -625,34 +625,53 @@ func generationTableHasRepoPrefix(t *testing.T, store *Store, table string) bool
 // nor acquire a document when the copy fills gaps earlier in the range.
 func TestGenerationCopyFTSLeavesOrphansAndBindsEachOwner(t *testing.T) {
 	s := openCatalogStore(t)
-	seedGenerationZero(t, s, copyFixtureRepo, 2*generationCopyFTSChunk+3, 10)
-	_, err := s.writerDB.Exec(`DELETE FROM symbol_fts WHERE rowid IN (SELECT fts_rowid FROM symbol_fts_rowid
- WHERE fts_rowid%11=0 OR fts_rowid=(SELECT max(fts_rowid) FROM symbol_fts_rowid))`)
-	if err != nil {
+	const n = 2*generationCopyFTSChunk + 3
+	seedGenerationZero(t, s, copyFixtureRepo, n, 10)
+	// Each pair shares a node and ordinal. Ownership is by file, not by
+	// section, and both bodies must survive when their docids are live.
+	sections := make([]graph.ContentFTSItem, n)
+	for i := range sections {
+		path := fmt.Sprintf("%s/section%d.go", copyFixtureRepo, i/2)
+		sections[i] = graph.ContentFTSItem{NodeID: path, FilePath: path, Body: fmt.Sprintf("body %d", i)}
+	}
+	if err := s.AppendContent(copyFixtureRepo, sections); err != nil {
 		t.Fatal(err)
 	}
-	m := ftsDocidMap{fts: "symbol_fts", ids: "symbol_fts_rowid"}
-	want := ftsDocuments(t, s, m, 0, copyFixtureRepo)
-	if len(want) <= generationCopyFTSChunk {
-		t.Fatal("need multiple batches of live documents")
+	want := make(map[string][]string)
+	for _, m := range generationFTSDocidMaps {
+		_, err := s.writerDB.Exec(`DELETE FROM ` + m.fts + ` WHERE rowid IN (SELECT fts_rowid FROM ` + m.ids + `
+ WHERE fts_rowid%11=0 OR fts_rowid=(SELECT max(fts_rowid) FROM ` + m.ids + `))`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[m.fts] = ftsDocuments(t, s, m, 0, copyFixtureRepo)
+		if len(want[m.fts]) <= generationCopyFTSChunk {
+			t.Fatalf("need multiple batches of live %s documents", m.fts)
+		}
 	}
 	to := reservedGeneration(t, s, "copy-orphans")
 	if _, err := s.CopyPayloadGeneration(t.Context(), 0, to, copyFixtureRepo); err != nil {
 		t.Fatal(err)
 	}
-	for _, gen := range []int64{0, to} {
-		if got := ftsDocuments(t, s, m, gen, copyFixtureRepo); !slices.Equal(got, want) {
-			t.Fatalf("generation %d: document contents differ from the live source", gen)
+	for _, m := range generationFTSDocidMaps {
+		for _, gen := range []int64{0, to} {
+			if got := ftsDocuments(t, s, m, gen, copyFixtureRepo); !slices.Equal(got, want[m.fts]) {
+				t.Fatalf("generation %d: %s documents differ from the live source", gen, m.fts)
+			}
 		}
-	}
-	var total, bound int
-	if err := s.db.QueryRow(`SELECT count(*), count(f.rowid) FROM symbol_fts_rowid m
- LEFT JOIN symbol_fts f ON f.rowid=m.fts_rowid AND f.node_id=m.node_id AND f.repo_prefix=m.repo_prefix
+		sameOwner := "f.node_id=m.node_id"
+		if m.fts == "content_fts" {
+			sameOwner = "f.file_path=m.file_path"
+		}
+		var total, bound int
+		if err := s.db.QueryRow(`SELECT count(*), count(f.rowid) FROM `+m.ids+` m
+ LEFT JOIN `+m.fts+` f ON f.rowid=m.fts_rowid AND f.repo_prefix=m.repo_prefix AND `+sameOwner+`
  WHERE m.view_gen=?`, to).Scan(&total, &bound); err != nil {
-		t.Fatal(err)
-	}
-	if total != len(want) || bound != total {
-		t.Fatalf("copied %d owners with %d matching documents, want %d", total, bound, len(want))
+			t.Fatal(err)
+		}
+		if total != len(want[m.fts]) || bound != total {
+			t.Fatalf("copied %d %s owners with %d matching documents, want %d", total, m.fts, bound, len(want[m.fts]))
+		}
 	}
 }
 

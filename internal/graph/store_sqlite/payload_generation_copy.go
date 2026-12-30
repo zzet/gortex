@@ -484,12 +484,12 @@ func copyFTSDocidsTx(ctx context.Context, tx *sql.Tx, m ftsDocidMap, to int64, d
  ) SELECT ?1+pos,` + names + ` FROM docs`
 	next, err := nextFTSRowIDTx(tx, m.fts)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("store_sqlite: allocate %s docids for a generation copy: %w", m.fts, err)
 	}
 	// An orphaned mapping can be above the last document in the virtual table.
 	var nextOwner int64
 	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(max(fts_rowid),0)+1 FROM "+m.ids).Scan(&nextOwner); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("store_sqlite: read highest docid in %s: %w", m.ids, err)
 	}
 	next = max(next, nextOwner)
 	var moved int64
@@ -502,11 +502,11 @@ func copyFTSDocidsTx(ctx context.Context, tx *sql.Tx, m ftsDocidMap, to int64, d
 		result, err := tx.ExecContext(ctx, insert, next, page)
 		noteTableRows(m.fts, result, err)
 		if err != nil {
-			return 0, err
+			return 0, fmt.Errorf("store_sqlite: copy %s documents: %w", m.fts, err)
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return 0, err
+			return 0, fmt.Errorf("store_sqlite: count copied %s documents: %w", m.fts, err)
 		}
 		query := ownerInsert
 		if n != int64(len(ids)) {
@@ -517,7 +517,7 @@ func copyFTSDocidsTx(ctx context.Context, tx *sql.Tx, m ftsDocidMap, to int64, d
 			return 0, fmt.Errorf("store_sqlite: copy %s ownership: %w", m.fts, err)
 		}
 		if written, err := owners.RowsAffected(); err != nil {
-			return 0, err
+			return 0, fmt.Errorf("store_sqlite: count copied %s owners: %w", m.ids, err)
 		} else if written != n {
 			return 0, fmt.Errorf("store_sqlite: copied %d %s documents but %d owners", n, m.fts, written)
 		}

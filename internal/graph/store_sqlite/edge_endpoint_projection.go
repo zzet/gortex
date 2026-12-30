@@ -45,18 +45,20 @@ var structuralTargetInvalidSQL = `(e.kind IN ('` + strings.Join([]string{
 	string(graph.EdgeInstantiates), string(graph.EdgeMemberOf),
 }, `','`) + `') AND EXISTS (SELECT 1 FROM symbol_ids WHERE key = e.to_key AND (instr(text, '#param:') > 0 OR instr(text, '#local:') > 0)))`
 
+var visibleEdgeSourcesSQL = `SELECT names.text, grouped.n FROM (
+ SELECT e.from_key, COUNT(*) n
+ FROM edges e INDEXED BY edges_by_from_line_kind
+ CROSS JOIN symbol_ids t ON t.key=e.to_key
+ CROSS JOIN edge_paths p ON p.key=e.file_key
+ WHERE e.view_gen=? AND NOT ` + structuralTargetInvalidSQL + ` GROUP BY e.from_key
+ ) grouped CROSS JOIN symbol_ids names ON names.key=grouped.from_key`
+
 // VisitVisibleEdgeSources visits each distinct source once and returns the
 // number of edges the full reader would expose. Group in adjacency order
 // before decoding source IDs. Both other dictionary entries must exist even
 // though the caller doesn't need their text.
 func (s *Store) VisitVisibleEdgeSources(visit func(string)) (int, error) {
-	rows, err := s.db.QueryContext(s.scanContext(), `SELECT names.text, grouped.n FROM (
- SELECT e.from_key, COUNT(*) n
- FROM edges e INDEXED BY edges_by_from_line_kind
- CROSS JOIN symbol_ids t ON t.key=e.to_key
- CROSS JOIN edge_paths p ON p.key=e.file_key
- WHERE e.view_gen=? AND NOT `+structuralTargetInvalidSQL+` GROUP BY e.from_key
- ) grouped CROSS JOIN symbol_ids names ON names.key=grouped.from_key`, s.viewGen)
+	rows, err := s.db.QueryContext(s.scanContext(), visibleEdgeSourcesSQL, s.viewGen)
 	if err != nil {
 		return 0, err
 	}

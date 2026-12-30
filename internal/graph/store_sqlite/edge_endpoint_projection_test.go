@@ -372,6 +372,13 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 		pathsArgs := append([]any{generation}, ids...)
 		return []lockedQuery{
 			{
+				name:   "visible_sources",
+				query:  visibleEdgeSourcesSQL,
+				args:   []any{generation},
+				want:   "edges_by_from_line_kind (view_gen=?)",
+				forbid: []string{"USE TEMP B-TREE"},
+			},
+			{
 				name:   "recorded_at",
 				query:  edgeEndpointsRecordedAtPrefix + inPlaceholders(len(paths)) + recordedAtSuffix,
 				args:   recordedArgs,
