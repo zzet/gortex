@@ -320,29 +320,43 @@ func TestWatcher_SymbolChangeCallback_Delete(t *testing.T) {
 }
 
 func TestWatcher_DirScanRegistrationGap(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		types    []fswatcher.EventType
-		discover bool
-	}{
-		{"moved-in", []fswatcher.EventType{fswatcher.EventRename, fswatcher.EventCreate}, true},
-		{"access-restored", []fswatcher.EventType{fswatcher.EventChmod}, runtime.GOOS == "linux"},
-		{"mtime-only", []fswatcher.EventType{fswatcher.EventMod}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := canonicalTempRoot(t)
-			w := newBarrierTestWatcher(t, root, config.WatchConfig{})
-			w.degradedNoFsnotify = true
-			t.Cleanup(func() { require.NoError(t, w.Stop()); w.indexer.Close() })
-
-			// Deliver only the folder event: its contents received no file events.
-			child := filepath.Join(root, "child")
-			require.NoError(t, os.Mkdir(child, 0o755))
-			writeTestFile(t, filepath.Join(child, "added.go"), "package child\nfunc Added() {}\n")
-			w.handleEvent(fswatcher.WatchEvent{Path: child, Types: tc.types})
-			w.asyncWork.Wait()
-			require.Equal(t, tc.discover, len(w.indexer.graph.FindNodesByName("Added")) > 0)
-		})
+	for _, phase := range []string{"live", "startup"} {
+		for _, tc := range []struct {
+			name                 string
+			types                []fswatcher.EventType
+			failedWalk, discover bool
+		}{
+			{"moved-in", []fswatcher.EventType{fswatcher.EventRename, fswatcher.EventCreate}, false, true},
+			{"rename-only", []fswatcher.EventType{fswatcher.EventRename}, false, true},
+			{"access-restored", []fswatcher.EventType{fswatcher.EventChmod}, true, runtime.GOOS == "linux"},
+			{"metadata-only", []fswatcher.EventType{fswatcher.EventChmod}, false, false},
+			{"mtime-only", []fswatcher.EventType{fswatcher.EventMod}, false, false},
+		} {
+			t.Run(phase+"/"+tc.name, func(t *testing.T) {
+				root := canonicalTempRoot(t)
+				w := newBarrierTestWatcher(t, root, config.WatchConfig{})
+				w.degradedNoFsnotify = true
+				t.Cleanup(func() { require.NoError(t, w.Stop()); w.indexer.Close() })
+				child := filepath.Join(root, "child")
+				require.NoError(t, os.Mkdir(child, 0755))
+				if tc.failedWalk {
+					w.indexer.noteIndexFailure(child, os.ErrPermission, true)
+				}
+				// No event was delivered for the file inside the directory.
+				writeTestFile(t, filepath.Join(child, "added.go"), "package child\nfunc Added() {}\n")
+				event := fswatcher.WatchEvent{Path: child, Types: tc.types}
+				if phase == "startup" {
+					require.NoError(t, w.reconcileInitialReplayEvents(map[string]fswatcher.WatchEvent{child: event}))
+				} else {
+					w.handleEvent(event)
+					w.asyncWork.Wait()
+				}
+				require.Equal(t, tc.discover, len(w.indexer.graph.FindNodesByName("Added")) > 0)
+				if tc.failedWalk && tc.discover {
+					require.False(t, w.indexer.hasFileIndexFailure(child), "a recovered directory should not be rescanned at every chmod")
+				}
+			})
+		}
 	}
 }
 
