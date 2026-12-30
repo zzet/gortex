@@ -24,7 +24,13 @@ func TestSampleHoldsComparesReportedPathsWithTheSample(t *testing.T) {
 		{"a clean file edited", func(t *testing.T, root string) { holdsWrite(t, root, "pkg/b.txt", "b edited\n") }, []string{"pkg/a.txt", "pkg/b.txt"}, false},
 		{"a clean file reported and unchanged", nil, []string{"pkg/b.txt"}, false},
 		{"a new file", func(t *testing.T, root string) { holdsWrite(t, root, "pkg/new.txt", "new\n") }, []string{"pkg/new.txt"}, false},
-		{"a directory", nil, []string{"pkg"}, false},
+		{"the directory of a saved file", nil, []string{"pkg", "pkg/a.txt"}, true},
+		{"a directory in the edited file's place", func(t *testing.T, root string) {
+			holdsRemove(t, root, "pkg/a.txt")
+			if err := os.Mkdir(filepath.Join(root, "pkg/a.txt"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"pkg/a.txt"}, false},
 		{"a path outside the checkout", nil, []string{"../a.txt"}, false},
 		{"another commit checked out", func(t *testing.T, root string) {
 			git(t, root, "commit", "-q", "--allow-empty", "-m", "next")

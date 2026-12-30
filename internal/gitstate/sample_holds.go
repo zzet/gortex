@@ -23,7 +23,11 @@ const (
 // It compares content, not change stamps, so it also answers on a filesystem
 // without trusted stamps, Windows included. False means "not shown", not
 // "changed": a path the sample did not report (clean, ignored, or new since)
-// cannot be judged without git, nor can a directory.
+// cannot be judged without git.
+//
+// A plain directory is passed over. Saving a file through a rename also
+// reports the directory it lies in, which says nothing the file's own report
+// does not.
 //
 // It says nothing about any other path. A caller may plan with a sample that
 // holds, and has to confirm what it built separately.
@@ -61,11 +65,14 @@ func (s *DirtySampler) SampleHolds(ctx context.Context, snap DirtySnapshot, path
 			return false
 		}
 		content, reported := contents[clean]
-		if !reported {
-			return false
-		}
 		name := filepath.FromSlash(clean)
 		info, err := root.Lstat(name)
+		if !reported {
+			if err == nil && info.IsDir() {
+				continue
+			}
+			return false
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			if content.State != DirtyContentAbsent {
 				return false
