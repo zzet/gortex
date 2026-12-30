@@ -834,8 +834,8 @@ func TestVimExtractorVersionReachesUnchangedFiles(t *testing.T) {
 func TestContractLanguageVersionsReachUnchangedFiles(t *testing.T) {
 	for path, want := range map[string]string{
 		"dir/file.sol":   "solidity@3",
-		"dir/file.move":  "move@2",
-		"dir/file.cairo": "cairo@2",
+		"dir/file.move":  "move@3",
+		"dir/file.cairo": "cairo@3",
 		"dir/file.nr":    "noir@3",
 	} {
 		lang, _, _ := strings.Cut(want, "@")

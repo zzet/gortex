@@ -66,3 +66,43 @@ func TestCairoExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestCairoExtractor_GroupedUseImportsEachName(t *testing.T) {
+	src := []byte("use starknet::ContractAddress;\n" +
+		"use core::hash::{HashStateTrait, HashStateExTrait as Ex};\n" +
+		"use snforge_std::{\n" +
+		"    // the spy\n" +
+		"    EventSpyAssertionsTrait, /* inline */ EventSpyQueue as EventSpy,\n" +
+		"    cheatcodes::{start_cheat, stop_cheat::{Self, one}},\n" +
+		"};\n" +
+		"    use core::array::*;\n" +
+		"use core::{Self as c, option::Option};\n" +
+		"use dangling::{open, \n")
+	res, err := NewCairoExtractor().Extract("a.cairo", src)
+	require.NoError(t, err)
+	type imp struct {
+		to   string
+		line int
+	}
+	var got []imp
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeImports {
+			got = append(got, imp{ed.To, ed.Line})
+		}
+	}
+	p := "unresolved::import::"
+	assert.Equal(t, []imp{
+		{p + "starknet::ContractAddress", 1},
+		{p + "core::hash::HashStateTrait", 2},
+		{p + "core::hash::HashStateExTrait", 2},
+		{p + "snforge_std::EventSpyAssertionsTrait", 3},
+		{p + "snforge_std::EventSpyQueue", 3},
+		{p + "snforge_std::cheatcodes::start_cheat", 3},
+		{p + "snforge_std::cheatcodes::stop_cheat", 3},
+		{p + "snforge_std::cheatcodes::stop_cheat::one", 3},
+		{p + "core::array", 8},
+		{p + "core", 9},
+		{p + "core::option::Option", 9},
+		{p + "dangling::open", 10},
+	}, got)
+}
