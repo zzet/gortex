@@ -29,6 +29,13 @@ type EdgesByNodeIDsKindsReader interface {
 	GetInEdgesByNodeIDsKinds(ids []string, kinds []EdgeKind) map[string][]*Edge
 }
 
+// CallCandidateReader can skip incoming calls whose metadata cannot
+// contain the requested key. Callers must still check the decoded key:
+// a value may contain the same bytes, and overlays can add unfiltered calls.
+type CallCandidateReader interface {
+	GetCallCandidatesByTargetIDs(ids []string, metaKey string) map[string][]*Edge
+}
+
 // OutEdgesByNodeIDsOfKinds returns each node's outgoing edges of the given
 // kinds through the store's EdgesByNodeIDsKindsReader capability, or through
 // GetOutEdgesByNodeIDs filtered in order when the store does not offer it.

@@ -26,7 +26,7 @@ func (s *Store) GetOutEdgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind) 
 	if len(kinds) == 0 {
 		return s.GetOutEdgesByNodeIDs(ids)
 	}
-	return s.edgesByNodeIDsKinds(ids, kinds, true)
+	return s.edgesByNodeIDsKinds(ids, kinds, true, "")
 }
 
 // GetInEdgesByNodeIDsKinds is the incoming twin, in GetInEdges' declared
@@ -35,7 +35,13 @@ func (s *Store) GetInEdgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind) m
 	if len(kinds) == 0 {
 		return s.GetInEdgesByNodeIDs(ids)
 	}
-	return s.edgesByNodeIDsKinds(ids, kinds, false)
+	return s.edgesByNodeIDsKinds(ids, kinds, false, "")
+}
+
+// GetCallCandidatesByTargetIDs implements graph.CallCandidateReader.
+// Test the stored bytes before decoding a common stub's many unrelated calls.
+func (s *Store) GetCallCandidatesByTargetIDs(ids []string, metaKey string) map[string][]*graph.Edge {
+	return s.edgesByNodeIDsKinds(ids, []graph.EdgeKind{graph.EdgeCalls}, false, metaKey)
 }
 
 // edgesByNodeIDsKindsQuery is the chunk statement. Both lists seek the endpoint's
@@ -55,7 +61,7 @@ func edgesOfKinds(outgoing bool, kindCount int) (edgeEnd, string) {
 	return end, ` AND kind IN (` + inPlaceholders(kindCount) + `) ORDER BY wanted.text, kind, id`
 }
 
-func (s *Store) edgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind, outgoing bool) map[string][]*graph.Edge {
+func (s *Store) edgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind, outgoing bool, metaKey string) map[string][]*graph.Edge {
 	uniq := dedupeNonEmpty(ids)
 	if len(uniq) == 0 {
 		return nil
@@ -70,11 +76,16 @@ func (s *Store) edgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind, outgoi
 		kindArgs = append(kindArgs, string(kind))
 	}
 	out := make(map[string][]*graph.Edge, len(uniq))
-	args := append([]any{s.viewGen}, kindArgs...)
+	end, ofKinds := edgesOfKinds(outgoing, len(kindArgs))
+	args := []any{s.viewGen}
+	if metaKey != "" {
+		ofKinds = ` AND instr(CAST(meta AS BLOB), ?) > 0` + ofKinds
+		args = append(args, []byte(metaKey))
+	}
+	args = append(args, kindArgs...)
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		chunk := uniq[i:minInt(i+lookupChunkSize, len(uniq))]
 		read := s.newEdgeReader()
-		end, ofKinds := edgesOfKinds(outgoing, len(kindArgs))
 		rows, err := queryEdgesOf(context.Background(), s.db, read, lookupEdgeCols, end, chunk, ofKinds, args...)
 		if err != nil {
 			panicOnFatal(err)

@@ -79,6 +79,33 @@ func TestEdgesByNodeIDsKindsSkipsHubRows(t *testing.T) {
 	}
 }
 
+func TestCallCandidatesSkipOrdinaryCalls(t *testing.T) {
+	s := openCatalogStore(t)
+	const target = graph.UnresolvedMarker + "*.get"
+	ids := []string{target}
+	var edges []*graph.Edge
+	for i := 0; i < 2000; i++ {
+		edges = append(edges, &graph.Edge{
+			From: "lib.rs::check", To: target, Kind: graph.EdgeCalls, FilePath: "lib.rs", Line: i + 1,
+			Meta: map[string]any{"rust_recv": "x"},
+		})
+	}
+	edges[0].Meta["via_macro"] = "assert_eq"
+	s.AddBatch(nil, edges)
+	full := testing.AllocsPerRun(3, func() { _ = s.GetInEdgesByNodeIDs(ids) })
+	for _, reader := range []graph.CallCandidateReader{s, graph.NewDeltaWriter(s, nil)} {
+		got := reader.GetCallCandidatesByTargetIDs(ids, "via_macro")[target]
+		if len(got) != 1 || got[0].Meta["via_macro"] != "assert_eq" {
+			t.Fatalf("%T: expected only the macro call, got %v", reader, got)
+		}
+		filtered := testing.AllocsPerRun(3, func() { _ = reader.GetCallCandidatesByTargetIDs(ids, "via_macro") })
+		t.Logf("%T: call read allocs: full=%.0f candidates=%.0f", reader, full, filtered)
+		if filtered*20 > full {
+			t.Fatalf("%T: allocated %.0f, want < 1/20 of unfiltered %.0f", reader, filtered, full)
+		}
+	}
+}
+
 // Across kinds on one source line the kind-filtered outgoing read orders by
 // kind name, whatever the insertion order: the statement's ORDER BY is
 // explicit, so the order does not follow the plan. tstypes applySuper's fallback loop takes the first claimable

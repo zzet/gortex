@@ -2604,6 +2604,7 @@ func planIncomingRestub(
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	reindexes = append(reindexes, typeOwners.membersOfNamesakes()...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
+	var hops rustMacroHops
 	rustRenames := resolver.RustRenames(saved)
 	frontiers := make([]restubFrontier, len(stages))
 	for i, stage := range stages {
@@ -2900,14 +2901,9 @@ func planIncomingRestub(
 					continue
 				}
 				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)
+				hops.note(edge, node, &stage.bindingCallers)
 				if macro {
-					// The name pass never sees opaque stubs. Let Rust scope
-					// re-prove the chain without a prior-target shortcut.
-					stage.bindingCallers = append(stage.bindingCallers, edge.FilePath)
-					edge.To = edgeStub
-					edge.CrossRepo = false
-					edge.Origin, edge.Tier, edge.Confidence, edge.ConfidenceLabel = "", "", 0, ""
-					delete(edge.Meta, "rust_resolution")
+					parkRustMacroSelector(edge)
 				} else if isRenamed {
 					edge.To = edgeStub
 					edge.CrossRepo = false
@@ -2944,6 +2940,7 @@ func planIncomingRestub(
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
 	}
+	reindexes = hops.park(g, evicted, reindexes)
 	carried = dataflowOffLostTargets(carried, stages, frontiers, evicted)
 	return mergeCarriedReExports(canonicalizeLegacyCarried(stages, evicted, carried)), reindexes, npmConsumers, renamedCallers, nil
 }

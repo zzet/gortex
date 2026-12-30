@@ -7092,6 +7092,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
 	batch = append(batch, typeOwners.membersOfNamesakes()...)
 	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
+	var hops rustMacroHops
 	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
 		if isSharedNode(n) {
@@ -7203,8 +7204,11 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				continue
 			}
+			hops.note(e, n, bindingCallers)
 			edgeStub, isRenamed := restubStubForEdge(e, n, defaultStub)
-			if isRenamed {
+			if e.Meta["rust_macro_selector"] != nil {
+				parkRustMacroSelector(e)
+			} else if isRenamed {
 				e.To = edgeStub
 				e.CrossRepo = false
 				e.Origin, e.Tier, e.Confidence, e.ConfidenceLabel = "", "", 0, ""
@@ -7240,6 +7244,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
+	batch = hops.park(idx.graph, evicted, batch)
 	markerBatch.recordMethodOwners(batch)
 	markerBatch.recordDropped(idx.applyParkingReindexes(batch))
 	var renamedCallers []string

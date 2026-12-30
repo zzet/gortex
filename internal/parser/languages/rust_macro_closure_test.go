@@ -48,15 +48,19 @@ func TestRsExtractor_MacroArmReceiverScope(t *testing.T) {
         for v in values { handle.visit(v); }
         for handle in values { handle.hidden(); }
         handle.restored();
+        if let Some(v) = handle.fetch() { handle.found(v); }
+        if let Some(handle) = handle.read() { handle.rebound(); }
+        while let Some(handle) = handle.poll() { handle.looped(); }
+        handle.after_loop();
         match input { Some(handle) => handle.bound(), _ => handle.fallback() }
     });
 }`)
-	for _, name := range []string{"process", "ready", "next", "visit", "restored", "fallback"} {
+	for _, name := range []string{"process", "ready", "next", "visit", "restored", "fallback", "fetch", "found", "read", "poll", "after_loop"} {
 		call := calls["unresolved::*."+name]
 		require.NotNil(t, call, name)
 		assert.Equal(t, "Handle", call.Meta["receiver_type"], name)
 	}
-	for _, name := range []string{"shadowed", "hidden", "bound"} {
+	for _, name := range []string{"shadowed", "hidden", "bound", "rebound", "looped"} {
 		call := calls[graph.UnresolvedMarker+graph.RustOpaqueMacroSelectorPrefix+name]
 		require.NotNil(t, call, name)
 		assert.NotContains(t, call.Meta, "receiver_type", name)

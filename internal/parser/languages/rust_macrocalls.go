@@ -102,10 +102,10 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, scope rust
 			child := scope
 			if c.Child(0).Type() == "{" {
 				if block != 0 {
-					// Nested functions cannot capture locals. A loop
-					// shadows its pattern only inside the body.
+					// Nested functions cannot capture locals. A for, if let
+					// or while let shadows its pattern only inside the body.
 					child = rustMacroScope{}
-					if tt.Child(block).Type() == "for" {
+					if kind := tt.Child(block).Type(); kind == "for" || kind == "let" {
 						child = scope.withPattern(tt, block+1, i, src)
 					}
 					block = 0
@@ -130,7 +130,7 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, scope rust
 			// A let comes into scope only after its initializer. Scan
 			// that expression with the previous bindings still in force.
 			if i > 0 && (tt.Child(i-1).Type() == "if" || tt.Child(i-1).Type() == "while") {
-				scope = rustMacroScope{}
+				block = i
 			} else if scope.site != nil || scope.params != nil {
 				pendingLet = i + 1
 			}
@@ -304,7 +304,7 @@ func rustMacroClosure(tt *sitter.Node, pipe int, src []byte) (int, map[string]st
 	return body, params
 }
 
-// withPattern hides the names bound by a match arm, select! arm or loop.
+// withPattern hides the names bound by an arm, loop or if let.
 // The expression after '=' or 'in' is evaluated in the enclosing scope.
 func (s rustMacroScope) withPattern(tt *sitter.Node, start, end int, src []byte) rustMacroScope {
 	for i := start; i < end; i++ {

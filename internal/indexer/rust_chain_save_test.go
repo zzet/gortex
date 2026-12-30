@@ -12,6 +12,21 @@ import (
 	"github.com/zzet/gortex/internal/parser/languages"
 )
 
+func checkRustMacroSize(t *testing.T, ws *startWorkspace, want string) {
+	t.Helper()
+	var got []string
+	for _, e := range ws.store.GetOutEdges("app/src/lib.rs::check") {
+		if e.Kind == graph.EdgeCalls && e.Meta["rust_recv_expr"] == "x.first" {
+			require.False(t, graph.HasRestubProvenance(e))
+			if graph.IsUnresolvedTarget(want) {
+				require.NotContains(t, e.Meta, "rust_resolution")
+			}
+			got = append(got, e.To)
+		}
+	}
+	require.Equal(t, []string{want}, got)
+}
+
 func TestRustMacroChainOnSave(t *testing.T) {
 	const caller = "app/src/lib.rs"
 	const model = "app/src/model.rs"
@@ -31,21 +46,7 @@ fn check(x: &Source) { assert_eq!(x.first().size(), 1); }
 			w := newStartWorkspace(t, files, languages.NewRustExtractor())
 			const linked = model + "::Item.size"
 			const open = graph.UnresolvedMarker + graph.RustOpaqueMacroSelectorPrefix + "size"
-			check := func(ws *startWorkspace, want string) {
-				t.Helper()
-				var got []string
-				for _, e := range ws.store.GetOutEdges(caller + "::check") {
-					if e.Kind == graph.EdgeCalls && e.Meta["rust_recv_expr"] == "x.first" {
-						require.False(t, graph.HasRestubProvenance(e))
-						if want == open {
-							require.NotContains(t, e.Meta, "rust_resolution")
-						}
-						got = append(got, e.To)
-					}
-				}
-				require.Equal(t, []string{want}, got)
-			}
-			check(w, linked)
+			checkRustMacroSize(t, w, linked)
 			for _, step := range []struct{ first, size, want string }{
 				{"renamed", "size", open},
 				{"first", "size", linked},
@@ -53,8 +54,41 @@ fn check(x: &Source) { assert_eq!(x.first().size(), 1); }
 				{"first", "size", linked},
 			} {
 				files = w.saveRustSteps(t, files, []map[string]string{{model: fmt.Sprintf(types, step.first, step.size)}}, how)
-				check(newStartWorkspace(t, files, languages.NewRustExtractor()), step.want)
-				check(w, step.want)
+				checkRustMacroSize(t, newStartWorkspace(t, files, languages.NewRustExtractor()), step.want)
+				checkRustMacroSize(t, w, step.want)
+			}
+		})
+	}
+}
+
+func TestRustMacroChainSeparateFilesOnSave(t *testing.T) {
+	const caller = "app/src/lib.rs"
+	const source = "app/src/source.rs"
+	const item = "app/src/item.rs"
+	const first = `use crate::item::Item;
+pub struct Source;
+impl Source { pub fn %s(&self) -> Item { Item } }
+`
+	const linked = item + "::Item.size"
+	const open = graph.UnresolvedMarker + graph.RustOpaqueMacroSelectorPrefix + "size"
+	for _, how := range []string{"together", "while off"} {
+		t.Run(how, func(t *testing.T) {
+			files := unrelatedRustFiles()
+			files[caller] = `mod source;
+mod item;
+use crate::source::Source;
+fn check(x: &Source) { assert_eq!(x.first().size(), 1); }
+`
+			files[source] = fmt.Sprintf(first, "first")
+			files[item] = `pub struct Item;
+impl Item { pub fn size(&self) -> u32 { 1 } }
+`
+			w := newStartWorkspace(t, files, languages.NewRustExtractor())
+			checkRustMacroSize(t, w, linked)
+			for _, step := range []struct{ name, want string }{{"renamed", open}, {"first", linked}} {
+				files = w.saveRustSteps(t, files, []map[string]string{{source: fmt.Sprintf(first, step.name)}}, how)
+				checkRustMacroSize(t, newStartWorkspace(t, files, languages.NewRustExtractor()), step.want)
+				checkRustMacroSize(t, w, step.want)
 			}
 		})
 	}
