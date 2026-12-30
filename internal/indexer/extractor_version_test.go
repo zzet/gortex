@@ -793,7 +793,7 @@ func TestAdaExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		if got := ExtractorLangForFile(path); got != "ada" {
 			t.Errorf("language of %s: got %q", path, got)
 		}
-		if got := merkleSaltFor(path); !strings.Contains(got, "|ada@2") {
+		if got := merkleSaltFor(path); !strings.Contains(got, "|ada@3") {
 			t.Errorf("salt of %s: got %q", path, got)
 		}
 	}
