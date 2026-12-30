@@ -74,7 +74,9 @@ func (h rustMacroHops) park(g graph.Reader, evicted map[string]struct{}, moves [
 				continue
 			}
 			for hop := range strings.SplitSeq(stringMeta(e.Meta, "rust_recv_expr"), ".") {
-				if slices.Contains(h[id], hop) {
+				// Match declaration names, not field or unwrap markers.
+				name, _, _ := strings.Cut(hop, "#field")
+				if slices.Contains(h[id], strings.TrimSuffix(name, "?")) {
 					moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: e.To})
 					parkRustMacroSelector(e)
 					break
