@@ -376,3 +376,64 @@ class Item extends Base {}
 		t.Errorf("javaParentClass(A.Item) = %q, want empty (must not fall through to B.java)", parent)
 	}
 }
+
+// Only a call without a class in front of it can mean a method of an outer
+// class: `Zones.find()` in a nested class is not Parser.find(). The type step
+// after this one links it.
+func TestJavaScope_NamedClassIsNotTheOuterClass(t *testing.T) {
+	const parser = `package shop;
+
+class Parser {
+  String find() { return ""; }
+
+  static class Strategy {
+    Strategy() {
+      Zones.find("x");
+    }
+
+    void bare() {
+      find();
+    }
+
+    void named() {
+      Parser.find();
+    }
+  }
+}
+`
+	const zones = `package shop;
+
+class Zones {
+  static String find(String id) { return id; }
+}
+`
+	g := graph.New()
+	for file, src := range map[string]string{"shop/Parser.java": parser, "shop/Zones.java": zones} {
+		res, err := languages.NewJavaExtractor().Extract(file, []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range res.Nodes {
+			g.AddNode(n)
+		}
+		for _, e := range res.Edges {
+			g.AddEdge(e)
+		}
+	}
+	New(g).ResolveAll()
+	for from, want := range map[string]string{
+		"<init>": "unresolved::*.find",
+		"bare":   "shop/Parser.java::Parser.find",
+		"named":  "shop/Parser.java::Parser.find",
+	} {
+		var got []string
+		for _, e := range g.GetOutEdges("shop/Parser.java::Strategy." + from) {
+			if e.Kind == graph.EdgeCalls {
+				got = append(got, e.To)
+			}
+		}
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("%s calls %v, want %s", from, got, want)
+		}
+	}
+}

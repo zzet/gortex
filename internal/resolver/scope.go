@@ -543,7 +543,9 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 	}
 	// Pass 3: lexically enclosing outer classes (for anonymous and nested
 	// classes) and their super-class chains. Lexically enclosing classes are
-	// always in the caller's file.
+	// always in the caller's file. A call that names another class, as
+	// `Zones.find()` does, is not one on an outer class.
+	named, _ := e.Meta["receiver_name"].(string)
 	visitedOuter := map[string]struct{}{enclosing: {}}
 	current := enclosing
 	for hops := 0; hops < 8; hops++ {
@@ -555,8 +557,10 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 			break
 		}
 		visitedOuter[outer] = struct{}{}
-		if c := matchHierarchy(outer, true); c != nil {
-			return c
+		if named == "" || named == outer {
+			if c := matchHierarchy(outer, true); c != nil {
+				return c
+			}
 		}
 		current = outer
 	}
