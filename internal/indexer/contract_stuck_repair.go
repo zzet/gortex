@@ -136,6 +136,11 @@ type contractRepoRepair struct {
 	// private to the repository's repair goroutine.
 	busyStreak int
 	busyUntil  time.Time
+	// failStreak counts consecutive passes that panicked or failed to repair;
+	// failUntil is when the next pass may run. Both stay private to the
+	// repository's repair goroutine.
+	failStreak int
+	failUntil  time.Time
 }
 
 // NewContractStuckRepair starts the repair. Each repository it sees gets a
@@ -371,6 +376,9 @@ func (r *ContractStuckRepair) run(state *contractRepoRepair) {
 			return
 		case <-state.wake:
 		}
+		if !r.awaitPassBackoff(state) {
+			return
+		}
 		if !r.awaitBusyBackoff(state) {
 			return
 		}
@@ -431,6 +439,49 @@ func (r *ContractStuckRepair) noteLaneBusy(state *contractRepoRepair) time.Durat
 	return delay
 }
 
+// awaitPassBackoff waits until the repository's failure/panic backoff, if
+// any, has elapsed. Unlike awaitBusyBackoff, periodic watcher wakes do not
+// bypass it, because the lane was free and the write itself failed.
+func (r *ContractStuckRepair) awaitPassBackoff(state *contractRepoRepair) bool {
+	wait := time.Until(state.failUntil)
+	if wait <= 0 {
+		return true
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-r.ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		case <-state.wake:
+			// Drain periodic wakes while backing off so the channel stays clear.
+		}
+	}
+}
+
+// notePassFailed records a pass that panicked or returned a write error and
+// returns the exponential delay before the next attempt, capped at
+// contractRepairBusyBackoffMax periods.
+func (r *ContractStuckRepair) notePassFailed(state *contractRepoRepair) time.Duration {
+	state.failStreak++
+	limit := contractRepairBusyBackoffMax * r.period
+	delay := r.period
+	for i := 1; i < state.failStreak && delay < limit; i++ {
+		delay *= 2
+	}
+	delay = min(delay, limit)
+	state.failUntil = time.Now().Add(delay)
+	return delay
+}
+
+// notePassSucceeded resets the failure/panic backoff after a clean pass.
+func (r *ContractStuckRepair) notePassSucceeded(state *contractRepoRepair) {
+	state.failStreak = 0
+	state.failUntil = time.Time{}
+}
+
 // noteLaneTaken ends a busy streak: the next pass asks at once.
 func (r *ContractStuckRepair) noteLaneTaken(state *contractRepoRepair) {
 	state.busyStreak = 0
@@ -444,7 +495,11 @@ func (r *ContractStuckRepair) noteLaneTaken(state *contractRepoRepair) {
 func (r *ContractStuckRepair) pass(state *contractRepoRepair) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			r.options.Logger.Error("contract stuck repair recovered", zap.String("repo", state.repo), zap.Any("panic", recovered))
+			delay := r.notePassFailed(state)
+			r.mu.Lock()
+			state.retry = !r.closed
+			r.mu.Unlock()
+			r.options.Logger.Error("contract stuck repair recovered", zap.String("repo", state.repo), zap.Any("panic", recovered), zap.Int("fail_streak", state.failStreak), zap.Duration("retry_in", delay))
 		}
 	}()
 	if c := r.options.Coordinator; c != nil {
@@ -479,13 +534,18 @@ func (r *ContractStuckRepair) pass(state *contractRepoRepair) {
 func (r *ContractStuckRepair) runAdmittedPass(state *contractRepoRepair, release func()) {
 	defer func() {
 		r.mu.Lock()
-		state.retry = !r.closed && (len(state.attempts) > 0 || state.pendingKey != "" || state.rebuildBaseline)
+		state.retry = !r.closed && (len(state.attempts) > 0 || state.pendingKey != "" || state.rebuildBaseline || state.failStreak > 0)
 		r.mu.Unlock()
 	}()
-	header := func() *contractHeaderRepair {
+	header, hadErr := func() (*contractHeaderRepair, bool) {
 		defer release()
 		return r.repairHeld(withHeldRepositoryLanes(r.ctx, []string{state.repo}), state)
 	}()
+	if hadErr {
+		r.notePassFailed(state)
+	} else {
+		r.notePassSucceeded(state)
+	}
 	if header != nil {
 		r.repairHeader(r.ctx, state, header)
 	}
@@ -493,8 +553,9 @@ func (r *ContractStuckRepair) runAdmittedPass(state *contractRepoRepair, release
 
 // repairHeld rechecks stuck paths, runs the forced reindex and settles any
 // failure envelopes. With no open window it can select a namespace header to
-// reconstruct after returning the repository lane.
-func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRepoRepair) *contractHeaderRepair {
+// reconstruct after returning the repository lane. The boolean reports whether
+// any reindex or envelope write failed.
+func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRepoRepair) (*contractHeaderRepair, bool) {
 	repo := state.repo
 	store := r.options.Store.AtGeneration(0)
 	r.mu.Lock()
@@ -588,11 +649,15 @@ func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRep
 			reindex = append(reindex, path)
 		}
 	}
+	hadErr := false
 	sort.Strings(reindex)
 	if len(reindex) > 0 {
 		// One forced reindex for every stuck path of the repository.
 		countContractRepair(viewmetrics.ContractRepairStuckReceipt)
 		err := r.reindexPaths(ctx, repo, reindex)
+		if err != nil {
+			hadErr = true
+		}
 		r.logRepair(repo, viewmetrics.ContractRepairStuckReceipt, reindex, err)
 		for _, path := range reindex {
 			if !r.unrepaired(ctx, store, repo, path) {
@@ -611,15 +676,18 @@ func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRep
 	for _, path := range slices.Compact(envelope) {
 		countContractRepair(viewmetrics.ContractRepairStuckEnvelope)
 		err := r.envelopePaths(ctx, repo, []string{path})
+		if err != nil {
+			hadErr = true
+		}
 		r.logRepair(repo, viewmetrics.ContractRepairStuckEnvelope, []string{path}, err)
 		if !r.unrepaired(ctx, store, repo, path) {
 			delete(state.attempts, path)
 		}
 	}
 	if hasOpenPrimaryContractWindow(store, repo) {
-		return nil
+		return nil, hadErr
 	}
-	return r.selectHeaderRepair(ctx, state)
+	return r.selectHeaderRepair(ctx, state), hadErr
 }
 
 func (r *ContractStuckRepair) logRepair(repo, kind string, paths []string, err error) {

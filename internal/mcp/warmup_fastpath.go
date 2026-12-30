@@ -333,6 +333,14 @@ func (w warmupState) progress() string {
 // graph_freshness pending from the same state, and "likely unused" beside it
 // would contradict it.
 func (s *Server) zeroEdgeCaveat(ctx context.Context, node *graph.Node, id string) *graph.ZeroEdgeCaveat {
+	if caveat := s.incompleteIndexCaveatForID(ctx, id); caveat != nil {
+		if node == nil {
+			return caveat
+		}
+		if base := graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id); base != nil {
+			return caveat
+		}
+	}
 	if node == nil {
 		return graph.CaveatForZeroEdge(s.readerFor(ctx), id)
 	}

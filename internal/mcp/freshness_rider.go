@@ -1058,6 +1058,9 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 			res = decorateResultWithFreshness(res, fields)
 		}
 	}
+	if warning := s.incompleteIndexWarningForRequest(ctx, name, req); warning != nil {
+		res = decorateIncompleteIndexResult(res, warning)
+	}
 	return s.fitToolFreshnessBudgetForServer(ctx, s.normalizeFacadeFitRequest(req), res), nil
 }
 

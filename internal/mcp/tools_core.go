@@ -3150,7 +3150,7 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 	eng := s.engineFor(ctx)
 	node := eng.GetSymbol(id)
 	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, id), nil
 	}
 	opts := query.QueryOptions{
 		Depth:       req.GetInt("depth", 2),
@@ -3165,7 +3165,7 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 	if node == nil && len(sg.Edges) == 0 {
 		// Nothing in the index answers to this id: an empty traversal would
 		// read as a real "none" rather than "unknown symbol".
-		return symbolLookupMiss(id, id, s.ownFolderSymbolID(ctx, target)), nil
+		return s.symbolLookupMissFor(ctx, target, id, s.ownFolderSymbolID(ctx, target)), nil
 	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
@@ -3191,7 +3191,7 @@ func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolReques
 	eng := s.engineFor(ctx)
 	node := eng.GetSymbol(id)
 	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, id), nil
 	}
 	opts := query.QueryOptions{
 		Depth:       req.GetInt("depth", 3),
@@ -3206,7 +3206,7 @@ func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolReques
 	if node == nil && len(sg.Edges) == 0 {
 		// Nothing in the index answers to this id: an empty traversal would
 		// read as a real "none" rather than "unknown symbol".
-		return symbolLookupMiss(id, id, s.ownFolderSymbolID(ctx, target)), nil
+		return s.symbolLookupMissFor(ctx, target, id, s.ownFolderSymbolID(ctx, target)), nil
 	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
@@ -3235,7 +3235,7 @@ func (s *Server) handleGetCallChain(ctx context.Context, req mcp.CallToolRequest
 	}
 	eng := s.engineFor(ctx)
 	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, id), nil
 	}
 	opts := query.QueryOptions{
 		Depth:       req.GetInt("depth", 4),
@@ -3288,7 +3288,7 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	eng := s.engineFor(ctx)
 	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, id), nil
 	}
 	opts := query.QueryOptions{
 		Depth:        req.GetInt("depth", 2),
@@ -3577,7 +3577,7 @@ func (s *Server) handleGetClassHierarchy(ctx context.Context, req mcp.CallToolRe
 	}
 	eng := s.engineFor(ctx)
 	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, id), nil
 	}
 	opts := query.QueryOptions{
 		WorkspaceID: resolved.WorkspaceID,
@@ -3643,7 +3643,7 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, id), nil
 	}
 	// Lazy enrichment: confirm this symbol's incoming references on demand
 	// before answering, so a graph indexed without the eager LSP sweep still
