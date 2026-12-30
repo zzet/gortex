@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -338,19 +337,4 @@ func (s *Server) symbolLookupMissFor(ctx context.Context, resolved ResolvedScope
 		})
 	}
 	return symbolLookupMiss(requested, id, full)
-}
-
-func incompleteRepoNamesFromWork(work []daemonWorkStatusLike) []string {
-	var names []string
-	for _, w := range work {
-		if w.kind == string(graph.RepoWorkRetrack) && w.prefix != "" && !slices.Contains(names, w.prefix) {
-			names = append(names, w.prefix)
-		}
-	}
-	return names
-}
-
-type daemonWorkStatusLike struct {
-	prefix string
-	kind   string
 }
