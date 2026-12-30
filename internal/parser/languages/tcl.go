@@ -19,7 +19,7 @@ var (
 	tclProcRe      = regexp.MustCompile(`(?m)^[ \t]*proc\s+((?:::)?\w+(?:::\w+)*)`)
 	tclNamespaceRe = regexp.MustCompile(`(?m)^[ \t]*namespace\s+eval\s+((?:::)?\w+(?:::\w+)*)`)
 	tclPackageRe   = regexp.MustCompile(`(?m)^[ \t]*package\s+require\s+([\w:.-]+)`)
-	tclSourceRe    = regexp.MustCompile(`(?m)^[ \t]*source[ \t]+([^\n]*)`)
+	tclSourceRe    = regexp.MustCompile(`(?m)^[ \t]*source[ \t]+([^\r\n]*)`)
 )
 
 // TclExtractor extracts Tcl source using regex.

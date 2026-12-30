@@ -114,7 +114,7 @@ set s "source in.string"
 # source in.comment
 puts "x"; source after.semicolon
 source -encoding
-source `)
+source crlf.tcl` + "\r\n" + `source `)
 	res, err := NewTclExtractor().Extract("s.tcl", src)
 	require.NoError(t, err)
 
@@ -126,5 +126,6 @@ source `)
 	}
 	assert.Equal(t, []string{
 		"utils.tcl", "plain.tcl", "spaced.tcl", "enc.tcl", "quoted file.tcl", "braced.tcl",
+		"crlf.tcl",
 	}, got)
 }
