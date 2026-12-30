@@ -1005,6 +1005,63 @@ func TestPythonReexportReaderKeepsConfirmedLinksOnTheLine(t *testing.T) {
 	}
 }
 
+// A direct call that shares the re-exported call's line is decided anew on
+// that line only: its calls on other lines keep their links and confirmations,
+// whether the __init__.py is deleted or its re-export removed.
+func TestPythonReexportReaderKeepsSharedNamesOnOtherLines(t *testing.T) {
+	const sub = "from .impl import load as fetch\n"
+	files := map[string]string{
+		"pkg/__init__.py":     "",
+		"pkg/sub/__init__.py": sub,
+		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+		"app/use.py":          "from pkg.sub import fetch\nfrom pkg.sub.impl import load\n\n\ndef use():\n    a = load(\"z\")\n    return fetch(\"u\") + load(\"v\"), a\n",
+	}
+	confirmedAt := func(store graph.Store, line int) bool {
+		for _, e := range store.GetOutEdges("repo/app/use.py::use") {
+			if e.Kind == graph.EdgeCalls && e.Line == line && e.To == "repo/pkg/sub/impl.py::load" {
+				return e.Origin == graph.OriginLSPResolved
+			}
+		}
+		return false
+	}
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		for _, deleted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deleted=%v", storeKind, deleted), func(t *testing.T) {
+				dir := t.TempDir()
+				for rel, body := range files {
+					writeFileMk(t, filepath.Join(dir, rel), body)
+				}
+				store, idx := indexPythonRepo(t, storeKind, dir)
+				var calls []*graph.Edge
+				for _, e := range store.GetOutEdges("repo/app/use.py::use") {
+					if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+						semantic.ConfirmEdge(e, "pyright")
+						calls = append(calls, e)
+					}
+				}
+				if persister, ok := store.(graph.EdgeMetaBatchPersister); ok {
+					persister.PersistEdgeAttributesBatch(calls)
+				}
+				require.True(t, confirmedAt(store, 6))
+				init := filepath.Join(dir, "pkg/sub/__init__.py")
+				for _, step := range []string{"gone", "back"} {
+					switch {
+					case step == "back":
+						writeFileMk(t, init, sub)
+					case deleted:
+						require.NoError(t, os.Remove(init))
+					default:
+						writeFileMk(t, init, "# fetch is gone\n")
+					}
+					_, err := idx.IncrementalReindexPaths(dir, []string{"pkg/sub/__init__.py"})
+					require.NoError(t, err)
+					assert.True(t, confirmedAt(store, 6), "load on line 6 after the re-export is %s", step)
+				}
+			})
+		}
+	}
+}
+
 // An __init__.py read in the pass's last round, as the importer of an added
 // file, can park too; the files it parks are still read in that pass.
 func TestPythonReexportReadersOfTheLastRound(t *testing.T) {

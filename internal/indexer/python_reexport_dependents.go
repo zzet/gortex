@@ -609,11 +609,25 @@ func (d *pythonReexportRereadDrop) apply(reuse map[reuseKey]*reuseVal) {
 			poisonReuse(reuse, key)
 		}
 	}
+	// A shared name is dropped only on the lines it shares: the key has no
+	// line, and its calls on other lines keep their links and confirmations.
 	for key, val := range reuse {
-		if _, shared := d.shared[key.name]; shared && val != nil {
-			if _, target := d.targets[val.to]; target {
-				poisonReuse(reuse, key)
+		if _, shared := d.shared[key.name]; !shared || val == nil {
+			continue
+		}
+		if _, target := d.targets[val.to]; !target {
+			continue
+		}
+		open := slices.Clone(val.openAt)
+		for site := range d.lines {
+			if site.from == key.from && !slices.Contains(open, site.line) {
+				open = append(open, site.line)
 			}
+		}
+		if len(open) > len(val.openAt) {
+			v := *val
+			v.openAt = open
+			reuse[key] = &v
 		}
 	}
 }
