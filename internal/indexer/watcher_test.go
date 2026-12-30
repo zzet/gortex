@@ -319,6 +319,30 @@ func TestWatcher_SymbolChangeCallback_Delete(t *testing.T) {
 	assert.Nil(t, call.newSymbols)
 }
 
+func TestWatcher_RenameOnlyEvictsMissingFile(t *testing.T) {
+	for _, phase := range []string{"live", "startup"} {
+		t.Run(phase, func(t *testing.T) {
+			root := canonicalTempRoot(t)
+			path := filepath.Join(root, "old.go")
+			writeTestFile(t, path, "package example\nfunc BeforeRename() {}\n")
+			w := newBarrierTestWatcher(t, root, config.WatchConfig{DebounceMs: 1})
+			w.degradedNoFsnotify = true
+			t.Cleanup(func() { require.NoError(t, w.Stop()); w.indexer.Close() })
+			require.NotEmpty(t, w.indexer.graph.FindNodesByName("BeforeRename"))
+
+			require.NoError(t, os.Remove(path))
+			event := fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{fswatcher.EventRename}}
+			if phase == "startup" {
+				require.NoError(t, w.reconcileInitialReplayEvents(map[string]fswatcher.WatchEvent{path: event}))
+			} else {
+				w.handleEvent(event)
+				w.asyncWork.Wait()
+			}
+			require.Empty(t, w.indexer.graph.FindNodesByName("BeforeRename"))
+		})
+	}
+}
+
 func TestWatcher_DirScanRegistrationGap(t *testing.T) {
 	for _, phase := range []string{"live", "startup"} {
 		for _, tc := range []struct {
