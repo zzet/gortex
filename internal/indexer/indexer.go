@@ -8739,7 +8739,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					candidateSet[rel] = struct{}{}
 				}
 			}
-			if mode.explicitDeletes.overflow {
+			// As in indexedFilesAbsentFromDisk, an empty walk may mean the
+			// root disappeared. Do not expand it into repository-wide deletes.
+			if mode.explicitDeletes.overflow && len(diskFiles) > 0 {
 				for _, gp := range graph.ReadRepoFilePaths(idx.graph, idx.repoPrefix, "", nil, nil) {
 					if rel, owned := idx.graphPathRelKey(gp); owned && !diskFiles[rel] {
 						if _, ok := absWithinRoot(absRoot, rel); ok {

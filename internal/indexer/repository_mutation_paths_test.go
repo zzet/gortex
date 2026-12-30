@@ -77,7 +77,7 @@ func TestCanonicalRepositoryMutationPathsValidation(t *testing.T) {
 func TestIncrementalReindexPathsFullPreservesExplicitAssetDeletion(t *testing.T) {
 	t.Setenv("GORTEX_MERKLE", "0")
 	const asset = "media/cover.png"
-	for _, scope := range []string{"paths-first", "full-first", "explicit-root", "overflow"} {
+	for _, scope := range []string{"paths-first", "full-first", "explicit-root", "overflow", "overflow-empty-walk", "asset-present"} {
 		t.Run(scope, func(t *testing.T) {
 			idx, _, root := newAuthorityTestIndexer(t, nil)
 			idx.emitContentSkipNodes([]skippedFile{{relPath: asset, lang: "image", reason: skipReasonUntrackedAsset}})
@@ -87,9 +87,16 @@ func TestIncrementalReindexPathsFullPreservesExplicitAssetDeletion(t *testing.T)
 			var result *IndexResult
 			var err error
 			switch scope {
+			case "asset-present":
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "media"), 0755))
+				require.NoError(t, os.WriteFile(filepath.Join(root, asset), []byte("cover"), 0644))
+				result, err = idx.IncrementalReindexPaths(root, []string{root, asset})
 			case "explicit-root":
 				result, err = idx.IncrementalReindexPaths(root, []string{"main.go", root, asset})
-			case "overflow":
+			case "overflow", "overflow-empty-walk":
+				if scope == "overflow-empty-walk" {
+					require.NoError(t, os.Remove(filepath.Join(root, "main.go")))
+				}
 				paths := []string{"main.go"}
 				for i := 0; i < repositoryMutationPathCap; i++ {
 					paths = append(paths, fmt.Sprintf("missing/%04d.go", i))
@@ -116,6 +123,11 @@ func TestIncrementalReindexPathsFullPreservesExplicitAssetDeletion(t *testing.T)
 				result, err = second.result, second.err
 			}
 			require.NoError(t, err)
+			if scope == "asset-present" || scope == "overflow-empty-walk" {
+				require.NotContains(t, result.EvictedFiles, filepath.Join(root, asset))
+				require.NotNil(t, idx.graph.GetNode(idx.prefixPath(asset)))
+				return
+			}
 			require.Equal(t, []string{filepath.Join(root, asset)}, result.EvictedFiles)
 			require.Zero(t, result.StaleFileCount, "explicit files must not become forced reparses")
 			require.Nil(t, idx.graph.GetNode(idx.prefixPath(asset)))
