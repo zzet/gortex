@@ -59,6 +59,38 @@ endef
 	assert.True(t, gotImport)
 }
 
+func TestMakefileExtractor_IncludeFiles(t *testing.T) {
+	src := []byte("include manifest.mk\n" +
+		"include $(dir $(lastword $(MAKEFILE_LIST)))manifest.mk\n" +
+		"include $(wildcard $(CACHE_ROOT)/**/*.d)\n" +
+		"-include $(DEP) \\\n" +
+		"  tail.mk # note: other.mk\n" +
+		"sinclude $(ROOT)/rules.mk a.mk b.mk\n" +
+		"include = x\n" +
+		"include\tspaced.mk\t\n" +
+		"include stars\\#1.mk\n" +
+		"include inline.mk # other.mk\n" +
+		"DEP = a\n")
+	res, err := NewMakefileExtractor().Extract("Makefile", src)
+	require.NoError(t, err)
+	var got []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeImports {
+			got = append(got, ed.To)
+		}
+	}
+	assert.Equal(t, []string{
+		"unresolved::import::manifest.mk",
+		"unresolved::import::tail.mk",
+		"unresolved::import::$(ROOT)/rules.mk",
+		"unresolved::import::a.mk",
+		"unresolved::import::b.mk",
+		"unresolved::import::spaced.mk",
+		"unresolved::import::stars#1.mk",
+		"unresolved::import::inline.mk",
+	}, got)
+}
+
 func TestMakefileExtractor_EmptyInput(t *testing.T) {
 	res, err := NewMakefileExtractor().Extract("Makefile", []byte(""))
 	require.NoError(t, err)
