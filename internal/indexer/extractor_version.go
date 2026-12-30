@@ -54,7 +54,7 @@ var extractorVersions = map[string]int{
 	"mql":        2,  // the arguments of a call are counted without comments and without the commas in template arguments (was: unversioned, the implicit baseline 1)
 	"thrift":     2,  // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     4,  // signatures are the declared header with its real parameter list; every clause of a function records its calls, including `, do:` clauses, and same-named functions of separate top-level `defimpl` or `defprotocol` blocks keep their own node (was: Phoenix plug and HEEx component edges are emitted in a stable order)
-	"haskell":    2,  // two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)
+	"haskell":    3,  // infix and parenthesized operator definitions and signatures are named after their operator instead of their left argument (was: two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1))
 	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
 	"ruby":       4,  // setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))

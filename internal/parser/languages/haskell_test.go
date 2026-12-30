@@ -110,3 +110,38 @@ instance Show B where
 		"a.hs::instance:Show_L7": {"unresolved::Show"},
 	}, implements)
 }
+
+func TestHaskellExtractor_InfixOperators(t *testing.T) {
+	src := []byte("module Ops where\n\n" +
+		"(~~>) :: a -> b -> (a, b)\n" +
+		"a ~~> b = (a, b)\n\n" +
+		"lhs <~> rhs = (lhs, rhs)\n\n" +
+		"x `op` y = x + y\n\n" +
+		"(p, q) <*> r = (p, q, r)\n\n" +
+		"(<+>) u v = u + v\n\n" +
+		"(m <<< n) k = (m, n, k)\n\n" +
+		"f (h : t) = h\n")
+	result, err := NewHaskellExtractor().Extract("Ops.hs", src)
+	require.NoError(t, err)
+
+	funcs := nodesOfKind(result.Nodes, graph.KindFunction)
+	names := make([]string, len(funcs))
+	for i, f := range funcs {
+		names[i] = f.Name
+	}
+	assert.Contains(t, names, "~~>")
+	assert.Contains(t, names, "<~>")
+	assert.Contains(t, names, "op")
+	assert.Contains(t, names, "<*>")
+	assert.Contains(t, names, "<+>")
+	assert.Contains(t, names, "<<<")
+	assert.Contains(t, names, "f")
+
+	assert.NotContains(t, names, "lhs")
+	assert.NotContains(t, names, "x")
+	assert.NotContains(t, names, "p")
+	assert.NotContains(t, names, "m")
+	assert.NotContains(t, names, "(~~>)")
+	assert.NotContains(t, names, "(<+>)")
+	assert.NotContains(t, names, "`op`")
+}
