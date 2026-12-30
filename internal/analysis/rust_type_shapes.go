@@ -36,6 +36,191 @@ func compareRustShape(n *graph.Node, proposal string) SignatureMatch {
 type rustShapeCheck struct {
 	notes []string
 	sites []ContractViolation
+	// otherChanges records any proven change beyond the item's own
+	// visibility (fields/variants added or removed, a type changed, a
+	// payload form change); it gates the visibility-only classification.
+	otherChanges bool
+}
+
+// itemVisibilityChange classifies the item-level visibility change
+// between the indexed declaration and a proposal. It returns the
+// direction ("widened", "narrowed" or "changed" for an incomparable
+// scope) and a ready-made note, or empty strings when the canonical
+// visibilities are equal.
+func itemVisibilityChange(n *graph.Node, newVis string) (dir, note string) {
+	oldVis, newVis := oldItemVisibility(n), normalizeVisibility(newVis)
+	dir = classifyVisibility(oldVis, newVis)
+	if dir == "" {
+		return "", ""
+	}
+	return dir, fmt.Sprintf("%s visibility %s (%s -> %s)", n.ID, dir, displayVis(oldVis), displayVis(newVis))
+}
+
+func oldItemVisibility(n *graph.Node) string {
+	if vis, ok := n.Meta["rust_visibility"].(string); ok && vis != "" {
+		return normalizeVisibility(vis)
+	}
+	// No exact record: keep the coarse graph scope uncertain rather
+	// than inventing pub(crate) for every scoped form.
+	switch coarse, _ := n.Meta["visibility"].(string); coarse {
+	case "public":
+		return "pub"
+	case "internal":
+		return "pub(scoped)"
+	default:
+		return ""
+	}
+}
+
+func displayVis(vis string) string {
+	if vis == "" {
+		return "private"
+	}
+	return vis
+}
+
+func normalizeVisibility(vis string) string {
+	switch vis {
+	case "pub(self)", "pub(in self)":
+		return ""
+	case "pub(in crate)":
+		return "pub(crate)"
+	case "pub(in super)":
+		return "pub(super)"
+	default:
+		return vis
+	}
+}
+
+// visScope is a visibility scope resolved against the item's module:
+// the subtree rooted at the module `ups` ancestors above the item's
+// module (visAboveRoot for the crate root), then down `suffix`.
+// Textual path prefixes do not compare scopes — pub(super) to
+// pub(in super::super) climbs one more ancestor and widens, while
+// pub(in super::foo) descends into the parent and narrows.
+type visScope struct {
+	ups    int
+	suffix string // "::"-joined, "" for the anchor module itself
+}
+
+const visAboveRoot = 1 << 30
+
+const (
+	visSubsetUnknown = iota
+	visSubsetYes
+	visSubsetNo
+)
+
+// parseVisScope resolves a canonical visibility spelling to a scope.
+// Spellings it cannot resolve conservatively (a plain relative path,
+// or super/self/crate reappearing below the anchor) report false, and
+// the caller classifies those as an undetermined change.
+func parseVisScope(vis string) (visScope, bool) {
+	switch vis = normalizeVisibility(vis); vis {
+	case "":
+		return visScope{ups: 0}, true
+	case "pub(crate)":
+		return visScope{ups: visAboveRoot}, true
+	case "pub(super)":
+		return visScope{ups: 1}, true
+	}
+	path, ok := strings.CutPrefix(vis, "pub(in ")
+	if !ok || !strings.HasSuffix(path, ")") {
+		return visScope{}, false
+	}
+	segs := strings.Split(strings.TrimSuffix(path, ")"), "::")
+	scope := visScope{}
+	i := 0
+	switch segs[0] {
+	case "crate":
+		scope.ups, i = visAboveRoot, 1
+	case "self":
+		i = 1
+	case "super":
+		for i < len(segs) && segs[i] == "super" {
+			scope.ups++
+			i++
+		}
+	default:
+		return visScope{}, false
+	}
+	for _, seg := range segs[i:] {
+		if seg == "" || seg == "super" || seg == "self" || seg == "crate" {
+			return visScope{}, false
+		}
+	}
+	scope.suffix = strings.Join(segs[i:], "::")
+	return scope, true
+}
+
+// visScopeSubset reports whether scope a is contained in scope b, or
+// certainly is not, or the comparison is undetermined without knowing
+// the module names between the two anchors.
+func visScopeSubset(a, b visScope) int {
+	// An exact crate-root anchor and a finite ancestor anchor with no
+	// suffix can coincide — pub(super) is pub(crate) for an item in a
+	// direct child of the root, private is pub(crate) at the root
+	// itself — so neither containment is certain between them.
+	if a.suffix == "" && b.suffix == "" && (a.ups == visAboveRoot) != (b.ups == visAboveRoot) {
+		return visSubsetUnknown
+	}
+	if b.suffix == "" {
+		if a.ups <= b.ups {
+			return visSubsetYes
+		}
+		return visSubsetNo
+	}
+	if a.ups == b.ups {
+		if a.suffix == b.suffix || strings.HasPrefix(a.suffix, b.suffix+"::") {
+			return visSubsetYes
+		}
+		return visSubsetNo
+	}
+	if a.ups > b.ups {
+		return visSubsetNo
+	}
+	return visSubsetUnknown
+}
+
+func classifyVisibility(oldVis, newVis string) string {
+	oldVis, newVis = normalizeVisibility(oldVis), normalizeVisibility(newVis)
+	if oldVis == newVis {
+		return ""
+	}
+	if oldVis == "pub(scoped)" || newVis == "pub(scoped)" {
+		// pub covers every scoped form; no other direction is certain.
+		switch {
+		case newVis == "pub":
+			return "widened"
+		case oldVis == "pub":
+			return "narrowed"
+		default:
+			return "changed"
+		}
+	}
+	if newVis == "pub" {
+		return "widened"
+	}
+	if oldVis == "pub" {
+		return "narrowed"
+	}
+	oldScope, oldOK := parseVisScope(oldVis)
+	newScope, newOK := parseVisScope(newVis)
+	if !oldOK || !newOK {
+		return "changed"
+	}
+	newInOld := visScopeSubset(newScope, oldScope)
+	oldInNew := visScopeSubset(oldScope, newScope)
+	switch {
+	case newInOld == visSubsetYes && oldInNew == visSubsetYes:
+		return "" // different spellings, same resolved scope
+	case newInOld == visSubsetYes && oldInNew == visSubsetNo:
+		return "narrowed"
+	case oldInNew == visSubsetYes && newInOld == visSubsetNo:
+		return "widened"
+	default:
+		return "changed"
+	}
 }
 
 func (r *VerifyResult) checkRustShape(g graph.Reader, n *graph.Node, proposal string) {
@@ -57,6 +242,7 @@ func (r *VerifyResult) checkRustShape(g graph.Reader, n *graph.Node, proposal st
 	}
 
 	var check rustShapeCheck
+	visDir, visNote := itemVisibilityChange(n, decl.Visibility)
 	incoming := g.GetInEdges(n.ID)
 	members := rustShapeMembers(g, map[string][]*graph.Edge{n.ID: incoming})
 	if kind == "struct" {
@@ -68,6 +254,31 @@ func (r *VerifyResult) checkRustShape(g graph.Reader, n *graph.Node, proposal st
 	// changed declaration: e.g. macro expansions and unbound uses are absent.
 	if len(check.sites) == MaxVerifiedCallers {
 		check.notes = append(check.notes, fmt.Sprintf("at most %d conflicts are reported", MaxVerifiedCallers))
+	}
+	if visNote != "" {
+		// Visibility-only means the item-visibility-stripped forms
+		// match (generics, bounds and attributes included) and no
+		// other proven change was found. It is still reported as
+		// unverified below: narrowing must never read as safe, and
+		// shape facts never prove a change safe.
+		noVis, _ := n.Meta["rust_no_vis_hash"].(string)
+		visibilityOnly := noVis != "" && noVis == decl.NoVisDigest && !check.otherChanges && len(check.sites) == 0
+		if visibilityOnly {
+			category := "scope-undetermined"
+			if visDir == "widened" || visDir == "narrowed" {
+				category = visDir + " only"
+			}
+			visNote = "visibility-only change (" + category + "): " + visNote
+		}
+		onlyNote := len(check.notes) == 0 && len(check.sites) == 0
+		check.notes = append(check.notes, visNote)
+		if onlyNote && !visibilityOnly && noVis != "" && noVis != decl.NoVisDigest {
+			// The stripped forms differ, so something beyond the
+			// modifier also changed even though no field change
+			// was proven; say so instead of letting the
+			// visibility line read as the whole change.
+			check.notes = append(check.notes, "other declaration text changed")
+		}
 	}
 	if len(check.notes) == 0 {
 		check.notes = append(check.notes, "no proven field or variant changes; types, visibility and bounds may differ")
@@ -124,6 +335,7 @@ func (c *rustShapeCheck) enum(g graph.Reader, n *graph.Node, proposed map[string
 	}
 	addition := ""
 	if len(added) != 0 {
+		c.otherChanges = true
 		slices.Sort(added)
 		addition = "added variant " + strings.Join(added, ", ") + " in " + n.ID
 		c.notes = append(c.notes, addition+"; check match exhaustiveness")
@@ -134,6 +346,7 @@ func (c *rustShapeCheck) enum(g graph.Reader, n *graph.Node, proposed map[string
 		v := variants[name]
 		payload, exists := proposed[name]
 		if !exists {
+			c.otherChanges = true
 			c.notes = append(c.notes, "removed variant "+v.ID)
 		}
 		for _, e := range incoming[v.ID] {
@@ -167,9 +380,16 @@ func (c *rustShapeCheck) payload(n *graph.Node, proposed rustshape.Payload, memb
 	if oldForm != "" && oldForm != proposed.Form {
 		formChange = fmt.Sprintf("%s payload changed from %s to %s", id, oldForm, proposed.Form)
 		c.notes = append(c.notes, formChange)
-	} else if proposed.Tuple != "" && n.Meta["rust_tuple"] != proposed.Tuple {
-		c.notes = append(c.notes, id+" tuple field types need review")
+		c.otherChanges = true
 	}
+	// Tuple slots are fields named by position in both the graph and
+	// the proposal, so the field diff below covers them: an unchanged
+	// slot is equal, a retyped slot is a type needs-review note, and
+	// neither is a removal. Across a tuple-to-tuple arity change that
+	// diff would invent added/removed slots, so it is skipped there
+	// and the form change above carries the finding; across other
+	// form changes (tuple to named, unit to named, …) the added and
+	// removed named fields are real and stay in the diff.
 	oldFields := make(map[string]string)
 	for _, e := range incoming {
 		if e.Kind == graph.EdgeMemberOf {
@@ -179,19 +399,29 @@ func (c *rustShapeCheck) payload(n *graph.Node, proposed rustshape.Payload, memb
 		}
 	}
 	var added, removed []string
-	for name, typ := range proposed.Fields {
-		if old, exists := oldFields[name]; !exists {
-			added = append(added, name)
-			c.notes = append(c.notes, id+" added required field "+name)
-		} else if old != typ {
-			c.notes = append(c.notes, fmt.Sprintf("%s field %s type needs review: %s -> %s", id, name, old, typ))
+	bothTuples := strings.HasPrefix(oldForm, "tuple/") && strings.HasPrefix(proposed.Form, "tuple/")
+	if formChange == "" || !bothTuples {
+		for name, typ := range proposed.Fields {
+			old, exists := oldFields[name]
+			if !exists {
+				added = append(added, name)
+				c.notes = append(c.notes, id+" added required field "+name)
+				continue
+			}
+			if old != typ && !rustshape.TypeTextEqual(old, typ) {
+				c.otherChanges = true
+				c.notes = append(c.notes, fmt.Sprintf("%s field %s type needs review: %s -> %s", id, name, old, typ))
+			}
+		}
+		for name := range oldFields {
+			if _, ok := proposed.Fields[name]; !ok {
+				removed = append(removed, name)
+				c.notes = append(c.notes, id+" removed field "+name)
+			}
 		}
 	}
-	for name := range oldFields {
-		if _, ok := proposed.Fields[name]; !ok {
-			removed = append(removed, name)
-			c.notes = append(c.notes, id+" removed field "+name)
-		}
+	if len(added)+len(removed) > 0 {
+		c.otherChanges = true
 	}
 	if len(added)+len(removed) == 0 && formChange == "" {
 		return
