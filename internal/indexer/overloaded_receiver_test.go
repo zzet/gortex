@@ -144,7 +144,7 @@ class Order {
 		t.Cleanup(func() { require.NoError(t, store.Close()) })
 		return store
 	}
-	index := func(t *testing.T, store graph.Store, body, declarations string) (*MultiIndexer, string) {
+	index := func(t *testing.T, store graph.Store, body, declarations string, multiRepo bool) (*MultiIndexer, string) {
 		t.Helper()
 		dir := t.TempDir()
 		writeFileMk(t, filepath.Join(dir, "shop/Catalog.java"), declarations)
@@ -164,6 +164,12 @@ class Order {
 		mi.SetSemanticManager(mgr)
 		_, err = mi.TrackRepo(config.RepoEntry{Name: "repo", Path: dir})
 		require.NoError(t, err)
+		if multiRepo {
+			sibling := t.TempDir()
+			writeFileMk(t, filepath.Join(sibling, "other/Sibling.java"), "package other; class Sibling {}")
+			_, err = mi.TrackRepo(config.RepoEntry{Name: "other", Path: sibling})
+			require.NoError(t, err)
+		}
 		return mi, path
 	}
 	calls := func(g graph.Store, method string) []string {
@@ -176,36 +182,42 @@ class Order {
 		return out
 	}
 	shifted := strings.Replace(order, "package shop;", "package shop;\n", 1)
+	moved := strings.Replace(catalog, "package shop;", "package shop;\n", 1)
+	// several already has a three-argument call to reuse. Changing one
+	// instead would leave no matching key in that method, so the workspace
+	// pass still picks the first overload (#3527).
 	changed := strings.Replace(order, "Amount.parse(1, 2)", "Amount.parse(1, 2, 3)", 1)
 	for _, tc := range []struct {
-		name, before, after string
-		editCatalog         bool
+		name, before, after, declarations string
+		multiRepo                         bool
 	}{
-		{"insert blank line", order, shifted, false},
-		{"remove blank line", shifted, order, false},
-		{"same line, different argument count", order, changed, false},
-		{"declaration file trailing blank", order, order, true},
+		{"insert blank line", order, shifted, catalog, false},
+		{"remove blank line", shifted, order, catalog, false},
+		{"same line, different argument count", order, changed, catalog, false},
+		{"declaration file trailing blank", order, order, catalog + "\n", false},
+		{"move declarations", order, order, moved, false},
+		{"insert blank line with another repo", order, shifted, catalog, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fresh := open(t, filepath.Join(t.TempDir(), "fresh.sqlite"))
-			declarations := catalog
-			if tc.editCatalog {
-				declarations += "\n"
+			index(t, fresh, tc.after, tc.declarations, tc.multiRepo)
+			two, three := "Amount.parse_L5", "Amount.parse_L6"
+			if tc.declarations == moved {
+				two, three = "Amount.parse_L6", "Amount.parse_L7"
 			}
-			index(t, fresh, tc.after, declarations)
 			several := calls(fresh, "several")
 			require.Len(t, several, 2)
-			require.Contains(t, strings.Join(several, " "), "Amount.parse_L6")
+			require.Contains(t, strings.Join(several, " "), three)
 			if tc.after == changed {
 				for _, row := range several {
-					require.Contains(t, row, "Amount.parse_L6")
+					require.Contains(t, row, three)
 				}
 			} else {
-				require.Contains(t, strings.Join(several, " "), "Amount.parse_L5")
+				require.Contains(t, strings.Join(several, " "), two)
 			}
 			one := calls(fresh, "one")
 			require.Len(t, one, 1)
-			require.Contains(t, one[0], "Amount.parse_L5")
+			require.Contains(t, one[0], two)
 			areas := calls(fresh, "areas")
 			require.Len(t, areas, 3)
 			for _, row := range areas {
@@ -220,10 +232,10 @@ class Order {
 			dbPath := filepath.Join(t.TempDir(), "index.sqlite")
 			t.Run("save", func(t *testing.T) {
 				store := open(t, dbPath)
-				mi, path := index(t, store, tc.before, catalog)
-				if tc.editCatalog {
+				mi, path := index(t, store, tc.before, catalog, tc.multiRepo)
+				if tc.declarations != catalog {
 					path = filepath.Join(filepath.Dir(path), "Catalog.java")
-					bumpMtime(t, path, declarations)
+					bumpMtime(t, path, tc.declarations)
 				} else {
 					bumpMtime(t, path, tc.after)
 				}
