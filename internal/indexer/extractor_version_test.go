@@ -936,3 +936,17 @@ func TestFilesReadTogetherAreReadAgainAfterV06415(t *testing.T) {
 		}
 	}
 }
+
+func TestNimExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"src/app.nim", "config.nims", "app.nimble"} {
+		if got := ExtractorLangForFile(path); got != "nim" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|nim@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "nim")); !reflect.DeepEqual(got, []string{"nim"}) {
+		t.Fatalf("an index without a Nim version must restage Nim only: got %v", got)
+	}
+}
