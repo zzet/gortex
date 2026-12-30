@@ -312,3 +312,41 @@ func TestNetworkPathOutsideRoots(t *testing.T) {
 		}
 	}
 }
+
+func TestRealPathEscapesAgreesWithResolutionOnWindows(t *testing.T) {
+	base := t.TempDir()
+	root, outside := filepath.Join(base, "Root"), filepath.Join(base, "outside")
+	mustMkdir(t, filepath.Join(root, "pkg"))
+	mustMkdir(t, outside)
+	mustWriteFile(t, filepath.Join(root, "pkg", "a.go"))
+	mustWriteFile(t, filepath.Join(outside, "a.go"))
+	mustJunction(t, root, filepath.Join(base, "alias"))
+	mustJunction(t, base, filepath.Join(base, "parent"))
+
+	otherDrive := "Q:"
+	if strings.EqualFold(filepath.VolumeName(base), otherDrive) {
+		otherDrive = "R:"
+	}
+	check := func(name, path, root string, want bool) {
+		t.Helper()
+		if got, full := RealPathEscapes(path, root), resolvedPathEscapes(path, root); got != want || full != want {
+			t.Errorf("%s: RealPathEscapes = %v, by resolution %v, want %v", name, got, full, want)
+		}
+	}
+	file := filepath.Join(root, "pkg", "a.go")
+	check("a plain file", file, root, false)
+	check("another letter case below the root", filepath.Join(root, "PKG", "A.go"), root, false)
+	check("another letter case of the root", filepath.Join(base, "rOOT", "pkg", "a.go"), root, false)
+	check("another letter case of the drive", strings.ToLower(file[:1])+file[1:], root, false)
+	check("forward slashes", filepath.ToSlash(file), root, false)
+	check("a root that is a junction", filepath.Join(base, "alias", "pkg", "a.go"), filepath.Join(base, "alias"), false)
+	check("a root beneath a junction", filepath.Join(base, "parent", "Root", "pkg", "a.go"), filepath.Join(base, "parent", "Root"), false)
+	check("the root's junction against the root", filepath.Join(base, "alias", "pkg", "a.go"), root, false)
+	check("a path on another drive", otherDrive+`\pkg\a.go`, root, true)
+
+	if err := os.Rename(filepath.Join(root, "pkg"), filepath.Join(root, "kept")); err != nil {
+		t.Fatal(err)
+	}
+	mustJunction(t, outside, filepath.Join(root, "pkg"))
+	check("a parent replaced by a junction out of the root", file, root, true)
+}
