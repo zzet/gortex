@@ -23,6 +23,43 @@ func TestTSExtractor_Function(t *testing.T) {
 	assert.Equal(t, "greet", funcs[0].Name)
 }
 
+func TestTSExtractor_GeneratorDeclarations(t *testing.T) {
+	src := []byte(`function* values() {
+  yield 1;
+}
+
+export async function* withMaxDuration<T>(value: T) {
+  yield value;
+}
+`)
+	for _, path := range []string{"stream.ts", "stream.tsx"} {
+		t.Run(path, func(t *testing.T) {
+			e := NewTypeScriptExtractor()
+			result, err := e.Extract(path, src)
+			require.NoError(t, err)
+
+			funcs := nodesOfKind(result.Nodes, graph.KindFunction)
+			require.Len(t, funcs, 2)
+			byName := make(map[string]*graph.Node, len(funcs))
+			for _, fn := range funcs {
+				byName[fn.Name] = fn
+			}
+
+			syncGenerator := byName["values"]
+			require.NotNil(t, syncGenerator)
+			assert.Equal(t, VisibilityPrivate, syncGenerator.Meta["visibility"])
+			assert.Equal(t, "function* values()", syncGenerator.Meta["signature"])
+
+			asyncGenerator := byName["withMaxDuration"]
+			require.NotNil(t, asyncGenerator)
+			assert.Equal(t, path+"::withMaxDuration", asyncGenerator.ID)
+			assert.Equal(t, VisibilityPublic, asyncGenerator.Meta["visibility"])
+			assert.Equal(t, "async function* withMaxDuration<T>(value: T)", asyncGenerator.Meta["signature"])
+			assert.Equal(t, 1, asyncGenerator.Meta[graph.MetaParamCount])
+		})
+	}
+}
+
 func TestTSExtractor_ArrowFunction(t *testing.T) {
 	src := []byte(`const handler = () => {
   console.log("hello");

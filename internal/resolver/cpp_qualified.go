@@ -20,8 +20,8 @@ type cppScope struct {
 	dependent bool
 }
 
-func cppScopeOfCall(e *graph.Edge) cppScope {
-	name, global := strings.CutPrefix(scopeMetaString(e.Meta, MetaScopeQualifier), "::")
+func cppScopeOfCall(e *graph.Edge, key string) cppScope {
+	name, global := strings.CutPrefix(scopeMetaString(e.Meta, key), "::")
 	s := cppScope{
 		name: name, global: global,
 		dependent: strings.HasPrefix(name, "typename::") || strings.HasPrefix(name, "decltype("),
@@ -53,7 +53,7 @@ func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, candidates []*graph.No
 	candidates = slices.DeleteFunc(slices.Clone(candidates), func(c *graph.Node) bool {
 		return c.Kind != graph.KindFunction && c.Kind != graph.KindMethod
 	})
-	scope := cppScopeOfCall(e)
+	scope := cppScopeOfCall(e, MetaScopeQualifier)
 	fits, proven := r.cppQualifiedCandidates(e, scope, candidates)
 	args := scopePositionalArgHints(e.Meta)
 	if len(fits) > 0 {
@@ -69,6 +69,68 @@ func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, candidates []*graph.No
 			proven = false
 		}
 	}
+	r.linkCppCall(e, args, fits, proven, stats)
+}
+
+// resolveCppTemporaryCall links a C++ call like `T(1).c()` to a method of the
+// class T, or of its bases, and reports whether it settled the call. If T can't
+// be found or is a function, the call is like any other on an object.
+func (r *Resolver) resolveCppTemporaryCall(e *graph.Edge, candidates []*graph.Node, stats *ResolveStats) bool {
+	if scopeMetaString(e.Meta, MetaScopeTemporary) == "" {
+		return false
+	}
+	scope := cppScopeOfCall(e, MetaScopeTemporary)
+	if scope.dependent {
+		return false
+	}
+	named := r.cachedFindNodesByNameInRepoForEdge(scope.class, r.callerRepoPrefix(e), e)
+	if slices.ContainsFunc(named, func(n *graph.Node) bool { return r.cppMakesObject(e, n) }) {
+		return false
+	}
+	classes := selectNodes(named, func(n *graph.Node) bool { return n.Kind == graph.KindType && n.Language == "cpp" })
+	if scope.outer != "" {
+		// A library can have a class or a function of that name: `std::move(a).c()`.
+		// One whose namespace a macro opens has to be in a path like include/fmt.
+		inside, _ := scope.find(scope.outer, classes, cppHasNamespace)
+		if len(inside) == 0 {
+			inside = selectNodes(classes, func(c *graph.Node) bool {
+				return r.cppSharesPartOf(scope.outer, c) && cppHasNamespace(c, func(ns string) bool {
+					return ns == "" || strings.HasSuffix(scope.outer, "::"+ns)
+				})
+			})
+		}
+		classes = inside
+	}
+	if len(classes) == 0 {
+		return false
+	}
+	args := scopePositionalArgHints(e.Meta)
+	fits, proven := r.cppScopeMethods(e, scope, candidates)
+	if fits = cppTakingArgs(args, fits); len(fits) == 0 {
+		return false
+	}
+	r.linkCppCall(e, args, fits, proven, stats)
+	return true
+}
+
+// cppMakesObject reports whether a call of n's name, like `T(1)`, may be one of n
+// and not of a constructor.
+func (r *Resolver) cppMakesObject(e *graph.Edge, n *graph.Node) bool {
+	class := cppClassOf(n)
+	switch n.Kind {
+	case graph.KindFunction:
+		_, last := splitQualifiedFunctionName(scopeMetaString(n.Meta, MetaScopeNamespace))
+		return class != n.Name && last != n.Name
+	case graph.KindMethod:
+		caller := r.cachedGetNode(e.From)
+		return class != n.Name && caller != nil && class == callerEnclosingClass(caller)
+	}
+	return false
+}
+
+// linkCppCall links e to the one of fits that takes args best. If the scope of
+// the call doesn't prove that it is one of them, the link is a guess.
+func (r *Resolver) linkCppCall(e *graph.Edge, args []string, fits []*graph.Node, proven bool, stats *ResolveStats) {
 	if len(fits) == 0 {
 		stats.Unresolved++
 		return
@@ -203,15 +265,8 @@ func (r *Resolver) cppQualifiedCandidates(e *graph.Edge, scope cppScope, candida
 	if scope.dependent {
 		return nil, false
 	}
-	for _, ns := range []string{cppJoinScope(scope.lookup[0][0], scope.outer), scope.outer} {
-		methods := r.cppClassMethods(e, scope.class, ns, candidates)
-		if len(methods) == 0 {
-			continue
-		}
-		if exact, one := scope.find(scope.outer, methods, cppHasNamespace); len(exact) > 0 {
-			return exact, one
-		}
-		return methods, !scope.global
+	if methods, proven := r.cppScopeMethods(e, scope, candidates); len(methods) > 0 {
+		return methods, proven
 	}
 	fits, proven := scope.namespaceMembers(candidates)
 	if proven {
@@ -238,6 +293,22 @@ func (r *Resolver) cppQualifiedCandidates(e *graph.Edge, scope cppScope, candida
 			return ns == "" && !isClass || ns != "" && strings.HasSuffix(scope.name, "::"+ns)
 		})
 	}))
+}
+
+// cppScopeMethods returns the candidates that are methods of the class that scope
+// means. It reports false when they may as well be in another class.
+func (r *Resolver) cppScopeMethods(e *graph.Edge, scope cppScope, candidates []*graph.Node) ([]*graph.Node, bool) {
+	for _, ns := range []string{cppJoinScope(scope.lookup[0][0], scope.outer), scope.outer} {
+		methods := r.cppClassMethods(e, scope.class, ns, candidates)
+		if len(methods) == 0 {
+			continue
+		}
+		if exact, one := scope.find(scope.outer, methods, cppHasNamespace); len(exact) > 0 {
+			return exact, one
+		}
+		return methods, !scope.global
+	}
+	return nil, false
 }
 
 // cppLikeliest returns those of fits, whose namespace isn't fully known, that
@@ -380,8 +451,12 @@ func cppInNamespace(n *graph.Node, match func(ns string) bool) bool {
 // also names the namespace, the class or the path of target, or the path of a
 // project header it includes. So `fmt::format()` may end in include/fmt/format.h or in the
 // src/format.cc that includes it. A target that the file of the call includes is
-// kept too.
+// kept too. For a call on a temporary, it has to be a method of that class.
 func (r *Resolver) cppQualifierGuardKeep(e *graph.Edge, target *graph.Node) bool {
+	if made := scopeMetaString(e.Meta, MetaScopeTemporary); made != "" {
+		_, class := splitQualifiedFunctionName(made)
+		return callerEnclosingClass(target) == class
+	}
 	qualifier := scopeMetaString(e.Meta, MetaScopeQualifier)
 	if qualifier == "" {
 		return false
