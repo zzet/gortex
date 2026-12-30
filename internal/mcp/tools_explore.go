@@ -1126,6 +1126,11 @@ func exploreDraftGenericCandidate(n *graph.Node, source string) bool {
 	if n == nil {
 		return false
 	}
+	// Use the symbol kind for interfaces, traits, and protocols. Their
+	// keywords can also occur inside a concrete callable's body.
+	if n.Kind == graph.KindInterface {
+		return true
+	}
 	nameTerms := rerank.Tokenize(n.Name)
 	if len(nameTerms) > 0 && len(nameTerms) <= 3 {
 		switch strings.ToLower(nameTerms[0]) {
@@ -1136,11 +1141,6 @@ func exploreDraftGenericCandidate(n *graph.Node, source string) bool {
 
 	retrieval := n.RetrievalMetadata()
 	declaration := strings.ToLower(strings.TrimSpace(retrieval.Signature + "\n" + source))
-	for _, keyword := range []string{"interface ", "trait ", "protocol "} {
-		if strings.Contains(declaration, keyword) {
-			return true
-		}
-	}
 	trimmed := strings.TrimSpace(declaration)
 	if strings.HasSuffix(trimmed, ";") && (strings.Contains(trimmed, "(") || strings.Contains(trimmed, " function ")) {
 		return true
