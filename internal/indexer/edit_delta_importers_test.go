@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 )
@@ -28,13 +29,14 @@ type importersCase struct {
 	dependents []string
 	// implements is a save that moves implements links of other files. The walk
 	// takes those files too, for the builds that need it; a delta works these
-	// links out over the whole view.
+	// links out over the whole view. It leaves out what the Go type check would
+	// add to a new one, so here the links are compared without their metadata.
 	implements bool
 }
 
 // runImportersCases saves each case in a worktree. The save has to derive
-// exactly the named files again, and the links of every file it did not change
-// have to be those of an index of the whole tree. The plan is also held to the
+// exactly the named files again, and every row of a file it did not change, with
+// what the Go type check adds, has to be that of an index of the whole tree. The plan is also held to the
 // closure walk's.
 func runImportersCases(t *testing.T, registry func() *parser.Registry, cases []importersCase) {
 	t.Helper()
@@ -50,7 +52,9 @@ func runImportersCases(t *testing.T, registry func() *parser.Registry, cases []i
 				require.NoError(t, os.Remove(filepath.Join(f.worktree, filepath.FromSlash(c.remove))))
 			}
 			recordLastEditDelta(nil)
-			require.True(t, coordinatorReconcile(t, co).DirtyBuilt)
+			out := coordinatorReconcile(t, co)
+			require.True(t, out.DirtyBuilt)
+			require.Equal(t, strings.HasSuffix(c.file, ".go"), goTypesRan(out.DirtyWork))
 			delta := LastEditDeltaReport()
 			require.NotNil(t, delta)
 			require.Equal(t, c.remove != "", delta.DependentsWalked)
@@ -60,17 +64,30 @@ func runImportersCases(t *testing.T, registry func() *parser.Registry, cases []i
 			defer view.Close()
 			clean := builderOpenStore(t, "clean")
 			semanticIndexOver(mgr, registry)(t, clean, f.worktree)
-			require.Equal(t, linksOfOtherFiles(clean, c.file), linksOfOtherFiles(view.Reader, c.file))
+			require.Equal(t, rowsOfOtherFiles(clean, c.file, !c.implements), rowsOfOtherFiles(view.Reader, c.file, !c.implements))
 		})
 	}
 }
 
-// linksOfOtherFiles renders the links recorded at every file but saved. What a
-// placeholder without a file has is left out.
-func linksOfOtherFiles(r graph.Reader, saved string) []string {
+// rowsOfOtherFiles renders the links recorded at every file but saved, and if
+// whole the nodes too, all with their metadata. What a placeholder has is left
+// out: a delta can keep one that nothing points at any more.
+func rowsOfOtherFiles(r graph.Reader, saved string, whole bool) []string {
+	other := func(file string) bool {
+		return strings.HasPrefix(file, builderRepoPrefix+"/") && file != builderRepoPrefix+"/"+saved
+	}
 	var out []string
+	for _, n := range r.AllNodes() {
+		if whole && other(n.FilePath) {
+			out = append(out, builderRenderNode(n))
+		}
+	}
 	for _, e := range r.AllEdges() {
-		if e.FilePath != "" && e.FilePath != builderRepoPrefix+"/"+saved {
+		switch {
+		case !other(e.FilePath):
+		case whole:
+			out = append(out, builderRenderEdge(e))
+		default:
 			out = append(out, fmt.Sprintf("%s:%d %s %s -> %s", e.FilePath, e.Line, e.Kind, e.From, e.To))
 		}
 	}
@@ -170,6 +187,13 @@ func TestEditDeltaGoImportersThatSpellTheNewName(t *testing.T) {
 			implements: true,
 		},
 		{
+			// Only c calls it, and b, which embeds the type, never spells it.
+			name: "a type embedded in another package gains a method",
+			tree: tree(map[string]string{"a/a.go": two, "a/keep.go": keep, "b/b.go": "package b\n\nimport \"example.com/deps/a\"\n\n// D has what T1 has.\ntype D struct{ a.T1 }\n",
+				"c/c.go": "package c\n\nimport \"example.com/deps/b\"\n\n// Use waits for Fresh.\nfunc Use(d b.D) int { return d.Fresh() }\n"}),
+			file: "a/a.go", content: two + "\n// Fresh is new.\nfunc (T1) Fresh() int { return 3 }\n", dependents: []string{"c/c.go"},
+		},
+		{
 			name: "an alias moves that another file of the package returns",
 			tree: tree(map[string]string{"a/a.go": "package a\n\n// Chosen is one.\ntype Chosen = T1\n", "a/keep.go": keep, "a/t.go": two,
 				"a/mid.go": "package a\n\n// Mid embeds it.\ntype Mid struct{ Chosen }\n",
@@ -211,6 +235,7 @@ func TestEditDeltaTypeScriptImportersThatSpellTheNewName(t *testing.T) {
 		old   = "export function old(): number { return 1 }\n"
 		fresh = "export function fresh(): number { return 2 }\n"
 		shape = "export interface Shape {\n  area(): number\n}\nexport function side(): number { return 1 }\n"
+		base  = "export class Base {\n  old(): number { return 1 }\n}\n"
 	)
 	tree := func(files map[string]string) map[string]string {
 		files["web/a.ts"] = old
@@ -243,6 +268,17 @@ func TestEditDeltaTypeScriptImportersThatSpellTheNewName(t *testing.T) {
 			implements: true,
 		},
 		{
+			name: "a base class gains a method that only the user of a subclass calls",
+			tree: tree(map[string]string{"web/base.ts": base, "web/child.ts": "import { Base } from './base'\nexport class Child extends Base {}\n",
+				"lib/b.ts": use("import { Child } from '../web/child'", "new Child().fresh")}),
+			file: "web/base.ts", content: strings.Replace(base, "{\n", "{\n  fresh(): number { return 2 }\n", 1), dependents: []string{"lib/b.ts"},
+		},
+		{
+			name: "a class gains a constructor",
+			tree: tree(map[string]string{"web/base.ts": base, "lib/b.ts": "import { Base } from '../web/base'\nexport function use(): Base { return new Base() }\n"}),
+			file: "web/base.ts", content: strings.Replace(base, "{\n", "{\n  constructor() {}\n", 1),
+		},
+		{
 			name: "a default export takes every importer",
 			tree: tree(map[string]string{"web/b.ts": use("import nice from './a'", "nice")}),
 			file: "web/a.ts", content: old + "export default function fresh(): number { return 2 }\n",
@@ -260,7 +296,11 @@ func TestEditDeltaPythonImportersThatSpellTheNewName(t *testing.T) {
 		files["app/a.py"] = old
 		return importedBy(files, "app/f%d.py", "from app.a import old\n\n\ndef f%d():\n    return old()\n")
 	}
-	const impl = "def alpha():\n    return 1\n\n\ndef beta():\n    return 2\n"
+	const (
+		impl  = "def alpha():\n    return 1\n\n\ndef beta():\n    return 2\n"
+		base  = "class Base:\n    def old(self):\n        return 1\n"
+		child = "from app.base import Base\n\n\nclass Child(Base):\n    pass\n"
+	)
 	runImportersCases(t, extractorsRegistry(languages.NewPythonExtractor()), []importersCase{
 		{
 			name: "the package takes a name from elsewhere",
@@ -277,6 +317,25 @@ func TestEditDeltaPythonImportersThatSpellTheNewName(t *testing.T) {
 			name: "through a package that renames it",
 			tree: tree(map[string]string{"app/__init__.py": "from app.a import fresh as nice\n", "lib/b.py": "from app import nice\n\n\ndef use():\n    return nice()\n"}),
 			file: "app/a.py", content: old + fresh, dependents: []string{"app/__init__.py", "lib/b.py"},
+		},
+		{
+			// Python finds the name there, but the index follows an import *
+			// only in a package's __init__.py.
+			name: "through the import * of a plain module",
+			tree: tree(map[string]string{"app/__init__.py": "", "app/b.py": "from app.a import *\n", "lib/b.py": "from app.b import fresh\n\n\ndef use():\n    return fresh()\n"}),
+			file: "app/a.py", content: old + fresh,
+		},
+		{
+			name: "a base class gains a method that only the user of a subclass calls",
+			tree: tree(map[string]string{"app/__init__.py": "", "app/base.py": base, "app/child.py": child,
+				"lib/b.py": "from app.child import Child\n\n\ndef use():\n    v = Child()\n    return v.fresh()\n"}),
+			file: "app/base.py", content: base + "\n    def fresh(self):\n        return 2\n", dependents: []string{"lib/b.py"},
+		},
+		{
+			name: "a class gains a constructor",
+			tree: tree(map[string]string{"app/__init__.py": "", "app/base.py": base, "app/child.py": child,
+				"lib/b.py": "from app.base import Base\n\n\ndef use():\n    return Base()\n"}),
+			file: "app/base.py", content: base + "\n    def __init__(self):\n        self.x = 1\n",
 		},
 	})
 }
@@ -336,44 +395,120 @@ func extractorsRegistry(extractors ...parser.Extractor) func() *parser.Registry 
 	}
 }
 
+// Every file of a package mentions a name that the one before it declares. A
+// file is read to see its words, and again when one of them turns out to move.
+func TestEditDeltaReadsAChainOfDeclarationsOnce(t *testing.T) {
+	const files = 12
+	tree := map[string]string{"go.mod": "module example.com/deps\n\ngo 1.22\n",
+		"a/a.go": "package a\n\n// T1 is one.\ntype T1 struct{}\n\n// T2 is two.\ntype T2 struct{}\n\n// C12 is the first.\ntype C12 = T1\n",
+		"b/b.go": "package b\n\nimport \"example.com/deps/a\"\n\n// Use calls the last.\nfunc Use() any { return a.C0{} }\n"}
+	for i := range files {
+		tree[fmt.Sprintf("a/c%02d.go", i)] = fmt.Sprintf("package a\n\n// C%[1]d is the next.\ntype C%[1]d = C%[2]d\n", i, i+1)
+	}
+	f, co, _ := semanticChainFixtureOver(t, tree, true, builderGoRegistry)
+	coordinatorReconcile(t, co)
+	builderWriteFile(t, f.worktree, "a/a.go", strings.Replace(tree["a/a.go"], "= T1", "= T2", 1)+"\n// Fresh is new.\nfunc Fresh() {}\n")
+	recordLastEditDelta(nil)
+	coordinatorReconcile(t, co)
+	delta := LastEditDeltaReport()
+	require.NotNil(t, delta)
+	require.Equal(t, []string{"b/b.go"}, delta.Dependents)
+	require.LessOrEqual(t, delta.ImportersRead, 1+2*files+1) // a.go, the chain, b.go
+}
+
+func TestSpellsAny(t *testing.T) {
+	names := map[string]struct{}{"Fresh": {}, "Ωmega": {}, "$": {}}
+	many := maps.Clone(names)
+	for i := range fewNames {
+		many[fmt.Sprintf("Other%d", i)] = struct{}{}
+	}
+	for src, want := range map[string]bool{
+		"":                  false,
+		"Fresh":             true,
+		"a.Fresh()":         true,
+		"// not “Fresh”":    true,
+		"`${Fresh}`":        true,
+		"Refresh Freshly":   false,
+		"Fresh1 _Fresh":     false,
+		"éFresh Freshé":     false,
+		"x := Ωmega{}":      true,
+		"return $(1)":       true,
+		"$el":               false,
+		"\xff\xfeFresh\xff": true,
+	} {
+		require.Equal(t, want, spellsAny([]byte(src), names), src)
+		require.Equal(t, want, spellsAny([]byte(src), many), src)
+	}
+}
+
 // Under the cap a caller of the new name comes before a file that has it from
-// another importer, and a file that only mentions it behind an importer that
-// keeps it to itself is none of them. What the cap cuts makes the generation
-// incomplete if it is known to use the name.
+// another importer, both before an importer of which nothing tells whether it
+// uses what moved, and a file that only mentions the name behind an importer
+// that keeps it to itself is none of them. What the cap cuts makes the view
+// incomplete if it is known to use the name. The next save still builds on the
+// delta, does not take the files again, and does not make the view whole.
 func TestEditDeltaImportersUnderTheCap(t *testing.T) {
 	const (
 		old     = "export function old(): number { return 1 }\n"
 		fresh   = "export function fresh(): number { return 2 }\n"
+		unnamed = "export default function fresh(): number { return 2 }\n"
 		caller  = "import { fresh } from './a'\nexport function use(): number { return fresh() }\n"
 		mention = "import { use } from './z'\n// Not fresh.\nexport function other(): number { return use() }\n"
+		user    = "import { old } from './a'\nexport const x = old()\n"
 	)
+	elsewhere := func(file string) string { return strings.ReplaceAll(file, "./a", "./d") }
 	for _, c := range []struct {
 		name       string
 		tree       map[string]string
-		added      string
+		a, d       string // what the save adds to web/a.ts and to web/d.ts
 		dependents []string
 		truncated  bool
 		incomplete bool
 	}{
-		{"one caller", map[string]string{"web/z.ts": caller, "web/b.ts": mention}, fresh, []string{"web/z.ts"}, false, false},
-		{"a barrel before its importer", map[string]string{"web/z.ts": "export { fresh as nice } from './a'\n", "web/b.ts": "import { nice } from './z'\nexport function use(): number { return nice() }\n"}, fresh, []string{"web/z.ts"}, true, true},
-		{"two callers", map[string]string{"web/y.ts": caller, "web/z.ts": caller}, fresh, []string{"web/y.ts"}, true, true},
-		{"every importer", map[string]string{"web/y.ts": "import { old } from './a'\nexport const y = old()\n", "web/z.ts": "import { old } from './a'\nexport const z = old()\n"},
-			"export default " + strings.TrimPrefix(fresh, "export "), []string{"web/y.ts"}, true, false},
+		{"one caller", map[string]string{"web/z.ts": caller, "web/b.ts": mention}, fresh, "", []string{"web/z.ts"}, false, false},
+		{"a barrel before its importer", map[string]string{"web/z.ts": "export { fresh as nice } from './a'\n", "web/b.ts": "import { nice } from './z'\nexport function use(): number { return nice() }\n"}, fresh, "", []string{"web/z.ts"}, true, true},
+		{"two callers", map[string]string{"web/y.ts": caller, "web/z.ts": caller}, fresh, "", []string{"web/y.ts"}, true, true},
+		{"every importer", map[string]string{"web/y.ts": user, "web/z.ts": user}, unnamed, "", []string{"web/y.ts"}, true, false},
+		{"a caller before every importer of another file", map[string]string{"web/b.ts": elsewhere(user), "web/z.ts": caller}, fresh, unnamed, []string{"web/z.ts"}, true, false},
+		{"two callers beside every importer of another file", map[string]string{"web/b.ts": elsewhere(user), "web/y.ts": caller, "web/z.ts": caller}, fresh, unnamed, []string{"web/y.ts"}, true, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			c.tree["web/a.ts"] = old
+			c.tree["web/a.ts"], c.tree["web/d.ts"], c.tree["web/n.ts"] = old, old, "export const n = 1\n"
 			f, co, _ := semanticChainFixtureOver(t, c.tree, true, goTSRegistry)
 			co.builder.Config.AffectedByReresolveMax = 1
 			coordinatorReconcile(t, co)
-			builderWriteFile(t, f.worktree, "web/a.ts", old+c.added)
-			recordLastEditDelta(nil)
-			out := coordinatorReconcile(t, co)
-			delta := LastEditDeltaReport()
-			require.NotNil(t, delta)
+			save := func(files map[string]string) (CheckoutCycle, *EditDeltaReport) {
+				for file, content := range files {
+					builderWriteFile(t, f.worktree, file, content)
+				}
+				recordLastEditDelta(nil)
+				out, delta := coordinatorReconcile(t, co), LastEditDeltaReport()
+				require.NotNil(t, delta)
+				view := chainMaterialize(t, f)
+				defer view.Close()
+				want := graphview.StateComplete
+				if c.incomplete {
+					want = graphview.StateIncomplete
+				}
+				require.Equal(t, want, view.Completeness[graphview.CapIncomingEdges])
+				require.Equal(t, want, view.Completeness[graphview.CapResolutionLocal])
+				layers, err := co.derivedDebtLayers(t.Context(), out.DirtyGenerationID)
+				require.NoError(t, err)
+				_, partial := checkoutDerivedGaps(layers)
+				require.Equal(t, c.incomplete, partial)
+				return out, delta
+			}
+			files := map[string]string{"web/a.ts": old + c.a}
+			if c.d != "" {
+				files["web/d.ts"] = old + c.d
+			}
+			cut, delta := save(files)
 			require.Equal(t, c.dependents, delta.Dependents)
 			require.Equal(t, c.truncated, delta.DependentsTruncated)
-			require.Equal(t, c.incomplete, truncatedClosureProducers(f.store.AtGeneration(out.DirtyGenerationID)))
+
+			next, delta := save(map[string]string{"web/n.ts": "export const n = 2\n"})
+			require.Equal(t, cut.DirtyGenerationID, next.DirtyParentGenerationID, next.DirtyChainReason)
+			require.Empty(t, delta.Dependents)
 		})
 	}
 }

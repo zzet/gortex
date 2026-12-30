@@ -28,3 +28,11 @@ const ReasonContractsPending = "contracts_pending"
 // result, so the generation stays reusable; code tells it from a truncated
 // closure, which a new build may complete, by this fixed token.
 const ReasonExtendedConfigMissing = "extended_config_missing"
+
+// ReasonDependentsCut is the reason a working-tree delta records, with the
+// state incomplete, for local resolution and incoming edges when its cap left
+// out unchanged files that use a name the save moved. Their rows stay as the
+// layers below have them. A later save can build on such a delta: the view
+// over both still reads incomplete, and starting from the commit again would
+// cut the same files at every save.
+const ReasonDependentsCut = "dependents_cut"

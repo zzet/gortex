@@ -94,29 +94,30 @@ type editDeltaDependentsPlan struct {
 	// spells a name the change moved, the changed files among them.
 	importersRead int
 	// truncated reports that the cap left dependents out, incomplete that some
-	// of them are known to use what the change moved. The difference is a file
-	// whose importers were all taken because nothing tells which ones use it.
+	// of them are known to use what the change moved. The others are importers
+	// taken because nothing tells whether they do.
 	truncated, incomplete bool
-	cap                   int
-	capSource             string
 }
 
 // admit takes the files waiting for a new name and the importers under the
-// walk's cap. The importers that get a name through another one come last.
+// walk's cap: those known to use what moved first, the direct ones of them
+// before those that get it through another file.
 func (p *editDeltaDependentsPlan) admit(walk *closureWalk, waiting map[string]struct{}, named *editDeltaImporters) {
 	p.importersRead = named.read
 	maps.Copy(waiting, named.direct)
-	for _, round := range []map[string]struct{}{waiting, named.through} {
-		for _, graphPath := range walk.admitAll(round, closureDependent) {
+	take := func(files map[string]struct{}) {
+		for _, graphPath := range walk.admitAll(files, closureDependent) {
 			if rel, owned := builderRelPath(walk.req.RepoPrefix, graphPath); owned {
 				p.files = append(p.files, rel)
 			}
 		}
 	}
-	sort.Strings(p.files)
+	take(waiting)
+	take(named.through)
+	p.incomplete = walk.dependentsTruncated
+	take(named.unsure)
 	p.truncated = walk.dependentsTruncated
-	p.incomplete = p.truncated && !named.everyone
-	p.cap, p.capSource = walk.b.builderClosureCap(walk.req)
+	sort.Strings(p.files)
 }
 
 // editDeltaDependentsCheck, when set (tests), is handed every plan read from
@@ -230,7 +231,8 @@ func (b *SparseGenerationBuilder) editDeltaDependentsWalk(ctx context.Context, r
 	sort.Strings(fileSeeds)
 	named := editDeltaImporters{b: b, req: req, current: current, goPackage: goPackage}
 	if current == nil {
-		if err := b.collectDependents(ctx, req, fileSeeds, dependents); err != nil {
+		named.unsure = make(map[string]struct{})
+		if err := b.collectDependents(ctx, req, fileSeeds, named.unsure); err != nil {
 			return nil, err
 		}
 	} else {

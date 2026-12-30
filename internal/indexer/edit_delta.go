@@ -1153,12 +1153,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	out.DependentsWalked = dependents.walked
 	out.ImportersRead = dependents.importersRead
 	out.DependentsTruncated = dependents.truncated
-	if dependents.incomplete {
-		// Files that use what the change moved keep their old rows: the
-		// generation says so, and the next save builds on the commit again.
-		report.ClosureTruncated, report.ClosureDependentsTruncated = true, true
-		report.ClosureCap, report.ClosureCapSource = dependents.cap, dependents.capSource
-	}
+	report.DependentsCut = dependents.incomplete
 	lap("dependents_plan")
 	if len(dependents.files) > 0 {
 		if err := rederive("dependent", dependents.files); err != nil {

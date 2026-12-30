@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"iter"
 	"maps"
 	"path"
 	"regexp"
@@ -92,19 +93,17 @@ type editDeltaImporters struct {
 	// package are those of all its files.
 	goPackage func(dir string) []string
 
-	// direct are the importers of the saved files, through those that get a
-	// name from another importer.
-	direct, through map[string]struct{}
-	read            int // how many times a file was read to decide
-	// everyone reports that a saved file's importers were all taken, because
-	// the names they use it under cannot be listed.
-	everyone bool
+	// direct are the importers of the saved files that use what moved, through
+	// those that get it from another importer, and unsure those of which
+	// nothing tells whether they do.
+	direct, through, unsure map[string]struct{}
+	read                    int // how many times a file was read to decide
 }
 
 // collect finds the importers that importable, the saved files that introduce
 // an importable name (graph paths), can move.
 func (c *editDeltaImporters) collect(ctx context.Context, importable []string) error {
-	c.direct, c.through = make(map[string]struct{}), make(map[string]struct{})
+	c.direct, c.through, c.unsure = make(map[string]struct{}), make(map[string]struct{}), make(map[string]struct{})
 	if len(importable) == 0 {
 		return nil
 	}
@@ -130,7 +129,6 @@ func (c *editDeltaImporters) collect(ctx context.Context, importable []string) e
 		if moved.empty() {
 			continue
 		}
-		c.everyone = c.everyone || moved.every
 		if err := c.follow(ctx, saved, language, importers, moved); err != nil {
 			return err
 		}
@@ -180,15 +178,20 @@ func (c *editDeltaImporters) follow(ctx context.Context, saved, language string,
 		if language == "js" {
 			at.importers = c.withReExportersOf(at.file, at.importers, at.reach)
 		}
-		spelling, forwarding, err := c.sift(ctx, language, at.importers, at.reach)
+		spelling, unsure, forwarding, err := c.sift(ctx, language, at.importers, at.reach)
 		if err != nil {
 			return err
 		}
 		for _, file := range spelling {
 			out[file] = struct{}{}
 		}
+		for _, file := range unsure {
+			c.unsure[file] = struct{}{}
+		}
 		for file, passed := range c.passedOn(language, at.file, forwarding, at.reach) {
-			out[file] = struct{}{}
+			if !at.reach.every {
+				out[file] = struct{}{}
+			}
 			fresh := passed.without(followed[file])
 			if fresh.empty() {
 				continue
@@ -201,27 +204,31 @@ func (c *editDeltaImporters) follow(ctx context.Context, saved, language string,
 	return nil
 }
 
-// sift returns the files that use what reach has, and those that may pass it
-// on. A file that does not read, or of another language, counts as using it.
-func (c *editDeltaImporters) sift(ctx context.Context, language string, files []string, reach importReach) (spelling, forwarding []string, err error) {
+// sift returns the files that use what reach has, those of which nothing tells
+// it because they do not read, have another language or can use it unnamed, and
+// those that may pass it on.
+func (c *editDeltaImporters) sift(ctx context.Context, language string, files []string, reach importReach) (spelling, unsure, forwarding []string, err error) {
 	var ask []string
 	for _, file := range files {
 		switch {
 		case importerNameLanguage(file) != language:
-			spelling = append(spelling, file)
+			unsure = append(unsure, file)
 		case reach.every:
-			spelling, forwarding = append(spelling, file), append(forwarding, file)
+			unsure, forwarding = append(unsure, file), append(forwarding, file)
 		default:
 			ask = append(ask, file)
 		}
 	}
-	type answer struct{ spells, forwards bool }
+	type answer struct{ unread, spells, forwards bool }
 	answers := make([]answer, len(ask))
 	err = c.readEach(ctx, ask, func(i int, src []byte) {
-		spells := src == nil || spellsAny(src, reach.names)
-		answers[i] = answer{spells, spells || forwardsUnnamed(src, language)}
+		spells := spellsAny(src, reach.names)
+		answers[i] = answer{src == nil, spells, src == nil || spells || forwardsUnnamed(src, language)}
 	})
 	for i, file := range ask {
+		if answers[i].unread {
+			unsure = append(unsure, file)
+		}
 		if answers[i].spells {
 			spelling = append(spelling, file)
 		}
@@ -229,7 +236,7 @@ func (c *editDeltaImporters) sift(ctx context.Context, language string, files []
 			forwarding = append(forwarding, file)
 		}
 	}
-	return spelling, forwarding, err
+	return spelling, unsure, forwarding, err
 }
 
 // importerReaders is how many files are read at a time. A popular package has
@@ -313,8 +320,7 @@ func (c *editDeltaImporters) moved(ctx context.Context, saved, language string, 
 	for name := range locals {
 		inFile.add(name, false)
 	}
-	rest := outwardDeclarations(after, src, language)
-	inFile.addMentioning(rest)
+	newMentions(inFile).follow(outwardDeclarations(after, src, language))
 	for name := range inFile.all {
 		if _, imported := locals[name]; imported && language != "python" {
 			continue // what the file imports is its own, unless it exports it
@@ -363,41 +369,55 @@ func (c *editDeltaImporters) moved(ctx context.Context, saved, language string, 
 
 // reachPackage adds the declarations of the other files of saved's Go package
 // that mention one of names: `func Current() Chosen` in one file moves with
-// `type Chosen = Fresh` in another.
+// `type Chosen = Fresh` in another. It reads a file once to see its words, and
+// again when a name found later is one of them.
 func (c *editDeltaImporters) reachPackage(ctx context.Context, saved string, names *movedNames) error {
-	var left []string
+	var files []string
 	for _, file := range c.goPackage(path.Dir(saved)) {
 		// What a test file declares, only the other test files can use.
 		if file != saved && (strings.HasSuffix(file, "_test.go") || !strings.HasSuffix(saved, "_test.go")) {
-			left = append(left, file)
+			files = append(files, file)
 		}
 	}
-	var rest []outwardDeclaration
-	for grown := true; grown && len(left) > 0; {
-		texts := make([][]byte, len(left))
-		if err := c.readEach(ctx, left, func(i int, src []byte) {
+	found := newMentions(names)
+	silent := make(map[string][]string) // word → files that had no moved name at first
+	again := make(map[string]struct{})  // those read again
+	for first := true; len(files) > 0; first = false {
+		texts, words := make([][]byte, len(files)), make([]map[string]struct{}, len(files))
+		if err := c.readEach(ctx, files, func(i int, src []byte) {
 			if spellsAny(src, names.all) {
 				texts[i] = src
+			} else if first {
+				words[i] = wordSet(src)
 			}
 		}); err != nil {
 			return err
 		}
-		var silent, spelling []string
-		for i, file := range left {
-			if texts[i] == nil {
-				silent = append(silent, file)
-			} else {
+		var spelling []string
+		for i, file := range files {
+			if texts[i] != nil {
 				spelling = append(spelling, file)
+			}
+			for word := range words[i] {
+				silent[word] = append(silent[word], file)
 			}
 		}
 		declared := c.current.GetFileNodesByPaths(spelling)
-		for i, file := range left {
+		var added []string
+		for i, file := range files {
 			if texts[i] != nil {
-				rest = append(rest, outwardDeclarations(semanticShapeNodes(declared[file]), texts[i], "go")...)
+				added = append(added, found.follow(outwardDeclarations(semanticShapeNodes(declared[file]), texts[i], "go"))...)
 			}
 		}
-		left = silent
-		rest, grown = names.addMentioning(rest)
+		next := make(map[string]struct{})
+		for _, name := range added {
+			for _, file := range silent[name] {
+				if _, done := again[file]; !done {
+					again[file], next[file] = struct{}{}, struct{}{}
+				}
+			}
+		}
+		files = slices.Sorted(maps.Keys(next))
 	}
 	return nil
 }
@@ -436,28 +456,63 @@ func (n *movedNames) addRenamed(src []byte) {
 	}
 }
 
-// addMentioning adds the declarations that mention one of n, until none is
-// left: a caller elsewhere can reach the name through them without spelling
-// it. It returns the ones that do not.
-func (n *movedNames) addMentioning(rest []outwardDeclaration) (left []outwardDeclaration, grown bool) {
-	for again := true; again; {
-		again = false
-		rest = slices.DeleteFunc(rest, func(d outwardDeclaration) bool {
-			mentioned := n.all
-			if d.typesOnly {
-				mentioned = n.free
-			}
-			if !spellsAny(d.text, mentioned) {
-				return false
-			}
-			before := len(n.all) + len(n.free)
-			n.add(d.name, d.member)
-			again = again || len(n.all)+len(n.free) > before
-			return true
-		})
-		grown = grown || again
+// mentions finds the declarations that mention a moved name, and those that
+// mention one of them: a caller elsewhere can reach the name through them
+// without spelling it. Each text is searched once.
+type mentions struct {
+	names *movedNames
+	// of has the declarations without a moved name by the words of their text.
+	of map[string][]*outwardDeclaration
+}
+
+func newMentions(names *movedNames) *mentions {
+	return &mentions{names: names, of: make(map[string][]*outwardDeclaration)}
+}
+
+// follow adds to the names what declarations and the ones of earlier calls
+// lead to, and returns what it added.
+func (m *mentions) follow(declarations []outwardDeclaration) (added []string) {
+	take := func(d *outwardDeclaration) {
+		d.taken = true
+		before := len(m.names.all) + len(m.names.free)
+		m.names.add(d.name, d.member)
+		if len(m.names.all)+len(m.names.free) > before {
+			added = append(added, d.name)
+		}
 	}
-	return rest, grown
+	for i := range declarations {
+		d := &declarations[i]
+		words := wordSet(d.text)
+		if m.names.mentionedBy(d, words) {
+			take(d)
+			continue
+		}
+		for word := range words {
+			m.of[word] = append(m.of[word], d)
+		}
+	}
+	for i := 0; i < len(added); i++ {
+		_, free := m.names.free[added[i]]
+		for _, d := range m.of[added[i]] {
+			if !d.taken && (free || !d.typesOnly) {
+				take(d)
+			}
+		}
+	}
+	return added
+}
+
+func (n *movedNames) mentionedBy(d *outwardDeclaration, words map[string]struct{}) bool {
+	mentioned := n.all
+	if d.typesOnly {
+		mentioned = n.free
+	}
+	for word := range words {
+		if _, moved := mentioned[word]; moved {
+			return true
+		}
+	}
+	return false
 }
 
 // movedDeclarations returns the bare names of the declarations that only one
@@ -515,6 +570,7 @@ type outwardDeclaration struct {
 	// typesOnly reports that text holds no expression, in Go everything but
 	// variables and constants.
 	typesOnly bool
+	taken     bool // by mentions
 }
 
 func outwardDeclarations(nodes []*graph.Node, src []byte, language string) []outwardDeclaration {
@@ -601,27 +657,68 @@ func forwardsUnnamed(src []byte, language string) bool {
 	}
 }
 
+// fewNames is up to how many names looking for each is faster than splitting
+// a file into words.
+const fewNames = 8
+
 // spellsAny reports whether src has one of names as a whole word.
 func spellsAny(src []byte, names map[string]struct{}) bool {
-	word := func(at int) bool {
-		if at < 0 || at >= len(src) {
-			return false
-		}
-		c := src[at]
-		return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	if len(names) <= fewNames && !containsAny(src, names) {
+		return false // as in most files
 	}
-	for name := range names {
-		for from := 0; name != ""; {
-			at := bytes.Index(src[from:], []byte(name))
-			if at < 0 {
-				break
-			}
-			at += from
-			if !word(at-1) && !word(at+len(name)) {
-				return true
-			}
-			from = at + 1
+	for word := range wordsOf(src) {
+		if _, found := names[string(word)]; found {
+			return true
 		}
 	}
 	return false
+}
+
+func containsAny(src []byte, names map[string]struct{}) bool {
+	for name := range names {
+		if bytes.Contains(src, []byte(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func wordSet(src []byte) map[string]struct{} {
+	words := make(map[string]struct{})
+	for word := range wordsOf(src) {
+		if _, known := words[string(word)]; !known {
+			words[string(word)] = struct{}{}
+		}
+	}
+	return words
+}
+
+// wordsOf yields what can be an identifier in src, in comments and strings
+// too. One pass serves any number of names.
+func wordsOf(src []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		start := -1
+		for i := 0; i < len(src); {
+			c, size := src[i], 1
+			in := c == '_' || c == '$' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+			if c >= utf8.RuneSelf {
+				var r rune
+				r, size = utf8.DecodeRune(src[i:])
+				in = unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)
+			}
+			switch {
+			case in && start < 0:
+				start = i
+			case !in && start >= 0:
+				if !yield(src[start:i]) {
+					return
+				}
+				start = -1
+			}
+			i += size
+		}
+		if start >= 0 {
+			yield(src[start:])
+		}
+	}
 }

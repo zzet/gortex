@@ -62,7 +62,8 @@ const (
 	// rebuilding from the commit is no more work.
 	dirtyChainFallbackDeltaNotSmaller = "delta_not_smaller"
 	// dirtyChainFallbackClosureTruncatedParent: the parent was published with
-	// a truncated closure; nothing is stacked on a knowingly incomplete view.
+	// a truncated closure; nothing is stacked on a knowingly incomplete view,
+	// except on a delta that cut its dependents (graphview.ReasonDependentsCut).
 	dirtyChainFallbackClosureTruncatedParent = "closure_truncated_parent"
 	// dirtyChainFallbackSymlinkOrSubmoduleChanged: an opaque entry, a symlink
 	// or a gitlink changed; the direct path handles those conservatively.
