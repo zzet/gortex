@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 )
 
 // Bounds of SampleHolds: past them reading the paths again stops being cheap
@@ -25,9 +27,10 @@ const (
 // "changed": a path the sample did not report (clean, ignored, or new since)
 // cannot be judged without git.
 //
-// A plain directory is passed over. Saving a file through a rename also
-// reports the directory it lies in, which says nothing the file's own report
-// does not.
+// A plain directory is passed over when another of paths lies below it. Saving
+// a file through a rename also reports the directory it lies in, which says
+// nothing the file's own report does not. A directory reported alone may have
+// been moved in with files no event names, so the sample is not shown to hold.
 //
 // It says nothing about any other path. A caller may plan with a sample that
 // holds, and has to confirm what it built separately.
@@ -68,7 +71,7 @@ func (s *DirtySampler) SampleHolds(ctx context.Context, snap DirtySnapshot, path
 		name := filepath.FromSlash(clean)
 		info, err := root.Lstat(name)
 		if !reported {
-			if err == nil && info.IsDir() {
+			if err == nil && info.IsDir() && reportsBelow(paths, clean) {
 				continue
 			}
 			return false
@@ -91,4 +94,12 @@ func (s *DirtySampler) SampleHolds(ctx context.Context, snap DirtySnapshot, path
 		}
 	}
 	return true
+}
+
+// reportsBelow reports whether one of paths lies below the directory dir.
+func reportsBelow(paths []string, dir string) bool {
+	return slices.ContainsFunc(paths, func(p string) bool {
+		clean, ok := cleanRepoPath(p)
+		return ok && clean != dir && (dir == "." || strings.HasPrefix(clean, dir+"/"))
+	})
 }

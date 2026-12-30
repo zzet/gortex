@@ -80,6 +80,18 @@ func TestPlanningSampleIsRefusedOnceTheCheckoutMayHaveLeftIt(t *testing.T) {
 			builderWriteFile(t, f.worktree, "helper.go", "package fixture\n\nfunc LaterHelper() {}\n")
 			c.noteFilesystemChange([]string{filepath.Join(f.worktree, "helper.go")})
 		}},
+		{"a directory moved in, reported without its files", func(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator, _ *CheckoutLifecycle) {
+			outside := filepath.Join(t.TempDir(), "moved")
+			if err := os.Mkdir(outside, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			builderWriteFile(t, outside, "moved.go", "package moved\n")
+			inside := filepath.Join(f.worktree, "moved")
+			if err := os.Rename(outside, inside); err != nil {
+				t.Fatal(err)
+			}
+			c.noteFilesystemChange([]string{inside})
+		}},
 		{"a change without a path", func(_ *testing.T, _ *coordinatorFixture, c *CheckoutCoordinator, _ *CheckoutLifecycle) {
 			c.noteFilesystemChange(nil)
 		}},

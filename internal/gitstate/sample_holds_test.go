@@ -25,6 +25,15 @@ func TestSampleHoldsComparesReportedPathsWithTheSample(t *testing.T) {
 		{"a clean file reported and unchanged", nil, []string{"pkg/b.txt"}, false},
 		{"a new file", func(t *testing.T, root string) { holdsWrite(t, root, "pkg/new.txt", "new\n") }, []string{"pkg/new.txt"}, false},
 		{"the directory of a saved file", nil, []string{"pkg", "pkg/a.txt"}, true},
+		{"the root and the directory of a saved file", nil, []string{".", "pkg", "pkg/a.txt"}, true},
+		{"a directory reported alone", nil, []string{"pkg"}, false},
+		{"a directory beside a name it begins", func(t *testing.T, root string) {
+			if err := os.Mkdir(filepath.Join(root, "pk"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"pk", "pkg/a.txt"}, false},
+		{"a directory moved in", func(t *testing.T, root string) { holdsMoveIn(t, root, "moved") }, []string{"pkg/a.txt", "moved"}, false},
+		{"nested directories moved in", func(t *testing.T, root string) { holdsMoveIn(t, root, "moved") }, []string{"moved", "moved/sub"}, false},
 		{"a directory in the edited file's place", func(t *testing.T, root string) {
 			holdsRemove(t, root, "pkg/a.txt")
 			if err := os.Mkdir(filepath.Join(root, "pkg/a.txt"), 0o755); err != nil {
@@ -86,6 +95,19 @@ func TestSampleHoldsRefusesWhatItCannotCheckCheaply(t *testing.T) {
 	}
 	if other.SampleHolds(t.Context(), snap, nil) {
 		t.Error("a sampler vouched for a sample it did not take")
+	}
+}
+
+// holdsMoveIn moves a directory holding sub/new.txt into root from outside it.
+func holdsMoveIn(t *testing.T, root, name string) {
+	t.Helper()
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(filepath.Join(outside, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	holdsWrite(t, outside, "sub/new.txt", "new\n")
+	if err := os.Rename(outside, filepath.Join(root, name)); err != nil {
+		t.Fatal(err)
 	}
 }
 
