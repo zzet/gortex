@@ -173,7 +173,8 @@ func (a cppScopeAliases) opened(pos uint32) []string {
 	return out
 }
 
-// cppAliasTarget returns the segments of the namespace or type an alias names.
+// cppAliasTarget returns the segments of the namespace or type that an alias
+// names, or that a call has in front of its arguments.
 func cppAliasTarget(node *sitter.Node, src []byte) []string {
 	var scopes []string
 	for node != nil {
@@ -195,7 +196,7 @@ func cppAliasTarget(node *sitter.Node, src []byte) []string {
 				scopes = append(scopes, strings.TrimSpace(part))
 			}
 			return scopes
-		case "namespace_identifier", "type_identifier", "template_type":
+		case "namespace_identifier", "type_identifier", "template_type", "identifier", "template_function":
 			return append(scopes, cppScopeSegment(node, src))
 		default:
 			return nil
