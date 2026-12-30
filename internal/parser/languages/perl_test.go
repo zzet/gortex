@@ -221,7 +221,11 @@ sub area {
     $obj
         ->s(2);
     &y(3);
+    &q(7);
     Text::q(6);
+    return $ok && q(yes);
+    return $ok &&
+        m(no);
     my %h = (q => compute(1), m => 2);
     for my $item (@l) { }
     foreach my $s ( 1 ) { }
@@ -241,7 +245,21 @@ sub real { }
 		}
 	}
 	assert.Equal(t, []string{
-		"unresolved::y", "unresolved::s", "unresolved::y", "unresolved::q",
+		"unresolved::y", "unresolved::s", "unresolved::y", "unresolved::q", "unresolved::q",
 		"unresolved::compute", "unresolved::real",
 	}, calls)
+}
+
+func TestPerlExtractor_LogicalAndBeforeQuoteLikeIsNoCallCRLF(t *testing.T) {
+	src := []byte("package P;\r\nsub f {\r\n    return $ok &&\r\n        q(no);\r\n    &q(1);\r\n}\r\n")
+	res, err := NewPerlExtractor().Extract("P.pm", src)
+	require.NoError(t, err)
+
+	var calls []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			calls = append(calls, ed.To)
+		}
+	}
+	assert.Equal(t, []string{"unresolved::q"}, calls)
 }

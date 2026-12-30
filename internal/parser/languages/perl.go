@@ -215,7 +215,7 @@ func isPerlQuoteLike(s string) bool {
 // follows `->` (a method), `&` or `::`, where an operator name is no operator.
 func perlNamesSub(src []byte, pos int) bool {
 	before := bytes.TrimRight(src[:pos], " \t\r\n")
-	return bytes.HasSuffix(before, []byte("->")) || bytes.HasSuffix(before, []byte("&")) || bytes.HasSuffix(before, []byte("::"))
+	return bytes.HasSuffix(before, []byte("->")) || (bytes.HasSuffix(before, []byte("&")) && !bytes.HasSuffix(before, []byte("&&"))) || bytes.HasSuffix(before, []byte("::"))
 }
 
 func isPerlKeyword(s string) bool {
