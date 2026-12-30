@@ -685,6 +685,21 @@ func TestBatchExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestPascalExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"dir/u.pas", "dir/u.pp", "dir/app.dpr", "dir/lib.dpk", "dir/app.lpr", "dir/form.lfm"} {
+		if got := ExtractorLangForFile(path); got != "pascal" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|pascal@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "pascal"))
+	if !reflect.DeepEqual(got, []string{"pascal"}) {
+		t.Fatalf("an index without a Pascal version must restage Pascal only: got %v", got)
+	}
+}
+
 func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
 		t.Fatalf("language of a .sol file: got %q", got)
