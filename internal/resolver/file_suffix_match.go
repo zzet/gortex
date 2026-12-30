@@ -9,8 +9,8 @@ import "strings"
 // the corpus.
 //
 // Refusing on ambiguity is the point: a path-suffix match is the net
-// under a resolver that could not name the file exactly (a Lua module
-// path, a Godot `res://` path), and picking arbitrarily between two
+// under a resolver that could not name the file exactly (a Godot
+// `res://` path), and picking arbitrarily between two
 // equally-good candidates manufactures a confidently wrong edge.
 func uniqueFileSuffixMatch(filesByBase map[string][]string, path string) string {
 	base := path

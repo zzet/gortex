@@ -343,10 +343,20 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		policySalt := "_post_extraction_policy@2"
-		for _, path := range []string{"script.lua", "tool.bash"} {
+		for _, path := range []string{"script.sh", "tool.bash"} {
 			if got := merkleSaltFor(path); got != policySalt {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
+		}
+		if got, want := merkleSaltFor("script.lua"), policySalt+"|lua@2"; got != want {
+			t.Errorf("Lua extractor salt = %q, want %q", got, want)
+		}
+		if got, want := merkleSaltFor("script.luau"), policySalt+"|luau@2"; got != want {
+			t.Errorf("Luau extractor salt = %q, want %q", got, want)
+		}
+		// Stores from before the two had a version of their own.
+		if got, want := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "lua", "luau")), []string{"lua", "luau"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("stale languages of a store without Lua versions = %v, want %v", got, want)
 		}
 		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@4"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
