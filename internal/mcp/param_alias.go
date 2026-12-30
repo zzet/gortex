@@ -58,7 +58,6 @@ var aliasCanonicals = map[string][]string{
 // other tools declare.
 var listPluralAliases = map[string]map[string]string{
 	"analyze":          {"languages": "language"},
-	"explore":          {"paths": "path"},
 	"export_context":   {"paths": "path"},
 	"find_declaration": {"kinds": "kind"},
 	"find_files":       {"paths": "path"},

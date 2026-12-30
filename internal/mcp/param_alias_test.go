@@ -343,10 +343,14 @@ func TestListPluralAliasesNameListParameters(t *testing.T) {
 		}
 	}
 
-	// read_file takes one path, so paths stays unknown there.
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "read_file"
-	req.Params.Arguments = map[string]any{"paths": "a.go,b.go"}
-	srv.reconcileToolParams(&req)
-	require.Equal(t, map[string]any{"paths": "a.go,b.go"}, req.GetArguments())
+	// read_file takes a single file, and explore.path selects one repository or worktree.
+	for _, tool := range []string{"read_file", "explore"} {
+		t.Run(tool, func(t *testing.T) {
+			req := mcplib.CallToolRequest{}
+			req.Params.Name = tool
+			req.Params.Arguments = map[string]any{"paths": "a.go,b.go"}
+			srv.reconcileToolParams(&req)
+			require.Equal(t, map[string]any{"paths": "a.go,b.go"}, req.GetArguments())
+		})
+	}
 }
