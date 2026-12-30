@@ -106,3 +106,35 @@ func TestJavaOverrideDispatchOnSaveIsFileScoped(t *testing.T) {
 	assert.ElementsMatch(t, []string{"Box.java::Box.area", "Bag.java::Bag.area", "unresolved::*.draw"}, targets("Saved.java"))
 	assert.ElementsMatch(t, []string{"unresolved::*.area", "unresolved::*.draw"}, targets("Untouched.java"))
 }
+
+// The full pass sees the parent chain through a different repository.
+// The methods themselves must still belong to the caller's repository.
+func TestJavaOverrideDispatchOnSaveFollowsExternalParent(t *testing.T) {
+	g := graph.New()
+	for _, typ := range []struct{ repo, name, parent string }{
+		{"app", "Box", "Shape"},
+		{"app", "Bag", "Base"},
+		{"lib", "Base", "Shape"},
+	} {
+		file := typ.repo + "/" + typ.name + ".java"
+		id := file + "::" + typ.name
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindType, Name: typ.name, FilePath: file, RepoPrefix: typ.repo,
+			Language: "java", Meta: map[string]any{MetaScopeParentClass: typ.parent}})
+		g.AddNode(&graph.Node{ID: id + ".area", Kind: graph.KindMethod, Name: "area", FilePath: file, RepoPrefix: typ.repo,
+			Language: "java", Meta: map[string]any{"receiver": typ.name}})
+	}
+	const file = "app/Use.java"
+	const from = file + "::use"
+	g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, Name: file, FilePath: file, RepoPrefix: "app", Language: "java"})
+	g.AddNode(&graph.Node{ID: from, Kind: graph.KindMethod, Name: "use", FilePath: file, RepoPrefix: "app", Language: "java"})
+	g.AddEdge(&graph.Edge{From: from, To: "unresolved::*.area", Kind: graph.EdgeCalls, FilePath: file, Line: 2})
+	New(g).ResolveFilesAndIncoming([]string{file})
+	var got []string
+	for _, e := range g.GetOutEdges(from) {
+		if e.Kind == graph.EdgeCalls {
+			assert.True(t, e.IsSpeculative())
+			got = append(got, e.To)
+		}
+	}
+	assert.ElementsMatch(t, []string{"app/Box.java::Box.area", "app/Bag.java::Bag.area"}, got)
+}

@@ -165,7 +165,7 @@ type javaDeferredCall struct {
 	// stamped as edge Meta on the EdgeCalls emitted for this site.
 	returnUsage string
 	// callNode is the method_invocation node, retained for argument
-	// inspection by the Temporal invoker detector (emitJavaTemporalInvoker).
+	// counting and Temporal invoker detection (emitJavaTemporalInvoker).
 	callNode *sitter.Node
 }
 
@@ -337,6 +337,7 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			}
 			calls = append(calls, javaDeferredCall{
 				name:        m.Captures["call.name"].Text,
+				callNode:    expr.Node,
 				line:        expr.StartLine + 1,
 				returnUsage: classifyReturnUsage(expr.Node, src, javaReturnUsageSpec),
 			})
@@ -472,6 +473,17 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
 			} else if c.receiver != "" && isUpperASCII(c.receiver[0]) && !strings.Contains(c.receiver, "[") {
 				edge.Meta = map[string]any{"receiver_name": c.receiver}
+			}
+		}
+		// A call can gain an argument without moving. A save must not
+		// reuse the old overload in that case.
+		if c.callNode != nil {
+			if args := c.callNode.ChildByFieldName("arguments"); args != nil && !args.HasError() {
+				if edge.Meta == nil {
+					edge.Meta = make(map[string]any)
+				}
+				// arg_count would also enable C# applicability filtering.
+				edge.Meta["java_arg_count"] = javaArgumentCount(args)
 			}
 		}
 		stampReturnUsage(edge, c.returnUsage)
@@ -683,6 +695,18 @@ func javaHasModifier(decl *sitter.Node, name string) bool {
 		}
 	}
 	return false
+}
+
+// Count expressions, not commas or comments between arguments.
+func javaArgumentCount(args *sitter.Node) int {
+	count := 0
+	for i, n := 0, int(args.NamedChildCount()); i < n; i++ {
+		arg := args.NamedChild(i)
+		if arg != nil && arg.Type() != "line_comment" && arg.Type() != "block_comment" {
+			count++
+		}
+	}
+	return count
 }
 
 // javaParamCount counts formal and spread parameters on a Java method

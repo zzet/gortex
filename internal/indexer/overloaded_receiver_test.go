@@ -16,6 +16,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
@@ -92,8 +93,8 @@ func TestCallReachesOverloadedMethodOfReceiverType(t *testing.T) {
 	}
 }
 
-// A blank line moves the calls without changing which overloads can be
-// selected or which overrides should remain hidden from ordinary queries.
+// A save must retain the hidden override links and distinguish overloads
+// even if an argument list changes without moving the call.
 func TestJavaCallerSaveKeepsOverloadsAndOverrideDispatch(t *testing.T) {
 	const catalog = `package shop;
 
@@ -136,13 +137,19 @@ class Order {
 }
 `
 	const caller = "shop/Order.java"
-	index := func(body string) (*MultiIndexer, graph.Store, string) {
+	open := func(t *testing.T, path string) *store_sqlite.Store {
+		t.Helper()
+		store, err := store_sqlite.Open(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		return store
+	}
+	index := func(t *testing.T, store graph.Store, body, declarations string) (*MultiIndexer, string) {
 		t.Helper()
 		dir := t.TempDir()
-		writeFileMk(t, filepath.Join(dir, "shop/Catalog.java"), catalog)
+		writeFileMk(t, filepath.Join(dir, "shop/Catalog.java"), declarations)
 		path := filepath.Join(dir, caller)
 		writeFileMk(t, path, body)
-		_, store := newSQLiteIndexer(t)
 		cfg := &config.GlobalConfig{}
 		cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
 		require.NoError(t, cfg.Save())
@@ -157,7 +164,7 @@ class Order {
 		mi.SetSemanticManager(mgr)
 		_, err = mi.TrackRepo(config.RepoEntry{Name: "repo", Path: dir})
 		require.NoError(t, err)
-		return mi, store, path
+		return mi, path
 	}
 	calls := func(g graph.Store, method string) []string {
 		var out []string
@@ -168,32 +175,66 @@ class Order {
 		}
 		return out
 	}
-	mi, store, path := index(order)
 	shifted := strings.Replace(order, "package shop;", "package shop;\n", 1)
-	for _, body := range []string{shifted, order} {
-		bumpMtime(t, path, body)
-		_, err := mi.IncrementalReindexRepo("repo", []string{path})
-		require.NoError(t, err)
-		_, fresh, _ := index(body)
-		for _, method := range []string{"several", "one", "areas"} {
-			want := calls(fresh, method)
-			require.NotEmpty(t, want, method)
-			switch method {
-			case "several":
-				require.Len(t, want, 2)
-				require.Contains(t, strings.Join(want, " "), "Amount.parse_L5")
-				require.Contains(t, strings.Join(want, " "), "Amount.parse_L6")
-			case "one":
-				require.Len(t, want, 1)
-				require.Contains(t, want[0], "Amount.parse_L5")
-			case "areas":
-				require.Len(t, want, 3)
-				for _, row := range want {
-					require.Contains(t, row, "speculative true override")
-				}
+	changed := strings.Replace(order, "Amount.parse(1, 2)", "Amount.parse(1, 2, 3)", 1)
+	for _, tc := range []struct {
+		name, before, after string
+		editCatalog         bool
+	}{
+		{"insert blank line", order, shifted, false},
+		{"remove blank line", shifted, order, false},
+		{"same line, different argument count", order, changed, false},
+		{"declaration file trailing blank", order, order, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh := open(t, filepath.Join(t.TempDir(), "fresh.sqlite"))
+			declarations := catalog
+			if tc.editCatalog {
+				declarations += "\n"
 			}
-			assert.ElementsMatch(t, want, calls(store, method), method)
-		}
+			index(t, fresh, tc.after, declarations)
+			several := calls(fresh, "several")
+			require.Len(t, several, 2)
+			require.Contains(t, strings.Join(several, " "), "Amount.parse_L6")
+			if tc.after == changed {
+				for _, row := range several {
+					require.Contains(t, row, "Amount.parse_L6")
+				}
+			} else {
+				require.Contains(t, strings.Join(several, " "), "Amount.parse_L5")
+			}
+			one := calls(fresh, "one")
+			require.Len(t, one, 1)
+			require.Contains(t, one[0], "Amount.parse_L5")
+			areas := calls(fresh, "areas")
+			require.Len(t, areas, 3)
+			for _, row := range areas {
+				require.Contains(t, row, "speculative true override")
+			}
+			check := func(t *testing.T, g graph.Store) {
+				t.Helper()
+				assert.ElementsMatch(t, several, calls(g, "several"), "several")
+				assert.ElementsMatch(t, one, calls(g, "one"), "one")
+				assert.ElementsMatch(t, areas, calls(g, "areas"), "areas")
+			}
+			dbPath := filepath.Join(t.TempDir(), "index.sqlite")
+			t.Run("save", func(t *testing.T) {
+				store := open(t, dbPath)
+				mi, path := index(t, store, tc.before, catalog)
+				if tc.editCatalog {
+					path = filepath.Join(filepath.Dir(path), "Catalog.java")
+					bumpMtime(t, path, declarations)
+				} else {
+					bumpMtime(t, path, tc.after)
+				}
+				_, err := mi.IncrementalReindexRepo("repo", []string{path})
+				require.NoError(t, err)
+				check(t, store)
+			})
+			// The subtest has closed the indexer and store. Read the same
+			// database without letting another index pass repair any links.
+			check(t, open(t, dbPath))
+		})
 	}
 }
 

@@ -1254,6 +1254,7 @@ type bindingQualifier struct {
 	// binds the first to the caller's own file and may leave the second
 	// unresolved, so they must not share a reused binding.
 	receiverSelf bool
+	javaArity    int // argument count plus one, or zero if unknown
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
@@ -1272,6 +1273,11 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
+	}
+	// Only the original edge of an override fan-out has the count.
+	// Keep all its candidates together so the key stays ambiguous.
+	if e.Meta["java_arg_count"] != nil && e.Meta["dispatch"] != "override" {
+		q.javaArity = metaInt(e.Meta, "java_arg_count") + 1
 	}
 	// Async descriptors replace ordinary receiver expressions and use
 	// their own pipe-delimited grammar. Never reuse a previous factory.
@@ -1311,6 +1317,10 @@ func (q bindingQualifier) reuseKey() string {
 	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
+	}
+	if q.javaArity != 0 {
+		key = append(key, 'j')
+		key = binary.AppendUvarint(key, uint64(q.javaArity))
 	}
 	if q.rustParentGlob {
 		key = append(key, 'g')

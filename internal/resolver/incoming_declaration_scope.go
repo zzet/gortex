@@ -221,7 +221,7 @@ func (r *Resolver) SetPriorDeclarations(prior map[string]DeclarationSurface) {
 }
 
 // InheritIncrementalEvidence installs on r the pre-mutation evidence another
-// resolver currently holds (including call-site bindings), for a
+// resolver currently holds (SetPriorDeclarations / SetIncrementalSkip), for a
 // caller whose catch-up runs on a different resolver instance than the one the
 // evidence was installed on — the multi-repository master resolver resolving a
 // repository's mutation. from == nil clears. The maps are shared read-only;
@@ -230,15 +230,11 @@ func (r *Resolver) SetPriorDeclarations(prior map[string]DeclarationSurface) {
 func (r *Resolver) InheritIncrementalEvidence(from *Resolver) {
 	if from == nil {
 		r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = nil, nil, nil
-		r.priorBindings = nil
 		r.priorParentBindings = nil
 		r.priorCSharpPartials = nil
 		return
 	}
 	r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = from.priorDeclarations, from.incrementalSkip, from.incrementalTerminals
-	// Same-name calls can have different targets. Only the per-site carry
-	// distinguishes them after the file-level reuse key was discarded.
-	r.priorBindings = from.priorBindings
 	r.priorParentBindings = from.priorParentBindings
 	r.priorCSharpPartials = from.priorCSharpPartials
 	r.evidenceScopingOff = from.evidenceScopingOff

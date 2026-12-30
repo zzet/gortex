@@ -24,6 +24,7 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 		return 0
 	}
 	var ancestors map[string]map[string]bool
+	var parents map[string][]string
 	if candidates.direct == nil {
 		ancestors = javaTypeAncestors(g)
 		if len(ancestors) == 0 {
@@ -31,8 +32,8 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 		}
 	} else {
 		ancestors = make(map[string]map[string]bool)
+		parents = make(map[string][]string)
 	}
-	var lastRepo string
 
 	type fanout struct {
 		edge   *graph.Edge
@@ -68,14 +69,10 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 			continue
 		}
 		if candidates.direct != nil {
-			if repo != lastRepo {
-				clear(ancestors)
-				lastRepo = repo
-			}
 			for _, c := range cands {
 				recv := nodeReceiverType(c)
 				if ancestors[recv] == nil {
-					ancestors[recv] = r.javaDispatchAncestors(repo, recv)
+					ancestors[recv] = r.javaDispatchAncestors(recv, parents)
 				}
 			}
 		}
@@ -188,20 +185,29 @@ func javaOverridesRelated(cands []*graph.Node, ancestors map[string]map[string]b
 }
 
 // javaDispatchAncestors follows only the receivers of ambiguous calls on
-// a save. Looking up the parent by simple name also works when extends did
-// not resolve to a graph edge. The visited set bounds cycles in partial code.
-func (r *Resolver) javaDispatchAncestors(repo, receiver string) map[string]bool {
+// a save. As in javaTypeAncestors, a parent can live in another repository.
+// Cache direct parents (including misses) across receivers, but keep cycle
+// detection local. Method candidates stay in the caller's repository.
+func (r *Resolver) javaDispatchAncestors(receiver string, parents map[string][]string) map[string]bool {
 	seen := map[string]bool{receiver: true}
 	queue := []string{receiver}
 	for len(queue) > 0 {
 		name := queue[0]
 		queue = queue[1:]
-		for _, n := range r.cachedFindNodesByNameInRepo(name, repo) {
-			if n == nil || n.Language != "java" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) {
-				continue
+		if _, ok := parents[name]; !ok {
+			parents[name] = nil
+			for _, n := range r.graph.FindNodesByName(name) {
+				if n == nil || n.Language != "java" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) {
+					continue
+				}
+				raw, _ := n.Meta[MetaScopeParentClass].(string)
+				if parent := javaBaseTypeName(raw); parent != "" {
+					parents[name] = append(parents[name], parent)
+				}
 			}
-			raw, _ := n.Meta[MetaScopeParentClass].(string)
-			if parent := javaBaseTypeName(raw); parent != "" && !seen[parent] {
+		}
+		for _, parent := range parents[name] {
+			if !seen[parent] {
 				seen[parent] = true
 				queue = append(queue, parent)
 			}
