@@ -20,7 +20,7 @@ type relationFileObservation struct {
 	size                      uint64
 }
 
-func observeRelationFile(path string, _ os.DirEntry) (relationFileObservation, bool) {
+func observeRelationFile(path string, _ os.DirEntry) (s relationFileObservation, ok bool) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return relationFileObservation{}, false
@@ -29,12 +29,15 @@ func observeRelationFile(path string, _ os.DirEntry) (relationFileObservation, b
 	if err != nil {
 		return relationFileObservation{}, false
 	}
-	defer windows.CloseHandle(h)
+	defer func() {
+		if err := windows.CloseHandle(h); err != nil {
+			ok = false
+		}
+	}()
 	var stat windows.ByHandleFileInformation
 	if windows.GetFileInformationByHandle(h, &stat) != nil || stat.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || stat.NumberOfLinks != 1 {
 		return relationFileObservation{}, false
 	}
-	var s relationFileObservation
 	if windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, (*byte)(unsafe.Pointer(&s.identity)), uint32(unsafe.Sizeof(s.identity))) != nil || s.identity.id == [16]byte{} {
 		return relationFileObservation{}, false
 	}

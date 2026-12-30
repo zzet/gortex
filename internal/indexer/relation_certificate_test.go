@@ -38,7 +38,7 @@ func TestRelationFlightCancellationAndGenerationIsolation(t *testing.T) {
 	w, err := NewWatcher(idx, config.WatchConfig{}, zap.NewNop())
 	require.NoError(t, err)
 	w.degradedNoFsnotify = true // no native loop in this coordination fixture
-	defer w.Stop()
+	defer func() { require.NoError(t, w.Stop()) }()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	reader, abandon := context.WithCancel(ctx)
@@ -90,7 +90,7 @@ func TestRelationBarrierOrdersConcurrentWaiters(t *testing.T) {
 	w, err := NewWatcher(&Indexer{rootPath: t.TempDir()}, config.WatchConfig{}, zap.NewNop())
 	require.NoError(t, err)
 	w.degradedNoFsnotify = true // no native loop in this coordination fixture
-	defer w.Stop()
+	defer func() { require.NoError(t, w.Stop()) }()
 	// Post-marker arrivals must not accept the first acknowledgment. The
 	// second cohort shares a failed marker and must demand a full proof.
 	first, unblock := make(chan struct{}), make(chan struct{})
@@ -154,7 +154,7 @@ func TestRelationUnfencedReadersShareOnlyTheNextPass(t *testing.T) {
 	w, err := NewWatcher(idx, config.WatchConfig{}, zap.NewNop())
 	require.NoError(t, err)
 	w.degradedNoFsnotify = true
-	defer w.Stop()
+	defer func() { require.NoError(t, w.Stop()) }()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	key := relationFlightKey{index: idx, verify: true}
@@ -192,7 +192,7 @@ func TestRelationBarrierCancellationCleansUpMarker(t *testing.T) {
 	w, err := NewWatcher(&Indexer{rootPath: root}, config.WatchConfig{}, zap.NewNop())
 	require.NoError(t, err)
 	w.degradedNoFsnotify = true
-	defer w.Stop()
+	defer func() { require.NoError(t, w.Stop()) }()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	started, resume, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -222,12 +222,12 @@ func TestRelationOrdinarySaveDoesNotStartJournal(t *testing.T) {
 	require.NoError(t, os.MkdirAll(git, 0755))
 	monitor, err := fsnotify.NewWatcher()
 	require.NoError(t, err)
-	defer monitor.Close()
+	defer func() { require.NoError(t, monitor.Close()) }()
 	require.NoError(t, monitor.Add(git))
 	w, err := NewWatcher(idx, config.WatchConfig{DebounceMs: 5}, zap.NewNop())
 	require.NoError(t, err)
 	w.degradedNoFsnotify = true
-	defer w.Stop()
+	defer func() { require.NoError(t, w.Stop()) }()
 	path := filepath.Join(root, "main.go")
 	require.NoError(t, os.WriteFile(path, []byte("package main\nfunc Updated() {}\n"), 0644))
 	filter := watcherExcludeFilter{w: w}
