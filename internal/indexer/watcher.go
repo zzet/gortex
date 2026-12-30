@@ -1991,7 +1991,17 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 	dirs := make(map[string]struct{})
 	for _, path := range paths {
 		event := events[path]
-		if isGortexAtomicTemp(path) || w.isExcluded(path) {
+		if isGortexAtomicTemp(path) {
+			continue
+		}
+		info, statErr := os.Lstat(path)
+		if w.isExcludedWithInfo(path, info, statErr) {
+			continue
+		}
+		if dir, discover := w.directoryEvent(path, event.Types, info); dir {
+			if discover {
+				dirs[path] = struct{}{}
+			}
 			continue
 		}
 		kind := pickKind(event.Types)
@@ -2004,14 +2014,6 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 		if kind == ChangeCreated {
 			if _, existed := indexed[path]; existed {
 				kind = ChangeModified
-			}
-		}
-		if kind == ChangeCreated || kind == ChangeModified {
-			if info, err := os.Stat(path); err == nil && info.IsDir() {
-				if hasEventType(event.Types, fswatcher.EventCreate) {
-					dirs[path] = struct{}{}
-				}
-				continue
 			}
 		}
 		if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
@@ -2889,7 +2891,8 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	// what the old code split across inExcludedDir + isExcluded. The rules
 	// run first: they are cheap, and an excluded path was never indexed, so
 	// it has no rows the confinement check below could need to purge.
-	if info, err := os.Lstat(path); w.isExcludedByRules(path, info, err) {
+	info, err := os.Lstat(path)
+	if w.isExcludedByRules(path, info, err) {
 		return
 	}
 
@@ -2904,31 +2907,15 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		return
 	}
 
+	if dir, discover := w.directoryEvent(path, event.Types, info); dir {
+		if discover {
+			w.enqueueDirScan(path)
+		}
+		return
+	}
 	kind := pickKind(event.Types)
 	if kind == "" {
 		return
-	}
-
-	// Directory events. fswatcher with WatchNested attaches the watch
-	// for a new directory itself, so we never re-attach. But on Linux
-	// inotify that watch lands only AFTER the directory's create event is
-	// read, so a file written into the directory in that gap fires no
-	// event and would stay invisible until the hourly janitor. When the
-	// event carries a Create, scan the new directory's subtree on disk so
-	// those pre-watch files are picked up regardless of whether an event
-	// ever fired ("watch first, then scan": files created after the watch
-	// fire normal events, files created before are caught by the scan,
-	// and the overlap is at worst a redundant idempotent re-index). A dir
-	// event without a Create — a bare mtime bump on an existing dir —
-	// needs no scan: entry changes inside it fire their own file events.
-	// Either way the directory event itself reaches no indexer logic.
-	if kind == ChangeCreated || kind == ChangeModified {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			if hasEventType(event.Types, fswatcher.EventCreate) {
-				w.enqueueDirScan(path)
-			}
-			return
-		}
 	}
 
 	// Removals must still evict previously indexed files.
@@ -2937,6 +2924,33 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	}
 
 	w.scheduleNativeEvent(path, kind)
+}
+
+// directoryEvent recognizes the destination of a move by what exists now.
+// A backend can report Rename alone or together with Create. A missing
+// source path must still reach normal file eviction.
+func (w *Watcher) directoryEvent(path string, types []fswatcher.EventType, info os.FileInfo) (directory, discover bool) {
+	if info == nil || info.Mode().IsRegular() {
+		return false, false
+	}
+	if info.Mode().Type() != os.ModeDir {
+		// Junctions and other reparse points need not carry ModeSymlink.
+		target, err := os.Stat(path)
+		if err != nil || !target.IsDir() {
+			return false, false
+		}
+	}
+	if hasEventType(types, fswatcher.EventCreate) || hasEventType(types, fswatcher.EventRename) {
+		return true, true
+	}
+	if runtime.GOOS == "linux" && hasEventType(types, fswatcher.EventChmod) {
+		// IN_ATTRIB includes timestamps and ownership changes. Retry only a
+		// failed walk. This recovers the current contents; it cannot attach a
+		// missing inotify watch for future writes.
+		idx := w.currentMutationIndexer()
+		return true, idx != nil && idx.hasFileIndexFailure(path)
+	}
+	return true, false
 }
 
 // supportsFile matches the scoped walk after exclusion and confinement checks.
@@ -5114,13 +5128,17 @@ func pickKind(types []fswatcher.EventType) ChangeKind {
 // Every admission site (startup replay, native events, direct daemon
 // mutations) funnels through here, so one check covers them all.
 func (w *Watcher) isExcluded(path string) bool {
-	root := w.indexer.rootPath
 	// One Lstat serves both the folder check and the link check. The cheap
 	// rules run first; only a path they admit pays for confinement, which
 	// resolves the whole path, not only a linked final component: a
 	// directory above it may have been replaced by a link out of the
 	// repository after the walk that admitted it.
 	info, err := os.Lstat(path)
+	return w.isExcludedWithInfo(path, info, err)
+}
+
+func (w *Watcher) isExcludedWithInfo(path string, info os.FileInfo, err error) bool {
+	root := w.indexer.rootPath
 	if w.isExcludedByRules(path, info, err) {
 		return true
 	}
