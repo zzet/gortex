@@ -652,7 +652,7 @@ func TestPerlExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		if got := ExtractorLangForFile(path); got != "perl" {
 			t.Fatalf("language of %s: got %q", path, got)
 		}
-		if got := merkleSaltFor(path); !strings.Contains(got, "|perl@2") {
+		if got := merkleSaltFor(path); !strings.Contains(got, "|perl@3") {
 			t.Fatalf("salt of %s: got %q", path, got)
 		}
 	}
