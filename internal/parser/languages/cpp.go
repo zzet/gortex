@@ -104,7 +104,7 @@ const qCppAll = `
     function: (qualified_identifier) @callq.name) @callq.expr
 
   [(namespace_alias_definition) (alias_declaration) (type_definition)
-   (using_declaration) (template_declaration)] @alias.def
+   (using_declaration) (template_declaration) (namespace_definition)] @alias.def
 ]
 `
 
@@ -181,7 +181,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 
 	seen := make(map[string]bool)
 	var calls []cppDeferredCall
-	aliases := cppScopeAliases{}
+	aliases := newCppScopeAliases()
 
 	// The query and inline class/body walks emit graph values and scalar
 	// deferred calls only; no tree-sitter wrapper escapes this pass.
@@ -194,9 +194,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 
 			case m.Captures["class.def"] != nil:
 				e.emitClass(m, "class", filePath, fileID, src, scopes, result, seen)
+				aliases.addType(m.Captures["class.name"].Text, m.Captures["class.def"].Node, src)
 
 			case m.Captures["struct.def"] != nil:
 				e.emitClass(m, "struct", filePath, fileID, src, scopes, result, seen)
+				aliases.addType(m.Captures["struct.name"].Text, m.Captures["struct.def"].Node, src)
 
 			case m.Captures["enum.def"] != nil:
 				e.emitEnum(m, filePath, fileID, result, seen)
