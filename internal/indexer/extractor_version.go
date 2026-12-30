@@ -108,7 +108,7 @@ var extractorVersions = map[string]int{
 	"rescript":   2,  // the current grammar reads dict, spread and other newer syntax and a last line without a newline (was: unversioned, the implicit baseline 1)
 	"fsharp":     3,  // the current grammar reads far more F#, among it types and functions the old one lost to parse errors (was: 2, a type with attributes is named after itself)
 	"gleam":      2,  // the current grammar (was: unversioned, the implicit baseline 1)
-	"d":          2,  // the current grammar, whose query also indexes aliases and mixin templates (was: unversioned, the implicit baseline 1)
+	"d":          3,  // files read at the same time could be given up (was: 2, the current grammar, whose query also indexes aliases and mixin templates)
 
 	"shader":       2, // calls are recorded with their function, a declaration has its own start and end, HLSL resources and interface blocks are indexed, and comments give nothing (was: unversioned, the implicit baseline 1)
 	"coffeescript": 2, // a function whose default value has parentheses, such as `f = (a, b = (1)) -> a`, is a function, and `f = (g (x) -> x)` is not (was: unversioned, the implicit baseline 1)
@@ -121,7 +121,8 @@ var extractorVersions = map[string]int{
 	"toml":       5, // Cargo test target discovery and path mounts (was: Cargo manifest and target evidence for Rust references)
 	"json":       3, // JSON5 keys written without quotes or in single quotes are top-level keys too
 	"hcl":        2,
-	"properties": 2,
+	"properties": 3, // files read at the same time could mix up their keys (was: 2, the redaction policy)
+	"vhdl":       2, // files read at the same time could lose declarations (was: unversioned, the implicit baseline 1)
 	"ini":        2,
 	// 5: commented `# VAR=value` lines in .env.example-style template files
 	// yield optional env-var providers.
@@ -286,6 +287,8 @@ var extractorSaltExtLang = map[string]string{
 	".cljc":   "clojure",
 	".edn":    "clojure",
 	".twig":   "twig",
+	".vhd":    "vhdl",
+	".vhdl":   "vhdl",
 	".m":      "objc",
 	".mm":     "objcpp",
 	".lua":    "lua",

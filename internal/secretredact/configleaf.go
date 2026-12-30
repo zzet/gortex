@@ -131,6 +131,8 @@ var (
 	// yamlDataPattern matches a Secret's data: / stringData: key; group 1 is what
 	// precedes it, group 2 the key, group 3 what follows a brace on the same line.
 	yamlDataPattern = regexp.MustCompile(`^([ \t]*(?:-[ \t]+)?)["']?(data|stringData)["']?[ \t]*:[ \t]*(?:&[^ \t]+[ \t]*)?(?:#.*|\{[ \t]*(?:#.*|([^ \t#].*))?)?$`)
+	// topKindPattern matches a top-level kind: key; group 1 is set for a ConfigMap.
+	topKindPattern = regexp.MustCompile(`^["']?kind["']?[ \t]*:(?:[ \t]*["']?(ConfigMap)["']?[ \t]*(?:#.*)?\r?$)?`)
 	// yamlEntryPattern splits an indented line into indent, an optional list
 	// marker and / or key, and the value.
 	yamlEntryPattern = regexp.MustCompile(`^([ \t]*)((?:- )?(?:["']?[A-Za-z0-9_.-]+["']?[ \t]*:[ \t]*)?)(.*)$`)
@@ -179,7 +181,7 @@ func ConfigLeaf(path, body string) (string, int) {
 // kubeSecretData returns the lines with the data: and stringData: keys of the
 // Secrets in lines: the keys next to a `kind: Secret`. An API description that
 // only names the kind has none. For a manifest that is not nested, all is true
-// and every such key of the file counts.
+// and every such key of the file counts but the ones in at, which are ConfigMaps'.
 func kubeSecretData(lines []string) (at map[int]bool, all bool) {
 	at = map[int]bool{}
 	scanned := map[int]int{} // by column, the end of the last object looked at
@@ -193,7 +195,7 @@ func kubeSecretData(lines []string) (at map[int]bool, all bool) {
 		}
 		column := len(m[1])
 		if column == 0 {
-			return nil, true
+			return configMapData(lines), true
 		}
 		if i < scanned[column] {
 			continue
@@ -231,6 +233,43 @@ func kubeSecretData(lines []string) (at map[int]bool, all bool) {
 		scanned[column] = j
 	}
 	return at, false
+}
+
+// configMapData returns the lines with the top-level data: key of the YAML
+// documents in lines that are a ConfigMap and name no other top-level kind and no
+// Secret at all.
+func configMapData(lines []string) map[int]bool {
+	at := map[int]bool{}
+	for start := 0; start < len(lines); {
+		end := start + 1
+		for end < len(lines) && !isDocumentStart(lines[end]) {
+			end++
+		}
+		maps, kinds := 0, 0
+		for _, line := range lines[start:end] {
+			if m := topKindPattern.FindStringSubmatch(line); m != nil {
+				kinds++
+				if m[1] != "" {
+					maps++
+				}
+			} else if strings.Contains(line, "Secret") && kubeSecretPattern.MatchString(line) {
+				kinds++
+			}
+		}
+		for i := start; i < end && maps == 1 && kinds == 1; i++ {
+			if m := yamlDataPattern.FindStringSubmatch(strings.TrimSuffix(lines[i], "\r")); m != nil && m[1] == "" {
+				at[i] = true
+			}
+		}
+		start = end
+	}
+	return at
+}
+
+// isDocumentStart reports a line that begins a new YAML document.
+func isDocumentStart(line string) bool {
+	rest, ok := strings.CutPrefix(line, "---")
+	return ok && (strings.TrimSpace(rest) == "" || rest[0] == ' ' || rest[0] == '\t')
 }
 
 // lineColumns returns the width of a line's leading space, the column of its key
@@ -442,7 +481,7 @@ func redactFields(s, sep string, f int, count func(int)) string {
 // to the assignment pass.
 func redactFollowingLines(s string) (string, int) {
 	lines := strings.Split(s, "\n")
-	secretData, everyData := kubeSecretData(lines)
+	secretData, everyData := kubeSecretData(lines) // with everyData, secretData holds the exceptions
 	hits := 0
 	// The end of the last value handled for a credential key and for data:. A key
 	// inside such a value needs no pass of its own, and one for every item of a
@@ -460,7 +499,7 @@ func redactFollowingLines(s string) (string, int) {
 				continue
 			}
 			indent = m[1]
-		} else if m := yamlDataPattern.FindStringSubmatch(line); m != nil && (everyData || secretData[i]) {
+		} else if m := yamlDataPattern.FindStringSubmatch(line); m != nil && secretData[i] != everyData {
 			if i < dataEnd {
 				continue
 			}
