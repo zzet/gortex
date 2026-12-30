@@ -289,8 +289,8 @@ func workingTreeChanged(ctx context.Context, root string) (bool, error) {
 		return false, err
 	}
 	for line := range strings.SplitSeq(status, "\n") {
-		probe, untracked := strings.CutPrefix(line, "?? ")
-		if line != "" && (!untracked || !probeBasename(probe)) {
+		probe, untracked := strings.CutPrefix(line, "?? "+probeMarker)
+		if line != "" && (!untracked || strings.Contains(probe, "/")) {
 			return true, nil
 		}
 	}

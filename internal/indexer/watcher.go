@@ -81,7 +81,6 @@ type mutationWaiter struct {
 	ticket             *MutationTicket
 	tool               bool
 	native             bool
-	retry              bool        // a strict read must not shorten retry backoff
 	landed             bool        // body applied; a parked catch-up completes it
 	enqueued           os.FileInfo // the file when the ticket was issued
 	issued             time.Time
@@ -463,15 +462,14 @@ type RepoWatchStatus struct {
 	RetryCount     int       `json:"retry_count,omitempty"`
 	NextRetryAt    time.Time `json:"next_retry_at,omitempty"`
 	Retrying       bool      `json:"retrying,omitempty"`
+	// A full check for strict relation reads does not degrade ordinary reads.
+	StrictRelationFallbackReason string `json:"strict_relation_fallback_reason,omitempty"`
 }
 
-// Tag this process's probes so a user file resembling the old numeric
-// marker format is not mistaken for one of our cleanup events.
-var watcherProbePrefix = fmt.Sprintf("%s%d-%d-", probeMarker, os.Getpid(), rand.Uint64())
 var watcherProbeSeq atomic.Uint64
 
 func nextProbeBase(index int) string {
-	return fmt.Sprintf("%s%d-%d", watcherProbePrefix, watcherProbeSeq.Add(1), index)
+	return fmt.Sprintf("%s%d-%d-%d-%d", probeMarker, os.Getpid(), time.Now().UnixNano(), watcherProbeSeq.Add(1), index)
 }
 
 // Startup barrier & background live-watcher promotion defaults.
@@ -696,7 +694,7 @@ func backendPartialCount(fsw fswatcher.Watcher) int64 {
 	return fsw.Stats().EventsPartial
 }
 
-// probeMarker is the prefix of handshake-probe filenames
+// probeMarker is the substring embedded in handshake-probe filenames
 // (see confirmBackendWatchActive and reconcileInitialReplayThroughMarkers)
 // and used by handleEvent to absorb their create/remove events without
 // touching the indexer.
@@ -1611,7 +1609,7 @@ func (w *Watcher) confirmBackendWatchActive(
 						confirmed = true
 						break waitLoop
 					}
-					if w.isProbeMarkerPath(event.Path) {
+					if isProbeMarkerPath(event.Path) {
 						continue
 					}
 					if len(buffered) < maxBufferedEvents {
@@ -1694,7 +1692,7 @@ func (w *Watcher) drainInitialReplayFrom(
 
 func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent, event fswatcher.WatchEvent) {
 	path := filepath.Clean(w.eventPath(event.Path))
-	if w.isProbeMarkerPath(path) || (path == "." && !hasEventType(event.Types, fswatcher.EventOverflow)) {
+	if isProbeMarkerPath(path) || (path == "." && !hasEventType(event.Types, fswatcher.EventOverflow)) {
 		return
 	}
 	event.Path = path
@@ -1884,7 +1882,7 @@ func (w *Watcher) reconcileInitialReplayThroughMarkersFrom(
 				delete(outstandingRoots, root)
 				continue
 			}
-			if w.isProbeMarkerPath(event.Path) {
+			if isProbeMarkerPath(event.Path) {
 				continue
 			}
 			w.mergeInitialReplayEvent(deferred, event)
@@ -2468,9 +2466,28 @@ func (w *Watcher) publishWatchStatus() {
 	w.degradedMu.RUnlock()
 
 	snap := buildWatchStatus(pollerOnly, permanent, fallbackReason, degraded, since, retryCount, nextRetry, retrying)
+	if prev := w.statusSnap.Load(); prev != nil {
+		snap.StrictRelationFallbackReason = prev.StrictRelationFallbackReason
+	}
 	w.statusSnap.Store(&snap)
 	w.statusMu.Unlock()
+	w.notifyWatchStatusChange()
+}
 
+func (w *Watcher) relationDirectoryChanged(reason string) {
+	if !w.relations.directoryChanged() {
+		return
+	}
+	// Publish once per watcher. Existing snapshots may still be held by readers.
+	w.statusMu.Lock()
+	snap := w.WatchStatus()
+	snap.StrictRelationFallbackReason = reason
+	w.statusSnap.Store(&snap)
+	w.statusMu.Unlock()
+	w.notifyWatchStatusChange()
+}
+
+func (w *Watcher) notifyWatchStatusChange() {
 	if cb := w.statusChangeCb.Load(); cb != nil && *cb != nil {
 		(*cb)()
 	}
@@ -2604,7 +2621,7 @@ func (w *Watcher) beginReconcileWork() bool {
 // loop is never blocked.
 func (w *Watcher) triggerOverflowReconcile(reason string) {
 	// A missed event can also have been the creation of a directory.
-	w.relations.directoryChanged()
+	w.relationDirectoryChanged("inotify coverage unverified after queue overflow or dropped events")
 	w.triggerFullTreeReconcile(reason, false)
 }
 
@@ -2716,7 +2733,7 @@ const dirScanEscalateCap = 64
 func (w *Watcher) enqueueDirScan(dir string) {
 	// fswatcher cannot attest to a dynamically added inotify watch. A
 	// directory scan proves its contents once, not coverage of future saves.
-	w.relations.directoryChanged()
+	w.relationDirectoryChanged("inotify coverage unverified after directory registration")
 	if !w.beginReconcileWork() {
 		return
 	}
@@ -2864,7 +2881,7 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	// the registered waiter; their remove event (after Start removes
 	// the file) is silently absorbed so it never reaches user-visible
 	// event consumers.
-	if w.isProbeMarkerPath(path) {
+	if isProbeMarkerPath(path) {
 		if v, loaded := w.probeWaiters.LoadAndDelete(filepath.Base(path)); loaded {
 			if ch, ok := v.(chan struct{}); ok {
 				close(ch)
@@ -2903,22 +2920,31 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		return
 	}
 
-	// A move into the root carries Create and Rename together. Check the
-	// raw Create flag even when the file operation reduces to Rename. On
-	// Linux restoring permissions can also reveal a tree inotify skipped.
 	kind := pickKind(event.Types)
-	discover := hasEventType(event.Types, fswatcher.EventCreate) ||
-		runtime.GOOS == "linux" && hasEventType(event.Types, fswatcher.EventChmod)
-	if discover || kind == ChangeModified {
+	if kind == "" {
+		return
+	}
+
+	// Directory events. fswatcher with WatchNested attaches the watch
+	// for a new directory itself, so we never re-attach. But on Linux
+	// inotify that watch lands only AFTER the directory's create event is
+	// read, so a file written into the directory in that gap fires no
+	// event and would stay invisible until the hourly janitor. When the
+	// event carries a Create, scan the new directory's subtree on disk so
+	// those pre-watch files are picked up regardless of whether an event
+	// ever fired ("watch first, then scan": files created after the watch
+	// fire normal events, files created before are caught by the scan,
+	// and the overlap is at worst a redundant idempotent re-index). A dir
+	// event without a Create — a bare mtime bump on an existing dir —
+	// needs no scan: entry changes inside it fire their own file events.
+	// Either way the directory event itself reaches no indexer logic.
+	if kind == ChangeCreated || kind == ChangeModified {
 		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			if discover {
+			if hasEventType(event.Types, fswatcher.EventCreate) {
 				w.enqueueDirScan(path)
 			}
 			return
 		}
-	}
-	if kind == "" {
-		return
 	}
 
 	// Removals must still evict previously indexed files.
@@ -3540,9 +3566,6 @@ func (w *Watcher) schedulePointMutationRetry(path string, kind ChangeKind, gener
 		invalidated = observation.background
 		invalidated.invalidate("retry_or_backoff")
 	}
-	waiter := w.mutationWaiters[path][generation]
-	waiter.retry = true
-	w.mutationWaiters[path][generation] = waiter
 	w.armPointMutationTimerLocked(path, kind, generation, attempt, w.mutationRetryDelay(attempt), nil, 0, false)
 	return true
 }

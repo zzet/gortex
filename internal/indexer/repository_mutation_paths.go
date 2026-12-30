@@ -100,11 +100,7 @@ func canonicalRepositoryMutationPaths(root string, paths []string) ([]string, er
 		canonical[pathkey.Normalize(filepath.ToSlash(rel))] = struct{}{}
 	}
 	if full {
-		if len(canonical) == 0 {
-			return nil, nil
-		}
-		// Widen the walk without dropping explicit missing-file probes.
-		canonical["."] = struct{}{}
+		return nil, nil
 	}
 	result := make([]string, 0, len(canonical))
 	for path := range canonical {

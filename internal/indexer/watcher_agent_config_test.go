@@ -73,7 +73,7 @@ func TestWatcherAgentConfigBackendFilter(t *testing.T) {
 		path string
 		want bool
 	}{
-		{"probe_first", ".git/" + nextProbeBase(0), true},
+		{"probe_first", ".git/" + probeMarker + "check", true},
 		{"claude_mcp", ".claude/mcp.json", true},
 		{"kiro_settings", ".kiro/settings", true},
 		{"kiro_settings_mcp", ".kiro/settings/mcp.json", true},

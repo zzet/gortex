@@ -29,60 +29,52 @@ var errRepositoryMutationCoordinatorClosed = errors.New("repository mutation coo
 type repositoryMutationExecutor func(paths []string) (*IndexResult, error)
 
 type repositoryMutationScope struct {
-	full     bool
-	overflow bool
-	paths    map[string]bool
+	full  bool
+	paths map[string]struct{}
 }
 
 func (s *repositoryMutationScope) merge(paths []string) error {
-	// Even a full request must not let a malformed waiter join its outcome.
+	// Explicit paths are validated before any shared scope mutation. Even a
+	// pending full request must not let a malformed waiter join its outcome.
 	for _, path := range paths {
 		if path == "" {
 			return errEmptyRepositoryMutationPath
 		}
 	}
+	if s.full {
+		return nil
+	}
 	if len(paths) == 0 {
 		s.full = true
-	} else {
-		s.add(paths)
+		s.paths = nil
+		return nil
+	}
+	if s.paths == nil {
+		s.paths = make(map[string]struct{}, len(paths))
+	}
+	for _, path := range paths {
+		s.paths[filepath.Clean(path)] = struct{}{}
+		if len(s.paths) > repositoryMutationPathCap {
+			s.full = true
+			s.paths = nil
+			return nil
+		}
 	}
 	return nil
 }
 
-// A full walk subsumes discovery but not the ownership probes for explicit
-// deletions. Keep those names up to the same cap, in either admission order.
-func (s *repositoryMutationScope) add(paths []string) {
-	if s.overflow {
-		return
-	}
-	if s.paths == nil {
-		s.paths = make(map[string]bool, min(len(paths), repositoryMutationPathCap))
-	}
-	for _, path := range paths {
-		path = filepath.ToSlash(filepath.Clean(path))
-		if path == "." {
-			s.full = true
-			continue
-		}
-		if len(s.paths) == repositoryMutationPathCap && !s.paths[path] {
-			*s = repositoryMutationScope{full: true, overflow: true}
-			return
-		}
-		s.paths[path] = true
-	}
-}
-
 func (s *repositoryMutationScope) take() []string {
-	scope := *s
-	*s = repositoryMutationScope{}
-	if scope.full {
+	if s.full {
+		s.full = false
+		s.paths = nil
 		return nil
 	}
-	paths := make([]string, 0, len(scope.paths))
-	for path := range scope.paths {
+	paths := make([]string, 0, len(s.paths))
+	for path := range s.paths {
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
+	s.paths = nil
 	return paths
 }
 
@@ -99,6 +91,7 @@ type repositoryMutationWaiter struct {
 	stop       context.Context
 	relations  bool
 	watcher    *Watcher
+	forcePaths []string
 }
 
 // repositoryMutationCoordinator is the stable single mutation lane for one repository.
@@ -157,7 +150,6 @@ type repositoryMutationCoordinator struct {
 	requestedGeneration uint64
 	completedGeneration uint64
 	pending             repositoryMutationScope
-	forcedFiles         repositoryMutationScope // only explicit relation paths bypass staleness
 	waiters             []*repositoryMutationWaiter
 	readRepairPending   bool
 	sourceEditPending   bool
@@ -204,7 +196,7 @@ func (c *repositoryMutationCoordinator) reconcileRelations(ctx context.Context, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	result, err := c.waitForReconcile(ctx, paths, &repositoryMutationWaiter{stop: ctx, relations: true, watcher: w})
+	result, err := c.waitForReconcile(ctx, paths, &repositoryMutationWaiter{stop: ctx, relations: true, watcher: w, forcePaths: paths})
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return result, ctxErr
 	}
@@ -266,9 +258,6 @@ func (c *repositoryMutationCoordinator) enqueueReconcile(ctx context.Context, pa
 	}
 	if err := c.pending.merge(paths); err != nil {
 		return err
-	}
-	if waiter.relations && len(paths) > 0 {
-		c.forcedFiles.add(paths)
 	}
 	c.requestedGeneration++
 	waiter.generation = c.requestedGeneration
@@ -340,10 +329,7 @@ func (c *repositoryMutationCoordinator) drain() {
 			return
 		}
 		generation := c.requestedGeneration
-		explicit := c.pending
 		paths := c.pending.take()
-		forcedFiles := c.forcedFiles
-		c.forcedFiles = repositoryMutationScope{}
 		waiters := c.waiters
 		c.waiters = nil
 		readRepairPending := c.readRepairPending
@@ -378,17 +364,13 @@ func (c *repositoryMutationCoordinator) drain() {
 		if modeExecutor != nil {
 			publication = beginReconcilePublication(waiters)
 		}
-		force := len(forcedFiles.paths) != 0 || forcedFiles.overflow
-		widened := explicit.full && (len(explicit.paths) != 0 || explicit.overflow)
-		if modeExecutor != nil && (stopped != nil || force || widened || publication != nil) {
+		force := slices.ContainsFunc(waiters, func(w *repositoryMutationWaiter) bool { return len(w.forcePaths) > 0 })
+		if modeExecutor != nil && (stopped != nil || force || publication != nil) {
 			mode := reconcilePathMode(observation, sourceEdits.reads)
 			mode.stopped = stopped
 			mode.relationsOnly = relationsOnly
-			mode.forceExplicitFiles = force
-			mode.forceOnly = forcedFiles.paths
-			mode.forceWalk = forcedFiles.overflow
-			if widened {
-				mode.explicitDeletes = explicit
+			if force {
+				mode.forceRelationPaths(waiters)
 			}
 			if publication != nil {
 				mode.reconcilePublication = publication
@@ -758,6 +740,23 @@ func (c *repositoryMutationCoordinator) stats() repositoryMutationCoordinatorSta
 		Running:             c.running,
 		PendingPaths:        len(c.pending.paths),
 		PendingFull:         c.pending.full,
+	}
+}
+
+// A full walk can subsume discovery, but cannot turn a reader's known
+// changes into mtime-only checks. Do not force any ordinary coalesced paths.
+func (mode *incrementalPathMode) forceRelationPaths(waiters []*repositoryMutationWaiter) {
+	mode.forceExplicitFiles = true
+	mode.forceOnly = make(map[string]bool)
+	for _, w := range waiters {
+		for _, path := range w.forcePaths {
+			mode.forceOnly[path] = true
+			if len(mode.forceOnly) > repositoryMutationPathCap {
+				mode.forceOnly = nil
+				mode.forceWalk = true
+				return
+			}
+		}
 	}
 }
 

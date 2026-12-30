@@ -9,42 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/require"
-
-	"github.com/zzet/gortex/internal/config"
 )
-
-func TestRelationDirectoryRegistrationGap(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		types []fswatcher.EventType
-	}{
-		{"moved-in", []fswatcher.EventType{fswatcher.EventRename, fswatcher.EventCreate}},
-		{"access-restored", []fswatcher.EventType{fswatcher.EventChmod}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := canonicalTempRoot(t)
-			w := newBarrierTestWatcher(t, root, config.WatchConfig{})
-			w.degradedNoFsnotify = true
-			t.Cleanup(func() { require.NoError(t, w.Stop()); w.indexer.Close() })
-			child := filepath.Join(root, "child")
-			require.NoError(t, os.Mkdir(child, 0755))
-			source := filepath.Join(child, "added.go")
-			require.NoError(t, os.WriteFile(source, []byte("package child\nfunc Added() {}\n"), 0644))
-			scans := make(chan map[string]struct{}, 1)
-			w.scanFn = func(dirs map[string]struct{}) { scans <- dirs }
-			w.handleEvent(fswatcher.WatchEvent{Path: child, Types: tc.types})
-			select {
-			case dirs := <-scans:
-				require.Contains(t, dirs, child)
-			case <-time.After(2 * time.Second):
-				t.Fatal("directory with existing sources was not rescanned")
-			}
-			require.True(t, w.relations.coverageLost.Load(), "one scan does not establish a missing directory watch")
-		})
-	}
-}
 
 func TestRelationInventoryDetectsMissingEvents(t *testing.T) {
 	root := t.TempDir()

@@ -73,9 +73,6 @@ func nativeRelationFixture(t *testing.T) (*viewStack, func(time.Duration) *mcp.C
 }
 
 func TestDedicatedFreshExternalHardLink(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("inotify reports changes through directory entries, not other hard links")
-	}
 	stack, call := nativeRelationFixture(t)
 	alias := filepath.Join(filepath.Dir(stack.repoRoot), "outside.go")
 	require.NoError(t, os.Link(filepath.Join(stack.repoRoot, "keep.go"), alias))

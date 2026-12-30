@@ -103,6 +103,7 @@ type relationFlights struct {
 type relationFlight struct {
 	done      chan struct{}
 	users     int
+	started   bool
 	cancel    context.CancelFunc
 	inventory *relationInventory
 	err       error
@@ -118,7 +119,14 @@ func (w *Watcher) shareRelationWork(ctx context.Context, key relationFlightKey, 
 	g := &w.relations.work
 	g.mu.Lock()
 	f := g.active[key]
-	if f == nil {
+	// Without an ordered event stream, a source stamp identifies the graph,
+	// not the bytes on disk. A reader arriving after a scan started must join
+	// the next scan. Queue one such cohort behind the current scan.
+	if f == nil || key.watch.status == nil && f.started {
+		var previous <-chan struct{}
+		if f != nil {
+			previous = f.done
+		}
 		workCtx, cancel := context.WithCancel(w.stopCtx)
 		f = &relationFlight{done: make(chan struct{}), cancel: cancel}
 		if g.active == nil {
@@ -136,6 +144,19 @@ func (w *Watcher) shareRelationWork(ctx context.Context, key relationFlightKey, 
 				close(f.done)
 				g.mu.Unlock()
 			}()
+			if previous != nil {
+				select {
+				case <-previous:
+				case <-workCtx.Done():
+					f.err = workCtx.Err()
+					return
+				}
+			}
+			if key.watch.status == nil {
+				g.mu.Lock()
+				f.started = true
+				g.mu.Unlock()
+			}
 			f.inventory, f.err = work(workCtx)
 		}) {
 			delete(g.active, key)

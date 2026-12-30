@@ -8268,7 +8268,6 @@ type incrementalPathMode struct {
 	forceExplicitFiles        bool
 	forceOnly                 map[string]bool // canonical relation paths, even when the scope widened to full
 	forceWalk                 bool            // explicit relation path set exceeded the coordinator cap
-	explicitDeletes           repositoryMutationScope
 	reconcilePublication      *reconcilePublication
 	relationsOnly             bool
 	surfaceFirstVersionChange bool
@@ -8754,24 +8753,6 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		if fullRoot {
 			if !merkleMode && mode.discoveryStopped() {
 				return nil, errRelationDiscoveryStopped
-			}
-			// A full walk with no files deliberately skips the orphan sweep.
-			// It must still account for known deletions in the explicit set.
-			for rel := range mode.explicitDeletes.paths {
-				if !diskFiles[rel] && !idx.IsTracked(rel) && idx.incrementalPathOwned(filepath.Join(absRoot, filepath.FromSlash(rel))) {
-					candidateSet[rel] = struct{}{}
-				}
-			}
-			if mode.explicitDeletes.overflow {
-				// Only cap escalation needs the file-node projection: skipped
-				// assets have neither an mtime nor an indexed metadata row.
-				for _, gp := range graph.ReadRepoFilePaths(idx.graph, idx.repoPrefix, "", nil, nil) {
-					if rel, owned := idx.graphPathRelKey(gp); owned && !diskFiles[rel] {
-						if _, ok := absWithinRoot(absRoot, rel); ok {
-							candidateSet[rel] = struct{}{}
-						}
-					}
-				}
 			}
 			for _, relPath := range idx.indexedFilesAbsentFromDisk(diskFiles) {
 				candidateSet[relPath] = struct{}{}

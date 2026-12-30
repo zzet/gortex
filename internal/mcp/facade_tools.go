@@ -2803,11 +2803,8 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 		// is the canonical selector and therefore wins deterministically when
 		// a caller supplies both forms during migration.
 		alias("symbols", "ids")
-		if target := facadeSelector(input["target"], "symbols"); target != nil {
+		if target := facadeSelector(input["target"], "symbols", "symbol"); target != nil {
 			out["ids"] = target
-		} else if target := facadeSelector(input["target"], "symbol"); target != nil {
-			// A singular handle may itself contain top-level commas.
-			out["ids"] = encodeSymbolIDField([]string{fmt.Sprint(target)})
 		}
 		switch values := out["ids"].(type) {
 		case []any:

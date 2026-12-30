@@ -51,7 +51,6 @@ func TestDedicatedFreshRelationCanonicalTargets(t *testing.T) {
 	}{
 		{"symbol", "Old", []string{"Keeper"}},
 		{"symbol", "edit.go::Old", []string{"Keeper"}},
-		{"symbol", "repo/two,defs.go::CommaDef", []string{"OtherCaller"}},
 		{"symbols", []any{"Old", "two,defs.go::CommaDef"}, []string{"Keeper", "OtherCaller"}},
 		{"file", "repo/two,defs.go", []string{"OtherCaller"}},
 	} {

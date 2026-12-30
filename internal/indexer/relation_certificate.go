@@ -78,7 +78,7 @@ func (mi *MultiIndexer) BeginRelationRead(ctx context.Context, idx *Indexer, mw 
 			paths = delta
 		}
 	}
-	if stamp.status == nil || len(paths) != 0 {
+	if len(paths) != 0 {
 		return r, mi.refreshRelations(ctx, idx, paths, w)
 	}
 	_, err := w.shareRelationWork(ctx, relationFlightKey{index: idx, watch: stamp}, func(shared context.Context) (*relationInventory, error) {
@@ -100,7 +100,7 @@ func (r *RelationRead) Validate(ctx context.Context, pin *graphview.BasePin) err
 		_, err := idx.validateRelationSources(ctx)
 		return err
 	}
-	// A recent Linux change stamp permits skipping redundant discovery,
+	// A recent change stamp permits skipping redundant discovery,
 	// but not skipping the independent byte and membership check.
 	if r.base != nil && !r.base.inventory.rehash && r.base.inventory.unchanged(ctx) {
 		if err := idx.validateRelationDelta(ctx, r.delta); err != nil {
@@ -118,10 +118,6 @@ func (r *RelationRead) Validate(ctx context.Context, pin *graphview.BasePin) err
 		return err
 	}
 	start := w.relationStamp(idx)
-	if start.status == nil {
-		_, err := idx.validateRelationSources(ctx)
-		return err
-	}
 	key := relationFlightKey{index: idx, source: source, watch: start, verify: true}
 	inventory, err := w.shareRelationWork(ctx, key, func(shared context.Context) (*relationInventory, error) {
 		// The initiating reader can cancel while another still needs the pass.
@@ -134,6 +130,11 @@ func (r *RelationRead) Validate(ctx context.Context, pin *graphview.BasePin) err
 	})
 	if err != nil {
 		return err
+	}
+	if start.status == nil {
+		// This cohort enrolled before the disk pass started. There is no
+		// marker with which to certify the result for a future reader.
+		return pin.ValidateAcceptedCurrent()
 	}
 	if !w.matchesRelations(ctx, idx, start) || !inventory.unchanged(ctx) {
 		// A later joiner cannot inherit a scan begun before its request
@@ -222,8 +223,9 @@ func (w *Watcher) issueRelationMarker() bool {
 	if err != nil {
 		return false
 	}
+	info, _ := file.Stat()
 	closeErr := file.Close()
-	if err := dir.Remove(name); err != nil || closeErr != nil {
+	if !removeRelationMarker(dir, name, info) || closeErr != nil {
 		return false
 	}
 	timer := time.NewTimer(50 * time.Millisecond)
@@ -235,4 +237,23 @@ func (w *Watcher) issueRelationMarker() bool {
 	case <-timer.C:
 	}
 	return false
+}
+
+// A scanner may briefly deny deletion on Windows. The issuing worker owns
+// cleanup even after its last reader cancels. Never sweep another process's
+// marker, or retry a name that now belongs to a different file.
+func removeRelationMarker(dir *os.Root, name string, owned os.FileInfo) bool {
+	for attempt := 0; ; attempt++ {
+		if err := dir.Remove(name); err == nil || os.IsNotExist(err) {
+			return true
+		}
+		if attempt == 3 || owned == nil {
+			return false
+		}
+		time.Sleep(time.Millisecond << attempt)
+		current, err := dir.Lstat(name)
+		if err != nil || !os.SameFile(owned, current) {
+			return os.IsNotExist(err)
+		}
+	}
 }

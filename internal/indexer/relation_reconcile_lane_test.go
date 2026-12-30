@@ -234,55 +234,6 @@ func TestRelationReconcileCanceledDiscoveryDoesNotAcceptAbandonedOwner(t *testin
 	require.True(t, accepted())
 }
 
-func TestRelationReconcileFullPreservesExplicitAssetDeletion(t *testing.T) {
-	t.Setenv("GORTEX_MERKLE", "0")
-	for _, order := range []string{"ordinary-first", "reader-first", "overflow", "explicit-root"} {
-		t.Run(order, func(t *testing.T) {
-			idx, _, root := newAuthorityTestIndexer(t, nil)
-			lane := idx.repositoryMutations()
-			const asset = "media/cover.png"
-			idx.emitContentSkipNodes([]skippedFile{{relPath: asset, lang: "image", reason: skipReasonUntrackedAsset}})
-			require.NotNil(t, idx.graph.GetNode(idx.prefixPath(asset)))
-			require.False(t, idx.IsTracked(asset))
-			paths := []string{"main.go"}
-			switch order {
-			case "overflow":
-				for i := 0; i < repositoryMutationPathCap; i++ {
-					paths = append(paths, fmt.Sprintf("missing/%04d.go", i))
-				}
-			case "explicit-root":
-				paths = append(paths, ".")
-			}
-			paths = append(paths, asset)
-			var ordinary, reader <-chan repositoryMutationOutcome
-			require.NoError(t, lane.runExclusive(t.Context(), func() error {
-				queueReader := func() {
-					reader = queueRelationLaneCall(t, lane, func() (*IndexResult, error) {
-						return lane.reconcileRelations(t.Context(), nil, nil)
-					})
-				}
-				if order == "reader-first" {
-					queueReader()
-				}
-				ordinary = queueRelationLaneCall(t, lane, func() (*IndexResult, error) {
-					return idx.IncrementalReindexPaths(root, paths)
-				})
-				if order != "reader-first" {
-					queueReader()
-				}
-				return nil
-			}))
-			a, b := <-ordinary, <-reader
-			require.NoError(t, a.err)
-			require.NoError(t, b.err)
-			require.Same(t, a.result, b.result)
-			require.Equal(t, []string{filepath.Join(root, asset)}, a.result.EvictedFiles)
-			require.Zero(t, a.result.StaleFileCount, "ordinary files must not become forced reparses")
-			require.Nil(t, idx.graph.GetNode(idx.prefixPath(asset)))
-		})
-	}
-}
-
 func TestRelationReconcilePublishesExactWatcherRepairs(t *testing.T) {
 	t.Setenv("GORTEX_MERKLE", "0")
 	for _, mixed := range []bool{false, true} {

@@ -472,6 +472,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			ctx = withDiffContextTrimHint(ctx)
 		}
 		ctx = withExplicitBudget(ctx, req)
+		if !dedicated {
+			ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+		}
 		// A fresh relation read reads only while no indexed file is half
 		// replaced, and is voided if a replacement began or ended during it
 		// (fresh_read_replace_guard.go).
@@ -510,7 +513,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			res, hErr = s.bindDedicatedRelations(ctx, view.dedicatedRead, &req)
 		}
 		if res == nil && hErr == nil {
-			ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+			if dedicated {
+				ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+			}
 			walkCtx, refuseParked := withFreshImpactWalks(ctx, legacyName, req, freshness)
 			res, hErr = s.invokeAcknowledgedLeaf(walkCtx, req, h)
 			res = refuseParked(res, hErr)
