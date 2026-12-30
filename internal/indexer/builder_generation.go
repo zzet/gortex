@@ -3407,7 +3407,6 @@ func (b *SparseGenerationBuilder) writeMasks(
 	}
 	// Count the final payload from the same rows the masks describe. On
 	// the direct path the indexer's counts still include withdrawn context.
-	var edges []*graph.Edge
 	unclaimed := make(map[string]struct{})
 	noteSource := func(id string) {
 		if id != "" {
@@ -3417,28 +3416,26 @@ func (b *SparseGenerationBuilder) writeMasks(
 		}
 	}
 	report.NodeCount = len(nodes)
-	if req.initialCopyWitness != nil {
-		// The initial copy has an empty lower graph. No orphan can be
-		// inherited, so only the count and distinct source IDs are needed.
+	// Initial bases use graph.New() as their lower layer. Without nodes
+	// there can be no inherited pathless stubs. Don't count a store or
+	// composed reader just to choose this fast path.
+	base, inMemory := req.Base.(*graph.Graph)
+	if req.Base == nil || inMemory && base.NodeCount() == 0 {
 		report.EdgeCount, err = handle.VisitVisibleEdgeSources(noteSource)
 		if err != nil {
-			return fmt.Errorf("indexer: read copied generation edge sources: %w", err)
+			return fmt.Errorf("indexer: read generation edge sources: %w", err)
 		}
 	} else {
-		edges = handle.AllEdges()
+		edges := handle.AllEdges()
 		report.EdgeCount = len(edges)
 		for _, edge := range edges {
 			if edge != nil {
 				noteSource(edge.From)
 			}
 		}
-	}
 
-	// A pathless stub (a builtin sentinel, a stdlib or dependency symbol)
-	// whose last references the layer below held in the files this
-	// generation replaces or deletes is withdrawn with them: a whole index of
-	// the tree has no such stub, and no file mask can reach it.
-	if req.Base != nil && req.initialCopyWitness == nil {
+		// A layer can hide the last references to a pathless stub. Both
+		// endpoints of the remaining payload determine which stubs survive.
 		claimed := make(map[string]struct{}, len(covered)+len(plan.deleted))
 		for graphPath := range covered {
 			claimed[graphPath] = struct{}{}

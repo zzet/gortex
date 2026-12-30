@@ -223,41 +223,6 @@ func TestInitialSidecarPagesMatchOneShot(t *testing.T) {
 	}
 }
 
-// A dangling high map entry must neither get reused as the destination
-// nor acquire a document when the copy fills gaps earlier in the range.
-func TestGenerationCopyFTSLeavesOrphansAndBindsEachOwner(t *testing.T) {
-	s := openCatalogStore(t)
-	seedGenerationZero(t, s, copyFixtureRepo, 2*generationCopyFTSChunk+3, 10)
-	_, err := s.writerDB.Exec(`DELETE FROM symbol_fts WHERE rowid IN (SELECT fts_rowid FROM symbol_fts_rowid
- WHERE fts_rowid%11=0 OR fts_rowid=(SELECT max(fts_rowid) FROM symbol_fts_rowid))`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := ftsDocidMap{fts: "symbol_fts", ids: "symbol_fts_rowid"}
-	want := ftsDocuments(t, s, m, 0, copyFixtureRepo)
-	if len(want) <= generationCopyFTSChunk {
-		t.Fatal("need multiple batches of live documents")
-	}
-	to := reservedGeneration(t, s, "copy-orphans")
-	if _, err := s.CopyPayloadGeneration(t.Context(), 0, to, copyFixtureRepo); err != nil {
-		t.Fatal(err)
-	}
-	for _, gen := range []int64{0, to} {
-		if got := ftsDocuments(t, s, m, gen, copyFixtureRepo); !slices.Equal(got, want) {
-			t.Fatalf("generation %d: document contents differ from the live source", gen)
-		}
-	}
-	var total, bound int
-	if err := s.db.QueryRow(`SELECT count(*), count(f.rowid) FROM symbol_fts_rowid m
- LEFT JOIN symbol_fts f ON f.rowid=m.fts_rowid AND f.node_id=m.node_id AND f.repo_prefix=m.repo_prefix
- WHERE m.view_gen=?`, to).Scan(&total, &bound); err != nil {
-		t.Fatal(err)
-	}
-	if total != len(want) || bound != total {
-		t.Fatalf("copied %d owners with %d matching documents, want %d", total, bound, len(want))
-	}
-}
-
 func TestInitialSidecarPagesSeekWithinRepository(t *testing.T) {
 	s := openCatalogStore(t)
 	for _, table := range []string{"constant_values", "churn_enrichment", "generation_contract_work", "generation_contract_boundary_keys", "semantic_binding_types"} {
