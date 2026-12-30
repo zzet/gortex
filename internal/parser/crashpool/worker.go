@@ -133,6 +133,7 @@ func serveOne(reg *parser.Registry, req extractRequest) (resp extractResponse) {
 	if result != nil {
 		resp.Nodes = result.Nodes
 		resp.Edges = result.Edges
+		resp.ConstValues = result.ConstValues
 		if result.ParseChecked && result.ParseErrors >= 0 {
 			resp.ParseChecked, resp.ParseErrors = true, result.ParseErrors
 			resp.HasParseErr = result.ParseErrors > 0

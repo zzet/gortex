@@ -84,7 +84,9 @@ var extractorVersions = map[string]int{
 	"toml":       4, // Cargo manifest and target evidence for Rust references
 	"json":       2,
 	"hcl":        2,
-	"properties": 2,
+	"properties": 3, // files read at the same time could mix up their keys (was: 2, the redaction policy)
+	"d":          2, // files read at the same time could be given up (was: unversioned, the implicit baseline 1)
+	"vhdl":       2, // files read at the same time could lose declarations (was: unversioned, the implicit baseline 1)
 	"ini":        2,
 	// 5: commented `# VAR=value` lines in .env.example-style template files
 	// yield optional env-var providers.
@@ -169,6 +171,10 @@ var extractorSaltExtLang = map[string]string{
 	".kts":    "kotlin",
 	".scala":  "scala",
 	".sol":    "solidity",
+	".d":      "d",
+	".di":     "d",
+	".vhd":    "vhdl",
+	".vhdl":   "vhdl",
 	".m":      "objc",
 	".mm":     "objcpp",
 	".lua":    "lua",

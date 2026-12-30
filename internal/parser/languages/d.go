@@ -3,7 +3,7 @@ package languages
 import (
 	"regexp"
 
-	dforest "github.com/alexaandru/go-sitter-forest/d"
+	dforest "github.com/gortexhq/sitter-repairs/d"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"

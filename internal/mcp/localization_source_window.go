@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/review"
+	"github.com/zzet/gortex/internal/secretredact"
 )
 
 const (
@@ -148,8 +149,22 @@ func (s *Server) localizationSourceWindowForHit(
 	if err != nil {
 		return nil
 	}
-	content, startLine, _, err := s.readLinesForCtx(
+	configLeaf := isConfigLeafContent("", absPath, "")
+	withheld := false
+	content, startLine, _, err := s.readLinesOf(
 		ctx, absPath, hit.matchLine, hit.matchLine, localizationSourceWindowRadius,
+		func(whole string) string {
+			// A key or header above the window can mark lines in it as secret.
+			if int64(len(whole)) > readFileWholeFileRedactionLimit() && s.redactConfigSecretsEnabled(absPath) &&
+				secretredact.NeedsWholeFileRedaction(absPath, []byte(whole), configLeaf) {
+				return ""
+			}
+			red := s.readableFile("", absPath, false, whole)
+			before, _, _, _ := extractLinesFromContent(whole, hit.matchLine, hit.matchLine, localizationSourceWindowRadius)
+			after, _, _, _ := extractLinesFromContent(red, hit.matchLine, hit.matchLine, localizationSourceWindowRadius)
+			withheld = before != after
+			return red
+		},
 	)
 	if err != nil || ctx.Err() != nil || content == "" || looksBinary([]byte(content)) || !utf8.ValidString(content) {
 		return nil
@@ -163,7 +178,7 @@ func (s *Server) localizationSourceWindowForHit(
 	// Config files hold data, not code: give them the same config redaction
 	// the read sinks use, file-format specific forms included.
 	redact := review.RedactSecretsInCode
-	if review.IsConfigLeafPath(absPath) {
+	if configLeaf {
 		redact = func(body string) (string, int) { return review.RedactConfigLeafFile(absPath, body) }
 	}
 	redacted, redactions := redact(strings.Join(lines, "\n"))
@@ -184,7 +199,7 @@ func (s *Server) localizationSourceWindowForHit(
 		EndLine:         startLine + len(redactedLines) - 1,
 		MatchLine:       hit.matchLine,
 		Content:         strings.Join(redactedLines, "\n"),
-		SecretsRedacted: redactions > 0,
+		SecretsRedacted: redactions > 0 || withheld,
 		AnchorSymbol:    anchorSymbol,
 	}
 	window.refreshSize()

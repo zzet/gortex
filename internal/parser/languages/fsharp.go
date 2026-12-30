@@ -3,7 +3,7 @@ package languages
 import (
 	"regexp"
 
-	fsharpforest "github.com/alexaandru/go-sitter-forest/fsharp"
+	fsharpforest "github.com/gortexhq/sitter-repairs/fsharp"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
