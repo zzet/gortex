@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 
@@ -110,7 +111,9 @@ func (e *PerlExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 	for _, m := range perlCallRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
-		if isPerlKeyword(name) {
+		// `for my $item (@list)` and `$obj->$cb(1)` name a variable, no sub.
+		if isPerlKeyword(name) || m[2] > 0 && src[m[2]-1] == '$' ||
+			isPerlQuoteLike(name) && !perlNamesSub(src, m[2]) {
 			continue
 		}
 		line := lineAt(src, m[0])
@@ -196,6 +199,23 @@ func perlHeredocEnd(src, line []byte, from int) int {
 		}
 	}
 	return pos
+}
+
+// isPerlQuoteLike reports the operators that quote text, as in `qw(a b)` or
+// `s(a)(b)`. Followed by a bracket they start a string, not a call.
+func isPerlQuoteLike(s string) bool {
+	switch s {
+	case "q", "qq", "qw", "qr", "qx", "m", "s", "tr", "y":
+		return true
+	}
+	return false
+}
+
+// perlNamesSub reports whether the word at pos is the name of a sub: it
+// follows `->` (a method), `&` or `::`, where an operator name is no operator.
+func perlNamesSub(src []byte, pos int) bool {
+	before := bytes.TrimRight(src[:pos], " \t\r\n")
+	return bytes.HasSuffix(before, []byte("->")) || (bytes.HasSuffix(before, []byte("&")) && !bytes.HasSuffix(before, []byte("&&"))) || bytes.HasSuffix(before, []byte("::"))
 }
 
 func isPerlKeyword(s string) bool {

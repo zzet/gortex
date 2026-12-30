@@ -60,7 +60,7 @@ var extractorVersions = map[string]int{
 	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
 	"ruby":       4,  // setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
-	"perl":       2,  // POD, comments and the text after `__END__` are no code, a package ends where the next one starts, and each keeps its own `new` (was: unversioned, the implicit baseline 1)
+	"perl":       3,  // quote-like operators such as `qw(a b)` and variables such as `$item` in `for my $item (@list)` are no calls (was: POD, comments and the text after `__END__` are no code, a package ends where the next one starts, and each keeps its own `new` (was: unversioned, the implicit baseline 1))
 	"tcl":        2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"cairo":      2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
