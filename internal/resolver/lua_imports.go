@@ -27,14 +27,17 @@ func isLuaRequireEdge(e *graph.Edge) bool {
 // `<leaf>.luau` file in the repo, refusing on ambiguity. Luau require-by-string
 // paths (`./X`, `../X`, `@self/X`) bind relative to the requiring file.
 func (r *Resolver) resolveLuaRequire(e *graph.Edge, repo, spec string) string {
-	files := r.luaFiles(repo)
+	return r.luaFiles(repo).required(e, spec)
+}
+
+func (f luaRepoFiles) required(e *graph.Edge, spec string) string {
 	if _, isRoblox := e.Meta["roblox_path"]; isRoblox {
-		return resolveLuaRobloxRequire(files, spec)
+		return resolveLuaRobloxRequire(f, spec)
 	}
 	if isLuauPathRequire(spec) {
-		return resolveLuauPathRequire(files, strings.TrimPrefix(e.FilePath, files.prefix), spec)
+		return resolveLuauPathRequire(f, strings.TrimPrefix(e.FilePath, f.prefix), spec)
 	}
-	return resolveLuaModuleRequire(files, spec)
+	return resolveLuaModuleRequire(f, spec)
 }
 
 // resolveLuaModuleCall decides a call whose receiver is a required module
@@ -77,8 +80,19 @@ func (r *Resolver) resolveLuaModuleCall(e *graph.Edge, name string, stats *Resol
 	return true
 }
 
+// luaModuleMayBeOwn reports whether the module that a Lua call's receiver requires
+// (see resolveLuaModuleCall) is, or could be, a file of the caller's repository.
+func (cr *CrossRepoResolver) luaModuleMayBeOwn(e *graph.Edge, spec string) bool {
+	files := newLuaRepoFiles(cr.luaByBase, cr.callerRepoPrefix(e))
+	return files.required(e, spec) != "" || files.mayHave(e, spec)
+}
+
 func (r *Resolver) luaFiles(repo string) luaRepoFiles {
-	files := luaRepoFiles{byBase: r.luaByBase, repo: repo}
+	return newLuaRepoFiles(r.luaByBase, repo)
+}
+
+func newLuaRepoFiles(byBase map[string][]graph.FileNodeIdentity, repo string) luaRepoFiles {
+	files := luaRepoFiles{byBase: byBase, repo: repo}
 	if repo != "" {
 		files.prefix = repo + "/"
 	}

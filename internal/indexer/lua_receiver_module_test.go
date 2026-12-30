@@ -27,7 +27,11 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 		// Not pl.path, although the last part is the same.
 		"app/path.lua": "return {}\n",
 		// Passes on what app.queue declares.
-		"app/all.lua":       "return setmetatable({}, { __index = require(\"app.queue\") })\n",
+		"app/all.lua": "return setmetatable({}, { __index = require(\"app.queue\") })\n",
+		// Passes on one function, whose file the caller doesn't require. A library has the name too.
+		"app/core/dir.lua":  "local dir = {}\nfunction dir.normalize(p) end\nreturn dir\n",
+		"app/dir.lua":       "local core = require(\"app.core.dir\")\nlocal dir = {}\ndir.normalize = core.normalize\nreturn dir\n",
+		"fs/linux.lua":      "local M = {}\nlocal dir = require(\"app.dir\")\nlocal lib = require(\"pl.dir\")\nfunction M.list() return dir.normalize(1) end\nfunction M.other() return lib.normalize(1) end\nreturn M\n",
 		"one/dup.lua":       "return require(\"app.queue\")\n",
 		"two/dup.lua":       "return require(\"app.queue\")\n",
 		"ui/Tool/init.luau": "local Tool = {}\nfunction Tool.draw() end\nreturn Tool\n",
@@ -37,7 +41,7 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 	type link struct{ to, origin string }
 	calls := func(store graph.Store, at func(string) string) map[string]link {
 		out := map[string]link{}
-		for _, from := range []string{"app/paths.lua::M.log", "app/paths.lua::M.all", "app/paths.lua::M.passed", "app/paths.lua::M.dup", "app/paths.lua::M.inline", "app/paths.lua::M.library", "ui/main.luau::show", "ui/main.luau::hide"} {
+		for _, from := range []string{"app/paths.lua::M.log", "app/paths.lua::M.all", "app/paths.lua::M.passed", "app/paths.lua::M.dup", "app/paths.lua::M.inline", "app/paths.lua::M.library", "ui/main.luau::show", "ui/main.luau::hide", "fs/linux.lua::M.list", "fs/linux.lua::M.other"} {
 			for _, e := range store.GetOutEdges(at(from)) {
 				if e.Kind == graph.EdgeCalls {
 					to := e.To
@@ -89,6 +93,8 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 			require.Empty(t, got["app/paths.lua::M.log"].to)
 			require.Empty(t, got["app/paths.lua::M.library"].to)
 			require.Empty(t, got["ui/main.luau::hide"].to)
+			require.Equal(t, at("app/core/dir.lua::dir.normalize"), got["fs/linux.lua::M.list"].to)
+			require.Empty(t, got["fs/linux.lua::M.other"].to)
 			// The module's own file doesn't show the function: the name decides.
 			require.Equal(t, link{at("app/queue.lua::Queue.only"), graph.OriginTextMatched}, got["app/paths.lua::M.passed"])
 			require.Equal(t, link{at("app/queue.lua::Queue.only"), graph.OriginTextMatched}, got["app/paths.lua::M.dup"])
@@ -101,6 +107,9 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 		"other module required":    {"app/paths.lua", "local M = {}\nlocal queue = require(\"app.text\")\nfunction M.all() return queue.join(1) end\nreturn M\n"},
 		"library required instead": {"app/paths.lua", "local M = {}\nlocal queue = require(\"pl.path\")\nfunction M.all() return queue.join(1) end\nreturn M\n"},
 		"module gains the name":    {"app/all.lua", "local A = {}\nfunction A.only() end\nreturn A\n"},
+		"passing module moves":     {"app/dir.lua", "\n" + files["app/dir.lua"]},
+		"passing caller moves":     {"fs/linux.lua", "\n" + files["fs/linux.lua"]},
+		"passing module goes":      {"app/dir.lua", ""},
 		"module loses the name":    {"app/text.lua", "return {}\n"},
 		"declaring file goes":      {"app/text.lua", ""},
 	} {

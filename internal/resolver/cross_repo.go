@@ -122,6 +122,7 @@ type CrossRepoResolver struct {
 	declaredTypes     sync.Map // repository + "\x00" + name -> bool, see declaresType
 	dirIndex          map[string][]graph.FileNodeIdentity
 	lastDirIndex      map[string][]graph.FileNodeIdentity
+	luaByBase         map[string][]graph.FileNodeIdentity
 	// reachableReposByFile maps a caller file's ID to the set of repo
 	// prefixes that file imports (derived from resolved EdgeImports
 	// edges). It is the import-reachability evidence gate: a name-only
@@ -1552,7 +1553,9 @@ func (cr *CrossRepoResolver) buildDirIndexes() {
 	}
 	cr.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	cr.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
+	cr.luaByBase = nil
 	for file := range graph.FileNodeIdentitiesSeq(cr.graph, nil) {
+		addLuaModule(&cr.luaByBase, file)
 		dir := filePathDir(file.FilePath)
 		cr.dirIndex[dir] = append(cr.dirIndex[dir], file)
 		last := lastPathComponent(dir)
@@ -1615,6 +1618,7 @@ func (cr *CrossRepoResolver) lookupDepModule(callerRepo, importPath string) stri
 func (cr *CrossRepoResolver) clearDirIndexes() {
 	cr.dirIndex = nil
 	cr.lastDirIndex = nil
+	cr.luaByBase = nil
 }
 
 // buildReachableReposIndex walks every resolved EdgeImports edge and
@@ -3089,10 +3093,24 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	// confidence and no origin. The exact-receiver tiers above remain
 	// available to C#.
 	//
-	// Nor does a Lua call through a required module: resolveLuaModuleCall leaves
-	// it open when the module is a library, and a require never leaves its
-	// repository.
-	if cr.csharpVerdictCaller(e) || e.Meta[graph.LuaModuleMeta] != nil {
+	// A Lua call through a required module stays in its repository, as a require
+	// does. If the module is a library, resolveLuaModuleCall left the call open.
+	// One of the repository can pass on the function of another file, so there the
+	// one declaration of the name is bound.
+	if cr.csharpVerdictCaller(e) {
+		stats.Unresolved++
+		return
+	}
+	if spec, _ := e.Meta[graph.LuaModuleMeta].(string); spec != "" {
+		if cr.luaModuleMayBeOwn(e, spec) {
+			for _, kind := range [...]graph.NodeKind{graph.KindMethod, graph.KindFunction} {
+				if only := cr.onlyOwnDeclaration(e, candidates, true, kind); only != "" {
+					e.To = only
+					stats.Resolved++
+					return
+				}
+			}
+		}
 		stats.Unresolved++
 		return
 	}
