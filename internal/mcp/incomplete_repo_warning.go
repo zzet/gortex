@@ -118,9 +118,27 @@ func matchRepoPrefix(path string, prefixes []string) string {
 	return ""
 }
 
+// isCrossRepoTraversalTool reports whether name can traverse edges across
+// repositories in scope (e.g. callers/usages/impact in another repo pointing at
+// a target symbol in a healthy repo). For these tools, target IDs must not
+// narrow away other in-scope incomplete repositories.
+func isCrossRepoTraversalTool(name string) bool {
+	switch name {
+	case "get_callers", "find_usages", "get_call_chain", "trace_call_chain",
+		"get_dependencies", "get_dependents", "find_implementations", "walk_graph",
+		"explain_change_impact", "impact_analysis", "trace_flow", "flow_between",
+		"get_edit_plan", "check_guards", "get_test_targets", "verify_change",
+		"taint_paths":
+		return true
+	default:
+		return false
+	}
+}
+
 // incompleteReposForTargets filters incomplete repositories to those that the
-// request's resolved scope and explicit symbol/file targets depend on.
-func (s *Server) incompleteReposForTargets(ctx context.Context, resolved ResolvedScope, ids, files []string) []incompleteRepoInfo {
+// request's resolved scope and (for single-target tools) explicit symbol/file
+// targets depend on.
+func (s *Server) incompleteReposForTargets(ctx context.Context, resolved ResolvedScope, ids, files []string, crossRepo bool) []incompleteRepoInfo {
 	all := s.allIncompleteRepoIndexes()
 	if len(all) == 0 {
 		return nil
@@ -145,7 +163,7 @@ func (s *Server) incompleteReposForTargets(ctx context.Context, resolved Resolve
 	if len(scoped) == 0 {
 		return nil
 	}
-	if len(ids) == 0 && len(files) == 0 {
+	if crossRepo || (len(ids) == 0 && len(files) == 0) {
 		return scoped
 	}
 
@@ -215,8 +233,8 @@ func (s *Server) incompleteIndexWarningForRequest(ctx context.Context, name stri
 		return nil
 	}
 	intent := IntentLocate
-	switch name {
-	case "get_callers", "find_usages", "get_call_chain", "trace_call_chain", "get_dependencies", "get_dependents", "find_implementations", "walk_graph":
+	crossRepo := isCrossRepoTraversalTool(name)
+	if crossRepo {
 		intent = IntentReach
 	}
 	resolved, err := s.resolveScopeForRequest(ctx, req, intent)
@@ -232,7 +250,7 @@ func (s *Server) incompleteIndexWarningForRequest(ctx context.Context, name stri
 			files = append(files, p)
 		}
 	}
-	matched := s.incompleteReposForTargets(ctx, resolved, ids, files)
+	matched := s.incompleteReposForTargets(ctx, resolved, ids, files, crossRepo)
 	return incompleteRepoWarningPayload(matched)
 }
 
@@ -282,7 +300,7 @@ func (s *Server) incompleteIndexCaveatForID(ctx context.Context, id string) *gra
 	if strings.TrimSpace(id) != "" {
 		ids = []string{id}
 	}
-	matched := s.incompleteReposForTargets(ctx, ResolvedScope{}, ids, nil)
+	matched := s.incompleteReposForTargets(ctx, ResolvedScope{}, ids, nil, false)
 	if len(matched) == 0 {
 		return nil
 	}

@@ -38,17 +38,17 @@ func TestFailedIndexRepositoryMarksIncompleteUntilRebuilt(t *testing.T) {
 	require.NoError(t, os.MkdirAll(alphaDir, 0o755))
 	require.NoError(t, os.MkdirAll(betaDir, 0o755))
 
-	require.NoError(t, os.WriteFile(filepath.Join(alphaDir, "go.mod"), []byte("module example.com/alpha\n\ngo 1.21\n"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(alphaDir, "core.go"), []byte("package alpha\n\nfunc AlphaTarget() {}\nfunc AlphaCaller() { AlphaTarget() }\n"), 0o644))
-
 	require.NoError(t, os.WriteFile(filepath.Join(betaDir, "go.mod"), []byte("module example.com/beta\n\ngo 1.21\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(betaDir, "main.go"), []byte("package beta\n\nfunc BetaTarget() {}\nfunc BetaCaller() { BetaTarget() }\n"), 0o644))
+
+	require.NoError(t, os.WriteFile(filepath.Join(alphaDir, "go.mod"), []byte("module example.com/alpha\n\ngo 1.21\n\nrequire example.com/beta v0.0.0\n\nreplace example.com/beta => ../beta\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(alphaDir, "core.go"), []byte("package alpha\n\nimport \"example.com/beta\"\n\nfunc AlphaTarget() {}\nfunc AlphaCaller() { AlphaTarget(); beta.BetaTarget() }\n"), 0o644))
 
 	cfgPath := filepath.Join(tmp, "config.yaml")
 	gc := &config.GlobalConfig{
 		Repos: []config.RepoEntry{
-			{Path: alphaDir, Name: "alpha"},
-			{Path: betaDir, Name: "beta"},
+			{Path: alphaDir, Name: "alpha", Workspace: "shared"},
+			{Path: betaDir, Name: "beta", Workspace: "shared"},
 		},
 	}
 	gc.SetConfigPath(cfgPath)
@@ -62,9 +62,9 @@ func TestFailedIndexRepositoryMarksIncompleteUntilRebuilt(t *testing.T) {
 	mi := indexer.NewMultiIndexer(store, reg, searcher, cm, zap.NewNop())
 	t.Cleanup(func() { _ = mi.Close(t.Context()) })
 
-	_, err = mi.TrackRepo(config.RepoEntry{Path: alphaDir, Name: "alpha"})
+	_, err = mi.TrackRepo(config.RepoEntry{Path: betaDir, Name: "beta", Workspace: "shared"})
 	require.NoError(t, err)
-	_, err = mi.TrackRepo(config.RepoEntry{Path: betaDir, Name: "beta"})
+	_, err = mi.TrackRepo(config.RepoEntry{Path: alphaDir, Name: "alpha", Workspace: "shared"})
 	require.NoError(t, err)
 
 	engine := query.NewEngine(store)
@@ -88,6 +88,13 @@ func TestFailedIndexRepositoryMarksIncompleteUntilRebuilt(t *testing.T) {
 
 	alphaSymID := "alpha/core.go::AlphaTarget"
 	betaSymID := "beta/main.go::BetaTarget"
+
+	// Confirm the cross-repository call from alpha to beta is present before failure.
+	callersBeforeRes := callTool("get_callers", map[string]any{"id": betaSymID, "repo": "*", "format": "json"})
+	var callersBeforeBody map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(callersBeforeRes)), &callersBeforeBody))
+	assert.NotContains(t, callersBeforeBody, "index_warning")
+	assert.Contains(t, toolResultText(callersBeforeRes), "alpha/core.go::AlphaCaller", "cross-repo caller from alpha should be present before failure")
 
 	// Force a write error on nodes for alpha after eviction.
 	db, err := sql.Open("sqlite", dbPath)
@@ -129,16 +136,27 @@ func TestFailedIndexRepositoryMarksIncompleteUntilRebuilt(t *testing.T) {
 	assert.NotContains(t, caveat["message"], "mistyped")
 	assert.Contains(t, caveat["message"], "index_repository")
 
-	// 3. Answers for another repository (beta) do NOT carry the incomplete-index notice.
+	// 3. Answers scoped narrowly to another repository (beta) do NOT carry the incomplete-index notice,
+	// whereas workspace-wide cross-repository traversals (repo: "*") on beta's healthy target DO warn
+	// because callers from incomplete alpha can be missing.
 	searchBetaRes := callTool("search_symbols", map[string]any{"query": "BetaTarget", "repo": "beta", "format": "json"})
 	var searchBetaBody map[string]any
 	require.NoError(t, json.Unmarshal([]byte(toolResultText(searchBetaRes)), &searchBetaBody))
 	assert.NotContains(t, searchBetaBody, "index_warning")
 
-	callersBetaRes := callTool("get_callers", map[string]any{"id": betaSymID, "format": "json"})
-	var callersBetaBody map[string]any
-	require.NoError(t, json.Unmarshal([]byte(toolResultText(callersBetaRes)), &callersBetaBody))
-	assert.NotContains(t, callersBetaBody, "index_warning")
+	callersBetaNarrowRes := callTool("get_callers", map[string]any{"id": betaSymID, "repo": "beta", "format": "json"})
+	var callersBetaNarrowBody map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(callersBetaNarrowRes)), &callersBetaNarrowBody))
+	assert.NotContains(t, callersBetaNarrowBody, "index_warning", "explicit repo: beta narrow control must not warn for incomplete alpha")
+
+	callersBetaWideRes := callTool("get_callers", map[string]any{"id": betaSymID, "repo": "*", "format": "json"})
+	var callersBetaWideBody map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(callersBetaWideRes)), &callersBetaWideBody))
+	assert.Equal(t, false, callersBetaWideBody["index_complete"])
+	wideWarn, ok := callersBetaWideBody["index_warning"].(map[string]any)
+	require.True(t, ok, "get_callers with repo: \"*\" must warn when in-scope alpha is incomplete: %v", callersBetaWideBody)
+	assert.Equal(t, "index_incomplete", wideWarn["code"])
+	assert.Contains(t, wideWarn["message"], "alpha")
 
 	// 4. index_health does not report complete.
 	health := srv.refreshIndexHealthFileFailures(ctx, map[string]any{"total_detected": 2, "health_score": 100.0})
