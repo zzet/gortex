@@ -886,17 +886,9 @@ func (mi *MultiIndexer) runCrossRepoResolveMutation(repoPrefix string, evidence 
 	return stats
 }
 
-// crossWorkspaceLookup builds a resolver.CrossWorkspaceDepLookup from
-// the MultiIndexer's per-repo configs. The closure captures `mi` so a
-// post-construction config reload (`Reload` on the ConfigManager) is
-// picked up automatically — each call walks the current per-repo
-// configs and aggregates declarations whose source workspace matches.
-//
-// Why iterate per-repo: the schema places `cross_workspace_deps`
-// inside a repo's `.gortex.yaml`, keyed implicitly to that repo's
-// `workspace`. Two repos can both declare workspace = "tuck" with
-// overlapping but possibly extended dep lists; the union forms the
-// effective rule set for source workspace "tuck".
+// crossWorkspaceRuleSnapshot groups operator declarations by the source
+// workspace granted to each live repository. Repositories sharing a workspace
+// contribute the union of their rules in prefix order.
 type crossWorkspaceRuleSnapshot struct {
 	revision         uint64
 	repoCount        int
@@ -932,39 +924,31 @@ func (mi *MultiIndexer) crossWorkspaceRepoCount() int {
 }
 
 func (mi *MultiIndexer) collectCrossWorkspaceRules() (map[string][]resolver.CrossWorkspaceDepRule, int) {
-	rulesByWorkspace := make(map[string][]resolver.CrossWorkspaceDepRule)
-	mi.mu.RLock()
-	repoPrefixes := make([]string, 0, len(mi.repos))
-	roots := make(map[string]string, len(mi.repos))
-	for prefix, meta := range mi.repos {
-		repoPrefixes = append(repoPrefixes, prefix)
-		if meta != nil {
-			roots[prefix] = meta.RootPath
-		}
-	}
-	repoCount := len(mi.repos)
-	mi.mu.RUnlock()
+	repoPrefixes := mi.RepoPrefixes()
 	sort.Strings(repoPrefixes)
-	// Live prefixes already have an owner. Read overrides by that owner's
-	// root without resolving configured collisions or reading other workspaces.
-	liveSlugs := mi.liveRepoSlugs()
+
+	var liveSlugs map[string]slugPair
+	var rulesByWorkspace map[string][]resolver.CrossWorkspaceDepRule
 	for _, prefix := range repoPrefixes {
 		cfg := mi.configMgr.GetRepoConfig(prefix)
-		if cfg == nil {
-			continue
-		}
-		repoWS := liveSlugs[prefix].ws
 		for _, dep := range cfg.CrossWorkspaceDeps {
 			if dep.Workspace == "" {
 				continue
 			}
+			// Only a usable operator rule needs a source workspace. Resolve
+			// all owners together: a repo without rules can still win a claim.
+			if liveSlugs == nil {
+				liveSlugs = mi.liveRepoSlugs()
+				rulesByWorkspace = make(map[string][]resolver.CrossWorkspaceDepRule)
+			}
+			repoWS := liveSlugs[prefix].ws
 			rulesByWorkspace[repoWS] = append(rulesByWorkspace[repoWS], resolver.CrossWorkspaceDepRule{
 				Workspace: dep.Workspace,
 				Modules:   append([]string(nil), dep.Modules...),
 			})
 		}
 	}
-	return rulesByWorkspace, repoCount
+	return rulesByWorkspace, len(repoPrefixes)
 }
 
 // crossWorkspacePassLookup freezes one immutable config snapshot for an
