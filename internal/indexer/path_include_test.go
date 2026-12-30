@@ -1,0 +1,144 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
+package indexer
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
+)
+
+// An include and a require lead to the file that they name in a new index and after a save, with
+// and without a repository prefix. A save, a deleted file and an added one equal a new index.
+func TestPathIncludeReachesItsFile(t *testing.T) {
+	files := map[string]string{
+		"src/main.c":         "#include \"util.h\"\n#include \"api/open.h\"\n#include <stdio.h>\n#include \"missing.h\"\n#include \"shared.h\"\nint main(void) { return util_value(); }\n",
+		"src/util.h":         "int util_value(void);\n",
+		"src/late.h":         "int late(void);\n",
+		"src/stdio.h":        "int own_stdio(void);\n",
+		"include/api/open.h": "int api_open(void);\n",
+		"include/shared.h":   "int shared(void);\n",
+		"src/view.mm":        "#import \"util.h\"\n",
+		"src/view.cpp":       "#include \"../include/shared.h\"\n",
+		"web/run.php":        "<?php\nrequire 'helper.php';\nrequire_once __DIR__ . '/lib/deep.php';\nrequire 'web/lib/deep.php';\nrequire 'missing.php';\n",
+		"web/helper.php":     "<?php\nfunction helper() { return 1; }\n",
+		"web/lib/deep.php":   "<?php\nfunction deep() { return 1; }\n",
+	}
+	tree := func(t *testing.T, files map[string]string) string {
+		root := t.TempDir()
+		for path, body := range files {
+			writeFileMk(t, filepath.Join(root, filepath.FromSlash(path)), body)
+		}
+		return root
+	}
+	// index returns the store and a function that reads the changed files again.
+	index := func(t *testing.T, root, prefix string) (graph.Store, func(...string)) {
+		_, store := newSQLiteIndexer(t)
+		registry := newTestRegistry()
+		registry.Register(languages.NewCExtractor())
+		registry.Register(languages.NewCppExtractor())
+		registry.Register(languages.NewObjCExtractor())
+		registry.Register(languages.NewPHPExtractor())
+		if prefix == "" {
+			idx := New(store, registry, config.Default().Index, zap.NewNop())
+			_, err := idx.Index(root)
+			require.NoError(t, err)
+			return store, func(paths ...string) {
+				_, err := idx.IncrementalReindexPaths(root, paths)
+				require.NoError(t, err)
+			}
+		}
+		cfg := &config.GlobalConfig{Repos: []config.RepoEntry{{Name: prefix, Path: root}}}
+		cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+		require.NoError(t, cfg.Save())
+		manager, err := config.NewConfigManager(cfg.ConfigPath())
+		require.NoError(t, err)
+		mi := NewMultiIndexer(store, registry, search.NewNull(), manager, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+		_, err = mi.IndexAll()
+		require.NoError(t, err)
+		return store, func(paths ...string) {
+			_, err := mi.IncrementalReindexRepo(prefix, paths)
+			require.NoError(t, err)
+		}
+	}
+	for _, prefix := range []string{"", "repo", "src"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			at := func(rel string) string { return builderGraphPath(prefix, rel) }
+			imports := func(store graph.Store) map[string]string {
+				out := map[string]string{}
+				for _, file := range []string{"src/main.c", "src/view.mm", "src/view.cpp", "web/run.php"} {
+					for _, e := range store.GetOutEdges(at(file)) {
+						if e.Kind == graph.EdgeImports {
+							out[file+":"+strconv.Itoa(e.Line)] = e.To + " " + e.Origin
+						}
+					}
+				}
+				return out
+			}
+			current := map[string]string{}
+			for path, body := range files {
+				current[path] = body
+			}
+			root := tree(t, current)
+			store, read := index(t, root, prefix)
+			linked := func(rel string) string { return at(rel) + " " + graph.OriginASTResolved }
+
+			got := imports(store)
+			for site, want := range map[string]string{
+				"src/main.c:1":   linked("src/util.h"),
+				"src/main.c:2":   linked("include/api/open.h"),
+				"src/main.c:5":   linked("include/shared.h"),
+				"src/view.mm:1":  linked("src/util.h"),
+				"src/view.cpp:1": linked("include/shared.h"),
+				"web/run.php:2":  linked("web/helper.php"),
+				"web/run.php:3":  linked("web/lib/deep.php"),
+				"web/run.php:4":  linked("web/lib/deep.php"),
+			} {
+				require.Equal(t, want, got[site], site)
+			}
+			for site, file := range map[string]string{"src/main.c:3": "src/stdio.h", "src/main.c:4": "missing.h", "web/run.php:5": "missing.php"} {
+				require.NotEqual(t, linked(file), got[site], site)
+			}
+
+			// change writes files, or deletes those without a text, reads them again and compares
+			// with a new index.
+			change := func(name string, changed map[string]string) {
+				var paths []string
+				for path, body := range changed {
+					abs := filepath.Join(root, filepath.FromSlash(path))
+					paths = append(paths, abs)
+					if body == "" {
+						delete(current, path)
+						require.NoError(t, os.Remove(abs))
+						continue
+					}
+					current[path] = body
+					writeFileMk(t, abs, body)
+				}
+				read(paths...)
+				fresh, _ := index(t, tree(t, current), prefix)
+				require.Equal(t, imports(fresh), imports(store), name)
+			}
+			change("a comment", map[string]string{"src/main.c": "// saved\n" + files["src/main.c"], "web/run.php": files["web/run.php"] + "// saved\n"})
+			change("a new import", map[string]string{"src/main.c": "#include \"late.h\"\n" + files["src/main.c"]})
+			require.Equal(t, linked("src/late.h"), imports(store)["src/main.c:1"])
+			change("deleted files", map[string]string{"src/util.h": "", "include/shared.h": "", "web/helper.php": ""})
+			require.NotEqual(t, linked("src/util.h"), imports(store)["src/main.c:2"])
+			change("added files", map[string]string{"src/util.h": files["src/util.h"], "include/shared.h": files["include/shared.h"], "web/helper.php": files["web/helper.php"], "web/missing.php": "<?php\n"})
+			require.Equal(t, linked("src/util.h"), imports(store)["src/main.c:2"])
+			require.Equal(t, linked("include/shared.h"), imports(store)["src/main.c:6"])
+			require.Equal(t, linked("web/missing.php"), imports(store)["web/run.php:5"])
+		})
+	}
+}

@@ -271,6 +271,9 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		}
 		return "", means
 	}
+	if idx.resolver.IncludesOneOf(names.files, idx.repoPrefix, importer, specifier) {
+		return "", true
+	}
 	ext := path.Ext(importer)
 	if ext == ".rs" {
 		// The method can predate the save that restores its receiver's field.

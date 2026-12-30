@@ -399,6 +399,14 @@ func (r *Resolver) cppQualifierGuardKeep(e *graph.Edge, target *graph.Node) bool
 	return r.cppIncludes(r.edgeCallerFile(e), target.FilePath)
 }
 
+// cppOnlyFolderReached reports whether e is a C++ call with a qualifier that nothing ties to
+// target, besides an include of another header in target's folder.
+func (r *Resolver) cppOnlyFolderReached(e *graph.Edge, target *graph.Node) bool {
+	file := r.edgeCallerFile(e)
+	return scopeMetaString(e.Meta, MetaScopeQualifier) != "" && IncludeLanguage(file) == "c" &&
+		filePathDir(file) != filePathDir(target.FilePath) && !r.cppQualifierGuardKeep(e, target)
+}
+
 // cppQuotedIncludes returns the paths of the quoted includes of file.
 func (r *Resolver) cppQuotedIncludes(file string) []string {
 	var paths []string

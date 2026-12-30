@@ -521,6 +521,7 @@ type Resolver struct {
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
 	neluaByBase          map[string][]graph.FileNodeIdentity
+	includesByBase       map[string][]graph.FileNodeIdentity // see indexPathInclude
 	buildPendingDirIndex func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
@@ -548,10 +549,14 @@ type Resolver struct {
 	cppIncludeDirs map[string][]string
 	// cppFallbackDirs is the heuristic include-root search path used when a
 	// repo has no compile_commands.json: conventional dirs (include/src/inc/
-	// api/lib) plus top-level header dirs, in priority order. The ordered
-	// probe runs against it so collisions break deterministically even with
-	// no compile DB. Populated by the indexer via SetCppFallbackIncludeDirs.
+	// api/lib) plus top-level header dirs. A header in more than one of them
+	// is ambiguous. Populated by the indexer via SetCppFallbackIncludeDirs.
 	cppFallbackDirs []string
+	// cppIncludePathLookup gives the include folders of a repository when the two above are
+	// empty, and cppIncludePaths keeps the folders of each repository for one pass.
+	cppIncludePathLookup func(repo string) (perFile map[string][]string, likely []string)
+	cppIncludePathMu     sync.Mutex
+	cppIncludePaths      map[string]cppIncludePath
 	// providesForIdx maps `provides_for: AbstractName` (from @Module
 	// useClass entries) → the set of concrete class names bound to it.
 	// Populated once at the start of ResolveAll; consulted in O(1) by
@@ -3665,12 +3670,14 @@ func (r *Resolver) scopedFiles() []string {
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
 	r.neluaByBase = nil
+	r.includesByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.pythonInitMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
 		r.indexNeluaModule(file)
+		r.indexPathInclude(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -3691,6 +3698,8 @@ func (r *Resolver) clearDirIndexes() {
 	r.lastDirIndex = nil
 	r.pythonInitMemo = nil
 	r.neluaByBase = nil
+	r.includesByBase = nil
+	r.forgetCppIncludePaths()
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
 }
@@ -6447,6 +6456,10 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		return
 	}
 	callerRepo := r.callerRepoPrefix(e)
+	if r.resolvePathInclude(e, importPath, callerRepo) {
+		stats.Resolved++
+		return
+	}
 	callerWorkspace := r.callerWorkspaceID(e)
 	goOwnership := r.goImportGateForEdge(e, importPath)
 	ambiguousQualName := false
@@ -8399,15 +8412,17 @@ func (r *Resolver) clearProvidesForIndex() { r.providesForIdx = nil }
 // resolver on its suffix-unique heuristic.
 func (r *Resolver) SetCppIncludeDirs(perFile map[string][]string) {
 	r.cppIncludeDirs = perFile
+	r.forgetCppIncludePaths()
 }
 
 // SetCppFallbackIncludeDirs installs the heuristic include-root search path
 // used for repos with no compile_commands.json (conventional dirs plus
-// top-level header dirs, in priority order). Consulted by the ordered probe
-// only when no per-file / compile-DB dirs exist. The indexer calls this before
-// ResolveAll; a nil/empty slice leaves the resolver on its suffix-unique net.
+// top-level header dirs). Consulted only when no per-file / compile-DB dirs
+// exist. The indexer calls this before ResolveAll; a nil/empty slice leaves the
+// resolver on its suffix-unique net.
 func (r *Resolver) SetCppFallbackIncludeDirs(dirs []string) {
 	r.cppFallbackDirs = dirs
+	r.forgetCppIncludePaths()
 }
 
 // buildReachabilityIndex walks all EdgeImports edges once and records,

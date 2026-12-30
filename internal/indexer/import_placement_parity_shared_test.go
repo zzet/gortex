@@ -176,8 +176,7 @@ export function boot() { return emit(); }
 	"packages/app/barrel/write.ts": "export function emit() { return 3; }\n",
 
 	// E. A C++ translation unit: an angle include whose name matches two
-	// in-repo directories, and a quoted include of a real sibling header the
-	// generic cascade leaves external.
+	// in-repo directories, and a quoted include of a real sibling header.
 	"native/main.cpp": `#include <vecs>
 #include "helper.h"
 
@@ -214,20 +213,13 @@ spec:
     - port: 80
 `,
 
-	// G. The relative-import PASS (relative_imports.go), whose specifiers carry
-	// no `./` prefix and therefore reach neither the relative join nor the
-	// cascade. Three shapes at once — a C-family quoted include of a
-	// same-directory header (resolveCInclude, :96-149), a Python relative import
-	// the extractor has already joined onto its package (resolvePython, :60-68),
-	// and a PHP literal `require __DIR__ . '/lib.php'` (resolvePhpInclude,
-	// :320-…).
-	//
-	// The closure mirrors NONE of them, and these files are what measures why:
-	// every one of these imports is still `external::…` in the indexed fixture,
-	// because resolveImport stamped that target on the edge (resolver.go:4123)
-	// before the pass could test for the `unresolved::import::` prefix its
-	// C-family and PHP arms require. NO DROP is checked against whatever the
-	// real pass did, so the day it binds one of these the differential says so.
+	// G. Imports that name a file, whose specifiers carry no `./` prefix and
+	// reach neither the relative join nor the cascade: a C-family quoted include
+	// of a header next to it, a Python relative import that the extractor has
+	// already joined onto its package, and a PHP `require __DIR__ . '/lib.php'`.
+	// The resolver binds each to its file (resolvePathInclude,
+	// resolvePythonRelativeImport), and the closure places them by the same rules
+	// (includedFiles, pythonStemFiles).
 	"csame/main.cpp": `#include "sibling.h"
 
 int csame() { return 0; }

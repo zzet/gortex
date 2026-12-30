@@ -386,6 +386,14 @@ func (mi *MultiIndexer) npmAliasResolver() resolver.NpmAliasResolver {
 	return idx.Resolve
 }
 
+// cppIncludeSearchPath returns the include folders of one tracked repository.
+func (mi *MultiIndexer) cppIncludeSearchPath(repo string) (perFile map[string][]string, likely []string) {
+	if idx := mi.GetIndexer(repo); idx != nil {
+		return idx.cppIncludeSearchPath()
+	}
+	return nil, nil
+}
+
 // npmDependencyLookup builds a resolver.NpmDependencyLookup covering every
 // tracked repo's on-disk root. Installed alongside npmAliasResolver so a
 // bare JS/TS specifier declared as an external dependency never binds to a
@@ -2113,6 +2121,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 	}
 	master.SetWorkspaceMembership(mi.workspaceMembershipResolver())
 	master.SetGoPackageOwnershipInventoryFactory(mi.prepareGoPackageOwnership)
+	master.SetCppIncludePathLookup(mi.cppIncludeSearchPath)
 	master.SetGoModules(mi.trackedGoModules())
 	master.SetGoModuleReplacementLookup(mi.trackedGoModuleReplacements)
 	master.SetCrossWorkspaceDepLookup(mi.crossWorkspacePassLookup())
