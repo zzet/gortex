@@ -86,7 +86,7 @@ var extractorVersions = map[string]int{
 	"autohotkey": 2,  // functions of every form have a node and the right end, hotkeys and labels keep their calls, and comments and strings give neither nodes nor calls (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
 	"cmake":      2,  // a declaration after a blank line starts at its own line; calls of functions and macros are recorded, and text in strings and bracket comments is no code (was: unversioned, the implicit baseline 1)
-	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
+	"sql":        5,  // materialized views are indexed as views (was: retain schema-qualified routine identity and overloads for SQL call sites)
 	"nelua":      1,  // initial Tree-sitter extractor
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"r":          2,  // an R6Class without a class name takes the name it is assigned to (was: unversioned, the implicit baseline 1)
