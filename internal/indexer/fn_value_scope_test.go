@@ -5,6 +5,7 @@ package indexer
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -43,6 +44,40 @@ func TestFnValueFollowsItsPlace(t *testing.T) {
 	want := []string{"repo/test_a.py::test_int -> repo/test_a.py::cli_L9 @repo/test_a.py"}
 	require.Equal(t, want, fnValueRegistrations(t, clean))
 	require.Equal(t, want, fnValueRegistrations(t, view.Reader))
+}
+
+// A `def` runs where it stands: each use has the function that the name means at
+// that point, also after a save that moves the uses.
+func TestFnValueFollowsTheDefinitionInForce(t *testing.T) {
+	const (
+		one   = "    def cli(arg):\n        return arg\n"
+		two   = "    def cli(arg):\n        return arg + 1\n"
+		use   = "    runner.invoke(cli)\n"
+		later = "def test(runner):\n"
+	)
+	const first, second = "repo/a.py::test -> repo/a.py::cli @repo/a.py", "repo/a.py::test -> repo/a.py::cli_"
+	index := func(t *testing.T, body string) []string {
+		dir := builderTempDir(t, "repo")
+		builderWriteTree(t, dir, map[string]string{"a.py": body})
+		store := builderOpenStore(t, "new")
+		builderIndex(t, store, dir)
+		return fnValueRegistrations(t, store)
+	}
+	require.Equal(t, []string{first, second + "L5 @repo/a.py"}, index(t, later+one+use+two+use))
+	require.Equal(t, []string{first}, index(t, later+one+use+two))
+	require.Equal(t, []string{second + "L4 @repo/a.py"}, index(t, later+one+two+use))
+	branch := later + "    if runner:\n    " + strings.ReplaceAll(one, "\n ", "\n     ") + "    else:\n    " + strings.ReplaceAll(two, "\n ", "\n     ")
+	require.Equal(t, []string{first, second + "L6 @repo/a.py"}, index(t, branch+use))
+
+	f := newCoordinatorFixtureIndexedBy(t, map[string]string{"a.py": later + one + use + two}, builderIndex)
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, c)
+	moved := later + one + strings.ReplaceAll(use, "\n", "  # as before\n") + two + use
+	require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "a.py"), []byte(moved), 0o644))
+	require.True(t, coordinatorReconcile(t, c).DirtyBuilt)
+	view := chainMaterialize(t, f)
+	defer view.Close()
+	require.Equal(t, []string{first, second + "L5 @repo/a.py"}, fnValueRegistrations(t, view.Reader))
 }
 
 // A method of the name counts too: a save that makes the only function of the name

@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"strconv"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -94,6 +96,7 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 	}
 	var lang, fileID string
 	var funcs map[string]bool
+	redefined := map[string]bool{} // Python names that mean one function here and another there
 	var funcRanges []funcRange
 	if goWork != nil {
 		scope := goWork.referenceScope
@@ -114,6 +117,9 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 				}
 			}
 			if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod {
+				if funcs[n.Name] && n.Language == "python" {
+					redefined[n.Name] = true
+				}
 				funcs[n.Name] = true
 			}
 		}
@@ -253,6 +259,9 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 		if bare {
 			form = fnRefFormBare
 			key += "\x00" + fnRefFormBare
+		}
+		if redefined[name] {
+			key += "\x00" + strconv.Itoa(line)
 		}
 		if seen[key] {
 			return

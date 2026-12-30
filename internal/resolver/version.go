@@ -189,7 +189,8 @@ import (
 // A Lua or Luau require binds to its file also on a save, and only to a file of its
 // own repository.
 // A function passed as a value binds to the function that its name means on that
-// line when the file has several of the name, not to the first of them.
+// line when the file has several of the name, not to the first of them. In Python the
+// line also tells which of several definitions in one function has run.
 const ResolutionSemanticsVersion = 51
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

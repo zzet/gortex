@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -396,6 +398,9 @@ func newFnValueFile(nodes []*graph.Node) *fnValueFile {
 // of the type around, in the languages that name them so, then the functions
 // outside of any other. Several on one level are all returned.
 //
+// In Python only those are returned that the name can mean at that point
+// (inForce).
+//
 // The candidate doesn't tell `cb` from `x.cb`, whose type is unknown here. So if
 // no function is known on the line, the first method of the name is returned.
 func (f *fnValueFile) targets(line int, name string, functionOnly bool) []string {
@@ -419,7 +424,7 @@ func (f *fnValueFile) targets(line int, name string, functionOnly bool) []string
 		}
 	}
 	if len(local) > 0 {
-		return fnValueLevelIDs(local)
+		return fnValueLevelIDs(f.inForce(line, inner, local))
 	}
 	if functionOnly {
 		methods = nil
@@ -430,7 +435,7 @@ func (f *fnValueFile) targets(line int, name string, functionOnly bool) []string
 		}
 	}
 	if len(top) > 0 || len(methods) == 0 {
-		return fnValueLevelIDs(top)
+		return fnValueLevelIDs(f.inForce(line, nil, top))
 	}
 	first := methods[0]
 	for _, n := range methods[1:] {
@@ -439,6 +444,53 @@ func (f *fnValueFile) targets(line int, name string, functionOnly bool) []string
 		}
 	}
 	return []string{first.ID}
+}
+
+// inForce returns those of the functions of one level, declared in around or, if
+// that is nil, outside of any function, that a Python name can mean on the line. A
+// `def` runs where it stands, so the last one before the line hides the earlier
+// ones, unless it is in a branch or a loop that the line is not in. A later one
+// counts if a loop around both can come back with it. Code of a function in
+// around runs at another time, so there the line tells nothing.
+func (f *fnValueFile) inForce(line int, around *graph.Node, level []*graph.Node) []*graph.Node {
+	if len(level) < 2 || level[0].Language != "python" || f.callableAt(line) != around {
+		return level
+	}
+	level = slices.Clone(level)
+	slices.SortFunc(level, func(a, b *graph.Node) int {
+		return cmp.Or(cmp.Compare(b.StartLine, a.StartLine), cmp.Compare(a.ID, b.ID))
+	})
+	var means []*graph.Node
+	bound := 0 // the line of a definition that has run, whatever branches were taken
+	for _, n := range level {
+		if n.StartLine >= line {
+			continue
+		}
+		means = append(means, n)
+		if end, inBlock := metaIntValue(n.Meta[graph.PyBlockEndMeta]); !inBlock || line <= end {
+			bound = n.StartLine
+			break
+		}
+	}
+	for _, n := range level {
+		if loop, _ := metaIntValue(n.Meta[graph.PyLoopStartMeta]); n.StartLine >= line && bound < loop && loop <= line {
+			means = append(means, n)
+		}
+	}
+	if len(means) == 0 {
+		return level
+	}
+	return means
+}
+
+// callableAt returns the innermost function or method around the line, or nil.
+func (f *fnValueFile) callableAt(line int) (around *graph.Node) {
+	for _, c := range f.callables {
+		if fnValueLinesHold(c, line, line) && (around == nil || fnValueLinesHold(around, c.StartLine, c.EndLine)) {
+			around = c
+		}
+	}
+	return around
 }
 
 // functionAround returns the innermost function or method that n is declared in,
