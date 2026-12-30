@@ -2774,6 +2774,14 @@ type funcRange struct {
 	endLine   int
 }
 
+// metaDeclarationLine and metaDeclarationEndLine hold the 1-based lines of the
+// declaration of a method whose reported range is its implementation in the
+// same file (Pascal). A default value is written only in the declaration.
+const (
+	metaDeclarationLine    = "declaration_line"
+	metaDeclarationEndLine = "declaration_end_line"
+)
+
 func buildFuncRanges(result *parser.ExtractionResult) []funcRange {
 	var ranges []funcRange
 	for _, n := range result.Nodes {
@@ -2781,6 +2789,10 @@ func buildFuncRanges(result *parser.ExtractionResult) []funcRange {
 			ranges = append(ranges, funcRange{
 				id: n.ID, startLine: n.StartLine, endLine: n.EndLine,
 			})
+			if start, ok := n.Meta[metaDeclarationLine].(int); ok {
+				end, _ := n.Meta[metaDeclarationEndLine].(int)
+				ranges = append(ranges, funcRange{id: n.ID, startLine: start, endLine: end})
+			}
 		}
 	}
 	return ranges

@@ -46,6 +46,7 @@ var extractorVersions = map[string]int{
 	"rust":       17, // refresh Rust declaration and path evidence (was: the members of an impl block name a type that the file does not declare, and a reference with a lifetime, such as &'a Foo, is typed as Foo)
 	"vbnet":      3,  // a call through a receiver keeps its edge inside a member of the same name, as `_conn.Dispose()` inside `Dispose` (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"dfm":        2,  // a control after a collection with items keeps its parent instead of becoming a form of its own (was: unversioned, the implicit baseline 1)
+	"pascal":     2,  // a method whose class is declared in the same file has the lines of its implementation, so its body's constant reads and passed routines are linked (was: unversioned, the implicit baseline 1)
 	"css":        2,  // an @import path ends at its own quote or `)` (was: unversioned, the implicit baseline 1)
 	"scala":      5,  // a trait keeps every overload of a method, not only the first (was: tree-sitter-scala v0.26.15 parses `val a, List(b) = …` as one val_definition instead of an ERROR (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; explicitly instantiated generic calls emit call edges))
 	"python":     19, // a parent class records that its own file declares it, or the module of its import (was: base classes retain their import at the class definition; signatures are the declared header with its real parameter list; untyped class calls keep the receiver name for incremental resolution; calls through relative imports carry the source module and original name (was: absolute imports and calls through them retain their import path for reuse after a save (was: `import a.b` binds the package `a`, so `a.f()` no longer names `a.b` (was: an `__init__.py` records the names it re-exports, so a call through the package reaches the definition (was: imports, parameters and variables apply to their own scope, and a receiver of a built-in type is recorded, a relative import (`from .util import f`) carries the repository prefix its file has, and `@overload` functions and methods are marked (was: self./cls. method calls mark their receiver as the caller's own class (was: a bare `@name` decorator the file defines or imports is a call to it (was: a call that names a class of the same file declaring the method (`Pos.from_dict(d)`) binds to that method; leading underscores don't hide class names, so `_Entry(...)` and `_Entry` annotations emit type edges; parameter annotations record shadowing and imported qualifiers; HTTP client consumers record host/external metadata from URL literals and same-file constants, keep interpolated path parameters, and skip unresolved dynamic root calls; os.environ.get / os.getenv reads that handle an unset var on the spot (or, ==, in, is) count as defaulted; optional env-var consumer reads record has_default and cover os.environ.get / single quotes; each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler))))))))
@@ -264,6 +265,12 @@ var extractorSaltExtLang = map[string]string{
 	".nvim":   "vim",
 	".dfm":    "dfm",
 	".fmx":    "dfm",
+	".pas":    "pascal",
+	".pp":     "pascal",
+	".dpr":    "pascal",
+	".dpk":    "pascal",
+	".lpr":    "pascal",
+	".lfm":    "pascal",
 	".do":     "stata",
 	".ado":    "stata",
 	".swift":  "swift",
