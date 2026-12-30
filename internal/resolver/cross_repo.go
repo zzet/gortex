@@ -993,6 +993,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 				newTo           string
 				kind            graph.EdgeKind
 				crossRepo       bool
+				stitched        bool
 				confidence      float64
 				confidenceLabel string
 				origin          string
@@ -1035,7 +1036,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 							// walk adjacency (require() chunks or remote-stitch probes).
 							clone := cloneEdgeForResolve(edge)
 							scratchBatch = scratchBatch[:0]
-							demoted := cr.resolveEdge(clone, ws, &scratchBatch)
+							demoted, stitched := cr.resolveEdge(clone, ws, &scratchBatch)
 							if len(scratchBatch) > 0 {
 								jobs = append(jobs, crossRepoJob{
 									orig:            edge,
@@ -1043,6 +1044,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 									newTo:           clone.To,
 									kind:            clone.Kind,
 									crossRepo:       clone.CrossRepo,
+									stitched:        stitched,
 									confidence:      clone.Confidence,
 									confidenceLabel: clone.ConfidenceLabel,
 									origin:          clone.Origin,
@@ -1061,13 +1063,14 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 							origOrigin := edge.Origin
 							origTier := edge.Tier
 							origMeta := edge.Meta
-							demoted := cr.resolveEdge(edge, ws, &batch)
+							demoted, stitched := cr.resolveEdge(edge, ws, &batch)
 							if edge.To != origTo {
 								undo = append(undo, crossRepoEdgeUndo{
 									edge:            edge,
 									to:              origTo,
 									kind:            origKind,
 									crossRepo:       origCrossRepo,
+									stitched:        stitched,
 									confidence:      origConf,
 									confidenceLabel: origConfLabel,
 									origin:          origOrigin,
@@ -1127,6 +1130,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 						to:              job.orig.To,
 						kind:            job.orig.Kind,
 						crossRepo:       job.orig.CrossRepo,
+						stitched:        job.stitched,
 						confidence:      job.orig.Confidence,
 						confidenceLabel: job.orig.ConfidenceLabel,
 						origin:          job.orig.Origin,
@@ -1150,9 +1154,10 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 					scBatch = append(scBatch, graph.EdgeReindex{Edge: job.orig, OldTo: job.oldTo})
 				}
 			}
+			var discardedStitches int
 			if len(scBatch) > 0 {
 				if cr.validateLiveness {
-					scBatch = cr.filterLiveReindexWithUndo(scBatch, undoByEdge)
+					scBatch, discardedStitches = cr.filterLiveReindexWithUndo(scBatch, undoByEdge)
 				}
 				if len(scBatch) > 0 {
 					if !cr.applyReindexEdges(scBatch) {
@@ -1165,6 +1170,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 						stats.Unresolved += len(sc)
 						return stats, fmt.Errorf("%w: %d cross-repo edge(s)", ErrReindexWriteRefused, len(scBatch))
 					}
+					stats.mutated = true
 					// Moves wait for the last page, as in ResolveAll
 					// (placeholderSourceIndex.deferRepoints).
 					cr.placeholderSrcIdx.deferRepoints(cr.graph, scBatch, cr.inMemoryRepoForEdge)
@@ -1190,6 +1196,9 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 					stats.ByRepo[repo] += n
 				}
 			}
+			// Undo tryRemoteStitch's counters when a store discarded the proxy node.
+			stats.CrossRepoEdges -= discardedStitches
+			stats.Unresolved += discardedStitches
 			if cr.validateLiveness && (hi < len(pending) || !streamDone) {
 				revBefore, revKnown := loadMutationRevision(cr.graph)
 				bridge.releaseForYield()
@@ -1439,7 +1448,7 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 		for _, edge := range importPending {
 			c := *edge
 			c.Meta = maps.Clone(edge.Meta)
-			if demoted := cr.resolveEdge(&c, phase1Stats, &importReindexBatch); demoted != "" {
+			if demoted, _ := cr.resolveEdge(&c, phase1Stats, &importReindexBatch); demoted != "" {
 				demotedFiles = append(demotedFiles, demoted)
 			}
 		}
@@ -1488,7 +1497,7 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 		for _, edge := range restPending {
 			c := *edge
 			c.Meta = maps.Clone(edge.Meta)
-			if demoted := cr.resolveEdge(&c, phase2Stats, &restReindexBatch); demoted != "" {
+			if demoted, _ := cr.resolveEdge(&c, phase2Stats, &restReindexBatch); demoted != "" {
 				demotedFiles = append(demotedFiles, demoted)
 			}
 		}
@@ -2068,6 +2077,7 @@ type crossRepoEdgeUndo struct {
 	to              string
 	kind            graph.EdgeKind
 	crossRepo       bool
+	stitched        bool
 	confidence      float64
 	confidenceLabel string
 	origin          string
@@ -2090,7 +2100,7 @@ func (u crossRepoEdgeUndo) restore() {
 	u.edge.Meta = u.meta
 }
 
-func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, batch *[]graph.EdgeReindex) (demotedGoFile string) {
+func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, batch *[]graph.EdgeReindex) (demotedGoFile string, stitched bool) {
 	oldTo := e.To
 	if target, byName := graph.ReplacedTarget(e); target != "" {
 		// Read past the page's cache, and before the record below: a target
@@ -2103,11 +2113,11 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 				stats.ByRepo[node.RepoPrefix]++
 			}
 			*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
-			return ""
+			return "", false
 		}
 		if byName == "" || oldTo != byName && cr.beingReplaced(graph.RepoPrefixOfID(target)) {
 			stats.Unresolved++
-			return ""
+			return "", false
 		}
 		// The target is gone: from here on it is a reference by name.
 		e.To = byName
@@ -2117,7 +2127,7 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 	// away waits for it, as in the master resolver.
 	if resolutionExempt(e) || graph.RestubWaits(e) {
 		stats.Unresolved++
-		return ""
+		return "", false
 	}
 	// UnresolvedName handles BOTH the bare `unresolved::X` and the
 	// multi-repo `<repo>::unresolved::X` forms; a plain TrimPrefix only
@@ -2197,7 +2207,7 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		// and a prober is wired. Never stitch a lexically shadowed or
 		// locally required JS/TS call.
 		if e.To == oldTo && cr.edgesEnabled && cr.prober != nil && e.Meta[graph.JSLexicalBindingMeta] == nil {
-			cr.tryRemoteStitch(e, target, stats)
+			stitched = cr.tryRemoteStitch(e, target, stats)
 		}
 	}
 
@@ -2213,7 +2223,7 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		}
 		*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 	}
-	return demotedGoFile
+	return demotedGoFile, stitched
 }
 
 // beingReplaced reports whether a replacement of repo is running or stopped
@@ -2263,10 +2273,11 @@ func (cr *CrossRepoResolver) ResolveReplacedReferences(edges []*graph.Edge) *Cro
 // target is gone. O(batch) — only the edges that actually resolved, NOT the
 // whole pending set (an O(pending*out-degree) per-edge check stalled the pass).
 func (cr *CrossRepoResolver) filterLiveReindex(batch []graph.EdgeReindex) []graph.EdgeReindex {
-	return cr.filterLiveReindexWithUndo(batch, nil)
+	live, _ := cr.filterLiveReindexWithUndo(batch, nil)
+	return live
 }
 
-func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex, undoByEdge map[*graph.Edge]crossRepoEdgeUndo) []graph.EdgeReindex {
+func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex, undoByEdge map[*graph.Edge]crossRepoEdgeUndo) ([]graph.EdgeReindex, int) {
 	sites := make([]graph.EdgeSite, 0, len(batch))
 	targetIDs := make([]string, 0, len(batch))
 	for _, reindex := range batch {
@@ -2282,6 +2293,7 @@ func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex
 	}
 	liveCandidates := cr.graph.GetEdgeCandidates(nil, sites)
 	targets := cr.graph.GetNodesByIDs(targetIDs)
+	discardedStitches := 0
 	out := batch[:0]
 	for _, reindex := range batch {
 		edge := reindex.Edge
@@ -2300,6 +2312,9 @@ func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex
 		}
 		if !isSyntheticResolveTarget(edge.To) && !namesReplacedTargetAgain(edge) && targets[edge.To] == nil {
 			if u, ok := undoByEdge[edge]; ok {
+				if u.stitched {
+					discardedStitches++
+				}
 				u.restore()
 			} else {
 				edge.To = reindex.OldTo
@@ -2308,7 +2323,7 @@ func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex
 		}
 		out = append(out, reindex)
 	}
-	return out
+	return out, discardedStitches
 }
 
 // isSyntheticResolveTarget reports whether a resolved target is an intentional

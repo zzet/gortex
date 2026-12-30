@@ -132,3 +132,52 @@ func moduleEdges(g graph.Store, file string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// A manifest and its imports must point at the same repository's module,
+// both at startup and when a save rebuilds just the import nodes.
+func TestManifestModuleTargetsAfterSave(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.test/web\n\ngo 1.24\n\nrequire example.test/dep v1.0.0\n")
+	writeFile(t, filepath.Join(root, "package.json"), `{"dependencies":{"react":"19.0.0"}}`)
+	files := map[string]string{
+		"app.ts":  "import React from \"react\"\nexport const view = React\n",
+		"main.go": "package web\n\nimport \"example.test/dep\"\n\nfunc Run() { dep.Run() }\n",
+	}
+	for name, body := range files {
+		writeFile(t, filepath.Join(root, name), body)
+	}
+
+	reg := newTestRegistry()
+	reg.Register(languages.NewTypeScriptExtractor())
+	store := graph.New()
+	idx := New(store, reg, config.Default().Index, zap.NewNop())
+	t.Cleanup(idx.Close)
+	idx.SetRepoPrefix("web")
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	require.NoError(t, idx.resolveAll())
+
+	check := func() {
+		t.Helper()
+		imports := make(map[string][]string)
+		for e := range store.EdgesByKind(graph.EdgeDependsOnModule) {
+			require.NotNil(t, store.GetNode(e.To), "dangling link %s -> %s", e.From, e.To)
+			from := store.GetNode(e.From)
+			require.NotNil(t, from, "missing source %s", e.From)
+			if from.Kind == graph.KindImport {
+				imports[e.From] = append(imports[e.From], e.To)
+			}
+		}
+		require.Equal(t, map[string][]string{
+			"web/app.ts::import::react":             {"web/module::npm:react@19.0.0"},
+			"web/main.go::import::example.test/dep": {"web/module::go:example.test/dep@v1.0.0"},
+		}, imports)
+	}
+	check()
+	for name, body := range files {
+		path := filepath.Join(root, name)
+		writeFile(t, path, "// edit\n"+body)
+		require.NoError(t, idx.IndexFile(path))
+	}
+	check()
+}

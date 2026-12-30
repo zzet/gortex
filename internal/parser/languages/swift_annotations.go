@@ -25,9 +25,9 @@ import (
 // on the synthetic annotation node lets agents answer "every @Published
 // property in this module" with one hop.
 //
-// The Swift tree-sitter grammar nests attributes under a `modifiers`
-// child of the declaration, so the scan walks that level. If the
-// declaration has no modifiers child the function is a silent no-op.
+// Limit the walk to the declaration header. Inherited protocols have
+// attributes directly beside their inheritance_specifier, and parameter
+// types put them under parameter_modifiers or type_modifiers.
 func emitSwiftAnnotationEdges(
 	defNode *sitter.Node, fromID, filePath string, src []byte,
 	result *parser.ExtractionResult, seen map[string]bool,
@@ -35,35 +35,25 @@ func emitSwiftAnnotationEdges(
 	if defNode == nil || fromID == "" {
 		return
 	}
-	mods := defNode.ChildByFieldName("modifiers")
-	if mods == nil {
-		// Some declarations expose modifiers as a positional named
-		// child rather than via a named field; scan top-level
-		// children for a `modifiers` node as a fallback.
-		for i, _nc := 0, int(defNode.NamedChildCount()); i < _nc; i++ {
-			c := defNode.NamedChild(i)
-			if c != nil && c.Type() == "modifiers" {
-				mods = c
-				break
+	var visit func(*sitter.Node)
+	visit = func(node *sitter.Node) {
+		for child := range node.NamedChildren() {
+			switch child.Type() {
+			case "modifiers", "parameter", "parameter_modifiers", "type_modifiers":
+				visit(child)
+			case "attribute":
+				name, args := swiftAttributeNameAndArgs(child, src)
+				EmitAnnotationEdge(fromID, "swift", name, args, filePath, int(child.StartPoint().Row)+1, result, seen)
+			case "parameter_modifier":
+				// The grammar treats @escaping and @autoclosure as keywords
+				// alongside ordinary modifiers like inout.
+				if name, ok := strings.CutPrefix(child.Content(src), "@"); ok {
+					EmitAnnotationEdge(fromID, "swift", name, "", filePath, int(child.StartPoint().Row)+1, result, seen)
+				}
 			}
 		}
 	}
-	if mods == nil {
-		return
-	}
-
-	for i, _nc := 0, int(mods.NamedChildCount()); i < _nc; i++ {
-		attr := mods.NamedChild(i)
-		if attr == nil || attr.Type() != "attribute" {
-			continue
-		}
-		name, args := swiftAttributeNameAndArgs(attr, src)
-		if name == "" {
-			continue
-		}
-		line := int(attr.StartPoint().Row) + 1
-		EmitAnnotationEdge(fromID, "swift", name, args, filePath, line, result, seen)
-	}
+	visit(defNode)
 }
 
 // swiftAttributeNameAndArgs reads an `attribute` AST node and returns

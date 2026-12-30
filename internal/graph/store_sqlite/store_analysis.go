@@ -277,7 +277,7 @@ func scanIfaceImplementsRows(rows *sql.Rows) ([]graph.IfaceImplementsRow, error)
 // in-memory reference. Per-type lists are deduplicated by MethodID; the
 // scan is ordered by the edge PK so the first-seen winner is stable. An
 // empty graph (no qualifying rows) returns nil.
-const memberMethodsByTypeSQL = `SELECT ` + qualifiedToText + `, n.id, n.name, n.file_path, n.start_line, n.repo_prefix
+const memberMethodsByTypeSQL = `SELECT ` + qualifiedToText + `, n.id, n.name, n.file_path, n.start_line, n.repo_prefix, n.language, n.is_static
 FROM edges e` + edgesByKindHint + `
 CROSS JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND e.view_gen = ?
@@ -295,9 +295,10 @@ func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 	out := make(map[string][]graph.MemberMethodInfo)
 	seen := make(map[string]map[string]struct{})
 	for rows.Next() {
-		var typeID, methodID, name, filePath, repoPrefix string
+		var typeID, methodID, name, filePath, repoPrefix, language string
 		var startLine int
-		if err := rows.Scan(&typeID, &methodID, &name, &filePath, &startLine, &repoPrefix); err != nil {
+		var isStatic sql.NullInt64
+		if err := rows.Scan(&typeID, &methodID, &name, &filePath, &startLine, &repoPrefix, &language, &isStatic); err != nil {
 			continue
 		}
 		if seen[typeID] == nil {
@@ -313,6 +314,8 @@ func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 			FilePath:   filePath,
 			StartLine:  startLine,
 			RepoPrefix: repoPrefix,
+			Language:   language,
+			IsStatic:   isStatic.Valid && isStatic.Int64 != 0,
 		})
 	}
 	if rows.Err() != nil {
