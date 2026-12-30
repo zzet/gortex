@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -64,4 +66,77 @@ func TestSASExtractor_EmptyInput(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
+}
+
+// sasFacts returns "name start-end" of each declaration, "caller -> callee@line"
+// of each call and "import module@line" of each import.
+func sasFacts(t *testing.T, src string) []string {
+	t.Helper()
+	res, err := NewSASExtractor().Extract("f.sas", []byte(src))
+	require.NoError(t, err)
+	var got []string
+	for _, n := range res.Nodes {
+		if n.Kind != graph.KindFile {
+			got = append(got, fmt.Sprintf("%s %d-%d", n.Name, n.StartLine, n.EndLine))
+		}
+	}
+	for _, ed := range res.Edges {
+		switch ed.Kind {
+		case graph.EdgeCalls:
+			got = append(got, fmt.Sprintf("%s -> %s@%d", strings.TrimPrefix(ed.From, "f.sas::"), strings.TrimPrefix(ed.To, "unresolved::"), ed.Line))
+		case graph.EdgeImports:
+			got = append(got, fmt.Sprintf("import %s@%d", strings.TrimPrefix(ed.To, "unresolved::import::"), ed.Line))
+		}
+	}
+	return got
+}
+
+func TestSASExtractor_Comments(t *testing.T) {
+	assert.Equal(t, []string{
+		"sales 9-13", "report 14-20",
+		"import /data/*/x.sas@7",
+		"report -> show@16", "report -> done@19",
+	}, sasFacts(t, `/* old:
+data unused;
+%include 'gone.sas';
+*/
+* Don't use
+proc means;
+%include '/data/*/x.sas';
+
+data sales;
+  x = 2
+    * y; * run;
+  z = "it's /* text";
+run;
+%macro report(ds);
+  %* %unused(1);
+  %show(&ds) /* %unused(2) */
+  * %mend;
+  /**/
+  %done(1)
+%mend report;
+`))
+}
+
+func TestSASExtractor_MacroCalls(t *testing.T) {
+	assert.Equal(t, []string{
+		"all 1-9",
+		"all -> setup@2", "all -> load@4", "all -> finish@8",
+	}, sasFacts(t, `%macro all(n);
+  %setup;
+  %do i = 1 %to %eval(&n + 1);
+    %load(%sysfunc(cats(a, &i)))
+    %if (&i > 3) %then %do;
+      %return;
+    %end;
+    %finish ;
+%mend;
+`))
+}
+
+func TestSASExtractor_UnfinishedText(t *testing.T) {
+	for _, tail := range []string{"/*", "/* x", "* x", "%* x", "'x", `"`, "/", "%", "*"} {
+		assert.Equal(t, []string{"a 1-2"}, sasFacts(t, "data a;\nrun; "+tail), tail)
+	}
 }
