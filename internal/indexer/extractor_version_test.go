@@ -950,3 +950,17 @@ func TestNimExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		t.Fatalf("an index without a Nim version must restage Nim only: got %v", got)
 	}
 }
+
+func TestGroovyExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"src/Repo.groovy", "build.gradle", "script.gvy", "script.gy"} {
+		if got := ExtractorLangForFile(path); got != "groovy" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|groovy@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "groovy")); !reflect.DeepEqual(got, []string{"groovy"}) {
+		t.Fatalf("an index without a Groovy version must restage Groovy only: got %v", got)
+	}
+}
