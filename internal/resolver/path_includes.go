@@ -35,11 +35,16 @@ type includeFiles struct {
 	byBase map[string][]graph.FileNodeIdentity
 	repo   string
 	php    bool
+	self   string // the file with the import, which never means itself
 }
 
 func (f includeFiles) fits(file graph.FileNodeIdentity) bool {
-	return file.RepoPrefix == f.repo && (file.Language == "php") == f.php
+	return file.RepoPrefix == f.repo && (file.Language == "php") == f.php && file.FilePath != f.self
 }
+
+// phpPathVia is the resolved_via of a PHP import that names a file by its path. One of a
+// namespace can end at a file too, but then it means the folder.
+const phpPathVia = "path"
 
 // at returns the ID of the file with this path, or "".
 func (f includeFiles) at(filePath string) string {
@@ -116,6 +121,12 @@ func (r *Resolver) resolvePathInclude(e *graph.Edge, importPath, repo string) (l
 		return false, php
 	}
 	e.To, e.Origin = target, graph.OriginASTResolved
+	if php {
+		if e.Meta == nil {
+			e.Meta = map[string]any{}
+		}
+		e.Meta["resolved_via"] = phpPathVia
+	}
 	if includeDir != "" {
 		// The folders of a compile_commands.json are what the compiler gets, the others are
 		// a guess from the names of folders.
@@ -125,6 +136,17 @@ func (r *Resolver) resolvePathInclude(e *graph.Edge, importPath, repo string) (l
 		}
 	}
 	return true, true
+}
+
+// pathIncludeTarget returns the file that the path include e means, whose path is still open, or "".
+func (r *Resolver) pathIncludeTarget(e *graph.Edge, spec, repo string) string {
+	kind, _ := e.Meta["include_kind"].(string)
+	php := IncludeLanguage(e.FilePath) == "php"
+	if php != (kind == "") || kind == "system" && IsCppStdlibHeader(spec) || !r.ensurePendingDirIndex() {
+		return ""
+	}
+	target, _ := r.includedFile(includeFiles{byBase: r.includesByBase, repo: repo, php: php}, e.FilePath, spec, kind == "quoted")
+	return target
 }
 
 // IsPathInclude reports whether an import in the file importer names a file by its path: any
@@ -191,6 +213,7 @@ func IncludeLanguage(file string) string {
 
 // includedFile returns the file that rel means in the file importer.
 func (r *Resolver) includedFile(files includeFiles, importer, rel string, quoted bool) (file, includeDir string) {
+	files.self = importer
 	dir := path.Dir(importer)
 	if dir == "." {
 		dir = ""

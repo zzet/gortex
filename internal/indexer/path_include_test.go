@@ -4,9 +4,11 @@ package indexer
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -40,44 +42,6 @@ func TestPathIncludeReachesItsFile(t *testing.T) {
 		"one/parts/head.php": "<?php\nfunction head() { return 1; }\n",
 		"foot.php":           "<?php\nfunction foot() { return 1; }\n",
 	}
-	tree := func(t *testing.T, files map[string]string) string {
-		root := t.TempDir()
-		for path, body := range files {
-			writeFileMk(t, filepath.Join(root, filepath.FromSlash(path)), body)
-		}
-		return root
-	}
-	// index returns the store and a function that reads the changed files again.
-	index := func(t *testing.T, root, prefix string) (graph.Store, func(...string)) {
-		_, store := newSQLiteIndexer(t)
-		registry := newTestRegistry()
-		registry.Register(languages.NewCExtractor())
-		registry.Register(languages.NewCppExtractor())
-		registry.Register(languages.NewObjCExtractor())
-		registry.Register(languages.NewPHPExtractor())
-		if prefix == "" {
-			idx := New(store, registry, config.Default().Index, zap.NewNop())
-			_, err := idx.Index(root)
-			require.NoError(t, err)
-			return store, func(paths ...string) {
-				_, err := idx.IncrementalReindexPaths(root, paths)
-				require.NoError(t, err)
-			}
-		}
-		cfg := &config.GlobalConfig{Repos: []config.RepoEntry{{Name: prefix, Path: root}}}
-		cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
-		require.NoError(t, cfg.Save())
-		manager, err := config.NewConfigManager(cfg.ConfigPath())
-		require.NoError(t, err)
-		mi := NewMultiIndexer(store, registry, search.NewNull(), manager, zap.NewNop())
-		t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
-		_, err = mi.IndexAll()
-		require.NoError(t, err)
-		return store, func(paths ...string) {
-			_, err := mi.IncrementalReindexRepo(prefix, paths)
-			require.NoError(t, err)
-		}
-	}
 	for _, prefix := range []string{"", "repo", "src"} {
 		t.Run("prefix="+prefix, func(t *testing.T) {
 			at := func(rel string) string { return builderGraphPath(prefix, rel) }
@@ -110,8 +74,8 @@ func TestPathIncludeReachesItsFile(t *testing.T) {
 			for path, body := range files {
 				current[path] = body
 			}
-			root := tree(t, current)
-			store, read := index(t, root, prefix)
+			root := includeTree(t, current)
+			store, read := indexIncludes(t, root, prefix)
 			linked := func(rel string) string { return at(rel) + " " + graph.OriginASTResolved }
 
 			got := imports(store)
@@ -147,7 +111,7 @@ func TestPathIncludeReachesItsFile(t *testing.T) {
 					writeFileMk(t, abs, body)
 				}
 				read(paths...)
-				fresh, _ := index(t, tree(t, current), prefix)
+				fresh, _ := indexIncludes(t, includeTree(t, current), prefix)
 				require.Equal(t, imports(fresh), imports(store), name)
 				require.Equal(t, calls(fresh), calls(store), name)
 			}
@@ -180,5 +144,123 @@ func TestPathIncludeReachesItsFile(t *testing.T) {
 			change("nearer files deleted", map[string]string{"lib/near.h": "", "web/foot.php": ""})
 			lead(both, near, linked("two/parts/head.php"), foot)
 		})
+	}
+}
+
+// A call goes to a file that its own file includes, not to another one in the same folder, and to
+// the definition rather than its prototype. A save equals a new index.
+func TestCallsFollowTheIncludedFile(t *testing.T) {
+	files := map[string]string{
+		// noop.php is next to an included file, but nothing includes it.
+		"admin/index.php":         "<?php\nrequire 'admin/includes/menu.php';\nfilters();\ntranslate();\n",
+		"admin/includes/menu.php": "<?php\nrequire __DIR__ . '/../../core/l10n.php';\nfunction menu() { return 1; }\n",
+		"admin/includes/noop.php": "<?php\nfunction filters() {}\nfunction translate() {}\n",
+		"core/l10n.php":           "<?php\nfunction translate() { return 1; }\n",
+		"core/plugin.php":         "<?php\nfunction filters() { return 1; }\n",
+
+		"db/run.cc":          "#include \"table/builder.h\"\nvoid Run(Builder* builder) { builder->Add(1); }\n",
+		"table/builder.h":    "class Builder {\n public:\n  void Add(int key);\n};\n",
+		"table/builder.cc":   "#include \"table/builder.h\"\nvoid Builder::Add(int key) {}\n",
+		"table/find_test.cc": "class FindTest {\n public:\n  void Add(int key) {}\n};\n",
+
+		"test/unit/store.c":         "#include \"store/store.h\"\nint test(void) { return store_remove(1) + store_other(1); }\n",
+		"lib/include/store/store.h": "int store_remove(int key);\nint store_other(int key);\n",
+		"lib/src/store.c":           "#include \"store/store.h\"\nint store_remove(int key) { return key; }\n",
+		"lib/src/other.c":           "#include \"store/store.h\"\nint store_other(int key) { return key; }\n",
+
+		"include/fmt/chrono.h": "#include <fmt/chrono.h>\nint chrono(void);\n",
+	}
+	for _, prefix := range []string{"", "repo"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			at := func(rel string) string { return builderGraphPath(prefix, rel) }
+			links := func(store graph.Store) map[string]string {
+				out := map[string]string{}
+				for file := range files {
+					for _, n := range store.GetFileNodes(at(file)) {
+						for _, e := range store.GetOutEdges(n.ID) {
+							if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeImports {
+								out[file+":"+strconv.Itoa(e.Line)+" "+e.To[strings.LastIndexAny(e.To, ":./")+1:]] = e.To + " " + e.Origin
+							}
+						}
+					}
+				}
+				return out
+			}
+			check := func(store graph.Store, when string, line int) {
+				t.Helper()
+				got := links(store)
+				for site, want := range map[string]string{
+					"admin/index.php:" + strconv.Itoa(line+3) + " translate":      "core/l10n.php::translate",
+					"db/run.cc:" + strconv.Itoa(line+1) + " Add":                  "table/builder.cc::Builder.Add",
+					"test/unit/store.c:" + strconv.Itoa(line+1) + " store_remove": "lib/src/store.c::store_remove",
+					"test/unit/store.c:" + strconv.Itoa(line+1) + " store_other":  "lib/src/other.c::store_other",
+				} {
+					target, _, _ := strings.Cut(got[site], " ")
+					require.Equal(t, at(want), target, "%s: %s in %v", when, site, got)
+				}
+				for site, to := range got {
+					require.NotContains(t, to, "noop.php", "%s: %s", when, site)
+				}
+				require.NotContains(t, got["include/fmt/chrono.h:1 h"], at("include/fmt/chrono.h")+" ", when)
+			}
+			current := maps.Clone(files)
+			root := includeTree(t, current)
+			store, read := indexIncludes(t, root, prefix)
+			check(store, "a new index", 1)
+
+			var saved []string
+			for path, first := range map[string]string{
+				"admin/index.php": "<?php\n", "db/run.cc": "", "test/unit/store.c": "", "include/fmt/chrono.h": "",
+			} {
+				current[path] = first + "// saved\n" + strings.TrimPrefix(files[path], first)
+				abs := filepath.Join(root, filepath.FromSlash(path))
+				writeFileMk(t, abs, current[path])
+				saved = append(saved, abs)
+			}
+			read(saved...)
+			check(store, "a save", 2)
+			fresh, _ := indexIncludes(t, includeTree(t, current), prefix)
+			require.Equal(t, links(fresh), links(store))
+		})
+	}
+}
+
+func includeTree(t *testing.T, files map[string]string) string {
+	root := t.TempDir()
+	for path, body := range files {
+		writeFileMk(t, filepath.Join(root, filepath.FromSlash(path)), body)
+	}
+	return root
+}
+
+// indexIncludes indexes root. It returns the store and a function that reads the changed files again.
+func indexIncludes(t *testing.T, root, prefix string) (graph.Store, func(...string)) {
+	_, store := newSQLiteIndexer(t)
+	registry := newTestRegistry()
+	registry.Register(languages.NewCExtractor())
+	registry.Register(languages.NewCppExtractor())
+	registry.Register(languages.NewObjCExtractor())
+	registry.Register(languages.NewPHPExtractor())
+	if prefix == "" {
+		idx := New(store, registry, config.Default().Index, zap.NewNop())
+		_, err := idx.Index(root)
+		require.NoError(t, err)
+		return store, func(paths ...string) {
+			_, err := idx.IncrementalReindexPaths(root, paths)
+			require.NoError(t, err)
+		}
+	}
+	cfg := &config.GlobalConfig{Repos: []config.RepoEntry{{Name: prefix, Path: root}}}
+	cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+	require.NoError(t, cfg.Save())
+	manager, err := config.NewConfigManager(cfg.ConfigPath())
+	require.NoError(t, err)
+	mi := NewMultiIndexer(store, registry, search.NewNull(), manager, zap.NewNop())
+	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	_, err = mi.IndexAll()
+	require.NoError(t, err)
+	return store, func(paths ...string) {
+		_, err := mi.IncrementalReindexRepo(prefix, paths)
+		require.NoError(t, err)
 	}
 }

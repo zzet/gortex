@@ -517,10 +517,14 @@ type Resolver struct {
 	// or while the guard checks one batch of calls.
 	cppIncludeMemo sync.Map // file path -> cppIncludeSet
 	cppFileMemo    sync.Map // file path -> bool
+	// What each file includes, see includedBy.
+	includedMemo      sync.Map // file path -> *includedFiles
+	directIncludeMemo sync.Map // file path -> directIncludes
+	includedCount     atomic.Int64
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
-	neluaByBase          map[string][]graph.FileNodeIdentity
+	luaByBase            map[string][]graph.FileNodeIdentity
 	includesByBase       map[string][]graph.FileNodeIdentity // see indexPathInclude
 	buildPendingDirIndex func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
@@ -1114,6 +1118,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.declSpansByFile.Clear()
 	r.cppIncludeMemo.Clear()
 	r.cppFileMemo.Clear()
+	r.forgetIncludedFiles()
 	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
@@ -3367,17 +3372,9 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 		return resolveError(err)
 	}
 
-	// Lua / Luau `require(...)` binding. Same settle window as the relative
-	// imports above; resolveRelativeImports never touches Lua, so this lands
-	// the Lua module/instance requires onto their indexed file nodes.
-	r.resolveLuaRequires()
-	if tailWriteRefused {
-		total.WriteRefused = true
-		return resolveError(fmt.Errorf("%w: lua requires", ErrReindexWriteRefused))
-	}
 	// Godot `res://` binding — scene `[ext_resource]` references and
-	// GDScript `preload(...)`. Same settle window and the same path-suffix
-	// net as the Lua requires above.
+	// GDScript `preload(...)`. Same settle window as the relative imports
+	// above, and the same kind of path-suffix net as Lua requires have.
 	r.resolveGodotResPaths()
 	ld2 := time.Now()
 	if tailWriteRefused {
@@ -3669,14 +3666,14 @@ func (r *Resolver) scopedFiles() []string {
 //   - lastDirIndex keys on the last path component of that directory
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
-	r.neluaByBase = nil
+	r.luaByBase = nil
 	r.includesByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.pythonInitMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
-		r.indexNeluaModule(file)
+		r.indexLuaModule(file)
 		r.indexPathInclude(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
@@ -3697,7 +3694,7 @@ func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
 	r.pythonInitMemo = nil
-	r.neluaByBase = nil
+	r.luaByBase = nil
 	r.includesByBase = nil
 	r.forgetCppIncludePaths()
 	r.buildPendingDirIndex = nil
@@ -4171,6 +4168,7 @@ func (r *Resolver) clearPassIndexes() {
 	r.declSpansByFile.Clear()
 	r.cppIncludeMemo.Clear()
 	r.cppFileMemo.Clear()
+	r.forgetIncludedFiles()
 	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
@@ -6438,21 +6436,23 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Unresolved++
 		return
 	}
-	if isNeluaRequire(e) {
-		// Resolve before the call guard builds its import closure, including
-		// on incremental saves where no whole-graph Lua pass runs.
+	if nelua := isNeluaRequire(e); nelua || isLuaRequireEdge(e) {
+		// Resolve before the call guard builds its import closure, on a save
+		// and on a whole index alike.
 		r.ensurePendingDirIndex()
-		if target := r.resolveNeluaRequire(e.From, r.callerRepoPrefix(e), importPath); target != "" {
+		repo := r.callerRepoPrefix(e)
+		var target string
+		if nelua {
+			target = r.resolveNeluaRequire(e.From, repo, importPath)
+		} else {
+			target = r.resolveLuaRequire(e, repo, importPath)
+		}
+		if target != "" {
 			e.To, e.Origin = target, graph.OriginASTResolved
 			stats.Resolved++
 		} else {
 			stats.Unresolved++
 		}
-		return
-	}
-	if isLuaRequireEdge(e) {
-		// resolveLuaRequires owns this one; see the note on the helper.
-		stats.Unresolved++
 		return
 	}
 	callerRepo := r.callerRepoPrefix(e)
@@ -7005,6 +7005,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 	own = cppTakingArgs(args, own)
+	if len(own) == 0 {
+		candidates = r.preferIncluded(e, candidates, false)
+	}
 
 	// Per-language scope-based static resolver. Consulted before the
 	// generic locality cascade so C file-static / C++ namespace +
@@ -7888,7 +7891,7 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	// most cross-package name collisions before any later pass has to
 	// guess. The filter is conservative — when the index is missing or
 	// would empty the list, the original candidates pass through.
-	candidates := r.filterByReachability(e.FilePath, rawCandidates)
+	candidates := r.reachableCandidates(e, rawCandidates)
 
 	// #559: consult applicability before any pick. C# call edges carry
 	// arg_count / type_arg_count and candidates carry parameter stamps,
@@ -8956,7 +8959,8 @@ func (r *Resolver) dirFor(path string) string {
 // filterByReachability narrows candidates to those whose defining file
 // sits in a package reachable from the caller file. "Reachable" means:
 // (a) same directory as the caller (same package), or (b) directory of
-// a file imported via EdgeImports. Returns the original list when the
+// a file imported via EdgeImports, unless only an include leads there,
+// which brings in that file alone (see preferIncluded). Returns the original list when the
 // reachability index is unavailable (e.g. resolveEdge invoked outside
 // a Resolve* pass) or when no candidate is reachable — better to keep
 // candidates and let downstream passes handle them than to drop the
@@ -8969,9 +8973,11 @@ func (r *Resolver) filterByReachability(callerFileID string, candidates []*graph
 	if !ok || len(reachable) == 0 {
 		return candidates
 	}
+	included := r.includedBy(callerFileID)
 	out := candidates[:0:0]
 	for _, c := range candidates {
-		if _, ok := reachable[r.dirFor(c.FilePath)]; ok {
+		dir := r.dirFor(c.FilePath)
+		if _, ok := reachable[dir]; ok && !included.onlyIncludesFrom(callerFileID, dir) {
 			out = append(out, c)
 		}
 	}
