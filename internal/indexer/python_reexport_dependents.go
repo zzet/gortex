@@ -553,12 +553,21 @@ type pythonReexportRereadDrop struct {
 	shared, targets map[string]struct{}
 	// lines are the fresh lines that spell one of names, by caller.
 	lines map[pythonReexportSite]struct{}
+	// sharedAt are the lines of lines where a shared name is spelled, by
+	// caller, name and kind: the lines that can hold that name's edges.
+	sharedAt map[pythonReexportSharedName][]int
 }
 
 // pythonReexportSite is a line of a caller.
 type pythonReexportSite struct {
 	from string
 	line int
+}
+
+// pythonReexportSharedName is a shared name of one caller and edge kind.
+type pythonReexportSharedName struct {
+	from, name string
+	kind       graph.EdgeKind
 }
 
 // pythonReexportRereadDropFor returns, for a reader read again in this pass,
@@ -596,6 +605,13 @@ func (idx *Indexer) pythonReexportRereadDropFor(absPath string, fresh []*graph.E
 					drop.shared = make(map[string]struct{})
 				}
 				drop.shared[name] = struct{}{}
+				if drop.sharedAt == nil {
+					drop.sharedAt = make(map[pythonReexportSharedName][]int)
+				}
+				at := pythonReexportSharedName{e.From, name, e.Kind}
+				if !slices.Contains(drop.sharedAt[at], e.Line) {
+					drop.sharedAt[at] = append(drop.sharedAt[at], e.Line)
+				}
 			}
 		}
 	}
@@ -611,6 +627,11 @@ func (d *pythonReexportRereadDrop) apply(reuse map[reuseKey]*reuseVal) {
 	}
 	// A shared name is dropped only on the lines it shares: the key has no
 	// line, and its calls on other lines keep their links and confirmations.
+	// When more of the key's edges were recorded than the lines where its name
+	// is spelled beside one of names, one is on another line, so the link is
+	// the name's own there too and its calls on the shared lines keep it:
+	// dropping it there would leave one of the key's calls unconfirmed, and
+	// the next save would drop the key whole.
 	for key, val := range reuse {
 		if _, shared := d.shared[key.name]; !shared || val == nil {
 			continue
@@ -618,10 +639,19 @@ func (d *pythonReexportRereadDrop) apply(reuse map[reuseKey]*reuseVal) {
 		if _, target := d.targets[val.to]; !target {
 			continue
 		}
-		open := slices.Clone(val.openAt)
+		var sites []int
 		for site := range d.lines {
-			if site.from == key.from && !slices.Contains(open, site.line) {
-				open = append(open, site.line)
+			if site.from == key.from {
+				sites = append(sites, site.line)
+			}
+		}
+		if val.lines > len(d.sharedAt[pythonReexportSharedName{key.from, key.name, key.kind}]) {
+			continue
+		}
+		open := slices.Clone(val.openAt)
+		for _, line := range sites {
+			if !slices.Contains(open, line) {
+				open = append(open, line)
 			}
 		}
 		if len(open) > len(val.openAt) {
