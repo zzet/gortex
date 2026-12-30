@@ -1,8 +1,12 @@
 package languages
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -539,6 +543,12 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	pkg := javaPackageName(root, src)
 	stampScopePkg(result, pkg)
+	if imported := javaImportedTypes(root, src); len(imported) > 0 {
+		if fileNode.Meta == nil {
+			fileNode.Meta = map[string]any{}
+		}
+		fileNode.Meta["java_imports"] = imported
+	}
 	types.bindParams(result, nil, pkg)
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
@@ -1262,6 +1272,51 @@ func javaPackageName(root *sitter.Node, src []byte) string {
 		}
 	}
 	return ""
+}
+
+// javaImportedTypes returns the full names of the types that the file imports one by
+// one, such as org.junit.Test. The simple name then means that type in the whole file.
+// References don't keep a written package, so a name that the code also writes behind a
+// dot (`new app.other.Test()`) is left out: it can mean another type there.
+func javaImportedTypes(root *sitter.Node, src []byte) []string {
+	var imported []string
+	body := src
+	for i, _nc := 0, int(root.NamedChildCount()); i < _nc; i++ {
+		c := root.NamedChild(i)
+		if c == nil || c.Type() != "import_declaration" {
+			continue
+		}
+		body = src[c.EndByte():]
+		full, single := "", true
+		for j, _nc := 0, int(c.ChildCount()); j < _nc; j++ {
+			switch part := c.Child(j); part.Type() {
+			case "static", "asterisk":
+				single = false
+			case "scoped_identifier":
+				full = strings.Join(strings.Fields(part.Content(src)), "")
+			}
+		}
+		if single && full != "" {
+			imported = append(imported, full)
+		}
+	}
+	return slices.DeleteFunc(imported, func(full string) bool {
+		return javaNameBehindDot(body, full[strings.LastIndexByte(full, '.'):])
+	})
+}
+
+// javaNameBehindDot reports whether src contains dotted (".Test") as a whole name.
+func javaNameBehindDot(src []byte, dotted string) bool {
+	for {
+		i := bytes.Index(src, []byte(dotted))
+		if i < 0 {
+			return false
+		}
+		src = src[i+len(dotted):]
+		if r, _ := utf8.DecodeRune(src); r != '_' && r != '$' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return true
+		}
+	}
 }
 
 // stampScopePkg records the enclosing package on every type/member node so a
