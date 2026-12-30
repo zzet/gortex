@@ -214,20 +214,9 @@ spec:
     - port: 80
 `,
 
-	// G. The relative-import PASS (relative_imports.go), whose specifiers carry
-	// no `./` prefix and therefore reach neither the relative join nor the
-	// cascade. Three shapes at once — a C-family quoted include of a
-	// same-directory header (resolveCInclude, :96-149), a Python relative import
-	// the extractor has already joined onto its package (resolvePython, :60-68),
-	// and a PHP literal `require __DIR__ . '/lib.php'` (resolvePhpInclude,
-	// :320-…).
-	//
-	// The closure mirrors NONE of them, and these files are what measures why:
-	// every one of these imports is still `external::…` in the indexed fixture,
-	// because resolveImport stamped that target on the edge (resolver.go:4123)
-	// before the pass could test for the `unresolved::import::` prefix its
-	// C-family and PHP arms require. NO DROP is checked against whatever the
-	// real pass did, so the day it binds one of these the differential says so.
+	// G. The C-family quoted include stays external. The Python relative
+	// import and PHP path includes bind to files in the same repository.
+	// A PHP miss must bypass a directory of the same name.
 	"csame/main.cpp": `#include "sibling.h"
 
 int csame() { return 0; }
@@ -247,7 +236,16 @@ def go():
 `,
 	"phpdir/app.php": `<?php
 require_once __DIR__ . '/lib.php';
+include './settings';
+require 'pkg/unique.php';
+include_once 'duplicate.php';
+require 'absent.php';
 `,
+	"phpdir/settings.php":        "<?php\n",
+	"deep/pkg/unique.php":        "<?php\n",
+	"left/duplicate.php":         "<?php\n",
+	"right/duplicate.php":        "<?php\n",
+	"other/absent.php/decoy.php": "<?php\n",
 	"phpdir/lib.php": `<?php
 function libfn() { return 1; }
 `,

@@ -122,6 +122,7 @@ type CrossRepoResolver struct {
 	declaredTypes     sync.Map // repository + "\x00" + name -> bool, see declaresType
 	dirIndex          map[string][]graph.FileNodeIdentity
 	lastDirIndex      map[string][]graph.FileNodeIdentity
+	phpIncludes       PHPIncludeIndex
 	// reachableReposByFile maps a caller file's ID to the set of repo
 	// prefixes that file imports (derived from resolved EdgeImports
 	// edges). It is the import-reachability evidence gate: a name-only
@@ -1545,6 +1546,7 @@ func (cr *CrossRepoResolver) buildDirIndexes() {
 	cr.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	for file := range graph.FileNodeIdentitiesSeq(cr.graph, nil) {
 		dir := filePathDir(file.FilePath)
+		cr.phpIncludes.Add(file)
 		cr.dirIndex[dir] = append(cr.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -1606,6 +1608,7 @@ func (cr *CrossRepoResolver) lookupDepModule(callerRepo, importPath string) stri
 func (cr *CrossRepoResolver) clearDirIndexes() {
 	cr.dirIndex = nil
 	cr.lastDirIndex = nil
+	cr.phpIncludes = nil
 }
 
 // buildReachableReposIndex walks every resolved EdgeImports edge and
@@ -2745,6 +2748,15 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 		return
 	}
 	callerRepo := cr.callerRepoPrefix(e)
+	if include := phpIncludePath(e, importPath, cr.cachedGetNode); include != "" {
+		cr.buildDirIndexes()
+		if cr.phpIncludes.bind(e, callerRepo, include, importPath) {
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return
+	}
 	callerWS := cr.callerWorkspaceID(e)
 	callerFile := jsTSImportCallerFile(e)
 	origImportPath := importPath

@@ -451,6 +451,7 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	if walk.err != nil {
 		return nil, walk.err
 	}
+	walk.collectPHPIncludeChanges(dependents, declared)
 	clock.lap("closure_introduced")
 	seedNodeIDs, err := builderSemanticSeedNodeIDs(ctx, req, seeds, deleted, targetEvidence)
 	if err != nil {
@@ -580,6 +581,7 @@ type closureWalk struct {
 	fileIndex map[string]struct{}
 	// fileLanguage is the language the same scan records per file.
 	fileLanguage map[string]string
+	phpIncludes  resolver.PHPIncludeIndex
 
 	// qualNameFiles is the qualified-name arm's per-specifier placement,
 	// filled by prepareQualNames in ONE batched lookup per build. A present
@@ -1749,14 +1751,8 @@ func closureBareName(raw string) string {
 //     directory in the repository AND missed `web/auth.ts`, the one file the
 //     resolver actually binds.
 //
-//     Only that arm suppresses the cascade. The relative joins for the other
-//     languages — a C include (relative_imports.go:95-110), a PHP include
-//     (:258-286), a Python/Dart relative import (:24-33) — live in
-//     `resolveRelativeImports`, a serial pass that runs AFTER the whole
-//     resolve loop and therefore after `resolveImport` has already run its
-//     cascade for that edge. So a non-JS/TS importer's join is placement
-//     evidence only, never suppression evidence; conflating the two DROPPED
-//     every cascade candidate behind a `.py`/`.rb`/`.h` sibling.
+//     PHP includes are handled separately before this cascade. Relative
+//     joins in the later resolveRelativeImports pass cannot suppress it.
 //
 //     The join is a FIRST TRY, though, not a terminal arm: `resolveImport`
 //     takes the relative answer only `if to != ""` (resolver.go:3906), so on
@@ -1803,30 +1799,42 @@ func closureBareName(raw string) string {
 // and does not come here: the resolver binds it to the file of its stem, and
 // pythonStemFiles places that file.
 //
-// resolveRelativeImports' own arms (relative_imports.go) are deliberately NOT
-// mirrored, and the reason is measured rather than assumed. That pass runs after
-// the resolve loop has already put every `unresolved::import::…` edge through
-// resolveImport, which ends by stamping `e.To = "external::" + importPath`. The
-// C-family and PHP arms both test for the `unresolved::import::` prefix the
-// rewrite has already destroyed, so on the whole-index path they bind nothing at
-// all. Measured on the parity fixture, indexed by the real indexer and resolved
-// by the real resolver:
-//
-//	csame/main.cpp   #include "sibling.h"          -> external::sibling.h
-//	native/main.cpp  #include "helper.h"           -> external::helper.h
-//	phpdir/app.php   require __DIR__ . '/lib.php'  -> external::/lib.php
-//
-// Mirroring an arm that binds nothing is cost with no no-drop benefit, so the
-// closure places nothing for those shapes — and the differential is the alarm
-// rather than a comment: TestClosureLeavesTheRelativeImportPassShapesUnplaced
-// runs the real build over those shapes and requires the composed reader to
-// equal a whole index WITHOUT them. The day that pass reaches those edges, it
-// goes red and names the mirror that then has to be written.
+// A PHP path include ends the search even on a miss. The C-family pass
+// still sees an external edge, as TestClosureLeavesTheRelativeImportPassShapesUnplaced
+// checks.
 func (w *closureWalk) importedFiles(importPath string, callers []string) []string {
 	if importPath == "" {
 		return nil
 	}
 	w.buildDirIndexes()
+	if include := resolver.PHPIncludePath(importPath); include != "" && len(callers) > 0 {
+		var targets, others []string
+		for _, caller := range callers {
+			from := builderGraphPath(w.req.RepoPrefix, caller)
+			lang := w.fileLanguage[from]
+			if lang == "" {
+				lang = ExtractorLangForFile(caller)
+			}
+			if lang != "php" {
+				others = append(others, caller)
+				continue
+			}
+			if target := w.phpIncludes.Resolve(from, w.req.RepoPrefix, include); target != "" {
+				targets = append(targets, target)
+			}
+		}
+		sort.Strings(targets)
+		targets = slices.Compact(targets)
+		if len(others) == 0 {
+			return targets
+		}
+		// Another language can spell the same specifier.
+		return closureUnionPlacements(targets, w.importCascadeFiles(importPath, others))
+	}
+	return w.importCascadeFiles(importPath, callers)
+}
+
+func (w *closureWalk) importCascadeFiles(importPath string, callers []string) []string {
 	if closureRelativeSpecifier(importPath) {
 		joined, answered := w.relativeImportedFiles(importPath, callers)
 		if answered {
@@ -2396,12 +2404,22 @@ func (w *closureWalk) buildDirIndexes() {
 	w.lastDirIndex = make(map[string][]string)
 	w.fileIndex = make(map[string]struct{})
 	w.fileLanguage = make(map[string]string)
+	for _, change := range w.req.Changes {
+		if change.Kind == LayerPathAdded && strings.EqualFold(path.Ext(change.Path), ".php") {
+			file := builderGraphPath(w.req.RepoPrefix, change.Path)
+			w.phpIncludes.Add(graph.FileNodeIdentity{ID: file, FilePath: file, Language: "php", RepoPrefix: w.req.RepoPrefix})
+		}
+	}
 	for node := range w.req.Base.NodesByKind(graph.KindFile) {
 		if node == nil || node.FilePath == "" {
 			continue
 		}
-		if _, owned := builderRelPath(w.req.RepoPrefix, node.FilePath); !owned {
+		rel, owned := builderRelPath(w.req.RepoPrefix, node.FilePath)
+		if !owned {
 			continue
+		}
+		if _, gone := w.deleted[rel]; !gone {
+			w.phpIncludes.Add(graph.FileNodeIdentity{ID: node.FilePath, FilePath: node.FilePath, Language: node.Language, RepoPrefix: node.RepoPrefix})
 		}
 		w.fileIndex[node.FilePath] = struct{}{}
 		w.fileLanguage[node.FilePath] = node.Language

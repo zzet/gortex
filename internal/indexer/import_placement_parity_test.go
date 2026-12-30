@@ -95,6 +95,19 @@ func TestImportPlacementParityWithResolverCascade(t *testing.T) {
 				}
 			}
 
+			// The PHP fixture contains only path includes, each with one
+			// importer. Only the exact files the whole index bound are legal.
+			if importer == "phpdir/app.php" {
+				for _, p := range placements {
+					for _, file := range p.placed {
+						if !slices.Contains(oracleFiles, file) {
+							t.Errorf("PHP include %q places %q outside the bound files %v", p.spec, file, oracleFiles)
+						}
+					}
+				}
+				return
+			}
+
 			// NO STRAY.
 			for _, p := range placements {
 				specCallers := refs.importCallers(p.spec)
@@ -684,8 +697,7 @@ export function boot() { return 0; }
 //
 // It is a golden table on purpose. The fixture is fixed, the extraction is the
 // production one, and the placements are deterministic, so a diff in this table
-// is a real change in what a generation carries — 49 files over 37 specifiers
-// as it stands.
+// is a real change in what a generation carries.
 func TestImportPlacementCensusIsBounded(t *testing.T) {
 	_, walk := importParityCase(t, importParityFixture)
 	refs := importParityVocabulary(t, walk, importParityFixture)
@@ -717,7 +729,11 @@ func TestImportPlacementCensusIsBounded(t *testing.T) {
 		"./svc3":                   {"repo/rbjs/svc3.ts", "repo/svcdir3/svc3/index.ts", "repo/svcdir3/svc3/side.ts"},
 		"./write":                  {"repo/packages/app/barrel/write.ts"},
 		"./write::emit":            {"repo/packages/app/barrel/write.ts"},
-		"/lib.php":                 nil,
+		"./settings":               {"repo/phpdir/settings.php"},
+		"/lib.php":                 {"repo/phpdir/lib.php"},
+		"absent.php":               nil,
+		"duplicate.php":            nil,
+		"pkg/unique.php":           {"repo/deep/pkg/unique.php"},
 		"Service/logger":           {"repo/a/logger/index.ts", "repo/b/logger/index.ts", "repo/k8s/svc.yaml"},
 		"Service/logger::ping":     nil,
 		"barrel":                   {"repo/packages/app/barrel/index.ts", "repo/packages/app/barrel/write.ts"},
@@ -758,8 +774,8 @@ func TestImportPlacementCensusIsBounded(t *testing.T) {
 			t.Errorf("census drift for %q: places %v, pinned %v", spec, got, expected)
 		}
 	}
-	if placed != 49 {
-		t.Errorf("the fixture's whole import placement is %d files, pinned at 49", placed)
+	if placed != 52 {
+		t.Errorf("the fixture's whole import placement is %d files, pinned at 52", placed)
 	}
 }
 
@@ -880,7 +896,7 @@ func importParityCandidateDir(walk *closureWalk, spec string, callers []string, 
 //     "" }` (jsts_imports.go:99-101), so for a NON-JS/TS importer the arm can
 //     never terminate resolveImport and the cascade is always reached. The
 //     relative joins the other languages get (relative_imports.go — C
-//     includes, PHP includes, Python/Dart relative imports) belong to
+//     includes, Python/Dart relative imports) belong to
 //     `resolveRelativeImports`, a separate pass that runs AFTER the resolve
 //     loop, so they do not suppress this cascade.
 //   - probeJSTSFile (jsts_imports.go:156-200) probes ONLY jsTSImportExts plus
@@ -949,27 +965,9 @@ func importParityRelativeArmAnswers(walk *closureWalk, module string, callers []
 	return true
 }
 
-// importParityQualNameOffers is every in-repo file the resolver's one
-// NON-cascade import arm offers for this specifier.
-//
-// There is exactly one, and it is not spelled from the closure's side: the
-// QUALIFIED-NAME arm binds a node whose QualName IS the specifier
-// (resolver.go:3961-3972), ahead of the cascade and with no directory involved,
-// so the oracle is the resolver's OWN primitive — the store's qualified-name
-// index, which is what cachedFindNodesByQualName reads
-// (resolver.go:2444-2454) — and not a restatement of any control flow in
-// builder_closure.go. Measured in this fixture: a TypeScript
-// `import … from 'Service/logger'` binds the Kubernetes resource node in
-// k8s/svc.yaml, a file no cascade key names.
-//
-// resolveRelativeImports' arms are deliberately absent. Its C-family and PHP
-// arms test for an `unresolved::import::` prefix resolveImport has already
-// overwritten with `external::` (resolver.go:4123) by the time the pass runs
-// (resolver.go:1808), and its python arm probes an unprefixed stem against
-// repository-prefixed node IDs — so in this harness they bind nothing, which
-// TestClosureRelativePassShapesStayExternalInAWholeIndex pins directly and the
-// NO DROP half below re-checks for every importer. An oracle that described
-// those arms anyway would be authorising placements no measurement backs.
+// importParityQualNameOffers reads the qualified-name arm from the store.
+// For example, Service/logger names the Kubernetes resource in k8s/svc.yaml,
+// a file no cascade key names. PHP includes have their own exact-file check.
 func importParityQualNameOffers(walk *closureWalk, spec string) map[string]struct{} {
 	out := map[string]struct{}{}
 	for _, node := range importParityQualNameNodes(walk, spec) {

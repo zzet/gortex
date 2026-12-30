@@ -412,6 +412,7 @@ func (p *resolveAllPassIndexes) ensureDir(prefixes []string) {
 	for file := range graph.FileNodeIdentitiesSeq(p.resolver.graph, missing) {
 		dir := filePathDir(file.FilePath)
 		p.resolver.indexNeluaModule(file)
+		p.resolver.phpIncludes.Add(file)
 		p.resolver.dirIndex[dir] = append(p.resolver.dirIndex[dir], file)
 		touchedDirs[dir] = struct{}{}
 		last := lastPathComponent(dir)
