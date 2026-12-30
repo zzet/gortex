@@ -13,6 +13,39 @@ func rustUse(g graph.Store, from, usePath string) *graph.Edge {
 	return e
 }
 
+func TestRustModuleImportThroughResolver(t *testing.T) {
+	for _, tc := range []struct {
+		caller, spec, want string
+	}{
+		{"src/lib.rs", "crate/b/part", "src/b.rs"},
+		{"src/lib.rs", "crate/b as other", "src/b.rs"},
+		{"src/lib.rs", "crate/b/{part, sub/name}", "src/b.rs"},
+		{"src/lib.rs", "crate/{b, foo}", "external::crate/{b, foo}"},
+		{"src/foo/bar.rs", "crate/foo/bar", "external::crate/foo/bar"},
+		{"src/foo/mod.rs", "self/bar/item", "src/foo/bar.rs"},
+		{"src/foo/mod.rs", "super/b/part", "src/b.rs"},
+		{"src/foo.rs", "self/bar/item", "src/foo/bar.rs"},
+		{"src/foo.rs", "super/b/part", "src/b.rs"},
+		{"src/lib.rs", "super/b/part", "external::super/b/part"},
+		{"src/lib.rs", "crate/missing/part", "external::crate/missing/part"},
+		{"src/lib.rs", "crate/both/part", "external::crate/both/part"},
+	} {
+		t.Run(tc.caller+"/"+tc.spec, func(t *testing.T) {
+			g := graph.New()
+			seedFile(g, tc.caller, "rust")
+			for _, id := range []string{"src/b.rs", "src/foo/bar.rs", "src/both.rs", "src/both/mod.rs", "part/decoy.rs"} {
+				if id == tc.caller {
+					continue
+				}
+				seedFile(g, id, "rust")
+			}
+			e := rustUse(g, tc.caller, tc.spec)
+			New(g).ResolveAll()
+			assert.Equal(t, tc.want, e.To)
+		})
+	}
+}
+
 // TestResolveRustModuleImports_CrateModFile pins `use crate::foo::bar;` binding
 // to src/foo/mod.rs (the file defining the foo module that contains bar).
 func TestResolveRustModuleImports_CrateModFile(t *testing.T) {

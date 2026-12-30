@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -32,12 +33,7 @@ func resolveRustModuleImports(g graph.Store) int {
 			continue
 		}
 		raw := strings.TrimPrefix(e.To, "unresolved::import::")
-		i := strings.IndexByte(raw, '/')
-		if i < 0 {
-			continue
-		}
-		switch raw[:i] {
-		case "crate", "self", "super":
+		if head, _, ok := strings.Cut(raw, "/"); ok && rustCrateKeyword(head) {
 			cands = append(cands, e)
 		}
 	}
@@ -56,26 +52,15 @@ func resolveRustModuleImports(g graph.Store) int {
 	var reindexBatch []graph.EdgeReindex
 	for _, e := range cands {
 		raw := strings.TrimPrefix(e.To, "unresolved::import::")
-		if e.Meta == nil {
-			e.Meta = map[string]any{}
-		}
-		if _, exists := e.Meta["rust_use_path"]; !exists {
-			e.Meta["rust_use_path"] = normalizeRustUsePath(raw)
-		}
-		target := resolveRustUseFile(e.From, strings.Split(raw, "/"), func(id string) bool {
+		oldTo := e.To
+		target, _ := RustModuleImportTarget(e.From, raw, func(id string) bool {
 			_, ok := fileIDs[id]
 			return ok
 		})
-		if target == "" || target == e.From {
+		if target == "" {
 			continue
 		}
-		oldTo := e.To
-		e.To = target
-		e.Origin = graph.OriginASTResolved
-		if e.Meta == nil {
-			e.Meta = map[string]any{}
-		}
-		e.Meta["resolved_via"] = "rust_module"
+		bindRustModuleImport(e, raw, target)
 		reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		bound++
 	}
@@ -85,22 +70,74 @@ func resolveRustModuleImports(g graph.Store) int {
 	return bound
 }
 
+// RustModuleImportTarget reports whether the specifier names a path within
+// the caller's crate. Such a path must not fall through to a directory with
+// the same name as the imported item. The worktree closure uses the same probes.
+func RustModuleImportTarget(from, spec string, isFile func(string) bool) (string, bool) {
+	if !strings.HasSuffix(from, ".rs") {
+		return "", false
+	}
+	head, _, ok := strings.Cut(spec, "/")
+	if !ok || !rustCrateKeyword(head) {
+		return "", false
+	}
+	// A group is one import edge. Only its common prefix names a
+	// module; paths inside the braces are not deeper directories.
+	spec, _, _ = strings.Cut(spec, "{")
+	spec, _ = splitRustUseAlias(spec)
+	if spec == head+"/" {
+		return "", true
+	}
+	target := resolveRustUseFile(from, strings.Split(strings.TrimSuffix(spec, "/"), "/"), isFile)
+	if target == from {
+		return "", true
+	}
+	return target, true
+}
+
+func bindRustModuleImport(e *graph.Edge, spec, target string) {
+	if e.Meta == nil {
+		e.Meta = map[string]any{}
+	}
+	if _, exists := e.Meta["rust_use_path"]; !exists {
+		e.Meta["rust_use_path"] = normalizeRustUsePath(spec)
+	}
+	e.Meta["resolved_via"] = "rust_module"
+	e.To, e.Origin = target, graph.OriginASTResolved
+}
+
+// Look up module files in the directory buckets already built by the import
+// pass, without a store query per prefix of every use path.
+func (r *Resolver) rustModuleFile(id, repo string) bool {
+	files := r.dirIndex[filePathDir(id)]
+	i, ok := slices.BinarySearchFunc(files, id, func(file graph.FileNodeIdentity, id string) int {
+		return strings.Compare(file.FilePath, id)
+	})
+	return ok && files[i].RepoPrefix == repo
+}
+
 // resolveRustUseFile resolves a `/`-joined Rust use path (anchored at
 // crate/self/super) to a module file ID, or "" when no unique file matches.
 func resolveRustUseFile(srcFile string, segs []string, isFile func(id string) bool) string {
 	if len(segs) == 0 {
 		return ""
 	}
-	dir := path.Dir(srcFile)
+	var dir string
 	rest := segs
 	switch segs[0] {
 	case "crate":
 		dir = rustCrateRootDir(srcFile)
 		rest = segs[1:]
 	case "self":
+		dir = rustCallModule{file: srcFile}.dir()
 		rest = segs[1:]
 	case "super":
+		dir = rustCallModule{file: srcFile}.dir()
+		root := rustCrateRootDir(srcFile)
 		for len(rest) > 0 && rest[0] == "super" {
+			if dir == root || dir == "." || dir == "/" {
+				return ""
+			}
 			dir = path.Dir(dir)
 			rest = rest[1:]
 		}

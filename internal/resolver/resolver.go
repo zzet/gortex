@@ -6441,6 +6441,19 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		return
 	}
 	callerRepo := r.callerRepoPrefix(e)
+	if target, anchored := RustModuleImportTarget(e.From, importPath, func(id string) bool {
+		r.ensurePendingDirIndex()
+		return r.rustModuleFile(id, callerRepo)
+	}); anchored {
+		if target == "" {
+			e.To = "external::" + importPath
+			stats.External++
+		} else {
+			bindRustModuleImport(e, importPath, target)
+			stats.Resolved++
+		}
+		return
+	}
 	callerWorkspace := r.callerWorkspaceID(e)
 	goOwnership := r.goImportGateForEdge(e, importPath)
 	ambiguousQualName := false

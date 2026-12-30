@@ -303,6 +303,40 @@ func (w *startWorkspace) saveRustSteps(t *testing.T, files map[string]string, st
 	return now
 }
 
+func TestRustModuleImportOnSave(t *testing.T) {
+	const caller = "app/src/lib.rs"
+	files := unrelatedRustFiles()
+	files["app/src/b.rs"] = "pub fn part() {}\n"
+	files["app/src/c/mod.rs"] = "pub fn part() {}\n"
+	source := func(module string) string {
+		return "mod b; mod c;\nuse crate::" + module + "::part;\nfn f() { part(); }\n"
+	}
+	files[caller] = source("b")
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	check := func(target string) {
+		t.Helper()
+		var got []string
+		for _, e := range w.store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeImports {
+				require.Equal(t, graph.OriginASTResolved, e.Origin)
+				got = append(got, e.To)
+			}
+		}
+		require.Equal(t, []string{target}, got)
+		for _, id := range []string{"app/src/b.rs", "app/src/c/mod.rs"} {
+			linked := slices.ContainsFunc(w.store.GetInEdges(id), func(e *graph.Edge) bool {
+				return e.Kind == graph.EdgeImports && e.From == caller
+			})
+			require.Equal(t, id == target, linked, "incoming imports of %s", id)
+		}
+	}
+	check("app/src/b.rs")
+	files = w.saveRustSteps(t, files, []map[string]string{{caller: source("c")}}, "together")
+	check("app/src/c/mod.rs")
+	fresh := newStartWorkspace(t, files, languages.NewRustExtractor())
+	require.Equal(t, rustCallRows(t, fresh.store), rustCallRows(t, w.store))
+}
+
 // A Rust call with a path that is open because its function is not there is
 // linked when the function appears, though the calling file is not saved again:
 // as a new index links it, whatever the order of the saves, and also when the
