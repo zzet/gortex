@@ -40,6 +40,9 @@ type pyName struct {
 	relative   *pyRelativeBinding
 	values     []pyValue
 	builtin    *string // cached builtinType
+	// classAfterImport is set while a class statement that always runs, below the
+	// imports of the name in its scope, is what the name means.
+	classAfterImport bool
 }
 
 // A relative import keeps the module (including leading dots) separate
@@ -237,6 +240,7 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		if name := n.ChildByFieldName("name"); name != nil {
 			w.classes[name.Content(w.src)]++
 			w.targets(name, s, pyValue{class: true})
+			s.name(name.Content(w.src)).classAfterImport = pyAlwaysRuns(n)
 		}
 		s = w.typeParams(n, s)
 		w.visit(n.ChildByFieldName("superclasses"), s)
@@ -281,6 +285,33 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		return
 	}
 	w.children(n, s)
+}
+
+// isClassOfFile reports that the name means a class statement of the file where the walk is.
+func (n *pyName) isClassOfFile() bool {
+	return len(n.values) > 0 && n.values[len(n.values)-1].class &&
+		(n.classAfterImport || n.importPath == "" && n.relative == nil)
+}
+
+// pyAlwaysRuns reports a class statement directly in the body of a module, a
+// function or a class. One below `if`, `try` or `except` may be what stands in
+// for an import that failed.
+func pyAlwaysRuns(class *sitter.Node) bool {
+	parent := class.Parent()
+	if parent != nil && parent.Type() == "decorated_definition" {
+		parent = parent.Parent()
+	}
+	if parent != nil && parent.Type() == "block" {
+		parent = parent.Parent()
+	}
+	if parent == nil {
+		return false
+	}
+	switch parent.Type() {
+	case "module", "function_definition", "class_definition":
+		return true
+	}
+	return false
 }
 
 // typeParams returns the scope that holds the type parameters of a function or
@@ -450,6 +481,7 @@ func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
 			continue
 		}
 		b := s.name(name)
+		b.classAfterImport = false
 		if relative {
 			b.importPath = ""
 			b.relative = &pyRelativeBinding{module: prefix, name: path}

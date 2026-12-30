@@ -4472,12 +4472,15 @@ func (g *Graph) MemberMethodsByType() map[string][]MemberMethodInfo {
 			continue
 		}
 		dedup[m.ID] = struct{}{}
+		isStatic, _ := m.Meta["is_static"].(bool)
 		out[typeID] = append(out[typeID], MemberMethodInfo{
 			MethodID:   m.ID,
 			Name:       m.Name,
 			FilePath:   m.FilePath,
 			StartLine:  m.StartLine,
 			RepoPrefix: m.RepoPrefix,
+			Language:   m.Language,
+			IsStatic:   isStatic,
 		})
 	}
 	if len(out) == 0 {
@@ -4517,11 +4520,12 @@ func (g *Graph) StructuralParentEdges() []StructuralParentEdgeRow {
 			continue
 		}
 		out = append(out, StructuralParentEdgeRow{
-			FromID:   from.ID,
-			ToID:     to.ID,
-			FromKind: from.Kind,
-			ToKind:   to.Kind,
-			Origin:   e.Origin,
+			FromID:       from.ID,
+			ToID:         to.ID,
+			FromKind:     from.Kind,
+			ToKind:       to.Kind,
+			FromLanguage: from.Language,
+			Origin:       e.Origin,
 		})
 	}
 	return out

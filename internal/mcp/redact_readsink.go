@@ -57,6 +57,40 @@ func (s *Server) configLeafWouldRedact(language, relPath, content string) bool {
 	return hits > 0
 }
 
+// readableFile returns a file's whole text with its secrets withheld, for the
+// callers that take lines out of it: once the line that marks a value as secret
+// (BEGIN or END of a key, a YAML key, `kind: Secret`) is cut away, the value
+// can't be recognised any more. It keeps the line count. In source code only
+// private keys span lines; the rest is left to the redaction of the lines taken.
+func (s *Server) readableFile(language, path string, allowSecrets bool, content string) string {
+	if allowSecrets || content == "" || !s.redactConfigSecretsEnabled(path) {
+		return content
+	}
+	if !isConfigLeafContent(language, path, content) {
+		if strings.Contains(content, "PRIVATE KEY") && strings.Contains(content, "-----BEGIN") {
+			content, _ = secretredact.Values(content)
+		}
+		return content
+	}
+	if last := s.lastReadable.Load(); last != nil && last.language == language && last.path == path && last.content == content {
+		return last.readable
+	}
+	readable := content
+	if secretredact.NeedsWholeFileRedaction(path, []byte(content), true) {
+		readable = s.redactForRead(language, path, content)
+	}
+	if len(content) <= lastReadableMaxBytes {
+		s.lastReadable.Store(&readableText{language: language, path: path, content: content, readable: readable})
+	}
+	return readable
+}
+
+// readableText is the last config file readableFile looked at: a request often
+// asks for many symbols of one file.
+type readableText struct{ language, path, content, readable string }
+
+const lastReadableMaxBytes = 2 << 20
+
 func isConfigLeafContent(language, relPath, content string) bool {
 	if review.IsConfigLeafLanguage(language) || review.IsConfigLeafPath(relPath) {
 		return true
@@ -64,7 +98,14 @@ func isConfigLeafContent(language, relPath, content string) bool {
 	// A JSON file gets the config redaction too: a credential-named key
 	// (client_secret, api_key, …) holds a credential whether its value sits
 	// on the key's line or the next one.
-	return strings.EqualFold(language, "json") || strings.EqualFold(filepath.Ext(relPath), ".json")
+	if strings.EqualFold(language, "json") {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(relPath)) {
+	case ".json", ".jsonc", ".json5":
+		return true
+	}
+	return false
 }
 
 // redactForRead is maybeRedactConfigLeaf for the read sinks that have no
@@ -137,9 +178,7 @@ const nodeFileRedactionCacheMax = 256
 // read for this, once per change (cached by size and modification time), so
 // source-code reads are unaffected.
 func (s *Server) redactNodeFileContext(n *graph.Node, content string) (string, bool) {
-	configFile := review.IsConfigLeafLanguage(n.Language) || review.IsConfigLeafPath(n.FilePath) ||
-		strings.EqualFold(filepath.Ext(n.FilePath), ".json")
-	if content == "" || n.FilePath == "" || !configFile {
+	if content == "" || n.FilePath == "" || !isConfigLeafContent(n.Language, n.FilePath, content) {
 		return content, false
 	}
 	ctx := context.Background()

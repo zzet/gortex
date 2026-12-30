@@ -176,8 +176,17 @@ import (
 // A save binds the callers waiting on a name that more references wait on than one
 // admission takes; a layer built before that has them unresolved.
 // Every import edge is resolved before any other edge, so the links of a
-// project no longer depend on how many processors index it.
-const ResolutionSemanticsVersion = 45
+// project depend far less on how many processors index it.
+// A class extends the parent of that name in its own file, before one of another file, and never
+// itself.
+// A call left linked by name alone is decided again when a save adds a class or
+// method that it now means.
+// A call on a value whose type declares the method more than once binds to that type, not
+// to a class near the caller.
+// A Rust method overrides a trait method only where an impl block of that trait declares it.
+// A Java type that a file imports by name binds only to that type, not to another one of the name.
+// Every overload of a method overrides the overload that it matches, not only the last one.
+const ResolutionSemanticsVersion = 49
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

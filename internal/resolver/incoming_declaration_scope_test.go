@@ -76,6 +76,31 @@ func TestDeclarationSurfaceIgnoresPositionsAndBodyMetrics(t *testing.T) {
 	assert.NotContains(t, DeclarationSurfaceOf([]*graph.Node{before}), "unresolved::G")
 }
 
+func TestChangedRustGlobExpandsOnlyItsCrateNames(t *testing.T) {
+	g := graph.New()
+	for _, node := range []*graph.Node{
+		{ID: "repo/app/src/queue.rs::Queue", Kind: graph.KindType, Name: "Queue", FilePath: "repo/app/src/queue.rs", Language: "rust", RepoPrefix: "repo"},
+		{ID: "repo/app/src/ops.rs::Service", Kind: graph.KindInterface, Name: "Service", FilePath: "repo/app/src/ops.rs", Language: "rust", RepoPrefix: "repo"},
+		{ID: "repo/util/src/lib.rs::Unrelated", Kind: graph.KindType, Name: "Unrelated", FilePath: "repo/util/src/lib.rs", Language: "rust", RepoPrefix: "repo"},
+		{ID: "repo/app/src/foreign.swift::Foreign", Kind: graph.KindType, Name: "Foreign", FilePath: "repo/app/src/foreign.swift", Language: "swift", RepoPrefix: "repo"},
+		{ID: "other/app/src/lib.rs::OtherRepo", Kind: graph.KindType, Name: "OtherRepo", FilePath: "other/app/src/lib.rs", Language: "rust", RepoPrefix: "other"},
+	} {
+		g.AddNode(node)
+	}
+	file := &graph.Node{ID: "repo/app/src/lib.rs", Kind: graph.KindFile, FilePath: "repo/app/src/lib.rs", Language: "rust", RepoPrefix: "repo"}
+	old := *file
+	old.Meta = map[string]any{"rust_reexports": "queue::*\nops::*\n"}
+	reordered := *file
+	reordered.Meta = map[string]any{"rust_reexports": "ops::*\nqueue::*\nqueue::*\n"}
+	r := scopedResolver(t, g)
+	r.SetPriorDeclarations(map[string]DeclarationSurface{file.FilePath: DeclarationSurfaceOf([]*graph.Node{&old})})
+	paths := []string{file.FilePath}
+	require.Equal(t, DeclarationSurfaceOf([]*graph.Node{&old}), DeclarationSurfaceOf([]*graph.Node{&reordered}))
+	require.Empty(t, r.vanishedDeclarationKeys(paths, map[string][]*graph.Node{file.FilePath: {&reordered}}))
+	require.ElementsMatch(t, []string{"unresolved::Queue", "unresolved::Service"},
+		r.vanishedDeclarationKeys(paths, map[string][]*graph.Node{file.FilePath: {file}}))
+}
+
 func TestIncomingLegSkipsParkedReferencesOnUnchangedDeclarations(t *testing.T) {
 	for _, entry := range []struct {
 		name string

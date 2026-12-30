@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -27,6 +28,22 @@ func TestParentImportEvidence(t *testing.T) {
 		{"nested import", NewPythonExtractor(), "sub.py", "from b2 import Base\ndef f():\n    from other import Base\nclass Sub(Base): pass\n", graph.EdgeExtends, "b2"},
 		{"later rebinding", NewPythonExtractor(), "sub.py", "from b2 import Base\nclass Sub(Base): pass\nfrom other import Base\n", graph.EdgeExtends, "b2"},
 		{"qualified Python", NewPythonExtractor(), "sub.py", "import b2 as b\nclass Sub(b.Base): pass\n", graph.EdgeExtends, "b2"},
+		{"module of a relative import", NewPythonExtractor(), "app/sub.py", "from . import b2\nclass Sub(b2.Base): pass\n", graph.EdgeExtends, "./app/b2"},
+		{"module of a relative import under another name", NewPythonExtractor(), "app/deep/sub.py", "from ..lib import b2 as b\nclass Sub(b.Base): pass\n", graph.EdgeExtends, "./app/lib/b2"},
+		{"relative Python import", NewPythonExtractor(), "app/sub.py", "from .b2 import Base\nclass Sub(Base): pass\n", graph.EdgeExtends, "./app/b2"},
+		{"relative import of the package above", NewPythonExtractor(), "app/deep/sub.py", "from .. import Base\nclass Sub(Base): pass\n", graph.EdgeExtends, "./app"},
+		{"relative import under another name", NewPythonExtractor(), "app/sub.py", "from .b2 import Other as Base\nclass Sub(Base): pass\n", graph.EdgeExtends, ""},
+		{"class below the import", NewPythonExtractor(), "sub.py", "from b2 import Base\nclass Base(Base): pass\nclass Sub(Base): pass\n", graph.EdgeExtends, "b2 ."},
+		{"import below the class", NewPythonExtractor(), "sub.py", "class Base: pass\nfrom b2 import Base\nclass Sub(Base): pass\n", graph.EdgeExtends, "b2"},
+		{"class, import, class again", NewPythonExtractor(), "sub.py", "class Base: pass\nfrom b2 import Base\nclass Base: pass\nclass Sub(Base): pass\n", graph.EdgeExtends, "."},
+		{"class for a failed import", NewPythonExtractor(), "sub.py", "try:\n    from b2 import Base\nexcept ImportError:\n    class Base: pass\nclass Sub(Base): pass\n", graph.EdgeExtends, "b2"},
+		{"class of the file", NewPythonExtractor(), "sub.py", "class Base: pass\nclass Sub(Base): pass\n", graph.EdgeExtends, "."},
+		{"class of the file in each function, one node for both", NewPythonExtractor(), "sub.py", "def f():\n    class Base: pass\n    class Sub(Base): pass\ndef g():\n    class Base: pass\n    class Sub(Base): pass\n", graph.EdgeExtends, "."},
+		{"class in the body of the same class", NewPythonExtractor(), "sub.py", "class Outer:\n    class Base: pass\n    class Sub(Base): pass\n", graph.EdgeExtends, "."},
+		{"class in the body of another class", NewPythonExtractor(), "sub.py", "class Outer:\n    class Base: pass\nclass Sub(Base): pass\n", graph.EdgeExtends, ""},
+		{"class in the body of a class around", NewPythonExtractor(), "sub.py", "class Outer:\n    class Base: pass\n    class Mid:\n        class Sub(Base): pass\n", graph.EdgeExtends, ""},
+		{"class in another function", NewPythonExtractor(), "sub.py", "def f():\n    class Base: pass\nclass Sub(Base): pass\n", graph.EdgeExtends, ""},
+		{"variable with the name", NewPythonExtractor(), "sub.py", "class Base: pass\nBase = make()\nclass Sub(Base): pass\n", graph.EdgeExtends, ""},
 		{"embedded pointer", NewGoExtractor(), "sub.go", "package sub\nimport \"example.org/m/b2\"\ntype Sub struct { *b2.Base[int] }\n", graph.EdgeComposes, "example.org/m/b2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -39,7 +56,7 @@ func TestParentImportEvidence(t *testing.T) {
 					imports = append(imports, module)
 				}
 			}
-			require.Equal(t, []string{tc.module}, imports)
+			require.Equal(t, strings.Split(tc.module, " "), imports)
 		})
 	}
 }

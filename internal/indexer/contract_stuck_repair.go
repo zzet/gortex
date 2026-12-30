@@ -814,7 +814,7 @@ func (r *ContractStuckRepair) evictPath(repo, rel string) error {
 }
 
 func (r *ContractStuckRepair) realEvict(repo, rel string) error {
-	_, _, err := r.options.MultiIndexer.incrementalEvictRepoRaw(repo, rel)
+	_, _, err := r.options.MultiIndexer.incrementalEvictRepoRawMode(repo, rel, evictForFailureEnvelope)
 	return err
 }
 

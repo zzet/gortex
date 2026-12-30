@@ -208,6 +208,62 @@ func RustReexportedNames(file *graph.Node) map[string]string {
 	return names
 }
 
+// RustGlobReexportSignature records the root glob imports separately from the
+// named re-exports. Reordering or repeating a glob does not change its set.
+func RustGlobReexportSignature(file *graph.Node) string {
+	if file == nil || file.Kind != graph.KindFile || file.Language != "rust" {
+		return ""
+	}
+	sources, _ := file.Meta["rust_reexports"].(string)
+	var globs []string
+	for source := range strings.Lines(sources) {
+		for _, use := range expandRustUseTree("", normalizeRustUsePath(source)) {
+			if use.local == "*" {
+				globs = append(globs, normalizeRustUsePath(use.source))
+			}
+		}
+	}
+	slices.Sort(globs)
+	return strings.Join(slices.Compact(globs), "\n")
+}
+
+// RustGlobOwnerNames finds type names whose owner paths might change after a
+// root glob changes. Re-exports can be transitive, so types in the changed
+// crate are candidates. The crate key is path-based, as in member-owner
+// resolution. An unchanged save does no scan.
+// files maps each changed file path to its repository.
+func RustGlobOwnerNames(g graph.Store, files map[string]string) map[string][]string {
+	if len(files) == 0 {
+		return nil
+	}
+	crates := make(map[string]map[string]bool)
+	var repos []string
+	for file, repo := range files {
+		crate, _ := rustTraitCrateAndModule(file)
+		if crates[repo] == nil {
+			crates[repo] = make(map[string]bool)
+			repos = append(repos, repo)
+		}
+		crates[repo][crate] = true
+	}
+	slices.Sort(repos)
+	names := make(map[string][]string)
+	for n := range graph.NodesLightByKindsInScopeSeq(g, repos, nil, graph.KindType, graph.KindInterface) {
+		if n == nil || n.Language != "rust" || n.Name == "" {
+			continue
+		}
+		crate, _ := rustTraitCrateAndModule(n.FilePath)
+		if crates[n.RepoPrefix][crate] {
+			names[n.RepoPrefix] = append(names[n.RepoPrefix], n.Name)
+		}
+	}
+	for repo, wanted := range names {
+		slices.Sort(wanted)
+		names[repo] = slices.Compact(wanted)
+	}
+	return names
+}
+
 // rustReexportStubs returns the stub keys of the names that a file re-exports,
 // with what decides them. What waits on such a name can bind when it changes.
 func rustReexportStubs(file *graph.Node) map[string]string {

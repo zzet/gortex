@@ -320,10 +320,16 @@ func TestVerifyChanges_RustDeriveRemoval(t *testing.T) {
 	require.Len(t, rustWholeViolations(r, "derive_removal"), 1, "%+v", r.Violations)
 	require.Empty(t, deriveErrors(r), "%v", r.Errors)
 
-	// Retained derives (either order) record nothing, and the fallthrough
-	// note says the derives were checked rather than nothing was checked.
+	// The exact restatement records nothing and is a clean no-op.
+	r = verify(pointID, "#[derive(Debug, Clone)]\npub struct Point { pub x: u8 }")
+	require.True(t, r.Clean, "%+v", r.Errors)
+	require.Empty(t, rustWholeViolations(r, "derive_removal"))
+	require.Empty(t, deriveErrors(r), "%v", r.Errors)
+
+	// Retained derives in another order or split across attributes
+	// also record no derive finding, and the fallthrough note says
+	// the derives were checked rather than nothing was checked.
 	for _, proposal := range []string{
-		"#[derive(Debug, Clone)]\npub struct Point { pub x: u8 }",
 		"#[derive(Clone, Debug)]\npub struct Point { pub x: u8 }",
 		"#[derive(Debug)]\n#[derive(Clone)]\npub struct Point { pub x: u8 }",
 	} {
@@ -489,4 +495,15 @@ impl Bag for M {
 	require.Empty(t, r.Violations, "%+v", r.Violations)
 	require.False(t, r.Clean)
 	require.Contains(t, strings.Join(r.Errors, "\n"), "associated item Item declaration changed")
+}
+
+func TestRustWholeTraitFallbackIsNotProvedImplementation(t *testing.T) {
+	g := graph.New()
+	trait := &graph.Node{ID: "lib.rs::Store", Kind: graph.KindInterface, Name: "Store", Language: "rust"}
+	decl := &graph.Node{ID: trait.ID + ".run", Kind: graph.KindMethod, Name: "run", Language: "rust"}
+	impl := &graph.Node{ID: "other.rs::A.run", Kind: graph.KindMethod, Name: "run", Language: "rust"}
+	g.AddBatch([]*graph.Node{trait, decl, impl}, []*graph.Edge{{From: impl.ID, To: decl.ID, Kind: graph.EdgeOverrides, Origin: graph.OriginASTInferred, Meta: map[string]any{graph.MetaRustOverrideFallback: "unresolved::Store.run"}}})
+	groups, signals := collectRustTraitImpls(g, trait, map[string]*graph.Node{"run": decl})
+	require.Empty(t, groups)
+	require.True(t, signals.ambiguous)
 }

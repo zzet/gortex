@@ -98,7 +98,7 @@ func postEdit(input postHookInput) string {
 			if time.Now().After(deadline) {
 				return ""
 			}
-			for _, call := range callsIn(caller, callee, file) {
+			for _, call := range callsIn(caller, callee, goarity.Source{Name: file, Text: after}) {
 				if call.Unclear || c.New.Accepts(call) {
 					continue
 				}
@@ -138,21 +138,27 @@ func postEdit(input postHookInput) string {
 // package may share. So it counts when the file itself shows the receiver's
 // type, or when a language server resolved it: then its line must hold no
 // other call of that name, and the file must not be the one this edit shifted.
-func callsIn(caller daemon.CallingFile, callee goarity.Callee, edited string) []goarity.Call {
+//
+// Either kind counts only when some build includes both files. A platform's
+// own variant of a function leaves the other platforms' callers alone.
+func callsIn(caller daemon.CallingFile, callee goarity.Callee, edited goarity.Source) []goarity.Call {
 	src, ok := readCallerFn(caller.Path)
 	if !ok {
 		return nil
 	}
-	beside := sameDir(caller.Path, edited)
+	beside := sameDir(caller.Path, edited.Name)
 	calls, err := goarity.Calls(src, callee, beside)
-	if err != nil || callee.Receiver == "" {
+	if err != nil || len(calls) == 0 || !goarity.BuildTogether(edited, goarity.Source{Name: caller.Path, Text: src}) {
+		return nil
+	}
+	if callee.Receiver == "" {
 		return calls
 	}
 	onLine := make(map[int]int)
 	for _, call := range calls {
 		onLine[call.Line]++
 	}
-	shifted := beside && filepath.Base(caller.Path) == filepath.Base(edited)
+	shifted := beside && filepath.Base(caller.Path) == filepath.Base(edited.Name)
 	return slices.DeleteFunc(calls, func(call goarity.Call) bool {
 		verified := !shifted && call.OnValue && onLine[call.Line] == 1 &&
 			slices.Contains(caller.Verified, call.Line)

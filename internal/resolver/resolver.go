@@ -513,10 +513,10 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
-	// cppIncludeMemo and cppFileMemo hold what cppIncludes found out while the
-	// guard checks one batch of calls.
-	cppIncludeMemo map[string]cppIncludeSet
-	cppFileMemo    map[string]bool
+	// cppIncludeMemo and cppFileMemo hold what cppIncludes found out in one pass,
+	// or while the guard checks one batch of calls.
+	cppIncludeMemo sync.Map // file path -> cppIncludeSet
+	cppFileMemo    sync.Map // file path -> bool
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
@@ -761,6 +761,8 @@ type Resolver struct {
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
 	goRootPathProof sync.Map // goRootPath -> func() bool, cleared after each pass
+	declSpansByFile sync.Map // file path -> []declSpan, cleared after each pass
+	javaImports     sync.Map // file path -> func() []string, cleared after each pass
 
 	// Page-local JS/TS and Rust import evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
@@ -776,6 +778,11 @@ type Resolver struct {
 	// lookup caches. See csharp_ns_narrow.go.
 	csharpNSByFile map[string]csharpFileNS
 	csharpNSMu     sync.RWMutex
+
+	// javaImportsByFile memoises the types that each Java file imports one by
+	// one. It lives as long as csharpNSByFile, under the same lock. See
+	// java_import_narrow.go.
+	javaImportsByFile map[string]map[string]string
 
 	// csharpGlobalByDir maps a compilation-unit key (nearest-ancestor
 	// csproj directory, else the declaring file's directory) to the
@@ -820,6 +827,20 @@ type Resolver struct {
 	// single-file index path. nil on every batch/whole-graph pass.
 	incrementalSkip      map[string]struct{}
 	incrementalTerminals map[graph.EdgeIdentity]*graph.Edge
+	// phpDispatchFiles, when set, limits a PHP override-dispatch pass to
+	// calls recorded in those files. A deletion importer is re-resolved
+	// without the whole-graph tail, and its untyped calls have to fan out
+	// the way a full index does.
+	phpDispatchFiles map[string]struct{}
+	// phpDispatchDirect / phpDispatchClosure cache the PHP hierarchy for one
+	// file-scoped dispatch. That pass used to rebuild it for the unresolved
+	// walk, the heuristic rebind, and the interface sibling restore.
+	// phpDispatchLazy fills those maps for the names the scoped pass asks
+	// about, instead of walking every type in the store.
+	phpDispatchDirect         map[string]map[string]bool
+	phpDispatchClosure        map[string]map[string]bool
+	phpDispatchHierarchyBuilt bool
+	phpDispatchLazy           *phpLazyHierarchy
 	// priorBindings are the forward leg's carried bindings (prior_bindings.go);
 	// carriedReindex / carriedJobs are the carried edges awaiting the outgoing
 	// leg's apply.
@@ -1083,7 +1104,11 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.pendingTailRetryScopes = nil
 	r.pendingAttribFiles = nil
 	r.goImportsByFile.Clear()
+	r.javaImports.Clear()
 	r.goRootPathProof.Clear()
+	r.declSpansByFile.Clear()
+	r.cppIncludeMemo.Clear()
+	r.cppFileMemo.Clear()
 	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
@@ -2404,6 +2429,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			// unresolved imports, and importAdjacency is already invalidated
 			// per file via importDirtyFiles/importEdgeGen.
 			r.goImportsByFile.Clear()
+			r.javaImports.Clear()
 			r.clearImportEvidence()
 			sawImportsPhase = false
 		} else if len(pending) > 0 && pendingStream.lastPageImports {
@@ -3946,6 +3972,7 @@ func (r *Resolver) clearLookupCache() {
 	r.rustExamples.Clear()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
+	r.javaImportsByFile = nil
 	r.csharpNSMu.Unlock()
 }
 
@@ -3967,6 +3994,7 @@ func (r *Resolver) clearCSharpVisibilityCaches() {
 	r.csharpGlobalByDir = nil
 	r.csharpProjDirs = nil
 	r.csharpNSByFile = nil
+	r.javaImportsByFile = nil
 	r.csharpTypeNodesByName = nil
 	r.csharpAncestorsByType = nil
 	r.csharpMemberNamesByType = nil
@@ -4129,7 +4157,11 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 
 func (r *Resolver) clearPassIndexes() {
 	r.goImportsByFile.Clear()
+	r.javaImports.Clear()
 	r.goRootPathProof.Clear()
+	r.declSpansByFile.Clear()
+	r.cppIncludeMemo.Clear()
+	r.cppFileMemo.Clear()
 	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
@@ -6971,6 +7003,12 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	if len(own) > 0 {
 		candidates = own
 	}
+	args := scopePositionalArgHints(e.Meta)
+	if candidates = cppTakingArgs(args, candidates); len(candidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+	own = cppTakingArgs(args, own)
 
 	// Per-language scope-based static resolver. Consulted before the
 	// generic locality cascade so C file-static / C++ namespace +
@@ -7481,6 +7519,13 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 		candidates = narrowed
 	}
 
+	// Java: an import of exactly this name decides. The type it names may be
+	// outside the repository, and then no candidate is left.
+	if candidates = r.javaKeepImportedType(e, name, candidates); len(candidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+
 	// Land the edge on the canonical type/interface definition (real,
 	// exported, top-level, non-test), preferring same-package only as a
 	// tiebreak. See bestTypeCandidate / resolveTypeRef for the rationale:
@@ -7559,10 +7604,23 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		candidates = narrowed
 	}
 
+	// Java: an import of exactly this name decides. The type it names may be
+	// outside the repository, and then no candidate is left.
+	if candidates = r.javaKeepImportedType(e, name, candidates); len(candidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+
 	if spec, _ := e.Meta[graph.ParentImportMeta].(string); spec != "" && len(candidates) > 1 {
 		if narrowed := r.importedParentTypes(e.FilePath, callerRepo, spec, candidates); len(narrowed) > 0 {
 			candidates = narrowed
 		}
+	}
+
+	if parent := r.sameFileParent(e, name, candidates); parent != nil {
+		e.To = parent.ID
+		stats.Resolved++
+		return
 	}
 
 	// Land the edge on the canonical type/interface definition. The
@@ -7572,7 +7630,7 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	// a tiebreak — so a same-directory test/stub no longer steals the
 	// edge from a cross-directory canonical def (the bug that made
 	// widely-imported and builder-pattern types look unused).
-	if best := bestTypeCandidate(candidates, callerDir); best != nil {
+	if best := r.possibleParent(e, name, callerRepo, bestTypeCandidate(candidates, callerDir)); best != nil {
 		e.To = best.ID
 		stats.Resolved++
 		return
@@ -7592,6 +7650,19 @@ func (r *Resolver) importedParentTypes(file, repo, spec string, candidates []*gr
 		}
 		matches = func(path string) bool { return path == target }
 	case isPythonSourcePath(file):
+		if spec == graph.ParentInOwnFile {
+			matches = func(path string) bool { return path == file }
+			break
+		}
+		if stem, relative := strings.CutPrefix(spec, graph.PyRelativeReexportSource); relative {
+			if repo != "" {
+				stem = repo + "/" + stem
+			}
+			matches = func(path string) bool {
+				return path == stem+".py" || path == stem+".pyi" || path == stem+"/__init__.py" || path == stem+"/__init__.pyi"
+			}
+			break
+		}
 		matches = func(path string) bool { return pythonModuleFileMatches(path, spec) }
 	case strings.HasSuffix(file, ".go"):
 		matches = func(path string) bool {
@@ -7811,6 +7882,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	}
 
 	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
+	if rawCandidates = cppTakingArgs(scopePositionalArgHints(e.Meta), rawCandidates); len(rawCandidates) == 0 {
+		stats.Unresolved++
+		return
+	}
 
 	// Pass 0: import-reachability filter. Drop candidates whose package
 	// the caller's file does not import (or sit in). This collapses
@@ -7924,23 +7999,23 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 			return
 		}
 		// Pass 2: exact type match, any directory, over the UNFILTERED
-		// candidate set with a uniqueness guard (so a same-named type in
-		// another package is never mis-picked).
-		var exact *graph.Node
+		// candidate set. Overloads are one method. Of several types with this
+		// name, the caller's file must see exactly one (so a same-named type
+		// in another package is never mis-picked).
+		var named []*graph.Node
 		for _, c := range rawCandidates {
 			if c.Kind == graph.KindMethod && nodeReceiverType(c) == receiverType {
-				typeHasMethod = true
-				if exact != nil && exact.ID != c.ID {
-					exact = nil
-					break
-				}
-				exact = c
+				named = append(named, c)
 			}
 		}
-		if exact != nil {
+		typeHasMethod = len(named) > 0
+		if exact := r.methodOfVisibleType(e, named); exact != nil {
 			e.To = exact.ID
 			e.Confidence = 0.85
 			e.Origin = graph.OriginASTResolved
+			if len(named) > 1 {
+				e.Meta["resolution"] = graph.ResolutionFirstOverload
+			}
 			stats.Resolved++
 			return
 		}
@@ -9126,12 +9201,15 @@ func memberMethodInfosByType(g graph.Store) map[string][]graph.MemberMethodInfo 
 		if method == nil || method.Kind != graph.KindMethod {
 			continue
 		}
+		isStatic, _ := method.Meta["is_static"].(bool)
 		out[e.To] = append(out[e.To], graph.MemberMethodInfo{
 			MethodID:   method.ID,
 			Name:       method.Name,
 			FilePath:   method.FilePath,
 			StartLine:  method.StartLine,
 			RepoPrefix: method.RepoPrefix,
+			Language:   method.Language,
+			IsStatic:   isStatic,
 		})
 	}
 	return out

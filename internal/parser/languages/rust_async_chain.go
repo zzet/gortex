@@ -652,12 +652,17 @@ func rustAsyncLexicalVarType(idx rustAsyncLetIndex, params, fallible map[string]
 			if p := n.ChildByFieldName("parameters"); p != nil && containsRustIdentifier(p.Content(src), name) {
 				return rustAsyncClosureParamType(p, name, src)
 			}
-		case "for_expression", "match_arm":
+		case "for_expression":
+			if !rustPatternBodyContains(n, site) {
+				continue
+			}
+			fallthrough
+		case "match_arm":
 			if p := n.ChildByFieldName("pattern"); p != nil && rustPatternBinds(p, name, src) {
 				return ""
 			}
 		case "if_expression", "while_expression":
-			if cond := n.ChildByFieldName("condition"); cond != nil && cond.Type() == "let_condition" {
+			if cond := n.ChildByFieldName("condition"); cond != nil && cond.Type() == "let_condition" && rustPatternBodyContains(n, site) {
 				if p := cond.ChildByFieldName("pattern"); p != nil && rustPatternBinds(p, name, src) {
 					return ""
 				}

@@ -91,16 +91,32 @@ func newGoTypeOwners(g graph.Store, evicted map[string]struct{}, prior, fresh []
 	}
 	// A re-export that changes can lead to another type of the name, or to none.
 	reexports := make(map[declaration]int)
+	globs := make(map[declaration]int)
 	for step, nodes := range map[int][]*graph.Node{1: fresh, -1: prior} {
 		for _, n := range nodes {
 			for name, sources := range resolver.RustReexportedNames(n) {
 				reexports[declaration{repoName{n.RepoPrefix, name}, n.FilePath, sources}] += step
+			}
+			if signature := resolver.RustGlobReexportSignature(n); signature != "" {
+				globs[declaration{repoName{n.RepoPrefix, ""}, n.FilePath, signature}] += step
 			}
 		}
 	}
 	for d, n := range reexports {
 		if n != 0 {
 			gained[d.repoName] = struct{}{}
+		}
+	}
+	changedGlobs := make(map[string]string)
+	for d, n := range globs {
+		if n != 0 {
+			changedGlobs[d.file] = d.repo
+		}
+	}
+	// Open existing namesakes just as for an explicit re-export.
+	for repo, names := range resolver.RustGlobOwnerNames(g, changedGlobs) {
+		for _, name := range names {
+			gained[repoName{repo, name}] = struct{}{}
 		}
 	}
 	return &goTypeOwners{

@@ -86,6 +86,9 @@ func StashRestubProvenance(e *Edge) {
 	e.Meta[metaRestubPrevTier] = e.Tier
 	e.Meta[metaRestubPrevConf] = e.Confidence
 	delete(e.Meta, metaRestubMark)
+	if e.Meta["resolution"] == ResolutionFirstOverload {
+		delete(e.Meta, "resolution") // whether there are several methods is seen when it is linked again
+	}
 	e.Origin, e.Tier, e.Confidence = "", "", 0
 }
 

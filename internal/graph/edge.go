@@ -4,10 +4,15 @@ import "slices"
 
 type EdgeKind string
 
-// ParentImportMeta records the module named by a parent type's binding.
+// ParentImportMeta records the module named by a parent type's binding. The
+// module of a relative Python import is written as in PyReexportsMeta, and
+// ParentInOwnFile says that a Python class of the same file has the name there.
 // It belongs to the hierarchy edge so changing just that binding also
 // changes the hierarchy fingerprint used by incremental indexing.
-const ParentImportMeta = "parent_import"
+const (
+	ParentImportMeta = "parent_import"
+	ParentInOwnFile  = "."
+)
 
 const (
 	EdgeImports EdgeKind = "imports"
@@ -760,6 +765,11 @@ const (
 // edge. It is the single source of truth for default-exclusion: any
 // edge-returning surface drops these unless the caller opts in.
 const MetaSpeculative = "speculative"
+
+// ResolutionFirstOverload is the value of Meta["resolution"] on a call whose receiver
+// type is known to declare several methods of the name. The link goes to the first one
+// declared; a type analysis that finds the overload may change it.
+const ResolutionFirstOverload = "first_overload"
 
 // DI-container binding contract (full shape documented in
 // internal/parser/languages/di_container.go): container extractors emit

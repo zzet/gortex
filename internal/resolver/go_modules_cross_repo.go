@@ -1003,6 +1003,14 @@ func (state *GoModuleDepRetry) Invalidate() {
 	state.complete = false
 }
 
+// NeedsPass reports whether this revision still needs a sweep or has
+// dropped writes to retry.
+func (state *GoModuleDepRetry) NeedsPass(revision uint64) bool {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return !state.complete || state.revision != revision || len(state.pending) > 0
+}
+
 // HasPending reports whether any dropped Go module reindex batch is still
 // queued for a later module retry pass.
 func (state *GoModuleDepRetry) HasPending() bool {

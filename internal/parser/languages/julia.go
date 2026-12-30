@@ -3,14 +3,14 @@ package languages
 import (
 	"strings"
 
-	juliaforest "github.com/alexaandru/go-sitter-forest/julia"
+	juliagrammar "github.com/gortexhq/tree-sitter-julia/bindings/go"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
 // JuliaExtractor extracts Julia source through the tree-sitter-julia
-// grammar (vendored via alexaandru/go-sitter-forest), replacing the
+// grammar (gortexhq/tree-sitter-julia), replacing the
 // original line-regex extractor.
 //
 // Covered definition forms:
@@ -65,7 +65,7 @@ type JuliaExtractor struct {
 }
 
 func NewJuliaExtractor() *JuliaExtractor {
-	return &JuliaExtractor{lang: sitter.NewLanguage(juliaforest.GetLanguage())}
+	return &JuliaExtractor{lang: sitter.NewLanguage(juliagrammar.Language())}
 }
 
 func (e *JuliaExtractor) Language() string     { return "julia" }

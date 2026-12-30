@@ -2,6 +2,7 @@ package tstypes
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -893,7 +894,7 @@ func (a *applier) buildIndex(facts *fileFacts) *fileIndex {
 		idx.superTypes = make(map[string]*graph.Node)
 	}
 	for _, imp := range facts.imports {
-		if imp.Local != "" {
+		if imp.Local != "" && imp.Path != "" {
 			idx.imports[imp.Local] = imp.Path
 		}
 	}
@@ -1056,6 +1057,36 @@ func (a *applier) resolveTypeNode(idx *fileIndex, name string) *graph.Node {
 // needs it (Ruby modules).
 func (a *applier) resolveSuperNode(idx *fileIndex, name string) *graph.Node {
 	return a.resolveNodeOfKinds(idx, name, idx.superTypes, a.supertypeKinds())
+}
+
+// resolveSuper finds the type a supertype relation names. Behind an imported
+// module the name doesn't mean a type of the file itself:
+// `class Model(models.Model)`.
+func (a *applier) resolveSuper(idx *fileIndex, sf superFact) *graph.Node {
+	if sf.module == "" || idx.superTypes[sf.superName] == nil {
+		return a.resolveSuperNode(idx, sf.superName)
+	}
+	var found *graph.Node
+	for _, c := range a.typeCandidates(idx, sf.superName, a.supertypeKinds()) {
+		if c.FilePath == idx.facts.file || !moduleHolds(sf.module, c, idx.facts.file) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = c
+	}
+	return found
+}
+
+// moduleHolds reports whether the module is the file of the type or a package
+// around it: a package hands on what its files declare.
+func moduleHolds(module string, declared *graph.Node, importer string) bool {
+	file := strings.TrimSuffix(declared.FilePath, filepath.Ext(declared.FilePath)) + "/"
+	if strings.HasPrefix(module, ".") {
+		return strings.HasPrefix(file, path.Join(path.Dir(importer), module)+"/")
+	}
+	return strings.Contains("/"+file, "/"+module+"/")
 }
 
 func (a *applier) resolveNodeOfKinds(idx *fileIndex, name string, sameFile map[string]*graph.Node, kinds map[graph.NodeKind]bool) *graph.Node {
@@ -1963,7 +1994,7 @@ func (a *applier) applySuper(idx *fileIndex, sf superFact, res *semantic.EnrichR
 	if !ok {
 		return
 	}
-	superNode := a.resolveSuperNode(idx, sf.superName)
+	superNode := a.resolveSuper(idx, sf)
 	if superNode == nil || superNode.ID == typeNode.ID {
 		return
 	}
@@ -2235,9 +2266,13 @@ func (a *applier) strongerEdge(from, to string, kind graph.EdgeKind, confidence 
 // claimable reports whether the engine may rewire this edge's target:
 // still-unresolved / external stub targets always are; resolved
 // targets only when their effective provenance ranks below AST-grade
-// (a name-locality guess this engine's type evidence outranks).
+// (a name-locality guess this engine's type evidence outranks), or when
+// the resolver knew the receiver's type but not which overload it is.
 func (a *applier) claimable(e *graph.Edge) bool {
 	if isStubTarget(e.To) {
+		return true
+	}
+	if e.Meta["resolution"] == graph.ResolutionFirstOverload && e.Meta["semantic_source"] == nil {
 		return true
 	}
 	// A member-call bind that never got an Origin stamp came from the

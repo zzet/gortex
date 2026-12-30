@@ -489,7 +489,9 @@ func TestAgentWritesRefuseGitConfigReferencedPaths(t *testing.T) {
 	mk(".githooks/pre-commit", "#!/bin/sh\nexit 0\n")
 	// A linked worktree whose worktree config sets husky's hooks path.
 	mk("wtmeta/config.worktree", "[core]\n\thooksPath = .husky/_\n")
-	mk("commonmeta/config", "[core]\n\tbare = false\n[include]\n\tpath = ../common.inc\n")
+	// Thousands of branches make a config long; what comes after them counts too.
+	branches := strings.Repeat("[branch \"feature\"]\n\tremote = origin\n\tmerge = refs/heads/feature\n", 6000)
+	mk("commonmeta/config", "[core]\n\tbare = false\n"+branches+"[include]\n\tpath = ../common.inc\n")
 	mk("common.inc", "[user]\n\tname = t\n")
 	mk("wt/.husky/_/pre-commit", "#!/bin/sh\n")
 	ctx := WithSessionCWD(context.Background(), root)

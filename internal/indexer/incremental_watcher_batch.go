@@ -263,6 +263,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 	}
 	// The apply completed the affected set before its catch-up was planned.
 	affected := batch.deferredAffectedPlan()
+	added := batch.takeAddedDeclarations()
 	resolveRefused := false
 	resolveStep := func() {
 		inStructuralReplaceWindow("resolverCatchup", files)
@@ -290,6 +291,10 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 				if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 					out.refused = true
 				}
+			}
+			if batch != nil && len(batch.phpDeletionDispatchFiles) > 0 && (stats == nil || !stats.WriteRefused) {
+				idx.dispatchDeletionImporterPHPFiles(batch.phpDeletionDispatchFiles)
+				batch.phpDeletionDispatchFiles = nil
 			}
 		})
 		resolve.end()
@@ -336,6 +341,23 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		affectedStep(func() {
 			changedDataflow()
 			record(idx.executeAffectedByPlan(affected))
+		})
+	}
+	if len(added) > 0 {
+		// After the affected set, in a step of its own: the references are
+		// parked and decided again in it, so no reader sees them open.
+		affectedStep(func() {
+			if out.refused {
+				return // the old targets stay
+			}
+			taken := make(map[string]struct{}, len(affected.files))
+			for _, f := range affected.files {
+				taken[f] = struct{}{}
+			}
+			rebound, stats := idx.rebindIntroducedNames(added, files, taken, batch)
+			// The retry, if any, resolves these files' open references.
+			out.factFiles = appendUniqueSorted(out.factFiles, rebound...)
+			record(stats)
 		})
 	}
 	factsStep := func() {
@@ -1601,11 +1623,14 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	if needed && !fallbackWholeRepo && receipt != nil && receipt.Complete && len(receipt.EvictedNames) > 0 {
 		vanished = vanishedReceiptNames(mi.graph, receipt)
 	}
+	// Evicting an existing file can already require resolution. Restoring
+	// go.mod can add just a file node with no master work, yet rebind
+	// unchanged callers. Module paths and replacements advance the snapshot
+	// generation, but comments and require versions do not.
+	crossRuns := needed || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0)) ||
+		(touchesGoModule(ownCrossRepoFiles) && mi.goModuleRetry.NeedsPass(mi.goModuleSnapshotView().generation))
 	fenceFailed := false
 	if idx != nil {
-		// The cross-repo pass below runs on ownCrossRepoFiles whenever the
-		// master resolve does or the reparse parked npm/require callers.
-		crossRuns := needed || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0))
 		frontier := files
 		if crossRuns {
 			frontier = appendUniqueSorted(appendUniqueSorted(nil, files...), ownCrossRepoFiles...)
@@ -1753,7 +1778,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, semanticFiles...)
 			}
 		}
-		if !masterFailed && (needed || len(semanticFiles) > 0 || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0))) {
+		if !masterFailed && (crossRuns || len(semanticFiles) > 0) {
 			if idx != nil {
 				idx.observeIncrementalCatchup("cross_repo", ownCrossRepoFiles)
 			}
