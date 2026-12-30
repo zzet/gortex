@@ -146,6 +146,51 @@ func TestInitialCopyWitnessGraphScope(t *testing.T) {
 	require.ErrorIs(t, checkInitialWitnessStep(t, s, w), ErrPayloadInputChanged, "a foreign node suppressed a copied sourceless link")
 }
 
+func TestInitialCopyWitnessSharedReachability(t *testing.T) {
+	s := openPayloadStore(t)
+	seedPayloadBase(t, s)
+	nodes := []*graph.Node{
+		{ID: "dep", Name: "dep", Kind: graph.KindFunction},
+		{ID: "module", Name: "module", Kind: graph.KindModule},
+		{ID: "other", Name: "other", Kind: graph.KindFunction, RepoPrefix: "foreign"},
+		{ID: "unrelated", Name: "unrelated", Kind: graph.KindFunction},
+	}
+	links := []*graph.Edge{
+		{From: payloadKept, To: "dep", Kind: graph.EdgeCalls, FilePath: payloadKeptFile},
+		{From: "dep", To: "module", Kind: graph.EdgeMemberOf},
+		{From: "module", To: "dep", Kind: graph.EdgeReferences},
+		{From: "module", To: "late", Kind: graph.EdgeReferences},
+		{From: "other", To: "unrelated", Kind: graph.EdgeCalls},
+		{From: "unrelated", To: "unrelated", Kind: graph.EdgeReferences},
+	}
+	require.NoError(t, s.AddBatchChecked(nodes, links))
+	w := captureInitialWitness(t, s, payloadRepo)
+	foreign := captureInitialWitness(t, s, "foreign")
+	require.NoError(t, s.AddBatchChecked(nodes, links))
+	require.NoError(t, checkInitialWitnessStep(t, s, w), "unchanged upserts and ignored edges")
+	require.NoError(t, checkInitialWitnessStep(t, s, foreign))
+	_, err := s.writerDB.Exec(`UPDATE nodes SET name='changed' WHERE id='unrelated'`)
+	require.NoError(t, err)
+	require.NoError(t, checkInitialWitnessStep(t, s, w), "a foreign cycle has no path from this repository")
+	require.ErrorIs(t, checkInitialWitnessStep(t, s, foreign), ErrPayloadInputChanged)
+
+	// No destination page exists yet. The incoming path is already part
+	// of the watched graph, even if its final target is missing.
+	for _, tc := range []struct{ name, mutation string }{
+		{"late target", `INSERT INTO nodes (id,kind,name,file_path) VALUES ('late','function','Late','')`},
+		{"transitive revert", `UPDATE nodes SET name='changed' WHERE id='module'; UPDATE nodes SET name='module' WHERE id='module'`},
+		{"transitive link", `DELETE FROM edges WHERE to_key=(SELECT key FROM symbol_ids WHERE text='late')`},
+		{"displaced shared owner", `INSERT OR REPLACE INTO nodes (id,kind,name,file_path,repo_prefix) VALUES ('module','module','module','','foreign')`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := captureInitialWitness(t, s, payloadRepo)
+			_, err := s.writerDB.Exec(tc.mutation)
+			require.NoError(t, err)
+			require.ErrorIs(t, checkInitialWitnessStep(t, s, before), ErrPayloadInputChanged)
+		})
+	}
+}
+
 func TestInitialCopyWitnessOwnershipMoves(t *testing.T) {
 	s := openPayloadStore(t)
 	seedPayloadBase(t, s)

@@ -101,6 +101,97 @@ func TestInitialCopyPublicationRechecksRepository(t *testing.T) {
 	}
 }
 
+func TestInitialCopyPublishesDuringForeignFileSave(t *testing.T) {
+	runtime, publisher, observation, req := dedicatedRuntimeFixture(t)
+	core, logs := observer.New(zap.InfoLevel)
+	b := &observation.Builder
+	b.Logger = zap.New(core)
+	indexGenerationZero(t, b, req)
+
+	root := t.TempDir()
+	builderWriteTree(t, root, map[string]string{
+		"go.mod":  "module example.invalid/foreign\n\ngo 1.24\n",
+		"edit.go": "package foreign\n\nfunc Use(s string) string { return s }\n",
+	})
+	s := runtime.store.AtGeneration(0)
+	idx := New(s, b.Registry, b.Config, b.Logger)
+	defer idx.Close()
+	idx.SetRepoPrefix("foreign")
+	_, err := idx.IndexCtx(t.Context(), root)
+	require.NoError(t, err)
+	const dep = "dep::example.invalid/widget::Decorate"
+	const stdlib = "foreign::stdlib::strings::ToUpper"
+	require.Nil(t, s.GetNode(dep))
+	builderWriteFile(t, root, "edit.go", `package foreign
+
+import (
+	"strings"
+	"example.invalid/widget"
+)
+
+func Use(s string) string { return widget.Decorate(strings.ToUpper(s)) }
+`)
+
+	// Queue the actual save behind page two. Its first write makes the
+	// page yield; join the rest of the save outside the writer gate before
+	// the copy rechecks its witness and retries that page.
+	var steps int
+	var saveErr error
+	saved := make(chan struct{})
+	restore := s.SetInitialCopyHookForTest(func(ctx context.Context) {
+		steps++
+		if steps != 2 {
+			return
+		}
+		go func() {
+			saveErr = idx.IndexFile("edit.go")
+			close(saved)
+		}()
+		select {
+		case <-ctx.Done():
+		case <-saved:
+		}
+	})
+	defer restore()
+	ctx := withFirstCopySettled(t.Context(), func() {
+		if steps == 2 {
+			<-saved
+		}
+	})
+	result, err := publisher.ensureInitial(ctx, dedicatedRuntimeObserver(runtime, publisher, observation))
+	require.GreaterOrEqual(t, steps, 2)
+	<-saved
+	require.NoError(t, saveErr)
+	require.NoError(t, err)
+	requireClaimedRoutes(t, logs, "copy_generation_zero")
+	require.NotEmpty(t, logs.FilterMessage("initial committed base copy yielded a page").All())
+
+	stub := s.GetNode(dep)
+	require.NotNil(t, stub)
+	require.Empty(t, stub.RepoPrefix)
+	var calls []string
+	for _, edge := range s.GetOutEdges("foreign/edit.go::Use") {
+		if edge.Kind != graph.EdgeCalls {
+			continue
+		}
+		// External-call synthesis redirects the edge to a package node
+		// but preserves the dependency symbol that the save materialized.
+		target := edge.To
+		if symbol, ok := edge.Meta["go_extern_target"].(string); ok {
+			target = symbol
+		}
+		calls = append(calls, target)
+	}
+	require.Contains(t, calls, dep)
+	require.Contains(t, calls, stdlib)
+	ready := result.Adoption.GenerationID
+	require.Positive(t, ready)
+	base := s.AtGeneration(ready)
+	require.NotNil(t, base.GetNode(req.RepoPrefix+"/base.go::Committed"))
+	require.Nil(t, base.GetNode(dep))
+	require.Nil(t, base.GetNode(stdlib))
+}
+
 // A reparse may have flushed a late failure key before writing any graph
 // rows. Such a key must never be used as the cursor of a new source page.
 func TestInitialCopyReplacesSidecarOnlyReservation(t *testing.T) {
