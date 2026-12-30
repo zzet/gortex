@@ -465,10 +465,13 @@ type RepoWatchStatus struct {
 	Retrying       bool      `json:"retrying,omitempty"`
 }
 
+// A stable random tag distinguishes this process's delayed cleanup events
+// from files left by other watchers, even after PID reuse.
+var watcherProbePrefix = fmt.Sprintf("%s%d-%d-", probeMarker, os.Getpid(), rand.Uint64())
 var watcherProbeSeq atomic.Uint64
 
 func nextProbeBase(index int) string {
-	return fmt.Sprintf("%s%d-%d-%d-%d", probeMarker, os.Getpid(), time.Now().UnixNano(), watcherProbeSeq.Add(1), index)
+	return fmt.Sprintf("%s%d-%d", watcherProbePrefix, watcherProbeSeq.Add(1), index)
 }
 
 // Startup barrier & background live-watcher promotion defaults.
@@ -693,7 +696,7 @@ func backendPartialCount(fsw fswatcher.Watcher) int64 {
 	return fsw.Stats().EventsPartial
 }
 
-// probeMarker is the substring embedded in handshake-probe filenames
+// probeMarker is the prefix of handshake-probe filenames
 // (see confirmBackendWatchActive and reconcileInitialReplayThroughMarkers)
 // and used by handleEvent to absorb their create/remove events without
 // touching the indexer.
@@ -1552,7 +1555,13 @@ func (w *Watcher) confirmBackendWatchActive(
 		for !confirmed && time.Now().Before(deadline) {
 			probeBase := nextProbeBase(i)
 			probe := filepath.Join(root, probeBase)
-			if err := os.WriteFile(probe, nil, 0o600); err != nil {
+			f, err := os.OpenFile(probe, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err == nil {
+				if err = f.Close(); err != nil {
+					_ = os.Remove(probe)
+				}
+			}
+			if err != nil {
 				if w.logger != nil {
 					w.logger.Warn("watcher: could not write probe; continuing without confirmation",
 						zap.String("root", root), zap.Error(err))
@@ -1597,7 +1606,10 @@ func (w *Watcher) confirmBackendWatchActive(
 						_ = os.Remove(probe)
 						return buffered, overflow, fmt.Errorf("watcher: event stream closed while confirming %s", root)
 					}
-					if _, matched := probes[filepath.Base(event.Path)]; matched {
+					if w.isProbeMarkerPath(event.Path) {
+						if _, matched := probes[filepath.Base(event.Path)]; !matched {
+							continue
+						}
 						if !stepTimer.Stop() {
 							select {
 							case <-stepTimer.C:
@@ -1607,9 +1619,6 @@ func (w *Watcher) confirmBackendWatchActive(
 						_ = os.Remove(probe)
 						confirmed = true
 						break waitLoop
-					}
-					if isProbeMarkerPath(event.Path) {
-						continue
 					}
 					if len(buffered) < maxBufferedEvents {
 						buffered = append(buffered, event)
@@ -1691,7 +1700,7 @@ func (w *Watcher) drainInitialReplayFrom(
 
 func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent, event fswatcher.WatchEvent) {
 	path := filepath.Clean(w.eventPath(event.Path))
-	if isProbeMarkerPath(path) || (path == "." && !hasEventType(event.Types, fswatcher.EventOverflow)) {
+	if w.isProbeMarkerPath(path) || (path == "." && !hasEventType(event.Types, fswatcher.EventOverflow)) {
 		return
 	}
 	event.Path = path
@@ -1876,12 +1885,8 @@ func (w *Watcher) reconcileInitialReplayThroughMarkersFrom(
 				return incomplete("event stream closed")
 			}
 			observed++
-			base := filepath.Base(event.Path)
-			if root, matched := markerBaseToRoot[base]; matched {
+			if root, matched := markerBaseToRoot[filepath.Base(event.Path)]; matched && w.isProbeMarkerPath(event.Path) {
 				delete(outstandingRoots, root)
-				continue
-			}
-			if isProbeMarkerPath(event.Path) {
 				continue
 			}
 			w.mergeInitialReplayEvent(deferred, event)
@@ -2867,7 +2872,7 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	// the registered waiter; their remove event (after Start removes
 	// the file) is silently absorbed so it never reaches user-visible
 	// event consumers.
-	if isProbeMarkerPath(path) {
+	if w.isProbeMarkerPath(path) {
 		if v, loaded := w.probeWaiters.LoadAndDelete(filepath.Base(path)); loaded {
 			if ch, ok := v.(chan struct{}); ok {
 				close(ch)

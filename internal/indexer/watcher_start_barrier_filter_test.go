@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -38,7 +39,7 @@ func TestWatcherStartCompletesOnCanonicalGitRoot(t *testing.T) {
 
 // TestWatcherExcludeFilterAdmitsHandshakeProbes pins the asymmetry the fix
 // depends on: ignored trees stay filtered at the backend, but the watcher's
-// own handshake probe is never filtered, wherever it is written. Both the
+// own handshake probe is never filtered at either supported location. Both the
 // Darwin startup barrier and the Linux confirmWatchActive probe rely on
 // observing their own marker, so filtering it is always a self-inflicted hang.
 func TestWatcherExcludeFilterAdmitsHandshakeProbes(t *testing.T) {
@@ -48,19 +49,55 @@ func TestWatcherExcludeFilterAdmitsHandshakeProbes(t *testing.T) {
 	filter := &watcherExcludeFilter{w: w}
 
 	for _, rel := range []string{
-		filepath.Join(".git", probeMarker+"1234-5678-0"),
-		probeMarker + "1234-5678-0",
-		filepath.Join("node_modules", probeMarker+"1234-5678-0"),
+		filepath.Join(".git", nextProbeBase(0)),
+		nextProbeBase(1),
 	} {
 		require.True(t, filter.ShouldInclude(filepath.Join(root, rel)),
 			"%s is the watcher's own handshake and must reach the barrier", rel)
 	}
 
 	// The optimisation the filter exists for is unchanged.
-	for _, rel := range []string{".git/objects/ab/cdef", "node_modules/pkg/index.js"} {
+	for _, rel := range []string{
+		".git/objects/ab/cdef", "node_modules/pkg/index.js",
+		filepath.Join("node_modules", nextProbeBase(0)),
+		filepath.Join(".git", nextProbeBase(0)+".go"),
+		filepath.Join(".git", probeMarker+"123-456-789-0"),
+	} {
 		require.False(t, filter.ShouldInclude(filepath.Join(root, rel)),
 			"%s must still be filtered at the backend", rel)
 	}
+}
+
+func TestWatcherOnlyAbsorbsOwnProbeEvents(t *testing.T) {
+	root := canonicalTempRoot(t)
+	idx := newTestIndexer(graph.New())
+	idx.SetRootPath(root)
+	w, err := NewWatcher(idx, config.WatchConfig{}, zap.NewNop())
+	require.NoError(t, err)
+	probe := nextProbeBase(0)
+	var observed []string
+	w.OnSourceEvent(func(path string) { observed = append(observed, path) })
+	replay := make(map[string]fswatcher.WatchEvent)
+	deliver := func(path string) {
+		event := fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{fswatcher.EventChmod}}
+		w.mergeInitialReplayEvent(replay, event)
+		w.handleEvent(event)
+	}
+	deliver(filepath.Join(root, probe))
+	deliver(filepath.Join(root, ".git", probe))
+	files := []string{
+		filepath.Join(root, "notes"+probe+".go"),
+		filepath.Join(root, probe+".go"),
+		filepath.Join(root, probeMarker+"123-456-789-0"),
+		filepath.Join(root, "sub", probe),
+		filepath.Join(root, "sub", ".git", probe),
+	}
+	for _, path := range files {
+		deliver(path)
+		require.Contains(t, replay, path)
+	}
+	require.Len(t, replay, len(files))
+	require.Equal(t, files, observed)
 }
 
 // TestWatcherStartDegradesWhenBarrierIncomplete pins the second half of the
