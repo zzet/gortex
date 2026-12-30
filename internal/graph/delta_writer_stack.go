@@ -610,6 +610,18 @@ func (dw *DeltaWriter) kindEdgesByNodeIDs(
 	return out
 }
 
+// GetCallCandidatesByTargetIDs applies the base store's metadata prefilter
+// beneath the same visibility checks and layer additions as other call reads.
+func (dw *DeltaWriter) GetCallCandidatesByTargetIDs(ids []string, metaKey string) map[string][]*Edge {
+	return dw.kindEdgesByNodeIDs(ids, EdgeCalls, true, func(base Reader) (map[string][]*Edge, bool) {
+		r, ok := base.(CallCandidateReader)
+		if !ok {
+			return nil, false
+		}
+		return r.GetCallCandidatesByTargetIDs(UniqueRecordingPaths(ids), metaKey), true
+	})
+}
+
 // GetDataflowParamEdgesByOwnerIDs is the dataflow pass's parameter batch: the
 // param_of edges into each owner, through the stack.
 func (dw *DeltaWriter) GetDataflowParamEdgesByOwnerIDs(ownerIDs []string) map[string][]*Edge {

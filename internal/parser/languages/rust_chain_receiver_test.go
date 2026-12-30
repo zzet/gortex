@@ -135,13 +135,15 @@ rgtest!(t2, |dir, mut cmd: TestCommand| {
 	require.NoError(t, err)
 	var chainedArgs, shadowedArgs, stdout int
 	for _, c := range edgesOfKind(result.Edges, graph.EdgeCalls) {
-		if len(c.To) >= 5 && c.To[len(c.To)-5:] == ".args" {
-			if c.Meta["rust_recv_expr"] == "dir.command" {
-				chainedArgs++
-				assert.Equal(t, "Dir", c.Meta["rust_chain_root"])
-			} else {
-				shadowedArgs++
-			}
+		switch c.To {
+		case graph.UnresolvedMarker + "*.args":
+			chainedArgs++
+			assert.Equal(t, "dir.command", c.Meta["rust_recv_expr"])
+			assert.Equal(t, "Dir", c.Meta["rust_chain_root"])
+		case graph.UnresolvedMarker + graph.RustOpaqueMacroSelectorPrefix + "args":
+			shadowedArgs++
+			assert.NotContains(t, c.Meta, "rust_recv_expr")
+			assert.NotContains(t, c.Meta, "receiver_type")
 		}
 		if len(c.To) >= 7 && c.To[len(c.To)-7:] == ".stdout" {
 			stdout++

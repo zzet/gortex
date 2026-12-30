@@ -2,6 +2,7 @@ package languages
 
 import (
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -27,8 +28,7 @@ import (
 type rustMacroScope struct {
 	site   *sitter.Node
 	params map[string]string
-	// chains records bindings produced by a simple call chain on a typed
-	// root (let cmd = dir.command()), expanded at each later use.
+	// Expand a macro-local let (let cmd = dir.command()) at each use.
 	chains map[string]rustMacroChain
 }
 
@@ -85,6 +85,10 @@ func scanRustMacroCalls(inv *sitter.Node, src []byte, out *[]rustDeferredCall) {
 func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, scope rustMacroScope, out *[]rustDeferredCall) {
 	n := int(tt.ChildCount())
 	matchInfo := rustMacroMatchBodyInfo(tt, src, macroName)
+	ownBindings := false
+	pendingLet := 0
+	block, armStart := 0, 1
+	var beforeArm *rustMacroScope
 	for i := 0; i < n; i++ {
 		if i >= matchInfo.patLo && i < matchInfo.patHi {
 			continue
@@ -95,7 +99,24 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, scope rust
 		}
 		switch c.Type() {
 		case "token_tree":
-			scanRustTokenTree(c, src, macroName, scope, out)
+			child := scope
+			if c.Child(0).Type() == "{" {
+				if block != 0 {
+					// Nested functions cannot capture locals. A for, if let
+					// or while let shadows its pattern only inside the body.
+					child = rustMacroScope{}
+					if kind := tt.Child(block).Type(); kind == "for" || kind == "let" {
+						child = scope.withPattern(tt, block+1, i, src)
+					}
+					block = 0
+				}
+				// A block arm need not have a trailing comma.
+				if i > 0 && tt.Child(i-1).Type() == "=>" && beforeArm != nil {
+					scope, beforeArm = *beforeArm, nil
+					armStart = i + 1
+				}
+			}
+			scanRustTokenTree(c, src, macroName, child, out)
 			continue
 		case "|":
 			if body, params := rustMacroClosure(tt, i, src); body != 0 {
@@ -106,13 +127,41 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, scope rust
 			// An expression closure or an unsupported pattern may rebind a name.
 			scope = rustMacroScope{}
 		case "let":
-			if len(scope.params)+len(scope.chains) != 0 {
-				scope = scope.afterLet(tt, i+1, src)
+			// A let comes into scope only after its initializer. Scan
+			// that expression with the previous bindings still in force.
+			if i > 0 && (tt.Child(i-1).Type() == "if" || tt.Child(i-1).Type() == "while") {
+				block = i
+			} else if scope.site != nil || scope.params != nil {
+				pendingLet = i + 1
 			}
-		case "for", "fn", "match", "=>":
-			if scope.params != nil {
-				scope = rustMacroScope{}
+		case ";":
+			if pendingLet != 0 && (scope.site != nil || scope.params != nil) {
+				// Nested groups inherit the enclosing bindings. Copy on
+				// the first declaration, not once per let in a long block.
+				if !ownBindings {
+					scope.params = maps.Clone(scope.params)
+					scope.chains = maps.Clone(scope.chains)
+					ownBindings = true
+				}
+				scope = scope.afterLet(tt, pendingLet, i, src)
+				pendingLet = 0
 			}
+		case "for", "fn":
+			block = i
+		case "=>":
+			// Keep the invocation site for names the arm does not bind.
+			outer := scope
+			beforeArm = &outer
+			scope = scope.withPattern(tt, armStart, i, src)
+		case ",":
+			// select! permits a precondition between the future and =>.
+			if beforeArm == nil && i+1 < n && tt.Child(i+1).Type() == "if" {
+				continue
+			}
+			if beforeArm != nil {
+				scope, beforeArm = *beforeArm, nil
+			}
+			armStart = i + 1
 		}
 		if c.Type() != "identifier" {
 			continue
@@ -163,16 +212,15 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, scope rust
 		}
 		switch sep {
 		case ".":
-			recv := rustMacroReceiver(tt, i, src)
 			call := rustDeferredCall{
-				name: name, receiver: recv, line: line, site: scope.site,
+				name: name, line: line, site: scope.site,
 				isSelector: true, viaMacro: macroName,
-				macroReceiverType: scope.params[strings.TrimPrefix(recv, "r#")],
 			}
-			if ch, ok := scope.chains[strings.TrimPrefix(recv, "r#")]; ok {
-				call.macroReceiverChain = ch.expr
-				call.macroChainRoot = ch.rootType
-				call.macroReceiverType = ""
+			if start, tail := rustMacroReceiver(tt, i-1, src); start >= 0 {
+				root := tt.Child(start).Content(src)
+				if !rustMacroShadowedGuardCall(tt, start, matchInfo, root) {
+					scope.setReceiver(&call, root, tail)
+				}
 			}
 			*out = append(*out, call)
 		case "::":
@@ -256,14 +304,38 @@ func rustMacroClosure(tt *sitter.Node, pipe int, src []byte) (int, map[string]st
 	return body, params
 }
 
+// withPattern hides the names bound by an arm, loop or if let.
+// The expression after '=' or 'in' is evaluated in the enclosing scope.
+func (s rustMacroScope) withPattern(tt *sitter.Node, start, end int, src []byte) rustMacroScope {
+	for i := start; i < end; i++ {
+		switch tt.Child(i).Type() {
+		case "=", "if", "in":
+			end = i
+		}
+	}
+	bound := make(map[string]bool)
+	rustMacroCollectBindings(tt, src, start, end, bound)
+	if len(bound) == 0 {
+		return s
+	}
+	params := make(map[string]string, len(s.params)+len(bound))
+	maps.Copy(params, s.params)
+	s.params, s.chains = params, maps.Clone(s.chains)
+	for name := range bound {
+		s.params[name] = ""
+		delete(s.chains, name)
+	}
+	return s
+}
+
 // Only a simple let pattern lets us retain evidence for other parameters.
 // A shadow in a nested token tree must not affect its enclosing scope.
-func (s rustMacroScope) afterLet(tt *sitter.Node, i int, src []byte) rustMacroScope {
+func (s rustMacroScope) afterLet(tt *sitter.Node, i, end int, src []byte) rustMacroScope {
 	if tt.Child(i).Type() == "mutable_specifier" {
 		i++
 	}
 	id := tt.Child(i)
-	if id.Type() != "identifier" && id.Type() != "_" {
+	if id == nil || id.Type() != "identifier" && id.Type() != "_" {
 		return rustMacroScope{}
 	}
 	name := strings.TrimPrefix(id.Content(src), "r#")
@@ -271,120 +343,148 @@ func (s rustMacroScope) afterLet(tt *sitter.Node, i int, src []byte) rustMacroSc
 	if next == nil {
 		return rustMacroScope{}
 	}
-	// Drop any previous evidence for the shadowed name first; the
-	// initializer (or an explicit annotation) may then re-prove it.
-	clearName := func() {
-		if s.params[name] != "" {
-			s.params = maps.Clone(s.params)
-			delete(s.params, name)
-		}
-		if _, ok := s.chains[name]; ok {
-			s.chains = maps.Clone(s.chains)
-			delete(s.chains, name)
-		}
+	if name == "_" {
+		return s
 	}
+	// Even an untyped binding hides an outer variable. Look up the
+	// initializer before replacing that variable (let x = x.first()).
+	var typ string
+	var chain rustMacroChain
 	switch next.Type() {
 	case "=":
-		clearName()
-		if name != "_" {
-			if ch, ok := s.macroInitChain(tt, i+2, src); ok {
-				if s.chains == nil {
-					s.chains = map[string]rustMacroChain{}
-				} else {
-					s.chains = maps.Clone(s.chains)
-				}
-				s.chains[name] = ch
-			}
-		}
-		return s
+		chain = s.macroInitChain(tt, i+2, end, src)
 	case ":":
-		// let x: Type = ... — an explicit annotation is itself proof.
-		clearName()
-		if name != "_" && i+2 < int(tt.ChildCount()) {
-			t := tt.Child(i + 2)
-			if typ := rustReceiverType(t.Content(src)); typ != "" && (t.Type() == "identifier" || strings.Contains(t.Content(src), "::")) {
-				s.params = maps.Clone(s.params)
-				s.params[name] = typ
+		// Only a complete, simple annotation proves the local's type.
+		if i+3 <= end && (i+3 == end || tt.Child(i+3).Type() == "=") {
+			if t := tt.Child(i + 2); t.Type() == "identifier" {
+				typ = rustReceiverType(t.Content(src))
 			}
 		}
-		return s
-	case ";":
-		clearName()
-		return s
+	case ";": // Declaration without a type or initializer.
 	default:
 		return rustMacroScope{}
 	}
-}
-
-// macroInitChain parses a simple initializer `root.method(args).other?`
-// in the token stream starting at i, expanding a root that is itself a
-// known chain. Arguments are token_trees and are skipped whole: only the
-// receiver spine proves the produced type.
-func (s rustMacroScope) macroInitChain(tt *sitter.Node, i int, src []byte) (rustMacroChain, bool) {
-	n := int(tt.ChildCount())
-	if i >= n {
-		return rustMacroChain{}, false
+	if s.params == nil {
+		s.params = make(map[string]string)
 	}
-	root := tt.Child(i)
-	if root.Type() != "identifier" && root.Type() != "self" {
-		return rustMacroChain{}, false
-	}
-	rootName := strings.TrimPrefix(root.Content(src), "r#")
-	var expr, rootType string
-	if ch, ok := s.chains[rootName]; ok {
-		expr, rootType = ch.expr, ch.rootType
-	} else if typ := s.params[rootName]; typ != "" {
-		expr, rootType = rootName, typ
+	s.params[name] = typ
+	if chain.expr == "" {
+		delete(s.chains, name)
 	} else {
-		return rustMacroChain{}, false
-	}
-	i++
-	hops := 0
-	for i < n {
-		c := tt.Child(i)
-		switch c.Type() {
-		case ";":
-			return rustMacroChain{expr: expr, rootType: rootType}, hops > 0
-		case ".":
-			if i+1 >= n || tt.Child(i+1).Type() != "identifier" {
-				return rustMacroChain{}, false
-			}
-			expr += "." + tt.Child(i+1).Content(src)
-			hops++
-			i += 2
-			if i < n && tt.Child(i).Type() == "token_tree" {
-				i++
-			}
-		case "?":
-			expr += "?"
-			i++
-		default:
-			return rustMacroChain{}, false
+		if s.chains == nil {
+			s.chains = make(map[string]rustMacroChain)
 		}
+		s.chains[name] = chain
 	}
-	return rustMacroChain{}, false
+	return s
 }
 
-// A field or a qualified name is not a local with the same spelling.
-func rustMacroReceiver(tt *sitter.Node, method int, src []byte) string {
-	if method < 3 {
-		return ""
-	}
-	r := tt.Child(method - 2)
-	if r.Type() != "identifier" && r.Type() != "self" {
-		return ""
-	}
-	for j := method - 3; j >= 0; j-- {
-		switch tt.Child(j).Type() {
-		case "line_comment", "block_comment":
-			continue
-		case ".", "::", "$":
-			return ""
-		default:
-			return r.Content(src)
+// Keep a complex receiver under the opaque target until Rust scope proves
+// the chain. A typed macro binding supplies its own anchor; otherwise
+// selector looks up the root at the enclosing invocation.
+func (s rustMacroScope) setReceiver(call *rustDeferredCall, root, tail string) {
+	ch := s.receiverChain(root, tail)
+	switch {
+	case ch.rootType != "":
+		if tail == "" {
+			call.receiver = root
+		}
+		call.macroReceiverChain = ch.expr
+		call.macroChainRoot = ch.rootType
+	case ch.expr != "":
+		call.receiverChain = ch.expr
+	case tail == "":
+		call.receiver = root
+		if typ, local := s.params[strings.TrimPrefix(root, "r#")]; local {
+			call.site = nil
+			call.macroReceiverType = typ
+			if typ == "" {
+				// A known shadow cannot borrow a unique method by name.
+				call.receiver = ""
+			}
 		}
 	}
-	return ""
+}
+
+func (s rustMacroScope) receiverChain(root, tail string) rustMacroChain {
+	key := strings.TrimPrefix(root, "r#")
+	if ch, ok := s.chains[key]; ok {
+		ch.expr += tail
+		return ch
+	}
+	if tail == "" {
+		return rustMacroChain{}
+	}
+	if typ, local := s.params[key]; local {
+		if typ == "" {
+			return rustMacroChain{}
+		}
+		return rustMacroChain{expr: key + tail, rootType: typ}
+	}
+	if s.site != nil {
+		return rustMacroChain{expr: root + tail}
+	}
+	return rustMacroChain{}
+}
+
+// An initializer must be the entire chain, not the suffix of an expression.
+func (s rustMacroScope) macroInitChain(tt *sitter.Node, i, end int, src []byte) rustMacroChain {
+	start, tail := rustMacroReceiver(tt, end, src)
+	if start != i {
+		return rustMacroChain{}
+	}
+	return s.receiverChain(tt.Child(start).Content(src), tail)
+}
+
+// Walk back from the dot or semicolon to a simple root. As in
+// rustScopedCallChain, keep the whole receiver spine or none of it.
+// Only parentheses are arguments: skipping brackets would turn an
+// indexed value into a call on the collection.
+func rustMacroReceiver(tt *sitter.Node, end int, src []byte) (int, string) {
+	var hops []string
+	for i := end - 1; i > 0 && len(hops) < 64; {
+		try := ""
+		if tt.Child(i).Type() == "?" {
+			try = "?"
+			i--
+		}
+		call := tt.Child(i).Type() == "token_tree"
+		if call {
+			if open := tt.Child(i).Child(0); open == nil || open.Type() != "(" {
+				break
+			}
+			i--
+		}
+		if i <= 0 {
+			break
+		}
+		id := tt.Child(i)
+		if id.Type() != "identifier" && id.Type() != "self" {
+			break
+		}
+		j := i - 1
+		for j > 0 && (tt.Child(j).Type() == "line_comment" || tt.Child(j).Type() == "block_comment") {
+			j--
+		}
+		switch tt.Child(j).Type() {
+		case "::", "$":
+			return -1, ""
+		case ".":
+			hop := id.Content(src)
+			if !call {
+				hop += "#field"
+			}
+			hops = append(hops, "."+hop+try)
+			i = j - 1
+		default:
+			if call {
+				return -1, ""
+			}
+			slices.Reverse(hops)
+			return i, try + strings.Join(hops, "")
+		}
+	}
+	return -1, ""
 }
 
 // rustMacroCallPath rebuilds the full `a::b::c` path of a qualified call

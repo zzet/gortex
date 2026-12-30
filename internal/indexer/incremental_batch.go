@@ -1834,7 +1834,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			changedDeltas = append(changedDeltas, delta)
 		}
 		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
-		bindingCallers = append(bindingCallers, idx.filesOverridingAdded(stage.graphPath, stage.priorNodes, stage.result.Nodes)...)
+		bindingCallers = append(bindingCallers, idx.filesWaitingForRustMethods(stage.graphPath, stage.priorNodes, stage.result.Nodes)...)
 	}
 	// A forwarding module reparsed in this mutation has lost its bound
 	// forwarding edges until the catch-up re-resolves it. Keep the evicted
@@ -2164,6 +2164,9 @@ func parkSQLCallsite(e *graph.Edge) bool {
 // follows only these rules.
 func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
+		if stub, _ := edge.Meta["rust_macro_selector"].(string); strings.HasPrefix(stub, graph.RustOpaqueMacroSelectorPrefix) {
+			return graph.UnresolvedMarker + stub, false
+		}
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
 			return graph.UnresolvedMarker + local, local != node.Name
 		}
@@ -2601,6 +2604,7 @@ func planIncomingRestub(
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	reindexes = append(reindexes, typeOwners.membersOfNamesakes()...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
+	var hops rustMacroHops
 	rustRenames := resolver.RustRenames(saved)
 	frontiers := make([]restubFrontier, len(stages))
 	for i, stage := range stages {
@@ -2881,7 +2885,10 @@ func planIncomingRestub(
 					reindexes = append(reindexes, graph.EdgeReindex{Edge: edge, OldTo: oldTo})
 					continue
 				}
-				if !restub {
+				// A macro chain can lose a step while its terminal method
+				// survives unchanged in this file. Recheck that proof too.
+				macro := edge.Meta["rust_macro_selector"] != nil
+				if !restub && (!macro || len(frontier.changedNames) == 0) {
 					if _, duplicate := carriedSeen[edge]; duplicate {
 						continue
 					}
@@ -2894,7 +2901,10 @@ func planIncomingRestub(
 					continue
 				}
 				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)
-				if isRenamed {
+				hops.note(edge, node, &stage.bindingCallers)
+				if macro {
+					parkRustMacroSelector(edge)
+				} else if isRenamed {
 					edge.To = edgeStub
 					edge.CrossRepo = false
 					edge.Origin, edge.Tier, edge.Confidence, edge.ConfidenceLabel = "", "", 0, ""
@@ -2930,6 +2940,7 @@ func planIncomingRestub(
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
 	}
+	reindexes = hops.park(g, evicted, reindexes)
 	carried = dataflowOffLostTargets(carried, stages, frontiers, evicted)
 	return mergeCarriedReExports(canonicalizeLegacyCarried(stages, evicted, carried)), reindexes, npmConsumers, renamedCallers, nil
 }

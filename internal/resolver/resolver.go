@@ -6030,6 +6030,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	}
 
 	switch {
+	case strings.HasPrefix(target, graph.RustOpaqueMacroSelectorPrefix):
+		// Even an unchanged terminal method proves nothing about the
+		// preceding hops. Leave the whole chain for Rust scope.
+		stats.Unresolved++
+		return oldTo, false
 	case r.linkFormerTarget(e, stats):
 	case r.followParkedRustCall(e, stats):
 	case graph.RestubWaits(e):
@@ -6048,11 +6053,6 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// server-side handler by the graph-wide ResolveGRPCStubCalls
 		// pass, which needs the whole graph plus InferImplements — the
 		// per-edge resolver can't see that. Leave the edge untouched.
-		return oldTo, false
-	case strings.HasPrefix(target, graph.RustOpaqueMacroSelectorPrefix):
-		// The macro token scan saw a method, but not a receiver type.
-		// Do not award test credit on the strength of the name alone.
-		stats.Unresolved++
 		return oldTo, false
 	case strings.HasPrefix(target, "pyrel::"):
 		// Python relative-import placeholder
