@@ -274,6 +274,17 @@ func walkerName(language string, n *sitter.Node, src []byte) string {
 			return strings.TrimSpace(name.Content(src))
 		}
 	}
+	// Haskell uses the node type `function` for the arrow of a type as well as
+	// for a binding. An arrow has a result and no name: `a -> b` is no function
+	// called a.
+	if language == "haskell" && n.Type() == "function" && n.ChildByFieldName("result") != nil {
+		return ""
+	}
+	// Haskell reads `(1 :: Int)` in an expression as a signature too. It has an
+	// expression and no name: `go env (1 :: Int)` declares no function called Int.
+	if language == "haskell" && n.Type() == "signature" && n.ChildByFieldName("expression") != nil {
+		return ""
+	}
 	if language == "fsharp" && (n.Type() == "type_definition" || n.Type() == "record_type_defn") {
 		return fsharpTypeName(n, src)
 	}
