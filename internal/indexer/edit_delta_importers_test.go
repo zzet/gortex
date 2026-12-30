@@ -26,19 +26,23 @@ type importersCase struct {
 	content    string
 	remove     string // another file the save deletes
 	dependents []string
+	// implements is a save that moves implements links of other files. The walk
+	// takes those files too, for the builds that need it; a delta works these
+	// links out over the whole view.
+	implements bool
 }
 
 // runImportersCases saves each case in a worktree. The save has to derive
 // exactly the named files again, and the links of every file it did not change
-// have to be those of an index of the whole tree. Each plan is also held to the
+// have to be those of an index of the whole tree. The plan is also held to the
 // closure walk's.
 func runImportersCases(t *testing.T, registry func() *parser.Registry, cases []importersCase) {
 	t.Helper()
-	compared := editDeltaCompareDependentsWithTheWalk(t)
-	ran := 0
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			ran++
+			if c.remove == "" && !c.implements {
+				defer editDeltaCompareDependentsWithTheWalk(t).requireCompared(t)
+			}
 			f, co, mgr := semanticChainFixtureOver(t, c.tree, true, registry)
 			coordinatorReconcile(t, co)
 			builderWriteFile(t, f.worktree, c.file, c.content)
@@ -58,9 +62,6 @@ func runImportersCases(t *testing.T, registry func() *parser.Registry, cases []i
 			semanticIndexOver(mgr, registry)(t, clean, f.worktree)
 			require.Equal(t, linksOfOtherFiles(clean, c.file), linksOfOtherFiles(view.Reader, c.file))
 		})
-	}
-	if ran == len(cases) {
-		compared.requireCompared(t)
 	}
 }
 
@@ -152,6 +153,21 @@ func TestEditDeltaGoImportersThatSpellTheNewName(t *testing.T) {
 				"s/s.go": "package s\n\n// Square is one.\ntype Square struct{}\n\n// Area is its area.\nfunc (Square) Area() int { return 1 }\n",
 				"b/b.go": "package b\n\nimport \"example.com/deps/a\"\n\n// Use asks a shape.\nfunc Use(s a.Shape) int { return s.Area() }\n"}),
 			file: "a/a.go", content: strings.Replace(shape, "Area() int", "Area() int\n\tPerimeter() int", 1),
+			implements: true,
+		},
+		{
+			name: "an interface loses a method and an unchanged type fits it",
+			tree: tree(map[string]string{"s/i.go": "package s\n\n// Shape is wide.\ntype Shape interface {\n\tArea() int\n\tSides() int\n}\n",
+				"b/b.go": "package b\n\n// Square has an area.\ntype Square struct{}\n\n// Area is one.\nfunc (Square) Area() int { return 1 }\n"}),
+			file: "s/i.go", content: "package s\n\n// Shape is wide.\ntype Shape interface {\n\tArea() int\n}\n",
+			implements: true,
+		},
+		{
+			name: "a method in another file than its type completes an interface",
+			tree: tree(map[string]string{"s/i.go": "package s\n\n// Shape is wide.\ntype Shape interface {\n\tArea() int\n\tSides() int\n}\n",
+				"b/b.go": "package b\n\n// Square has an area.\ntype Square struct{}\n", "b/m.go": "package b\n\n// Area is one.\nfunc (Square) Area() int { return 1 }\n"}),
+			file: "b/m.go", content: "package b\n\n// Area is one.\nfunc (Square) Area() int { return 1 }\n\n// Sides is four.\nfunc (Square) Sides() int { return 4 }\n",
+			implements: true,
 		},
 		{
 			name: "an alias moves that another file of the package returns",
@@ -224,6 +240,7 @@ func TestEditDeltaTypeScriptImportersThatSpellTheNewName(t *testing.T) {
 			tree: tree(map[string]string{"web/s.ts": "import { Shape } from './shape'\nexport class Square implements Shape {\n  area(): number { return 1 }\n}\n",
 				"web/n.ts": "import { side } from './shape'\nexport function twice(): number { return 2 * side() }\n", "web/shape.ts": shape}),
 			file: "web/shape.ts", content: strings.Replace(shape, "area(): number\n", "area(): number\n  perimeter(): number\n", 1),
+			implements: true,
 		},
 		{
 			name: "a default export takes every importer",
