@@ -150,6 +150,9 @@ func (mi *MultiIndexer) ResolveLateStartupRepos(ctx context.Context, late LateSt
 			return fmt.Errorf("resolve references between %s and the other repositories: %w", idx.repoPrefix, err)
 		}
 	}
+	if _, err := mi.finishCrossRepoBacklog(ctx); err != nil {
+		return fmt.Errorf("resolve the remaining references to the late repositories: %w", err)
+	}
 	return finishWarmResolutions(pending)
 }
 

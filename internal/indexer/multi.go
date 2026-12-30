@@ -1117,6 +1117,15 @@ func (mi *MultiIndexer) resolveDeferredMutations(receipt *graph.MutationReceipt,
 				return deferredResolveFailed, false
 			}
 		}
+		// Before the cross-repo pass, which would bind a reference within a
+		// repository by its name only.
+		if finished, err := mi.finishIncomingBacklog(false); err != nil {
+			mi.logger.Error("DEFERRED-TIMING resolving the remaining incoming references failed", zap.Error(err))
+			return deferredResolveFailed, false
+		} else if !finished {
+			mi.logger.Info("DEFERRED-TIMING too many incoming references remain; resolving all")
+			return fullFallback(nil, "incoming_backlog")
+		}
 		// Resolve only files that can create or bind unresolved edges. Resolved
 		// edge sources still materialise their cross_repo_* generation without
 		// repeating the substantially larger name-resolution frontier.
@@ -1124,12 +1133,60 @@ func (mi *MultiIndexer) resolveDeferredMutations(receipt *graph.MutationReceipt,
 			mi.logger.Error("DEFERRED-TIMING exact cross-repo resolve refused writes")
 			return deferredResolveFailed, false
 		}
+		if whole, err := mi.finishCrossRepoBacklog(context.Background()); err != nil {
+			mi.logger.Error("DEFERRED-TIMING resolving the remaining cross-repo references failed", zap.Error(err))
+			return deferredResolveFailed, false
+		} else if whole {
+			return deferredResolveFallback, true
+		}
 		return deferredResolveExact, true
 	}
 	if !fallbackNeeded {
 		return deferredResolveSkipped, true
 	}
 	return fullFallback(fallbackScope, "mutation_receipt_unavailable")
+}
+
+// maxBacklogPasses is how many more passes a start gives the incoming references
+// that its own passes left, before it resolves the whole graph. On a large
+// workspace that took about two minutes and one page of a pass 1 to 6 seconds.
+const maxBacklogPasses = 4
+
+// finishIncomingBacklog resolves what passes left in the incoming backlog, for a
+// start, which reports the workspace as resolved: a save would go on with it, but
+// a restart before that knows nothing of it. finished is false if some is left.
+func (mi *MultiIndexer) finishIncomingBacklog(crossRepo bool) (finished bool, err error) {
+	for range maxBacklogPasses {
+		if !mi.incomingBacklog.OwesAny(crossRepo) {
+			return true, nil
+		}
+		refused := false
+		if crossRepo {
+			refused = mi.runCrossRepoResolveOwed()
+		} else if master := mi.newMasterResolver(false); master != nil {
+			refused = master.ResolveOwedIncoming().WriteRefused
+			mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
+		}
+		if refused {
+			return false, resolver.ErrReindexWriteRefused
+		}
+	}
+	return !mi.incomingBacklog.OwesAny(crossRepo), nil
+}
+
+// finishCrossRepoBacklog is finishIncomingBacklog for the cross-repository
+// passes. If those leave some, it resolves the whole graph across repositories
+// and reports that.
+func (mi *MultiIndexer) finishCrossRepoBacklog(ctx context.Context) (whole bool, err error) {
+	if finished, err := mi.finishIncomingBacklog(true); finished || err != nil {
+		return false, err
+	}
+	mi.logger.Info("DEFERRED-TIMING too many cross-repo references remain; resolving all across repositories")
+	if err := mi.runCrossRepoResolveContext(ctx, false); err != nil {
+		return false, err
+	}
+	resolver.DetectCrossRepoEdges(mi.graph)
+	return true, nil
 }
 
 type repoMasterRetryState struct {

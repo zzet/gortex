@@ -227,6 +227,36 @@ func TestWholeGraphPassSettlesTheIncomingBacklog(t *testing.T) {
 	require.Empty(t, parkedOn(store, closeStub))
 }
 
+// A pass over all that is owed takes the legs of every repository, of its own
+// kind only.
+func TestIncomingBacklogPoolsTheLegsOfAKind(t *testing.T) {
+	require.False(t, (*IncomingBacklog)(nil).OwesAny(false))
+	backlog := NewIncomingBacklog()
+	owes := func(leg incomingLeg, definition string, keys ...string) {
+		debt := incomingDebt{definitions: []string{definition}}
+		for _, key := range keys {
+			debt.keys = owe(debt.keys, parkedKey{key, 1})
+		}
+		backlog.put(leg, debt)
+	}
+	owes(incomingLeg{crossRepo: true}, "x.go", "x")
+	owes(incomingLeg{repo: "a", crossRepo: true}, "a.go", "a", "both")
+	owes(incomingLeg{repo: "b", crossRepo: true}, "b.go", "b", "both")
+	owes(incomingLeg{repo: "a"}, "", "local")
+
+	backlog.pool(true)
+	debt := backlog.take(incomingLeg{crossRepo: true})
+	var keys []string
+	for _, key := range debt.keys {
+		keys = append(keys, key.key)
+	}
+	require.ElementsMatch(t, []string{"x", "a", "b", "both"}, keys)
+	require.Equal(t, []string{"a.go", "b.go", "x.go"}, debt.definitions)
+	require.False(t, backlog.OwesAny(true))
+	require.True(t, backlog.OwesAny(false), "a pass of the other kind took the rest of this one")
+	require.False(t, backlog.Owes("b"))
+}
+
 // An owed key that is owed again goes one whole round from where it stands.
 func TestOwedKeyRounds(t *testing.T) {
 	at := func(row int64) graph.InEdgeCursor { return graph.InEdgeCursor{Kind: graph.EdgeCalls, Row: row} }
