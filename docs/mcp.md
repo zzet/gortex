@@ -291,7 +291,7 @@ For legacy presets, `tool_profile` and `tools_search` are always kept. The compa
 
 ### Search paths
 
-For `search.text`, `search.symbols` and `search.files`, `options.path` accepts comma-separated alternatives relative to the repository root. A literal file or directory selects that path and its descendants. Wildcards use the same rules as `search.files`'s `glob` and `fidelity_globs`:
+For `search.text`, `search.symbols` and `search.files`, `options.path` accepts comma-separated alternatives relative to the repository root; flat `{a,b}` groups expand (no brace escapes; at most 64 per pattern and 256 paths in total), while comma-free groups such as `{id}` stay literal. In a comma list, `a{b.go,c.go` is an unclosed group and is refused. A literal file or directory selects that path and its descendants. Wildcards use the same rules as `search.files`'s `glob` and `fidelity_globs`:
 
 - `*_test.go` matches basenames at any depth. `internal/analysis/*_test.go` selects direct children, and `internal/analysis/**/*_test.go` includes nested directories.
 - `*` and `?` stay within a segment. A whole `**` spans zero or more segments. Both `internal/*` and `internal/**` select the entire subtree.
