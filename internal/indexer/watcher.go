@@ -2879,7 +2879,8 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	// what the old code split across inExcludedDir + isExcluded. The rules
 	// run first: they are cheap, and an excluded path was never indexed, so
 	// it has no rows the confinement check below could need to purge.
-	if info, err := os.Lstat(path); w.isExcludedByRules(path, info, err) {
+	info, err := os.Lstat(path)
+	if w.isExcludedByRules(path, info, err) {
 		return
 	}
 
@@ -2894,31 +2895,26 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		return
 	}
 
+	// Scan for files that predate the directory watch. A move into the
+	// tree carries Create even when pickKind gives Rename priority. On
+	// Linux restoring permissions can reveal a tree inotify skipped.
 	kind := pickKind(event.Types)
-	if kind == "" {
-		return
-	}
-
-	// Directory events. fswatcher with WatchNested attaches the watch
-	// for a new directory itself, so we never re-attach. But on Linux
-	// inotify that watch lands only AFTER the directory's create event is
-	// read, so a file written into the directory in that gap fires no
-	// event and would stay invisible until the hourly janitor. When the
-	// event carries a Create, scan the new directory's subtree on disk so
-	// those pre-watch files are picked up regardless of whether an event
-	// ever fired ("watch first, then scan": files created after the watch
-	// fire normal events, files created before are caught by the scan,
-	// and the overlap is at worst a redundant idempotent re-index). A dir
-	// event without a Create — a bare mtime bump on an existing dir —
-	// needs no scan: entry changes inside it fire their own file events.
-	// Either way the directory event itself reaches no indexer logic.
-	if kind == ChangeCreated || kind == ChangeModified {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			if hasEventType(event.Types, fswatcher.EventCreate) {
+	discover := hasEventType(event.Types, fswatcher.EventCreate) ||
+		runtime.GOOS == "linux" && hasEventType(event.Types, fswatcher.EventChmod)
+	if discover || kind == ChangeModified {
+		// Reuse the exclusion check's Lstat unless the path is a link.
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			info, err = os.Stat(path)
+		}
+		if err == nil && info.IsDir() {
+			if discover {
 				w.enqueueDirScan(path)
 			}
 			return
 		}
+	}
+	if kind == "" {
+		return
 	}
 
 	// Removals must still evict previously indexed files.
