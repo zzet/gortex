@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,8 +127,8 @@ func TestManifestIncrementalParsedRootManifests(t *testing.T) {
 				"app.py":         "import requests\n",
 			},
 			updated:   "[project]\nname = \"app\"\ndependencies = [\"requests==2.32.0\"]\n",
-			oldModule: modules.ModuleNodeID("pypi", "requests", "2.31.0"),
-			newModule: modules.ModuleNodeID("pypi", "requests", "2.32.0"),
+			oldModule: modules.ModuleNodeID("pypi", "requests", "==2.31.0"),
+			newModule: modules.ModuleNodeID("pypi", "requests", "==2.32.0"),
 		},
 		{
 			name:     "requirements.txt",
@@ -137,8 +138,8 @@ func TestManifestIncrementalParsedRootManifests(t *testing.T) {
 				"app.py":           "import requests\n",
 			},
 			updated:   "requests==2.32.0\n",
-			oldModule: modules.ModuleNodeID("pypi", "requests", "2.31.0"),
-			newModule: modules.ModuleNodeID("pypi", "requests", "2.32.0"),
+			oldModule: modules.ModuleNodeID("pypi", "requests", "==2.31.0"),
+			newModule: modules.ModuleNodeID("pypi", "requests", "==2.32.0"),
 		},
 		{
 			name:     "Cargo.toml",
@@ -173,7 +174,7 @@ func TestManifestIncrementalParsedRootManifests(t *testing.T) {
 			oldModule: modules.ModuleNodeID("composer", "monolog/monolog", "^2.0"),
 			newModule: modules.ModuleNodeID("composer", "monolog/monolog", "^3.0"),
 			wantMeta:  "php_autoload_roots",
-			wantVal:   "Acme\\=>src/",
+			wantVal:   "Acme=>src",
 		},
 	}
 
@@ -452,4 +453,99 @@ func TestManifestIncrementalRespectsModulesCoverageFlag(t *testing.T) {
 	assert.Empty(t, collectGraphEdges(store, graph.EdgeDependsOnModule))
 	assert.Empty(t, collectGraphEdges(store, graph.EdgePackageWorkspaceMember))
 	assert.Empty(t, collectWorkspaceRootIDs(store))
+}
+
+func TestManifestSaveTransitions(t *testing.T) {
+	const rootJSON = `{"name":"app","workspaces":["packages/*"],"dependencies":{"react":"19.0.0"}}`
+	const lock = `{"lockfileVersion":3,"packages":{"node_modules/react":{"version":"19.0.0"}}}`
+	for _, tc := range []struct {
+		name, path string
+		initial    map[string]string
+		edits      []string
+	}{
+		{"npm", "package.json", map[string]string{"package.json": rootJSON, "packages/x/package.json": `{"name":"x"}`, "index.ts": "import React from 'react'\nexport const x=React\n"}, []string{`{"name":"app","workspaces":["packages/*"]}`, rootJSON, "", rootJSON}},
+		{"shared", "package-lock.json", map[string]string{"package.json": rootJSON, "package-lock.json": lock, "index.ts": "import React from 'react'\nexport const x=React\n"}, []string{strings.Replace(lock, "19.0.0", "20.0.0", 1), lock, "", lock}},
+		{"go", "go.mod", map[string]string{"go.mod": "module example.org/app\n\nrequire example.org/lib v1.0.0\n", "main.go": "package main\nimport _ \"example.org/lib\"\n"}, []string{"module example.org/app\n\nrequire example.org/lib v1.1.0\n", "module example.org/app\n"}},
+		{"pnpm", "packages/y/package.json", map[string]string{"pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n", "packages/y/package.json": `{"name":"y"}`}, []string{`{"name":"y","version":"1.1.0"}`, "", `{"name":"y"}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeManifestTree(t, root, tc.initial, time.Time{})
+			cfg := config.Default().Index
+			cfg.Workers = 1
+			idx, store := openManifestTestIndexer(t, root, "", cfg)
+			for i, src := range tc.edits {
+				file := filepath.Join(root, tc.path)
+				if src == "" {
+					require.NoError(t, os.Remove(file))
+					delete(tc.initial, tc.path)
+					idx.EvictFile(file)
+				} else {
+					tc.initial[tc.path] = src
+					writeManifestTree(t, root, map[string]string{tc.path: src}, time.Now().Add(time.Duration(i+1)*time.Second))
+					require.NoError(t, idx.IndexFile(file))
+				}
+				freshRoot := t.TempDir()
+				writeManifestTree(t, freshRoot, tc.initial, time.Time{})
+				_, fresh := openManifestTestIndexer(t, freshRoot, "", cfg)
+				assertGraphMatchesFreshManifestState(t, store, fresh, tc.name)
+				for _, e := range store.AllEdges() {
+					if e.Kind == graph.EdgeDependsOnModule {
+						require.NotNil(t, store.GetNode(e.To), "dangling target %s", e.To)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestManifestSavePreservesServerLink(t *testing.T) {
+	root := t.TempDir()
+	const lock = `{"lockfileVersion":3,"packages":{"node_modules/react":{"version":"19.0.0"}}}`
+	tree := map[string]string{
+		".mcp.json":         `{"mcpServers":{"test":{"command":"npx","args":["react@19.0.0"]}}}`,
+		"package-lock.json": lock,
+		"package.json":      `{"name":"app"}`,
+	}
+	writeManifestTree(t, root, tree, time.Time{})
+	cfg := config.Default().Index
+	cfg.Workers = 1
+	idx, db := openManifestTestIndexer(t, root, "repo", cfg)
+	serverLink := "repo/mcp::server::.mcp.json::test -> repo/" + modules.ModuleNodeID("npm", "react", "19.0.0")
+	require.Contains(t, collectGraphEdges(db, graph.EdgeDependsOnModule), serverLink)
+	for i, edit := range []struct{ name, src string }{
+		{"package.json", `{"name":"renamed"}`},
+		{"package-lock.json", lock + "\n"},
+		{"package-lock.json", strings.Replace(lock, "19.0.0", "20.0.0", 1)},
+	} {
+		writeManifestTree(t, root, map[string]string{edit.name: edit.src}, time.Now().Add(time.Duration(i+1)*time.Second))
+		require.NoError(t, idx.IndexFile(filepath.Join(root, edit.name)))
+		require.Contains(t, collectGraphEdges(db, graph.EdgeDependsOnModule), serverLink)
+		require.NotNil(t, db.GetNode("repo/"+modules.ModuleNodeID("npm", "react", "19.0.0")))
+	}
+}
+
+func TestManifestWarmAdditions(t *testing.T) {
+	for _, tc := range []struct{ path, initial, extended string }{
+		{"package.json", `{"name":"app","dependencies":{"a":"1"}}`, `{"name":"app","dependencies":{"a":"1","b":"2"}}`},
+		{"package-lock.json", `{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1"}}}`, `{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1"},"node_modules/b":{"version":"2"}}}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			root := t.TempDir()
+			writeManifestTree(t, root, map[string]string{tc.path: tc.initial, "app.ts": "import b from 'b'\nexport const x=b\n"}, time.Time{})
+			cfg := config.Default().Index
+			cfg.Workers = 1
+			idx, db := openManifestTestIndexer(t, root, "", cfg)
+			for i, src := range []string{tc.initial + "\n", tc.extended, tc.extended, tc.initial} {
+				writeManifestTree(t, root, map[string]string{tc.path: src}, time.Now().Add(time.Duration(i+1)*time.Second))
+				require.NoError(t, idx.IndexFile(filepath.Join(root, tc.path)))
+				want := []string{tc.path + " -> module::npm:a@1"}
+				if src == tc.extended {
+					want = append(want, tc.path+" -> module::npm:b@2", "app.ts::import::b -> module::npm:b@2")
+					sort.Strings(want)
+				}
+				require.Equal(t, want, collectGraphEdges(db, graph.EdgeDependsOnModule))
+			}
+		})
+	}
 }

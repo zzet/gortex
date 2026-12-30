@@ -18,52 +18,23 @@ func isWorkspaceManifestRelPath(relPath string) bool {
 	return isRootWorkspaceManifestRelPath(rel) || path.Base(rel) == "package.json" || path.Base(rel) == "Cargo.toml"
 }
 
-func (idx *Indexer) evictSyntheticNodesByIDs(ids []string) {
-	if len(ids) == 0 {
-		return
+// Workspace roots have a real manifest FilePath. Retire their exact IDs
+// alongside the member being replaced, never the root file's other rows.
+func (idx *Indexer) workspaceReplacementIDs(rel string) []string {
+	if !isWorkspaceManifestRelPath(rel) || !idx.config.Coverage.IsEnabled("modules") {
+		return nil
 	}
-	if evicter, ok := idx.graph.(graph.PathlessNodeBatchEvicter); ok {
-		evicter.EvictPathlessNodesByIDs(ids)
-		return
+	if _, ok := idx.graph.(graph.FileIdentityBatchEvicter); !ok {
+		return nil
 	}
-	var edges []*graph.Edge
-	for _, out := range idx.graph.GetOutEdgesByNodeIDs(ids) {
-		edges = append(edges, out...)
-	}
-	for _, in := range idx.graph.GetInEdgesByNodeIDs(ids) {
-		edges = append(edges, in...)
-	}
-	if len(edges) > 0 {
-		graph.RemoveEdgesExact(idx.graph, edges)
-	}
-}
-
-func (idx *Indexer) evictPackageWorkspace() {
-	candidates := []string{
-		idx.prefixPath(modules.WorkspaceRootNodeID(modules.WorkspaceNPM, ".")),
-		idx.prefixPath(modules.WorkspaceRootNodeID(modules.WorkspacePnpm, ".")),
-		idx.prefixPath(modules.WorkspaceRootNodeID(modules.WorkspaceCargo, ".")),
-	}
-	existing := idx.graph.GetNodesByIDs(candidates)
-	ids := make([]string, 0, len(candidates))
-	for _, id := range candidates {
-		if n := existing[id]; n != nil && n.RepoPrefix == idx.repoPrefix {
+	var ids []string
+	for _, eco := range []modules.WorkspaceEcosystem{modules.WorkspaceNPM, modules.WorkspacePnpm, modules.WorkspaceCargo} {
+		id := idx.prefixPath(modules.WorkspaceRootNodeID(eco, "."))
+		if n := idx.graph.GetNode(id); n != nil && n.RepoPrefix == idx.repoPrefix && n.FilePath != idx.prefixPath(rel) {
 			ids = append(ids, id)
 		}
 	}
-	idx.evictSyntheticNodesByIDs(ids)
-}
-
-func (idx *Indexer) refreshPackageWorkspace() {
-	idx.refreshPackageWorkspaceExcluding()
-}
-
-func (idx *Indexer) refreshPackageWorkspaceExcluding(excluded ...string) {
-	if !idx.config.Coverage.IsEnabled("modules") {
-		return
-	}
-	idx.evictPackageWorkspace()
-	idx.extractPackageWorkspaceExcluding(excluded...)
+	return ids
 }
 
 // extractPackageWorkspace detects whether this repo's root is a
@@ -80,11 +51,7 @@ func (idx *Indexer) refreshPackageWorkspaceExcluding(excluded ...string) {
 // Run from extractExternalModules, after the per-manifest module
 // extraction, so member manifest file nodes the module pass may have
 // created already exist and may carry target metadata.
-func (idx *Indexer) extractPackageWorkspace() {
-	idx.extractPackageWorkspaceExcluding()
-}
-
-func (idx *Indexer) extractPackageWorkspaceExcluding(excluded ...string) {
+func (idx *Indexer) extractPackageWorkspace(excluded ...string) {
 	if !idx.config.Coverage.IsEnabled("modules") {
 		return
 	}

@@ -3,6 +3,7 @@ package indexer
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
 	"slices"
@@ -238,13 +239,7 @@ func splitIncrementalContractManifests(idx *Indexer, files []string) (sources, m
 // one bounded pass. go.mod module edges are rebuilt from the manifest and the
 // repo's KindImport projection; go.work has no contract artifacts of its own.
 func (idx *Indexer) refreshIncrementalContractManifests(files []string) (DerivedInvalidationPlan, []string) {
-	plan, failed, _ := idx.refreshIncrementalContractManifestsWithEcosystems(files)
-	return plan, failed
-}
-
-func (idx *Indexer) refreshIncrementalContractManifestsWithEcosystems(files []string) (DerivedInvalidationPlan, []string, map[string]struct{}) {
 	var plan DerivedInvalidationPlan
-	refreshedEcosystems := make(map[string]struct{})
 	files = appendUniqueSorted(nil, files...)
 	receipts := make([]fileReadReceipt, 0, len(files))
 	failed := make([]string, 0)
@@ -264,12 +259,12 @@ func (idx *Indexer) refreshIncrementalContractManifestsWithEcosystems(files []st
 			if err := journal.prepare(journal.ctx, idx, graphPath, "manifest", src, nil, false); err != nil {
 				idx.contractRestatementErr = err
 				idx.noteFileIndexFailure(absPath, err)
-				return plan, append(failed, absPath), refreshedEcosystems
+				return plan, append(failed, absPath)
 			}
 			if err := journal.begin([]string{graphPath}); err != nil {
 				idx.contractRestatementErr = err
 				idx.noteFileIndexFailure(absPath, err)
-				return plan, append(failed, absPath), refreshedEcosystems
+				return plan, append(failed, absPath)
 			}
 		}
 		switch rel := filepath.ToSlash(relPath); {
@@ -277,12 +272,12 @@ func (idx *Indexer) refreshIncrementalContractManifestsWithEcosystems(files []st
 			if idx.config.Coverage.IsEnabled("modules") {
 				dependencies := idx.storedGoModDependencies(graphPath)
 				coChange := idx.coChangeLinks(graphPath)
+				save := idx.priorManifestLinks(graphPath, idx.graph.GetFileNodes(graphPath))
 				idx.graph.EvictFile(graphPath)
-				idx.removeStaleImportModuleEdges("go")
 				idx.extractOneModuleManifestSource(relPath, src, modules.ParseGoMod, readGoModModulePath)
 				idx.graph.AddBatch(nil, coChange)
+				idx.restoreManifestLinks(save, nil)
 				plan.Files = append(plan.Files, idx.restoreGoModDependencies(graphPath, src, dependencies)...)
-				refreshedEcosystems["go"] = struct{}{}
 			}
 			plan.Flags |= DerivedInvalidatesImports | DerivedInvalidatesContracts
 		case path.Base(rel) == "go.mod":
@@ -303,13 +298,11 @@ func (idx *Indexer) refreshIncrementalContractManifestsWithEcosystems(files []st
 			}
 			if idx.config.Coverage.IsEnabled("modules") {
 				coChange := idx.coChangeLinks(graphPath)
+				save := idx.priorManifestLinks(graphPath, idx.graph.GetFileNodes(graphPath))
 				idx.graph.EvictFile(graphPath)
-				idx.refreshEcosystemManifests(spec.ecosystem, map[string][]byte{spec.path: src}, nil)
+				idx.extractOneModuleManifestSource(rel, src, spec.parse, spec.ownPathFromSrc)
 				idx.graph.AddBatch(nil, coChange)
-				refreshedEcosystems[spec.ecosystem] = struct{}{}
-				if isWorkspaceManifestRelPath(rel) {
-					idx.refreshPackageWorkspace()
-				}
+				idx.restoreManifestLinks(save, nil)
 			}
 			plan.Flags |= DerivedInvalidatesImports
 		}
@@ -321,204 +314,313 @@ func (idx *Indexer) refreshIncrementalContractManifestsWithEcosystems(files []st
 	_, stale := idx.recordFileReadVersionsBatched(receipts)
 	failed = append(failed, stale...)
 	plan.Files = appendUniqueSorted(nil, plan.Files...)
-	return plan, appendUniqueSorted(nil, failed...), refreshedEcosystems
+	return plan, appendUniqueSorted(nil, failed...)
 }
 
-func (idx *Indexer) removeStaleImportModuleEdges(ecosystem string) {
-	if ecosystem == "" {
+type manifestSave struct {
+	specs  []modules.Spec
+	own    string
+	legacy []*graph.Edge
+	links  []*graph.Edge
+}
+
+// npmInput is immutable after publication. A module path with two
+// providers cannot safely be handled as an append-only change.
+type npmInput struct {
+	path, hash, own string
+	workspace       []string
+	specs           []modules.Spec
+	added           []modules.Spec
+}
+
+func npmSnapshot(path, hash string, src []byte, specs []modules.Spec) *npmInput {
+	n := &npmInput{path: path, hash: hash, specs: specs}
+	if path == "package.json" {
+		n.own = readPackageJSONOwnName(src)
+		n.workspace = modules.ParsePackageJSONWorkspaces(src)
+	}
+	return n
+}
+
+func (idx *Indexer) rememberNPM(rel string, src []byte, specs []modules.Spec) {
+	if rel != "package.json" && rel != "package-lock.json" {
 		return
 	}
-	importNodes := idx.repoImportNodes()
-	if len(importNodes) == 0 {
-		return
+	input := npmSnapshot(rel, contentHashForSource(src), src, specs)
+	idx.preparedMu.Lock()
+	defer idx.preparedMu.Unlock()
+	if idx.npmInputs == nil {
+		idx.npmInputs = make(map[string]*npmInput)
 	}
-	ids := make([]string, 0, len(importNodes))
-	for _, n := range importNodes {
-		if n != nil && n.ID != "" {
+	idx.npmInputs[rel] = input
+}
+
+// A parser-inert edit may still add dependencies. Keep all existing rows
+// only when every old declaration, owner and workspace glob survives.
+func (idx *Indexer) inertManifest(filePath, graphPath string) (*npmInput, bool) {
+	reader, ok := idx.graph.(graph.FileMetaPathReader)
+	if !ok {
+		return nil, false
+	}
+	rows, err := reader.FileMetasByPaths(idx.repoPrefix, []string{graphPath})
+	if err != nil {
+		return nil, false
+	}
+	idx.preparedMu.Lock()
+	p := idx.prepared[filePath]
+	old := idx.npmInputs[idx.relKey(filePath)]
+	idx.preparedMu.Unlock()
+	if p == nil {
+		return nil, false
+	}
+	hash := contentHashForSource(p.src)
+	prior := rows[graphPath].ContentHash
+	if prior == hash {
+		return nil, true
+	}
+	if old == nil || old.hash != prior {
+		return nil, false
+	}
+	manifest, _ := rootManifestForRelPath(p.relPath)
+	next := npmSnapshot(p.relPath, hash, p.src, manifest.parse(p.src))
+	if old.own != next.own || !slices.Equal(old.workspace, next.workspace) {
+		return nil, false
+	}
+	if slices.Equal(old.specs, next.specs) {
+		return next, true
+	}
+	if len(next.specs) <= len(old.specs) {
+		return nil, false
+	}
+	byPath := modules.SpecsByPath(next.specs)
+	if len(byPath) != len(next.specs) {
+		return nil, false
+	}
+	for _, spec := range old.specs {
+		if current, ok := byPath[spec.Path]; !ok || current != spec {
+			return nil, false
+		}
+		delete(byPath, spec.Path)
+	}
+	// A broader or narrower provider can change a longest-prefix match.
+	// Check prefixes in both directions without comparing every pair.
+	oldPaths := modules.SpecsByPath(old.specs)
+	for _, prev := range old.specs {
+		if modules.ImportProvider(prev.Path, byPath, "").Path != "" {
+			return nil, false
+		}
+	}
+	for _, spec := range next.specs {
+		if _, added := byPath[spec.Path]; !added {
+			continue
+		}
+		if modules.ImportProvider(spec.Path, oldPaths, "").Path != "" {
+			return nil, false
+		}
+		next.added = append(next.added, spec)
+	}
+	return next, true
+}
+
+func (idx *Indexer) applyNPMAdditions(n *npmInput) {
+	if len(n.added) > 0 {
+		nodes, edges := modules.BuildGraphArtifacts(n.path, n.added)
+		idx.applyRepoPrefix(nodes, edges)
+		idx.graph.AddBatch(nodes, edges)
+		modules.LinkImportsIn(idx.graph, idx.repoImportNodes(), n.added, n.own)
+	}
+	idx.preparedMu.Lock()
+	idx.npmInputs[n.path] = n
+	idx.preparedMu.Unlock()
+}
+
+func (idx *Indexer) captureManifest(batch *reparsePendingEnrichmentBatch, rel string, prior []*graph.Node) *manifestSave {
+	if !isRootModuleManifestRelPath(rel) || !idx.config.Coverage.IsEnabled("modules") {
+		return nil
+	}
+	if batch.manifests == nil {
+		batch.manifests = make(map[string]*manifestSave)
+	}
+	save := idx.priorManifestLinks(idx.prefixPath(rel), prior)
+	batch.manifests[rel] = &save
+	return &save
+}
+
+// A file replacement removes incoming edges too. Only the old owner's
+// modules need inspection. No sibling lockfile or repo-wide import scan.
+func (idx *Indexer) priorManifestLinks(path string, prior []*graph.Node) manifestSave {
+	var ids []string
+	for _, n := range prior {
+		if n != nil && n.Kind == graph.KindModule && n.FilePath == path {
 			ids = append(ids, n.ID)
 		}
 	}
+	var save manifestSave
 	if len(ids) == 0 {
-		return
+		return save
 	}
-	rawPrefix := "module::" + ecosystem + ":"
-	prefixedPrefix := idx.prefixPath(rawPrefix)
-	var stale []*graph.Edge
-	for _, edges := range idx.graph.GetOutEdgesByNodeIDs(ids) {
-		for _, e := range edges {
-			if e == nil || e.Kind != graph.EdgeDependsOnModule {
-				continue
-			}
-			if strings.HasPrefix(e.To, rawPrefix) || strings.HasPrefix(e.To, prefixedPrefix) {
-				stale = append(stale, e)
+	if idx.repoPrefix != "" {
+		// Older stores linked prefixed imports to raw module IDs. Limit
+		// cleanup to those precise IDs and this repo's import nodes.
+		raw := make([]string, 0, len(ids))
+		for _, id := range ids {
+			raw = append(raw, strings.TrimPrefix(id, idx.repoPrefix+"/"))
+		}
+		for _, list := range idx.graph.GetInEdgesByNodeIDs(raw) {
+			for _, e := range list {
+				if e.Kind == graph.EdgeDependsOnModule && strings.HasPrefix(e.From, idx.repoPrefix+"/") {
+					save.legacy = append(save.legacy, e)
+				}
 			}
 		}
 	}
-	if len(stale) > 0 {
+	for _, list := range idx.graph.GetInEdgesByNodeIDs(ids) {
+		for _, e := range list {
+			if e.Kind == graph.EdgeDependsOnModule && e.From != path {
+				save.links = append(save.links, e)
+			}
+		}
+	}
+	return save
+}
+
+// Restore independent writers only if the target still exists. When a
+// shared ID loses its owner, recover that ID from its surviving manifest.
+func (idx *Indexer) restoreManifestLinks(save manifestSave, changed map[string]*manifestSave) {
+	if len(save.links)+len(save.legacy) == 0 {
+		return
+	}
+	var ids, legacyImports []string
+	for _, e := range save.legacy {
+		legacyImports = append(legacyImports, e.From)
+		ids = append(ids, e.From, idx.prefixPath(e.To))
+	}
+	for _, e := range save.links {
+		ids = append(ids, e.From, e.To)
+	}
+	nodes := idx.graph.GetNodesByIDs(appendUniqueSorted(nil, ids...))
+	// An import is re-resolved from the new specs. A surviving sibling
+	// declaration can still supply a module removed by the saved file.
+	missing := make(map[string]map[string]bool)
+	for _, e := range save.links {
+		from := nodes[e.From]
+		if nodes[e.To] != nil || from == nil {
+			continue
+		}
+		rel, ok := idx.graphPathRelKey(from.FilePath)
+		if !ok || changed[rel] != nil {
+			continue
+		}
+		if (from.Kind == graph.KindFile && isRootModuleManifestRelPath(rel)) || from.Language == "mcp_config" {
+			if missing[rel] == nil {
+				missing[rel] = make(map[string]bool)
+			}
+			missing[rel][e.To] = true
+		}
+	}
+	var recovered []*graph.Node
+	for _, rel := range slices.Sorted(maps.Keys(missing)) {
+		src, err := idx.readModuleManifest(rel)
+		if err != nil || src == nil {
+			continue
+		}
+		var candidates []*graph.Node
+		if m, ok := rootManifestForRelPath(rel); ok {
+			candidates, _ = modules.BuildGraphArtifacts(rel, m.parse(src))
+		} else if ext, ok := idx.registry.GetByLanguage("mcp_config"); ok {
+			if result, err := ext.Extract(rel, src); err == nil && result != nil {
+				candidates = result.Nodes
+			}
+		}
+		idx.applyRepoPrefix(candidates, nil)
+		for _, n := range candidates {
+			if n.Kind == graph.KindModule && missing[rel][n.ID] && nodes[n.ID] == nil {
+				nodes[n.ID] = n
+				recovered = append(recovered, n)
+			}
+		}
+	}
+	var links []*graph.Edge
+	for _, e := range save.links {
+		from, target := nodes[e.From], nodes[e.To]
+		if from == nil || target == nil {
+			continue
+		}
+		rel, _ := idx.graphPathRelKey(from.FilePath)
+		if changed[rel] != nil {
+			continue
+		}
+		if from.Kind == graph.KindImport {
+			owner, _ := idx.graphPathRelKey(target.FilePath)
+			if !missing[owner][e.To] || target.Language == "mcp_config" {
+				continue
+			}
+		}
+		links = append(links, e)
+	}
+	if len(links) > 0 {
+		idx.graph.AddBatch(recovered, links)
+	}
+	if len(legacyImports) > 0 {
+		out := idx.graph.GetOutEdgesByNodeIDs(legacyImports)
+		var stale []*graph.Edge
+		for _, e := range save.legacy {
+			from := nodes[e.From]
+			if from == nil || from.Kind != graph.KindImport || from.RepoPrefix != idx.repoPrefix {
+				continue
+			}
+			target := idx.prefixPath(e.To)
+			if nodes[target] == nil || slices.ContainsFunc(out[e.From], func(dep *graph.Edge) bool { return dep.Kind == graph.EdgeDependsOnModule && dep.To == target }) {
+				stale = append(stale, e)
+			}
+		}
 		graph.RemoveEdgesExact(idx.graph, stale)
 	}
 }
 
-func (idx *Indexer) refreshEcosystemManifests(
-	ecosystem string,
-	overrides map[string][]byte,
-	excluded map[string]struct{},
-) {
-	if !idx.config.Coverage.IsEnabled("modules") || ecosystem == "" {
-		return
-	}
-	var specs []rootManifest
-	for _, spec := range rootManifests() {
-		if spec.ecosystem == ecosystem {
-			specs = append(specs, spec)
-		}
-	}
-	if len(specs) == 0 {
-		return
-	}
-	var staleModuleIDs []string
-	var staleEdges []*graph.Edge
-	for _, spec := range specs {
-		graphPath := idx.prefixPath(spec.path)
-		for _, n := range idx.graph.GetFileNodes(graphPath) {
-			if n != nil && n.Kind == graph.KindModule {
-				staleModuleIDs = append(staleModuleIDs, n.ID)
-			}
-		}
-		for _, e := range idx.graph.GetOutEdges(graphPath) {
-			if e != nil && e.Kind == graph.EdgeDependsOnModule {
-				staleEdges = append(staleEdges, e)
-			}
-		}
-	}
-	if len(staleEdges) > 0 {
-		graph.RemoveEdgesExact(idx.graph, staleEdges)
-	}
-	if len(staleModuleIDs) > 0 {
-		idx.evictSyntheticNodesByIDs(staleModuleIDs)
-	}
-	idx.removeStaleImportModuleEdges(ecosystem)
-	for _, spec := range specs {
-		if _, skip := excluded[spec.path]; skip {
-			continue
-		}
-		var src []byte
-		var ok bool
-		if overrides != nil {
-			src, ok = overrides[spec.path]
-		}
-		if !ok {
-			var err error
-			src, err = idx.readModuleManifest(spec.path)
-			if err != nil {
-				idx.logger.Warn("indexer: skipping unreadable module manifest", zap.Error(err))
-				continue
-			}
-			if src == nil {
-				continue
-			}
-		}
-		idx.extractOneModuleManifestSource(spec.path, src, spec.parse, spec.ownPathFromSrc)
-	}
-}
-
-func (idx *Indexer) refreshIncrementalParsedManifests(
-	sourceStaleFiles, reparsedFiles, deletedFiles, failedFiles, unreadFiles []string,
-	refreshedEcosystems map[string]struct{},
-) (DerivedInvalidationPlan, []string) {
-	var plan DerivedInvalidationPlan
-	if !idx.config.Coverage.IsEnabled("modules") {
-		return plan, nil
-	}
-	skip := make(map[string]struct{}, len(failedFiles)+len(unreadFiles))
-	for _, p := range failedFiles {
-		skip[filepath.Clean(p)] = struct{}{}
-	}
-	for _, p := range unreadFiles {
-		skip[filepath.Clean(p)] = struct{}{}
-	}
-	reparsedSet := make(map[string]struct{}, len(reparsedFiles))
-	for _, p := range reparsedFiles {
-		reparsedSet[filepath.Clean(p)] = struct{}{}
-	}
-
-	ecosystems := make(map[string]struct{})
-	refreshWorkspace := false
-
-	for _, absPath := range sourceStaleFiles {
-		cleaned := filepath.Clean(absPath)
-		if _, isSkipped := skip[cleaned]; isSkipped {
-			continue
-		}
-		rel, ok := idx.repoRelSlash(absPath)
-		if !ok {
-			continue
-		}
-		if spec, isMod := rootManifestForRelPath(rel); isMod {
-			if _, done := refreshedEcosystems[spec.ecosystem]; !done {
-				ecosystems[spec.ecosystem] = struct{}{}
-			}
-			plan.Files = append(plan.Files, idx.prefixPath(rel))
-			plan.Flags |= DerivedInvalidatesImports
-		}
-		if isRootWorkspaceManifestRelPath(rel) {
-			refreshWorkspace = true
-			plan.Files = append(plan.Files, idx.prefixPath(rel))
-			plan.Flags |= DerivedInvalidatesImports
-		} else if isWorkspaceManifestRelPath(rel) {
-			if _, wasReparsed := reparsedSet[cleaned]; wasReparsed {
-				refreshWorkspace = true
-			}
-		}
-	}
-
-	for _, rel := range deletedFiles {
-		rel = filepath.ToSlash(rel)
-		if spec, isMod := rootManifestForRelPath(rel); isMod {
-			if _, done := refreshedEcosystems[spec.ecosystem]; !done {
-				ecosystems[spec.ecosystem] = struct{}{}
-			}
-			plan.Flags |= DerivedInvalidatesImports
-		}
-		if isWorkspaceManifestRelPath(rel) {
-			refreshWorkspace = true
-			plan.Flags |= DerivedInvalidatesImports
-		}
-	}
-
-	if len(ecosystems) > 0 {
-		ecoList := make([]string, 0, len(ecosystems))
-		for eco := range ecosystems {
-			ecoList = append(ecoList, eco)
-		}
-		sort.Strings(ecoList)
-		for _, eco := range ecoList {
-			idx.refreshEcosystemManifests(eco, nil, nil)
-		}
-	}
-	if refreshWorkspace {
-		idx.refreshPackageWorkspace()
-	}
-	plan.Files = appendUniqueSorted(nil, plan.Files...)
-	return plan, nil
-}
-
-func (idx *Indexer) refreshManifestsAfterEviction(relPath string, plan *DerivedInvalidationPlan) {
+func (idx *Indexer) refreshParsedManifests(batch *reparsePendingEnrichmentBatch, reparsed, deleted []string, plan *DerivedInvalidationPlan) {
 	if !idx.config.Coverage.IsEnabled("modules") {
 		return
 	}
-	rel := filepath.ToSlash(relPath)
-	if spec, ok := rootManifestForRelPath(rel); ok {
-		idx.refreshEcosystemManifests(spec.ecosystem, nil, map[string]struct{}{spec.path: {}})
-		if plan != nil {
-			plan.Flags |= DerivedInvalidatesImports
+	workspace := false
+	var saves []manifestSave
+	var imports []*graph.Node
+	for _, abs := range reparsed {
+		rel := idx.relKey(abs)
+		workspace = workspace || isWorkspaceManifestRelPath(rel)
+		if m, ok := rootManifestForRelPath(rel); ok {
+			save, ok := batch.manifests[rel]
+			if !ok {
+				src, err := idx.readModuleManifest(rel)
+				if err != nil || src == nil {
+					continue
+				}
+				idx.extractOneModuleManifestSource(rel, src, m.parse, m.ownPathFromSrc)
+				continue
+			}
+			if len(save.specs) > 0 {
+				if imports == nil {
+					imports = idx.repoImportNodes()
+				}
+				modules.LinkImportsIn(idx.graph, imports, save.specs, save.own)
+			}
+			saves = append(saves, *save)
 		}
 	}
-	if isWorkspaceManifestRelPath(rel) {
-		idx.refreshPackageWorkspaceExcluding(rel)
-		if plan != nil {
-			plan.Flags |= DerivedInvalidatesImports
+	for _, rel := range deleted {
+		workspace = workspace || isWorkspaceManifestRelPath(rel)
+		if save, ok := batch.manifests[rel]; ok {
+			saves = append(saves, *save)
 		}
+	}
+	for _, save := range saves {
+		idx.restoreManifestLinks(save, batch.manifests)
+	}
+	if workspace {
+		idx.extractPackageWorkspace(deleted...)
+	}
+	if workspace || len(saves) > 0 {
+		plan.Flags |= DerivedInvalidatesImports
 	}
 }
 

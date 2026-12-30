@@ -15,6 +15,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -539,8 +540,20 @@ func (idx *Indexer) reindexIncrementalChunk(
 	for i, filePath := range files {
 		graphPaths[i] = idx.prefixPath(idx.relKey(filePath))
 	}
-	priorByFile := idx.graph.GetFileNodesByPaths(graphPaths)
 	legacyByFile := idx.legacyNodesByPath(graphPaths)
+	// A single lockfile may own thousands of modules. An inert decision
+	// reads only the file stamps. Load the whole frontier before any
+	// structural work, including fallbacks and forced reparses.
+	var priorByFile map[string][]*graph.Node
+	if len(files) == 1 && graphPaths[0] == idx.prefixPath("package-lock.json") && len(legacyByFile) == 0 && idx.priorFingerprints == nil && idx.config.Coverage.IsEnabled("modules") {
+		if file := idx.graph.GetNode(graphPaths[0]); file != nil && file.Kind == graph.KindFile {
+			priorByFile = map[string][]*graph.Node{graphPaths[0]: {file}}
+		}
+	}
+	deferredPrior := priorByFile != nil
+	if !deferredPrior {
+		priorByFile = idx.graph.GetFileNodesByPaths(graphPaths)
+	}
 	priorTiming.complete(nil)
 	parseTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "chunk_parse",
 		zap.Int("candidate_files", len(files)), zap.Bool("includes_admission_wait", true))
@@ -631,12 +644,18 @@ func (idx *Indexer) reindexIncrementalChunk(
 		// structural stage whatever its fingerprints say
 		// (deletion_importers.go).
 		forced := idx.forceReparse(filePath) || len(legacyIDs) > 0
-		manifestRefresh := idx.config.Coverage.IsEnabled("modules") && (idx.isRootModuleManifest(filePath) || idx.isRootWorkspaceManifest(filePath))
+		// Parser fingerprints can omit dependency versions. Retain the inert path
+		// when the stored content hash proves the manifest bytes are identical.
+		rootManifest := idx.config.Coverage.IsEnabled("modules") && (idx.isRootModuleManifest(filePath) || idx.isRootWorkspaceManifest(filePath))
 		resolutionStale := idx.inputsStaleForFile(idx.relKey(filePath)) || importsAffectBinding(graphPath) && probeOK && importSurfaceChanged(storedDerived, probe.derived)
-		inert := !manifestRefresh && !resolutionStale && probeOK && storedGraph.semantic != "" &&
+		inert := !resolutionStale && probeOK && storedGraph.semantic != "" &&
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&
 			unchangedProbeContractInputs(priorNodes, probe)
+		var npm *npmInput
+		if inert && rootManifest && !forced {
+			npm, inert = idx.inertManifest(filePath, graphPath)
+		}
 		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil &&
 			!idx.forceReparseDropsResolutions(filePath) && !idx.isDeletionImporter(filePath) &&
 			!idx.importsDeleted(filePath) {
@@ -668,6 +687,11 @@ func (idx *Indexer) reindexIncrementalChunk(
 			}
 		}
 		if !forced && inert {
+			if npm != nil {
+				// Only manifest attribution changed. No source import or
+				// framework binding was replaced by this additive write.
+				idx.applyNPMAdditions(npm)
+			}
 			if _, kept := inertMeta[filePath]; !kept {
 				if prepared, ok := idx.takePreparedSnapshot(filePath); ok {
 					if row, ok := idx.prepareFileMeta(prepared.relPath, prepared.src, prepared.result); ok {
@@ -688,6 +712,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 			continue
 		}
 
+		if deferredPrior {
+			priorNodes = idx.graph.GetFileNodes(graphPath)
+		}
 		if !probeOK {
 			if probe.readErr != nil {
 				idx.noteFileIndexFailure(filePath, probe.readErr)
@@ -730,7 +757,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 			storedGraph: storedGraph, storedDerived: storedDerived, probe: probe,
 			resolutionStale:  resolutionStale,
 			deletedReuseKeys: idx.deletedImporterReuseKeys(filePath),
-			metadataOnly: !manifestRefresh && !resolutionStale && !forced && storedGraph.semantic != "" &&
+			metadataOnly: !rootManifest && !resolutionStale && !forced && storedGraph.semantic != "" &&
 				probe.fingerprints.semantic == storedGraph.semantic &&
 				unchangedProbeContractInputs(priorNodes, probe),
 		}
@@ -1710,6 +1737,28 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	for _, stage := range stages {
 		paths = append(paths, stage.graphPath)
 		legacyIDs = append(legacyIDs, stage.legacyIDs...)
+		legacyIDs = append(legacyIDs, idx.workspaceReplacementIDs(stage.relPath)...)
+		// Include file-owned module rows in the same replacement as the
+		// parse. SQLite can then retain unchanged lockfile rows in place.
+		if markerBatch != nil && idx.config.Coverage.IsEnabled("modules") {
+			if manifest, ok := rootManifestForRelPath(stage.relPath); ok {
+				save := idx.captureManifest(markerBatch, stage.relPath, stage.priorNodes)
+				save.specs = manifest.parse(stage.src)
+				idx.rememberNPM(stage.relPath, stage.src, save.specs)
+				if manifest.ownPathFromSrc != nil {
+					save.own = manifest.ownPathFromSrc(stage.src)
+				}
+				mods, deps := modules.BuildGraphArtifacts(stage.relPath, save.specs)
+				idx.applyRepoPrefix(mods, deps)
+				nodes = append(nodes, mods...)
+				edges = append(edges, deps...)
+				for _, file := range stage.result.Nodes {
+					if file.ID == stage.graphPath && file.Kind == graph.KindFile {
+						applyManifestMetadata(file, stage.relPath, stage.src)
+					}
+				}
+			}
+		}
 		if stage.legacyPath != "" {
 			legacyPaths = append(legacyPaths, stage.legacyPath)
 		}
@@ -3921,7 +3970,7 @@ func (idx *Indexer) evictFileIncrementalRawMode(relPath string, reason fileEvict
 	invalidation.Files = appendUniqueSorted(invalidation.Files, parked...)
 	graphPath := idx.prefixPath(relPath)
 	idx.removeIncrementalContractsForFile(graphPath, &invalidation)
-	idx.refreshManifestsAfterEviction(relPath, &invalidation)
+	idx.refreshParsedManifests(batch, nil, []string{relPath}, &invalidation)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, dependencyFiles...)
 
 	idx.noteTrigramDirty(filepath.ToSlash(relPath))
@@ -4049,7 +4098,10 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 		if err != nil {
 			return nodesRemoved, edgesRemoved, parked, renamedCallers, err
 		}
-		for _, priorNodes := range nodesByFile {
+		for graphPath, priorNodes := range nodesByFile {
+			if rel, ok := idx.graphPathRelKey(graphPath); ok && markerBatch != nil {
+				idx.captureManifest(markerBatch, rel, priorNodes)
+			}
 			for _, node := range priorNodes {
 				if node == nil {
 					continue
@@ -4092,7 +4144,19 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 		idx.deleteRefFactsForFiles(idx.repoPrefix, graphPaths)
 		idx.clearIncrementalContent(graphPaths)
 		idx.noteStdlibStubCandidates(&view, graphPaths...)
-		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
+		var workspaceIDs []string
+		for _, path := range graphPaths {
+			if rel, ok := idx.graphPathRelKey(path); ok {
+				workspaceIDs = append(workspaceIDs, idx.workspaceReplacementIDs(rel)...)
+			}
+		}
+		var nodes, edges int
+		if len(workspaceIDs) > 0 {
+			nodes, edges = idx.graph.(graph.FileIdentityBatchEvicter).EvictFilesWithNodeIDs(graphPaths, appendUniqueSorted(nil, workspaceIDs...))
+			edges += evictDetachedRecordedEdges(idx.graph, graphPaths)
+		} else {
+			nodes, edges = evictFilesBatched(idx.graph, graphPaths)
+		}
 		if len(shared) > 0 {
 			idx.graph.AddBatch(shared, sharedLinks)
 			idx.indexSharedNodes(stages)
