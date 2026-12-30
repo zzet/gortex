@@ -361,7 +361,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	q := edgeBindingQualifier(e)
-	key := reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: q.reuseKey(), name: name}
+	key := reuseKey{from: reuseFrom(e.From), kind: e.Kind, recv: recv, qualifier: q.reuseKey(), name: name}
 	v, known := reuse[key]
 	if !known && q.pythonImport != "" {
 		// The type check adds the method that `Class.method()` calls as a link
@@ -461,11 +461,30 @@ func applyReuseResolutionTag(e *graph.Edge, res string) {
 	e.Meta["resolution"] = res
 }
 
+// reuseFrom is the caller a reuse key stands for. A Java anonymous class is
+// named after its line (`T$anon@12`), so a line added above it renames its
+// members; without the number they keep their links. Classes of one base type
+// then share keys, and a key whose calls differ is poisoned as usual.
+func reuseFrom(id string) string {
+	const mark = "$anon@"
+	at := strings.Index(id, mark)
+	if at < 0 {
+		return id
+	}
+	var b strings.Builder
+	for ; at >= 0; at = strings.Index(id, mark) {
+		b.WriteString(id[:at+len(mark)])
+		id = strings.TrimLeft(id[at+len(mark):], "0123456789")
+	}
+	b.WriteString(id)
+	return b.String()
+}
+
 // plainReuseKey is the source-side shape both recordReuseEdge and
 // recordDeletedReuseKeys claim for a resolved edge.
 func plainReuseKey(e *graph.Edge, target *graph.Node) reuseKey {
 	return reuseKey{
-		from:      e.From,
+		from:      reuseFrom(e.From),
 		kind:      e.Kind,
 		recv:      edgeReceiverType(e),
 		qualifier: edgeBindingQualifier(e).reuseKey(),
