@@ -406,8 +406,9 @@ func (p *FnValuePrior) decidedInFile(edge *graph.Edge, name string, changed []st
 // reusable returns the registrations a candidate landed before the save, and
 // whether they still stand: the candidate is in a file the prior covers, it
 // existed there with the same resolution inputs, and no changed file moved
-// the identities of the name it captures. If the file has several functions of
-// that name, the place of the value decides, which a save can move.
+// the identities of the name it captures. If the file has several callables of
+// that name (counted as the gate does for the form of the reference), the place
+// of the value decides, which a save can move.
 func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[string][]string, count map[fnValueFileName]int) ([]*graph.Edge, bool) {
 	if p == nil {
 		return nil, false
@@ -418,7 +419,8 @@ func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[strin
 	if ids := changed[name]; len(ids) > 0 && !p.decidedInFile(edge, name, ids) {
 		return nil, false
 	}
-	if count[fnValueFileName{edge.FilePath, name, true}] > 1 {
+	form, _ := edge.Meta["fn_ref_form"].(string)
+	if count[fnValueFileName{edge.FilePath, name, form == fnRefFormBare}] > 1 {
 		return nil, false
 	}
 	key := fnValuePriorKey(edge.From, name, edge)

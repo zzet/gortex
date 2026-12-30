@@ -44,3 +44,38 @@ func TestFnValueFollowsItsPlace(t *testing.T) {
 	require.Equal(t, want, fnValueRegistrations(t, clean))
 	require.Equal(t, want, fnValueRegistrations(t, view.Reader))
 }
+
+// A method of the name counts too: a save that makes the only function of the name
+// local to another function, or takes it out of there, changes what the name means
+// elsewhere in the file, although every function keeps its ID.
+func TestFnValueFollowsItsPlaceBesideAMethod(t *testing.T) {
+	const (
+		head  = "class T:\n    def cb(self):\n        return 1\n\n\n"
+		top   = "def other():\n    return 2\n\n\ndef cb():\n    return 3\n\n\n"
+		local = "def other():\n    def cb():\n        return 3\n    return cb()\n\n\n"
+		use   = "def use():\n    run(cb)\n"
+	)
+	toFunction := []string{"repo/a.py::use -> repo/a.py::cb @repo/a.py"}
+	toMethod := []string{"repo/a.py::use -> repo/a.py::T.cb @repo/a.py"}
+	for _, tc := range []struct {
+		name, before, after string
+		want                []string
+	}{
+		{"into a function", head + top + use, head + local + use, toMethod},
+		{"out of a function", head + local + use, head + top + use, toFunction},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoordinatorFixtureIndexedBy(t, map[string]string{"a.py": tc.before}, builderIndex)
+			c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+			coordinatorReconcile(t, c)
+			require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "a.py"), []byte(tc.after), 0o644))
+			require.True(t, coordinatorReconcile(t, c).DirtyBuilt)
+			view := chainMaterialize(t, f)
+			defer view.Close()
+			clean := builderOpenStore(t, "clean")
+			builderIndex(t, clean, f.worktree)
+			require.Equal(t, tc.want, fnValueRegistrations(t, clean))
+			require.Equal(t, tc.want, fnValueRegistrations(t, view.Reader))
+		})
+	}
+}
