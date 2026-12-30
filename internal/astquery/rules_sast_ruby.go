@@ -57,6 +57,7 @@ func registerRubyOpen3() {
 			"ruby": `((call receiver: (constant) @cls method: (identifier) @fn) @match
                         (#eq? @cls "Open3") (#match? @fn "^(capture3|capture2|popen3|popen2)$"))`,
 		},
+		PostFilter: rubyOpen3UsesShell,
 	})
 }
 

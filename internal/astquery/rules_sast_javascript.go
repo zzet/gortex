@@ -221,7 +221,8 @@ func registerJSTargetBlankNoopener() {
 		// tsx (not typescript) — jsx_attribute only exists in the
 		// JSX-aware grammar. .tsx targets are retagged as "tsx"
 		// upstream so this query compiles cleanly.
-		Pat: map[string]string{"javascript": pat, "tsx": pat},
+		Pat:        map[string]string{"javascript": pat, "tsx": pat},
+		PostFilter: jsElementAllowsOpener,
 	})
 }
 
