@@ -44,16 +44,21 @@ func TestKotlinTypeFollowsItsImport(t *testing.T) {
 	use := func(imports string) string {
 		return "package app\n\n" + imports + "\nfun use(t: Test): Test {\n    val made: Test = Test()\n    return made\n}\n"
 	}
+	annotatedUse := strings.Replace(use("import app.other.Test"), "fun use", "@Test\nfun use", 1)
 	for _, tc := range []struct {
-		name  string
-		files map[string]string
-		want  string // the target of every type link of Use.kt, "" when each stays open
+		name           string
+		files          map[string]string
+		want           string // the target of every type link of Use.kt, "" when each stays open
+		wantAnnotation string
 	}{
-		{"a type of another package", map[string]string{"app/Use.kt": use("import app.other.Test"), "app/Test.java": samePackage, "app/other/Test.java": otherTest}, inOther},
-		{"no import", map[string]string{"app/Use.kt": use(""), "app/Test.java": samePackage, "app/other/Test.java": otherTest}, inPackage},
-		{"a Kotlin type", map[string]string{"app/Use.kt": use("import app.other.Test"), "app/Test.java": samePackage, "app/other/Types.kt": "package app.other\n\nclass Test\n"}, "repo/app/other/Types.kt::Test"},
-		{"a whole package", map[string]string{"app/Use.kt": use("import app.other.*"), "app/Test.java": samePackage, "app/other/Test.java": otherTest}, inPackage},
-		{"an aliased import", map[string]string{"app/Use.kt": "package app\n\nimport app.other.Test as T\n\nfun use(t: T) {}\n", "app/Test.java": samePackage, "app/other/Test.java": otherTest}, ""},
+		{"a type of another package", map[string]string{"app/Use.kt": use("import app.other.Test"), "app/Test.java": samePackage, "app/other/Test.java": otherTest}, inOther, ""},
+		{"no import", map[string]string{"app/Use.kt": use(""), "app/Test.java": samePackage, "app/other/Test.java": otherTest}, inPackage, ""},
+		{"a Kotlin type", map[string]string{"app/Use.kt": use("import app.other.Test"), "app/Test.java": samePackage, "app/other/Types.kt": "package app.other\n\nclass Test\n"}, "repo/app/other/Types.kt::Test", ""},
+		{"a whole package", map[string]string{"app/Use.kt": use("import app.other.*"), "app/Test.java": samePackage, "app/other/Test.java": otherTest}, inPackage, ""},
+		{"an aliased import", map[string]string{"app/Use.kt": "package app\n\nimport app.other.Test as T\n\nfun use(t: T) {}\n", "app/Test.java": samePackage, "app/other/Test.java": otherTest}, "", ""},
+		{"an annotation with the same name", map[string]string{"app/Use.kt": annotatedUse, "app/Test.java": samePackage, "app/other/Test.java": otherTest}, inOther, "repo/annotation::kotlin::Test"},
+		{"an explicit import without a candidate", map[string]string{"app/Use.kt": use("import outside.Test"), "app/Test.java": samePackage}, "", ""},
+		{"a nested Java type", map[string]string{"app/Use.kt": use("import app.Outer.Test"), "app/Outer.java": "package app;\n\nclass Outer {\n    static class Test {}\n}\n", "app/A.java": "package app;\n\nclass Test {}\n"}, "repo/app/Outer.java::Test", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := builderTempDir(t, "repo")
@@ -68,6 +73,15 @@ func TestKotlinTypeFollowsItsImport(t *testing.T) {
 					continue
 				}
 				require.Equal(t, tc.want, linkTarget(link), link)
+			}
+			if tc.wantAnnotation != "" {
+				var annotations []string
+				for _, e := range store.AllEdges() {
+					if e.FilePath == "repo/app/Use.kt" && e.Kind == graph.EdgeAnnotated {
+						annotations = append(annotations, e.To)
+					}
+				}
+				require.Equal(t, []string{tc.wantAnnotation}, annotations)
 			}
 		})
 	}
@@ -84,23 +98,34 @@ func TestKotlinTypeFollowsItsImport(t *testing.T) {
 		idx.SetRepoPrefix(builderRepoPrefix)
 		_, err := idx.Index(dir)
 		require.NoError(t, err)
-		file := filepath.Join(dir, "app", "Use.kt")
 		for i, step := range []struct {
-			name, text string
-			want       string
+			name, file, text string // no text: the file is deleted
+			want             string
 		}{
-			{"no import", use(""), inPackage},
-			{"the import again", use("import app.other.Test"), inOther},
-			{"no import once more", use(""), inPackage},
+			{"no import", "app/Use.kt", use(""), inPackage},
+			{"the import again", "app/Use.kt", use("import app.other.Test"), inOther},
+			{"the imported file is deleted", "app/other/Test.java", "", ""},
+			{"the imported file is restored", "app/other/Test.java", otherTest, inOther},
+			{"no import once more", "app/Use.kt", use(""), inPackage},
 		} {
-			require.NoError(t, os.WriteFile(file, []byte(step.text), 0o600), step.name)
-			_, err := idx.IncrementalReindexPaths(dir, []string{"app/Use.kt"})
+			file := filepath.Join(dir, filepath.FromSlash(step.file))
+			if step.text == "" {
+				require.NoError(t, os.Remove(file), step.name)
+			} else {
+				require.NoError(t, os.WriteFile(file, []byte(step.text), 0o600), step.name)
+			}
+			_, err := idx.IncrementalReindexPaths(dir, []string{step.file})
 			require.NoError(t, err, step.name)
 			clean := builderOpenStore(t, fmt.Sprint("clean", i))
 			builderIndex(t, clean, dir)
 			links := kotlinTypeLinksOf(store, "repo/app/Use.kt")
+			require.NotEmpty(t, links, step.name)
 			require.Equal(t, kotlinTypeLinksOf(clean, "repo/app/Use.kt"), links, step.name)
 			for _, link := range links {
+				if step.want == "" {
+					require.True(t, graph.IsUnresolvedTarget(linkTarget(link)), step.name+": "+link)
+					continue
+				}
 				require.Equal(t, step.want, linkTarget(link), step.name+": "+link)
 			}
 		}
