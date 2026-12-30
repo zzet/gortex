@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -115,6 +116,48 @@ func TestFacadeChangeTargetsRejectEmptyConflictAndImplicitDiff(t *testing.T) {
 	require.Equal(t, "unstaged", payload["scope"])
 	require.NotContains(t, payload, "symbols")
 	require.Equal(t, int64(1), calls.Load())
+}
+
+func TestFacadeChangeContractAdvertisesAndDispatchesExplicitRangeSource(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", FacadeSurfaceVersion)
+	srv, dir := setupTestServer(t)
+	rangeArgs := func(source map[string]any) map[string]any {
+		return map[string]any{
+			"operation": "contract",
+			"source":    source,
+			"options":   map[string]any{"start_line": 11, "end_line": 11},
+			"output":    map[string]any{"format": "json"},
+		}
+	}
+	explicit := rangeArgs(map[string]any{"source": "ranges", "path": filepath.Join(dir, "main.go")})
+
+	spec, ok := srv.facades.operation("change", "contract")
+	require.True(t, ok)
+	require.Nil(t, srv.validateFacadeInput(spec, explicit))
+
+	for _, detail := range []string{"schema", "full_schema"} {
+		t.Run(detail, func(t *testing.T) {
+			req := mcpgo.CallToolRequest{}
+			req.Params.Arguments = map[string]any{"domain": "change", "operation": "contract", "detail": detail}
+			result, err := srv.handleCapabilities(context.Background(), req)
+			require.NoError(t, err)
+			publicSchema := facadeSchemaMapForTest(t, unmarshalResult(t, result)["input_schema"])
+			require.NoError(t, validateFacadeSchema(publicSchema, explicit, "$"))
+			properties := publicSchema["properties"].(map[string]any)
+			discriminator := properties["source"].(map[string]any)["properties"].(map[string]any)["source"].(map[string]any)
+			require.Equal(t, []any{"auto", "edit", "diff", "symbols", "ranges"}, discriminator["enum"])
+		})
+	}
+
+	res := callFacadeThroughMiddleware(t, srv, context.Background(), "change", explicit)
+	require.False(t, res.IsError, resultText(res))
+	payload := resultJSON(t, res)
+	require.Equal(t, "ranges", payload["source"])
+	changed, _ := payload["changed_symbols"].([]any)
+	require.Len(t, changed, 1, resultText(res))
+
+	res = callFacadeThroughMiddleware(t, srv, context.Background(), "change", rangeArgs(map[string]any{"path": filepath.Join(dir, "main.go")}))
+	require.True(t, res.IsError, "implicit range without source.source must be rejected: %s", resultText(res))
 }
 
 func TestFacadeChangeTargetShapesAreAdvertisedOnce(t *testing.T) {

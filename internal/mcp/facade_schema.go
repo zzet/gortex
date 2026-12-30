@@ -239,6 +239,19 @@ func facadePublicCapabilitySchema(
 		if changeSelectorReaches(spec, "repo", legacyProperties) && !slices.Contains(legacyRequired, "path") {
 			putPath(facadePublicPath{container: "target", field: "repo"}, facadeTargetProperties()["repo"])
 		}
+		if spec.Operation == "contract" {
+			// The target.symbols probe lowers to legacy source=symbols and
+			// would otherwise claim (and hide) this discriminator.
+			if _, declaresSource := legacyProperties["source"]; declaresSource {
+				sourcePath := facadePublicPath{container: "source", field: "source"}
+				putPath(sourcePath, map[string]any{
+					"type":        "string",
+					"enum":        []string{"auto", "edit", "diff", "symbols", "ranges"},
+					"description": "Change source. Non-symbol calls must set it explicitly (ranges/edit/diff); auto/symbols without target symbols is rejected. Example: {\"operation\":\"contract\",\"source\":{\"source\":\"ranges\",\"path\":\"a.go\"},\"options\":{\"start_line\":2,\"end_line\":3}}.",
+				})
+				addLegacyPath("source", sourcePath)
+			}
+		}
 	}
 
 	// Every remaining captured field is still public, but only through a stable
