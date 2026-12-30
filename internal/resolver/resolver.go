@@ -5172,6 +5172,7 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 		}
 	}
 	r.prefetchImportEdges(pageEdges, outByNode)
+	var javaCalls []*graph.Edge
 	for _, filePath := range filePaths {
 		for _, node := range nodesByFile[filePath] {
 			if node == nil {
@@ -5179,6 +5180,9 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 			}
 			for _, edge := range outByNode[node.ID] {
 				resolveOne(edge)
+				if node.Language == "java" && edge != nil && edge.Kind == graph.EdgeCalls && javaUnresolvedMemberName(edge.To) != "" {
+					javaCalls = append(javaCalls, edge)
+				}
 			}
 		}
 	}
@@ -5192,6 +5196,11 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 	// rows that are gone.
 	if !stats.WriteRefused {
 		RepointPlaceholderSourcesInBatch(detached, reindexBatch)
+	}
+	// The full pass dispatches ambiguous Java calls after static resolution.
+	// Reuse the saved files' outgoing edges, without a workspace-wide scan.
+	if len(javaCalls) > 0 && !stats.WriteRefused {
+		r.resolveJavaOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: javaCalls})
 	}
 }
 

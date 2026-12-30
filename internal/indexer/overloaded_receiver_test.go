@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -11,10 +12,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/semantic"
+	"github.com/zzet/gortex/internal/semantic/tstypes"
 )
 
 // A call on a receiver whose type is written down reaches the method of that type,
@@ -83,6 +89,111 @@ func TestCallReachesOverloadedMethodOfReceiverType(t *testing.T) {
 				assert.Equal(t, []string{want}, got, from)
 			}
 		})
+	}
+}
+
+// A blank line moves the calls without changing which overloads can be
+// selected or which overrides should remain hidden from ordinary queries.
+func TestJavaCallerSaveKeepsOverloadsAndOverrideDispatch(t *testing.T) {
+	const catalog = `package shop;
+
+class Amount {
+    static Amount parse(String text) { return null; }
+    static Amount parse(int whole, int part) { return null; }
+    static Amount parse(int whole, int part, int unit) { return null; }
+}
+
+class Shape {
+    int area() { return 0; }
+}
+
+class Box extends Shape {
+    int area() { return 1; }
+}
+
+class Bag extends Shape {
+    int area() { return 2; }
+}
+`
+	const order = `package shop;
+
+import java.util.List;
+
+class Order {
+    void several() {
+        Amount.parse(1, 2);
+        Amount.parse(5, 6, 7);
+    }
+
+    void one() {
+        Amount.parse(1, 2);
+    }
+
+    int areas(List shapes) {
+        var shape = shapes.get(0);
+        return shape.area();
+    }
+}
+`
+	const caller = "shop/Order.java"
+	index := func(body string) (*MultiIndexer, graph.Store, string) {
+		t.Helper()
+		dir := t.TempDir()
+		writeFileMk(t, filepath.Join(dir, "shop/Catalog.java"), catalog)
+		path := filepath.Join(dir, caller)
+		writeFileMk(t, path, body)
+		_, store := newSQLiteIndexer(t)
+		cfg := &config.GlobalConfig{}
+		cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+		require.NoError(t, cfg.Save())
+		cm, err := config.NewConfigManager(cfg.ConfigPath())
+		require.NoError(t, err)
+		reg := parser.NewRegistry()
+		languages.RegisterAll(reg)
+		mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+		mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+		mgr.RegisterProvider(tstypes.NewProvider(tstypes.JavaSpec(), zap.NewNop()))
+		mi.SetSemanticManager(mgr)
+		_, err = mi.TrackRepo(config.RepoEntry{Name: "repo", Path: dir})
+		require.NoError(t, err)
+		return mi, store, path
+	}
+	calls := func(g graph.Store, method string) []string {
+		var out []string
+		for _, e := range g.GetOutEdges("repo/" + caller + "::Order." + method) {
+			if e.Kind == graph.EdgeCalls && !strings.HasSuffix(e.To, ".get") {
+				out = append(out, fmt.Sprintf("%d %s %s %v %v", e.Line, e.To, e.Origin, e.IsSpeculative(), e.Meta["dispatch"]))
+			}
+		}
+		return out
+	}
+	mi, store, path := index(order)
+	shifted := strings.Replace(order, "package shop;", "package shop;\n", 1)
+	for _, body := range []string{shifted, order} {
+		bumpMtime(t, path, body)
+		_, err := mi.IncrementalReindexRepo("repo", []string{path})
+		require.NoError(t, err)
+		_, fresh, _ := index(body)
+		for _, method := range []string{"several", "one", "areas"} {
+			want := calls(fresh, method)
+			require.NotEmpty(t, want, method)
+			switch method {
+			case "several":
+				require.Len(t, want, 2)
+				require.Contains(t, strings.Join(want, " "), "Amount.parse_L5")
+				require.Contains(t, strings.Join(want, " "), "Amount.parse_L6")
+			case "one":
+				require.Len(t, want, 1)
+				require.Contains(t, want[0], "Amount.parse_L5")
+			case "areas":
+				require.Len(t, want, 3)
+				for _, row := range want {
+					require.Contains(t, row, "speculative true override")
+				}
+			}
+			assert.ElementsMatch(t, want, calls(store, method), method)
+		}
 	}
 }
 
