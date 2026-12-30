@@ -213,6 +213,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("martllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ml))
 	}
 
+	vo := Config{Provider: "voight"}
+	cp, ok = vo.ActiveCustom()
+	if !ok || cp.BaseURL != "https://gateway.voight.xyz/v1" || cp.Model != "qwen/qwen3.8-27b" || cp.APIKeyEnv != "VOIGHT_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(vo) != ProfileFrontier {
+		t.Errorf("voight preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(vo))
+	}
+
 	wr := Config{Provider: "worldrouter"}
 	cp, ok = wr.ActiveCustom()
 	if !ok || cp.BaseURL != "https://inference-api.worldrouter.ai/v1" || cp.Model != "claude-sonnet-4-6:value-lite" || cp.APIKeyEnv != "WORLDROUTER_API_KEY" || cp.SchemaMode != "json_object" || ProfileFor(wr) != ProfileFrontier {

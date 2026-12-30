@@ -313,6 +313,18 @@ var gatewayPresets = map[string]CustomProvider{
 		PromptProfile:   "frontier",
 		ReasoningEffort: "none",
 	},
+	// Voight (https://docs.voight.xyz/gateway/quickstart) is an
+	// OpenAI-compatible API for Qwen, GLM, Gemini and gpt-oss models; model
+	// ids carry a vendor prefix (list with prices: GET /v1/models, no key
+	// needed). The default model reasons unless effort is "none".
+	"voight": {
+		BaseURL:         "https://gateway.voight.xyz/v1",
+		Model:           "qwen/qwen3.8-27b",
+		APIKeyEnv:       "VOIGHT_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// WorldRouter (https://router.worldclaw.ai) is an OpenAI-compatible
 	// multi-model gateway; model ids are bare (list: GET /v1/models). The
 	// ":value-lite" suffix picks one of its pricing routes for the same model.
