@@ -217,6 +217,23 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		}
 	})
 
+	// The file node lists the type names the file imports from exactly one
+	// place, without an alias, so the resolver can bind a type use to the
+	// imported type rather than a same-named rival in another package.
+	var importedTypes []string
+	for name, paths := range imports {
+		if len(paths) == 1 && isKotlinTypeName(name) && name == paths[0][strings.LastIndexByte(paths[0], '.')+1:] {
+			importedTypes = append(importedTypes, paths[0])
+		}
+	}
+	if len(importedTypes) > 0 {
+		slices.Sort(importedTypes)
+		if fileNode.Meta == nil {
+			fileNode.Meta = map[string]any{}
+		}
+		fileNode.Meta["kotlin_imports"] = importedTypes
+	}
+
 	// Build type environment in legacy precedence (Tier 0 overwrites,
 	// Tier 1 only fills gaps), and emit top-level property nodes from
 	// the same buffer.

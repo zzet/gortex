@@ -7491,6 +7491,12 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 		candidates = narrowed
 	}
 
+	// Kotlin: the file's single import of this name decides which same-named
+	// type it means. Narrowing only — see kotlin_type_narrow.go.
+	if narrowed := r.kotlinNarrowByImport(e, name, candidates); len(narrowed) > 0 {
+		candidates = narrowed
+	}
+
 	// Land the edge on the canonical type/interface definition (real,
 	// exported, top-level, non-test), preferring same-package only as a
 	// tiebreak. See bestTypeCandidate / resolveTypeRef for the rationale:
@@ -7566,6 +7572,12 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	// C#: narrow to the namespaces the file imports or encloses — same
 	// narrowing-only contract as the PHP pass above. See csharp_ns_narrow.go.
 	if narrowed := r.csharpNarrowByNamespace(e, candidates); len(narrowed) > 0 {
+		candidates = narrowed
+	}
+
+	// Kotlin: the file's single import of this name decides which same-named
+	// type it means. Narrowing only — see kotlin_type_narrow.go.
+	if narrowed := r.kotlinNarrowByImport(e, name, candidates); len(narrowed) > 0 {
 		candidates = narrowed
 	}
 
