@@ -2271,42 +2271,6 @@ func (w *closureWalk) baseMethodSetsByIDs(ids []string) map[string]map[string]st
 	return out
 }
 
-// closureOwnersOwningAll intersects the owners of each of an interface's
-// methods: a type satisfies the interface only when it owns every one of them,
-// which is what keeps a common name like Close from proposing every owner in
-// the repository.
-func closureOwnersOwningAll(owners map[string]map[string]struct{}, methods []string) []string {
-	if len(methods) == 0 {
-		return nil
-	}
-	var candidates []string
-	for _, method := range methods {
-		set := owners[method]
-		if len(set) == 0 {
-			return nil
-		}
-		if candidates == nil {
-			candidates = make([]string, 0, len(set))
-			for id := range set {
-				candidates = append(candidates, id)
-			}
-			sort.Strings(candidates)
-			continue
-		}
-		kept := candidates[:0]
-		for _, id := range candidates {
-			if _, ok := set[id]; ok {
-				kept = append(kept, id)
-			}
-		}
-		candidates = kept
-		if len(candidates) == 0 {
-			return nil
-		}
-	}
-	return candidates
-}
-
 // closureMethodsContained reports whether a declaration owning every name in
 // have also satisfies an interface naming methods.
 func closureMethodsContained(have map[string]struct{}, methods []string) bool {
