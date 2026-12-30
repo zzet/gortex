@@ -88,6 +88,8 @@ var extractorVersions = map[string]int{
 	"cmake":      2,  // a declaration after a blank line starts at its own line; calls of functions and macros are recorded, and text in strings and bracket comments is no code (was: unversioned, the implicit baseline 1)
 	"sql":        5,  // materialized views are indexed as views (was: retain schema-qualified routine identity and overloads for SQL call sites)
 	"nelua":      1,  // initial Tree-sitter extractor
+	"lua":        2,  // re-read stored files so each require and the calls through it get their link (was: unversioned, the implicit baseline 1)
+	"luau":       2,  // re-read stored files so each require and the calls through it get their link (was: unversioned, the implicit baseline 1)
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"r":          2,  // an R6Class without a class name takes the name it is assigned to (was: unversioned, the implicit baseline 1)
 	"noir":       3,  // a declaration after a blank line starts at its own line (was: a second `fn` with the same short name in a file, such as `new` in two `impl` blocks, gets its own node (was: unversioned, the implicit baseline 1))
@@ -158,6 +160,8 @@ var extractorRestateVersions = map[string]int{
 	"rust":   16, // replace Rust links from the previous resolution rules
 	"php":    10, // drop calls on parent that an earlier save bound to self
 	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
+	"lua":    2,  // drop requires that ended outside the repository
+	"luau":   2,  // drop requires that ended outside the repository
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language
@@ -301,6 +305,7 @@ var extractorSaltExtLang = map[string]string{
 	".m":      "objc",
 	".mm":     "objcpp",
 	".lua":    "lua",
+	".luau":   "luau",
 	".nelua":  "nelua",
 	".nr":     "noir",
 	".dart":   "dart",
