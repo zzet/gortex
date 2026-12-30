@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -169,10 +171,7 @@ func TestProvider_PublishDiagnostics_NotificationFanout(t *testing.T) {
 			if absParsed == "" {
 				return
 			}
-			p.docMu.Lock()
-			p.lastDiag[absParsed] = pd.Diagnostics
-			p.docMu.Unlock()
-			p.fanoutDiagnostics(absParsed, pd.Diagnostics)
+			p.fanoutDiagnostics(c, absParsed, pd.Version, pd.Diagnostics)
 		})
 
 	// Push a notification framed like an LSP message — the client
@@ -221,8 +220,8 @@ func TestWaitForDiagnosticsEndsOnCancelAndClose(t *testing.T) {
 			// The timeout is far beyond the test's own deadline, so only
 			// the cancellation or the close can end this wait.
 			require.Nil(t, p.WaitForDiagnostics(ctx, "/nowhere.go", 24*time.Hour))
-			p.diagWaitersMu.Lock()
-			defer p.diagWaitersMu.Unlock()
+			p.docMu.RLock()
+			defer p.docMu.RUnlock()
 			require.Empty(t, p.diagWaiters["/nowhere.go"], "an ended wait left its waiter registered")
 		})
 	}
@@ -583,6 +582,87 @@ func TestOpenDocumentRetriesAfterClientReplacement(t *testing.T) {
 	require.Equal(t, "disk text", string(p.sourceCache[path]))
 }
 
+func TestDocumentFlightReplacementReleasesWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const path = "x.go"
+		var p Provider
+		start := func(client *Client) *documentFlight {
+			p.docMu.Lock()
+			defer p.docMu.Unlock()
+			return p.startDocumentFlightLocked(path, client, documentOpen)
+		}
+		old := start(&Client{})
+		waited := make(chan error, 1)
+		go func() { waited <- waitDocumentFlight(t.Context(), old) }()
+		synctest.Wait()
+
+		next := start(&Client{})
+		require.ErrorIs(t, receiveWithin(t, waited), errDocumentChangedWhileSending)
+		p.finishDocumentFlight(path, old, io.ErrClosedPipe)
+		select {
+		case <-next.done:
+			t.Fatal("late completion released the replacement flight")
+		default:
+		}
+		p.finishDocumentFlight(path, next, nil)
+		receiveWithin(t, next.done)
+		require.NoError(t, next.err)
+	})
+}
+
+func TestResetForReconnectClearsDocumentsBeforeShutdown(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "x.go")
+	require.NoError(t, os.WriteFile(path, []byte("disk text"), 0o600))
+	p, cleanup := providerWithFakeServer(t, newFakeLSPServer(), []string{"go"})
+	defer cleanup()
+	defer p.clearDocuments()
+	require.NoError(t, p.openDocument(root, "x.go"))
+	restore, err := p.PushSimulatedContent(path, "preview")
+	require.NoError(t, err)
+	defer restore()
+	p.docMu.RLock()
+	preview := p.docFlights[path]
+	p.docMu.RUnlock()
+
+	// Shutdown signals Done before joining the old transport's writer.
+	old := p.Client()
+	old.writeMu.Lock()
+	release := sync.OnceFunc(old.writeMu.Unlock)
+	defer release()
+	reset := make(chan struct{})
+	go func() { p.resetForReconnect(); close(reset) }()
+	receiveWithin(t, old.Done())
+	select {
+	case <-preview.done:
+		require.ErrorIs(t, preview.err, errDocumentChangedWhileSending)
+	default:
+		t.Fatal("preview waiters still blocked during shutdown")
+	}
+
+	replacement, in, out, closeReplacement := newPipedClient(t)
+	defer closeReplacement()
+	server := newFakeLSPServer()
+	go server.run(in, out)
+	require.NoError(t, p.publishInitializedClient(replacement))
+	require.NoError(t, p.openDocument(root, "x.go"))
+	require.NoError(t, callMethod(t, p, "textDocument/hover")) // flush notifications
+	require.Equal(t, []string{"textDocument/didOpen"}, server.notifications())
+
+	// The old reader is still alive. Even a matching version belongs to
+	// the retired session and must not replace the new diagnostics.
+	version := 1
+	fresh := []Diagnostic{{Message: "current"}}
+	p.fanoutDiagnostics(replacement, path, &version, fresh)
+	p.fanoutDiagnostics(old, path, &version, []Diagnostic{{Message: "retired"}})
+	require.Equal(t, fresh, p.DiagnosticsSnapshot()[path])
+
+	release()
+	receiveWithin(t, reset)
+	require.Equal(t, 1, p.sentVersions()[path])
+	require.Equal(t, "disk text", string(p.Source(root, "x.go")))
+}
+
 // A close waits for an admitted open, and a new open cannot overtake the
 // close frame. The server sees didOpen/didClose/didOpen in that order.
 func TestOpenCloseOpenWireOrder(t *testing.T) {
@@ -660,7 +740,7 @@ func TestDeadClientCannotSatisfyCachedOpen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.go")
 	p.openDocs[path] = true
 	p.docVersions[path] = 1
-	require.ErrorIs(t, p.openDocumentOnce(path), errDocumentChangedWhileSending)
+	require.ErrorIs(t, p.openDocumentOnce(path, true), errDocumentChangedWhileSending)
 }
 
 // The on-demand MCP calls pass the file's containing directory, not the
