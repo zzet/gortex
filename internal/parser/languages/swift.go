@@ -30,6 +30,9 @@ const qSwiftAll = `
     name: (type_identifier) @enum.name
     body: (enum_class_body) @enum.body) @enum.def
 
+  (class_declaration
+    name: (user_type)) @extension.def
+
   (protocol_declaration
     name: (type_identifier) @proto.name) @proto.def
 
@@ -147,8 +150,7 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 	annotationSeen := make(map[string]bool)
 	protoMethods := make(map[string][]string) // protocol name → declared method names
 	var typeRanges []swiftTypeRange
-	// Extensions aren't captured by qSwiftAll (their name is a user_type, not a
-	// type_identifier), so seed their ranges first; members inside an
+	// Seed extension ranges first so members inside an
 	// `extension Foo { ... }` then attribute to Foo like any other type member.
 	typeRanges = append(typeRanges, swiftExtensionRanges(src)...)
 	// Resilience net for parse errors: a tree-sitter error inside a type body
@@ -182,11 +184,15 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 			}
 			e.emitTypeContainer(m, "enum", filePath, fileID, src, result, seen, annotationSeen, &typeRanges, bodyNode)
 
+		case m.Captures["extension.def"] != nil:
+			// An extension adds a conformance without declaring a type.
+			emitSwiftAnnotationEdges(m.Captures["extension.def"].Node, fileID, filePath, src, result, annotationSeen)
+
 		case m.Captures["proto.def"] != nil:
 			e.emitProtocol(m, filePath, fileID, src, result, seen, annotationSeen)
 
 		case m.Captures["protomethod.def"] != nil:
-			e.recordProtocolMethod(m, src, protoMethods)
+			e.recordProtocolMethod(m, src, protoMethods, filePath, result, annotationSeen)
 
 		case m.Captures["func.def"] != nil:
 			e.emitFunction(m, filePath, fileID, src, result, seen, annotationSeen, typeRanges)
@@ -204,7 +210,7 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 			e.emitTypeMemberDecl(m.Captures["subscript.def"], "subscript", filePath, fileID, src, result, seen, annotationSeen, typeRanges)
 
 		case m.Captures["import.def"] != nil:
-			e.emitImport(m, filePath, fileID, result)
+			e.emitImport(m, filePath, fileID, src, result, annotationSeen)
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
@@ -491,7 +497,7 @@ func swiftDeclKeyword(node *sitter.Node) string {
 // recordProtocolMethod walks up to the enclosing protocol_declaration
 // and appends the method name to its Meta["methods"] entry. Mirrors
 // legacy swQProtocolMethod nested capture.
-func (e *SwiftExtractor) recordProtocolMethod(m parser.QueryResult, src []byte, protoMethods map[string][]string) {
+func (e *SwiftExtractor) recordProtocolMethod(m parser.QueryResult, src []byte, protoMethods map[string][]string, filePath string, result *parser.ExtractionResult, annotationSeen map[string]bool) {
 	def := m.Captures["protomethod.def"]
 	if def.Node == nil {
 		return
@@ -504,7 +510,10 @@ func (e *SwiftExtractor) recordProtocolMethod(m parser.QueryResult, src []byte, 
 	if nameNode == nil {
 		return
 	}
-	protoMethods[nameNode.Content(src)] = append(protoMethods[nameNode.Content(src)], m.Captures["protomethod.name"].Text)
+	name := nameNode.Content(src)
+	protoMethods[name] = append(protoMethods[name], m.Captures["protomethod.name"].Text)
+	// Protocol requirements are recorded on the protocol, not separate nodes.
+	emitSwiftAnnotationEdges(def.Node, filePath+"::"+name, filePath, src, result, annotationSeen)
 }
 
 func (e *SwiftExtractor) emitProtocol(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool) {
@@ -856,7 +865,7 @@ var swiftExtensionRe = regexp.MustCompile(`(?m)^[ \t]*(?:(?:public|private|inter
 
 // swiftExtensionRanges returns a type-range per `extension Foo { ... }` block in
 // src (Foo collapsed to its last dotted segment), found by a brace-matched text
-// scan since the tree-sitter query does not capture extension declarations.
+// scan so extension ranges are available before member extraction.
 func swiftExtensionRanges(src []byte) []swiftTypeRange {
 	s := string(src)
 	var ranges []swiftTypeRange
@@ -992,8 +1001,9 @@ func swiftVisibility(decl *sitter.Node, src []byte) string {
 	return VisibilityInternal
 }
 
-func (e *SwiftExtractor) emitImport(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult) {
+func (e *SwiftExtractor) emitImport(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, annotationSeen map[string]bool) {
 	def := m.Captures["import.def"]
+	emitSwiftAnnotationEdges(def.Node, fileID, filePath, src, result, annotationSeen)
 	importText := strings.TrimSpace(def.Text)
 	importText = strings.TrimPrefix(importText, "import ")
 	importText = strings.TrimSpace(importText)

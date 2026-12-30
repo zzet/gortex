@@ -333,6 +333,9 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 			if method == nil || method.Kind != graph.KindMethod {
 				continue
 			}
+			if isNonOverridableStaticMethod(method) {
+				continue
+			}
 			if _, ok := methodRepos[method.RepoPrefix]; !ok {
 				continue
 			}
@@ -342,8 +345,8 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 				methodsByType[id] = byName
 			}
 			if prior := byName[method.Name]; prior != nil && prior.ID != method.ID {
-				// Duplicate member names: the scoped pass's winner is the later
-				// member_of row, which only its ordered stream knows.
+				// Duplicate member names: delegate to the scoped pass so overload
+				// matching pairs every overload deterministically (#3576).
 				return r.InferOverridesScoped(frontier)
 			}
 			byName[method.Name] = method

@@ -74,6 +74,9 @@ const (
 	exploreBodyBudgetShare = 6
 )
 
+// Shared by the legacy field (options.path inherits it) and the facade top-level path.
+const explorePathParamDescription = "Facade only: one repo/worktree anchor (overrides repo); legacy callers use repo. Subpaths/globs: search options.path."
+
 // registerExploreTool wires the one-shot localization verb into the tool
 // surface. It ships eagerly in the coding-agent + core presets (see the
 // preset roster in tool_presets.go) so it is the first thing a task-shaped
@@ -86,7 +89,7 @@ func (s *Server) registerExploreTool() {
 			mcp.WithNumber("max_symbols", mcp.Description("Max ranked candidate symbols (default 10).")),
 			mcp.WithNumber("token_budget", mcp.Description("Approximate source-packing budget in tokens (default 1600). Candidate locations and signatures are always listed and may exceed it; full source is reserved for the highest-ranked targets.")),
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
-			mcp.WithString("path", mcp.Description("Restrict the neighborhood to one or more sub-paths (comma-separated), anchored at the repo root — a monorepo-service slice.")),
+			mcp.WithString("path", mcp.Description(explorePathParamDescription)),
 		),
 		s.handleExplore,
 	)
@@ -3237,9 +3240,15 @@ func (s *Server) selectExploreTargets(
 	// while the index itself is fine. A one-shot verb must not answer
 	// "nothing matched" for an index that is merely re-warming, so relax in
 	// two steps — unscoped ranked, then unscoped BM25 — re-applying the
-	// repo boundary as a post-filter to preserve multi-repo hygiene.
+	// repo boundary as a post-filter to preserve multi-repo hygiene. A scope
+	// that names only a workspace is bounded by that workspace's repositories.
+	repos := resolved.RepoAllow
+	bounded := len(repos) > 0
+	if !bounded && resolved.WorkspaceID != "" && s.multiIndexer != nil {
+		repos, bounded = s.multiIndexer.ReposInWorkspace(resolved.WorkspaceID), true
+	}
 	repoAllowed := func(n *graph.Node) bool {
-		return len(resolved.RepoAllow) == 0 || repoNarrowAdmits(resolved.RepoAllow, n.RepoPrefix)
+		return !bounded || n.RepoPrefix == "" || repos[n.RepoPrefix]
 	}
 	if len(ranked) == 0 && ctx.Err() == nil {
 		var unscoped []*rerank.Candidate
