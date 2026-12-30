@@ -226,6 +226,7 @@ type Watcher struct {
 	pendingGeneration          map[string]uint64
 	mutationWaiters            map[string]map[uint64]mutationWaiter
 	failedPaths                map[string]MutationTierState // retained failures only; guarded by mu
+	tiersChanged               *tierSignal                  // wakes readers waiting for a tier; a MultiWatcher shares its indexer's
 	heldNative                 map[string]ChangeKind        // native echoes awaiting outstanding tool receipts; guarded by mu
 	mutationEchoesAttached     uint64
 	mutationSuperseded         uint64
@@ -749,6 +750,7 @@ func NewWatcher(idx *Indexer, cfg config.WatchConfig, logger *zap.Logger) (*Watc
 		logger:            logger,
 		done:              make(chan struct{}),
 		stopped:           make(chan struct{}),
+		tiersChanged:      &tierSignal{},
 	}, nil
 }
 
@@ -3653,6 +3655,9 @@ func (w *Watcher) completeMutationWaitersObserved(
 	// A clean ticket may also cover an identity no-op. Require a completed
 	// point change by the exact selected attempt.
 	ownedPublication := accepted != nil && !publication.independent && publication.publishedChange && cleanGen == appliedGeneration
+	if len(completions) > 0 {
+		w.tiersChanged.notify()
+	}
 	w.mu.Unlock()
 	if accepted != nil {
 		accepted.Absorb(publication.stamps)
@@ -3690,6 +3695,7 @@ func (w *Watcher) failMutationWaiters(err error) {
 	w.mutationWaiters = nil
 	w.heldNative = nil
 	w.observedMutationGeneration = nil
+	w.tiersChanged.notify()
 	w.mu.Unlock()
 	for _, byGeneration := range waiters {
 		for generation, waiter := range byGeneration {
@@ -4149,6 +4155,9 @@ func (w *Watcher) completeStormMutationWaiters(
 		if w.observedMutationGeneration[path] <= appliedGeneration {
 			delete(w.observedMutationGeneration, path)
 		}
+	}
+	if len(completions) > 0 {
+		w.tiersChanged.notify()
 	}
 	w.mu.Unlock()
 

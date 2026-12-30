@@ -86,6 +86,7 @@ func (s *Server) awaitScopedFreshness(ctx context.Context, scope string, ids, fi
 
 func (s *Server) awaitScopedFreshnessMode(ctx context.Context, scope string, ids, files []string, deadline time.Time, partialOnDeadline bool) relationFreshness {
 	started := time.Now()
+	watch := s.watchFreshness(ctx)
 	label := s.freshnessFor(ctx, scope, ids, files)
 	if label.state == "" || label.state == "failed" || !deadline.After(started) {
 		label.waited = time.Since(started)
@@ -101,41 +102,37 @@ func (s *Server) awaitScopedFreshnessMode(ctx context.Context, scope string, ids
 			}
 		}
 	}
-	const pollInterval = 25 * time.Millisecond
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
+	poll := freshnessSignalledPoll
+	if partialOnDeadline {
+		poll = freshnessPoll
+	}
 	for {
 		if hook := s.freshnessWaitHook; hook != nil {
 			hook()
 		}
-		select {
-		case <-ticker.C:
-			// Optional impact reads may answer with the last observed pending
-			// label. Do not start another scope walk once their budget expired.
-			if partialOnDeadline && !time.Now().Before(deadline) {
-				break
-			}
-			label = s.freshnessFor(ctx, scope, ids, files)
-			if label.state != "" && label.state != "failed" {
-				// An optional partial need not wait for a timer after its last
-				// useful poll. Keep this observed label when another full poll
-				// interval would reach or pass the absolute wait cap.
-				if partialOnDeadline && !time.Now().Add(pollInterval).Before(deadline) {
-					break
-				}
-				continue
-			}
-		case <-timer.C:
-			if !partialOnDeadline {
-				label = s.freshnessFor(ctx, scope, ids, files)
-			}
-		case <-ctx.Done():
+		if !s.awaitFreshnessChange(ctx, watch, scope, label, deadline, poll) {
+			break
 		}
-		label.waited = time.Since(started)
-		return label
+		// Optional impact reads may answer with the last observed pending
+		// label. Do not start another scope walk once their budget expired.
+		expired := !time.Now().Before(deadline)
+		if partialOnDeadline && expired {
+			break
+		}
+		watch = s.watchFreshness(ctx)
+		label = s.freshnessFor(ctx, scope, ids, files)
+		if label.state == "" || label.state == "failed" || expired {
+			break
+		}
+		// An optional partial need not wait for a timer after its last
+		// useful poll. Keep this observed label when another full poll
+		// interval would reach or pass the absolute wait cap.
+		if partialOnDeadline && !time.Now().Add(poll).Before(deadline) {
+			break
+		}
 	}
+	label.waited = time.Since(started)
+	return label
 }
 
 // releaseDispatchSlot is a test seam for daemon.ReleaseMCPDispatchSlot.
