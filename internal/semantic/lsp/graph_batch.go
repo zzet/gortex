@@ -272,6 +272,66 @@ func (v *lspGraphView) implementsDeclaredMember(impl, decl *graph.Node) bool {
 	return false
 }
 
+// dropForeignReceiverType removes the receiver type, and the dispatch it led
+// to, from a call the definition rebinds to a member of another type. The
+// definition answers for the line, so on a line with several calls of the
+// name it can be another call's: the type then describes a receiver the new
+// target isn't a member of, and a later bind by that type would undo the
+// rebind.
+func dropForeignReceiverType(v *lspGraphView, e *graph.Edge, target *graph.Node) {
+	recv, _ := e.Meta["receiver_type"].(string)
+	if recv == "" {
+		return
+	}
+	if known, owns := v.typeHasMember(recv, target); known && !owns {
+		delete(e.Meta, "receiver_type")
+		delete(e.Meta, "dispatch")
+	}
+}
+
+// typeHasMember reports whether member belongs to the type named typeName or
+// to one of its supertypes, found from member's declaring type down through
+// the types that extend, implement or embed it. known is false when the
+// declaring type is unknown, the walk is cut short, or the receiver type is
+// spelled with more than a qualified name and type arguments (`*S`, `T?`,
+// `T[]`, `Optional[T]`): the call then keeps its receiver type, as before.
+func (v *lspGraphView) typeHasMember(typeName string, member *graph.Node) (known, owns bool) {
+	if i := strings.IndexByte(typeName, '<'); i >= 0 {
+		typeName = typeName[:i]
+	}
+	if strings.ContainsAny(typeName, "*&?[]() ,") {
+		return false, false
+	}
+	typeName = typeName[strings.LastIndexByte(typeName, '.')+1:]
+	parent := v.memberParentType(member)
+	if parent == nil || typeName == "" {
+		return false, false
+	}
+	const limit = 256
+	seen := map[string]bool{parent.ID: true}
+	queue := []*graph.Node{parent}
+	for len(queue) > 0 {
+		n := queue[0]
+		queue = queue[1:]
+		if n.Name == typeName {
+			return true, true
+		}
+		for _, e := range v.inByID[n.ID] {
+			if e.Kind != graph.EdgeImplements && e.Kind != graph.EdgeExtends && e.Kind != graph.EdgeComposes || seen[e.From] {
+				continue
+			}
+			if len(seen) == limit {
+				return false, false
+			}
+			seen[e.From] = true
+			if sub := v.nodesByID[e.From]; sub != nil {
+				queue = append(queue, sub)
+			}
+		}
+	}
+	return true, false
+}
+
 // memberParentType resolves n's declaring type through its member_of edge.
 func (v *lspGraphView) memberParentType(n *graph.Node) *graph.Node {
 	for _, e := range v.outByID[n.ID] {

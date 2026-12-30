@@ -83,8 +83,10 @@ func mergeOpenMemberCallsAfter(edges []*graph.Edge, split map[openMemberKey]*gra
 // back only in the order a fresh index binds them (reusedInBindOrder). A call
 // reused out of that order could hold the row another binds to later
 // (`a.Size() + b.Size()` with both on one method), while a fresh index gives
-// that row to the call that binds first. Such groups are left out of apply
-// and merged, as is a row that already carries the others' metadata. In a
+// that row to the call that binds first. A call whose own receiver found its
+// resolved link may still take it out of order (claimsItsOwnLink). Other such
+// groups are left out of apply and merged, as is a row that already carries
+// the others' metadata. In a
 // group that got some links back, the first call still open in source order
 // keeps the row, as after the resolver's split.
 func reuseThenMergeOpenMemberCalls(edges []*graph.Edge, priorOpen []*graph.Edge, apply func([]*graph.Edge) int) ([]*graph.Edge, int) {
@@ -213,11 +215,44 @@ func reusedInBindOrder(before, after []*graph.Edge, openBefore func(*graph.Edge)
 			if !openBefore(e) {
 				open = true
 			}
-		} else if open {
+		} else if open && !claimsItsOwnLink(e) {
 			return false
 		}
 	}
 	return true
+}
+
+// claimsItsOwnLink reports a call that got back, out of bind order, a link
+// resolved by its own receiver: one a type check or a language server decided
+// under the call's receiver evidence, or one the resolver took from a receiver
+// spelled as the target's own type (ast_resolved, with no receiver type of its
+// own). That link was this call's, not the row another call binds to by name
+// later, so the call claims the row before the name-only bind of the others
+// runs (`AnnotationUtils.hashCode(a)` beside `a.hashCode()`). Two calls on
+// receivers of one type (`b.Size() + a.Size()`) share the row, so neither
+// claims it.
+func claimsItsOwnLink(e *graph.Edge) bool {
+	name, typ := stringMeta(e.Meta, "receiver_name"), stringMeta(e.Meta, "receiver_type")
+	if confirmedLink(e) || typedLink(e) {
+		return name != "" || typ != ""
+	}
+	return e.Origin == graph.OriginASTResolved && typ == "" && name != "" && name == memberOwnerName(e.To)
+}
+
+// memberOwnerName is the name of the type a member ID declares it in
+// (`pkg/Util.java::Util.hashCode` gives `Util`), or "" for an ID of no type.
+func memberOwnerName(id string) string {
+	i := strings.LastIndex(id, "::")
+	if i < 0 {
+		return ""
+	}
+	qual := id[i+2:]
+	j := strings.LastIndexByte(qual, '.')
+	if j < 0 {
+		return ""
+	}
+	qual = qual[:j]
+	return qual[strings.LastIndexByte(qual, '.')+1:]
 }
 
 // openBeforeSave reports, from the open rows of a file before a save,

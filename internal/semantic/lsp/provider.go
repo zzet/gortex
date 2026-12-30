@@ -1573,6 +1573,7 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 						t.edge.To = cand.ID
 						semantic.ConfirmEdge(t.edge, p.Name())
 						t.edge.Meta["rebound_from"] = oldTo
+						dropForeignReceiverType(view, t.edge, cand)
 						fallbackMutations.stageReindex(view, t.edge, oldTo)
 						result.EdgesRebound++
 						usefulYield.Add(1)

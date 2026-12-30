@@ -665,6 +665,33 @@ func TestOpenMemberCallsAfterALaterDeclarationMatchAFreshIndex(t *testing.T) {
 	}
 }
 
+// Two calls on receivers of one type share a row. A save of the caller that
+// gives one of them another type, not yet declared, leaves that call's link
+// to the save's bind: the other call's resolved link is no claim on the row.
+// Once the type is declared, its method gets the row, as on main.
+func TestOpenMemberCallsOfOneTypeClaimNoRow(t *testing.T) {
+	const a = "package p\n\ntype A struct{}\n\nfunc (A) Size() int { return 1 }\n"
+	use := func(params string) string {
+		return "package p\n\nfunc use(" + params + ") int { return b.Size() + a.Size() }\n"
+	}
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", storeKind, batch), func(t *testing.T) {
+				dir := t.TempDir()
+				writeFileMk(t, filepath.Join(dir, "a.go"), a)
+				writeFileMk(t, filepath.Join(dir, "use.go"), use("b A, a A"))
+				store, idx := indexOpenMemberRepo(t, storeKind, dir)
+				writeFileMk(t, filepath.Join(dir, "use.go"), use("b Ext, a A"))
+				saveOpenMemberFile(t, idx, dir, "use.go", batch)
+				writeFileMk(t, filepath.Join(dir, "ext.go"), "package p\n\ntype Ext struct{}\n\nfunc (Ext) Size() int { return 3 }\n")
+				saveOpenMemberFile(t, idx, dir, "ext.go", batch)
+				got := openMemberEdgeState(store, graph.EdgeCalls)
+				assert.True(t, slices.ContainsFunc(got, func(s string) bool { return strings.Contains(s, "-> repo/ext.go::Ext.Size ") }), "Ext.Size is linked: %v", got)
+			})
+		}
+	}
+}
+
 // A method renamed away and back. After each save the line keeps at least as
 // many links and confirmations as main, which keeps one row per line from the
 // start (want: main's count of each); the line may end on the other method of

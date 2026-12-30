@@ -5,6 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1858,6 +1859,7 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 		// must neither receive this fact's provenance nor prevent this
 		// site's stub from being claimed (or a fresh edge being added).
 		if e.Kind == graph.EdgeCalls && e.To == target.ID && e.Line == cf.line {
+			e = a.takeOwnReceiver(e, outs, cf)
 			stamped := stampReceiverResults(e, through)
 			if a.confirmCall(e, strategy, confidence) {
 				res.EdgesConfirmed++
@@ -1865,6 +1867,18 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 				a.persistEdgeRow(e)
 			}
 			return true
+		}
+	}
+	// A line can hold calls of this name on other receivers. The row whose
+	// receiver is this call's own is its row, ahead of the first by order.
+	if cf.recvIdent != "" {
+		for i, e := range outs {
+			if e.Kind == graph.EdgeCalls && e.Line == cf.line && trailingNameMatches(e.To, cf.method) && a.claimable(e) {
+				if name, _ := e.Meta["receiver_name"].(string); name == cf.recvIdent {
+					outs = append([]*graph.Edge{e}, slices.Delete(slices.Clone(outs), i, i+1)...)
+					break
+				}
+			}
 		}
 	}
 	for _, e := range outs {
@@ -1891,6 +1905,49 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 		return true
 	}
 	return false
+}
+
+// takeOwnReceiver returns the row of the call the fact is about, given e,
+// the call already bound to this fact's target on the line. A line can hold
+// calls of one name on several receivers, and the resolver may have bound
+// another receiver's call by name to the target (`a.hashCode()` beside
+// `Util.hashCode(a)`, the second left open). Then the open call of this
+// fact's receiver (`receiver_name`) takes the link and e goes back to that
+// call's open target: each row keeps its own metadata and origin, so the
+// confirmed row is the call that names the type and the other call stays
+// open to be decided again.
+func (a *applier) takeOwnReceiver(e *graph.Edge, outs []*graph.Edge, cf callFact) *graph.Edge {
+	if cf.recvIdent == "" {
+		return e
+	}
+	if name, _ := e.Meta["receiver_name"].(string); name == cf.recvIdent {
+		return e
+	}
+	for _, o := range outs {
+		if o == e || o.Kind != graph.EdgeCalls || o.Line != cf.line || !isStubTarget(o.To) || !trailingNameMatches(o.To, cf.method) {
+			continue
+		}
+		if name, _ := o.Meta["receiver_name"].(string); name != cf.recvIdent {
+			continue
+		}
+		target, stub := e.To, o.To
+		e.To, o.To = stub, target
+		e.Origin, o.Origin = o.Origin, e.Origin
+		e.Confidence, o.Confidence = o.Confidence, e.Confidence
+		e.ConfidenceLabel, o.ConfidenceLabel = o.ConfidenceLabel, e.ConfidenceLabel
+		e.Tier, o.Tier = o.Tier, e.Tier
+		// The two rows trade keys, so e passes through a key of its own:
+		// moved straight onto the stub, it would collide with o's row and
+		// one of the two would be lost.
+		parked := stub + "\x00" + cf.recvIdent
+		e.To = parked
+		a.reindexEdge(e, target)
+		a.reindexEdge(o, stub)
+		e.To = stub
+		a.reindexEdge(e, parked)
+		return o
+	}
+	return e
 }
 
 // stampReceiverResults records on a call edge the callables whose declared
