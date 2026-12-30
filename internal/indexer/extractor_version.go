@@ -43,7 +43,7 @@ var extractorVersions = map[string]int{
 	"cobol":      2,  // COPY, CALL and PERFORM in a comment are no imports or calls (was: unversioned, the implicit baseline 1)
 	"php":        10, // keep parent:: and self:: calls apart when reusing a target; a constructor parameter with only `readonly` or `final` is a promoted property (was: nullable types lose the leading `?` in full names (was: the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)))))
 	"csharp":     32, // attributes link to properties, fields, constructors and enum members
-	"rust":       18, // field attributes link to the named field, and declaration shapes and module paths are read again (was: refresh Rust declaration and path evidence)
+	"rust":       19, // retain branch-specific module paths and block-local module scope (was: field attributes and declaration shapes)
 	"vbnet":      3,  // a call through a receiver keeps its edge inside a member of the same name, as `_conn.Dispose()` inside `Dispose` (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"dfm":        2,  // a control after a collection with items keeps its parent instead of becoming a form of its own (was: unversioned, the implicit baseline 1)
 	"css":        2,  // an @import path ends at its own quote or `)` (was: unversioned, the implicit baseline 1)
@@ -155,7 +155,7 @@ var extractorVersions = map[string]int{
 var extractorRestateVersions = map[string]int{
 	"csharp": 30, // re-read partial fragments so each part records the outgoing rows an older merge collapsed
 	"go":     18, // re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again)
-	"rust":   18, // replace Rust links from the previous resolution rules
+	"rust":   19, // replace Rust links from the previous resolution rules
 	"php":    10, // drop calls on parent that an earlier save bound to self
 	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
 }

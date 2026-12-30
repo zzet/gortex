@@ -186,7 +186,9 @@ import (
 // A Rust method overrides a trait method only where an impl block of that trait declares it.
 // A Java type that a file imports by name binds only to that type, not to another one of the name.
 // Every overload of a method overrides the overload that it matches, not only the last one.
-const ResolutionSemanticsVersion = 49
+// Rust module paths retain agreeing declarations, leave competing mounts
+// open, and rebind affected callers when a mount changes.
+const ResolutionSemanticsVersion = 50
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
