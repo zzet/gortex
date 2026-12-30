@@ -70,6 +70,7 @@ var preToolUsePolicyTools = map[string]struct{}{
 	"Grep":  {},
 	"Glob":  {},
 	"Task":  {},
+	"Agent": {},
 	"Bash":  {},
 	"Edit":  {},
 	"Write": {},
