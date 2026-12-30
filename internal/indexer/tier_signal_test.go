@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +44,7 @@ func TestEveryTierChangeSignalsItsReaders(t *testing.T) {
 		change func(w *Watcher, path string)
 	}{
 		{"relations published", func(w *Watcher, path string) { w.markRelations(path, generation, generation) }},
+		{"batch relations published", func(w *Watcher, path string) { w.markRelationsFrontier(map[string]uint64{path: generation}) }},
 		{"relations refused", func(w *Watcher, path string) { w.markRefusedRelationTiers(path, generation, false) }},
 		{"point finished", func(w *Watcher, path string) {
 			w.completeMutationWaitersIfCurrent(path, generation, nil)
@@ -70,6 +72,46 @@ func TestEveryTierChangeSignalsItsReaders(t *testing.T) {
 			require.True(t, signalled(changed))
 		})
 	}
+}
+
+// A reader woken by a batch must find all of it published, not one path of it.
+func TestABatchPublishesEveryPathBeforeItWakesReaders(t *testing.T) {
+	const generation = 7
+	dir, _, w := inertTestWatcher(t, "main.go", "package main\n")
+	frontier := map[string]uint64{}
+	var tickets []*MutationTicket
+	w.mu.Lock()
+	w.mutationWaiters = map[string]map[uint64]mutationWaiter{}
+	for _, name := range []string{"a.go", "b.go", "c.go"} {
+		path, done := filepath.Join(dir, name), make(chan MutationResult, 1)
+		ticket := newMutationTierTicket(path, generation, done)
+		w.mutationWaiters[path] = map[uint64]mutationWaiter{generation: {done: done, ticket: ticket}}
+		frontier[path], tickets = generation, append(tickets, ticket)
+	}
+	w.mu.Unlock()
+	changed := w.TiersChanged()
+
+	// Holding the signal's lock stops the batch at its first wake.
+	w.tiersChanged.mu.Lock()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		w.markRelationsFrontier(frontier)
+	}()
+	published := assert.Eventually(t, func() bool {
+		for _, ticket := range tickets {
+			if ticket.TierState().RelationsAt.IsZero() {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, time.Millisecond)
+	woken := signalled(changed)
+	w.tiersChanged.mu.Unlock()
+	<-finished
+	require.True(t, published, "the first wake came before the batch was published")
+	require.False(t, woken)
+	require.True(t, signalled(changed))
 }
 
 func TestTierRepairsSignalTheirReaders(t *testing.T) {
