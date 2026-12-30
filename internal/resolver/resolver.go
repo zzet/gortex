@@ -7915,6 +7915,11 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	typeHasMethod := false
 	if constructed := r.goConstructedType(e); constructed != "" {
 		receiverType = constructed
+	} else if goStdlibReceiver(e) {
+		if !r.applyBuiltinIfKnown(e, methodName, stats) {
+			stats.Unresolved++
+		}
+		return
 	}
 
 	// If we have a type hint, try exact type match first. These passes scan

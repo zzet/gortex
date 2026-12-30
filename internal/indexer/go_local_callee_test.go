@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -149,6 +150,97 @@ func spawned(id string) {
 				_, err := idx.IncrementalReindexPaths(dir, []string{path})
 				require.NoError(t, err)
 				require.Equal(t, want, links(idx.Graph()), "after saving "+filepath.Base(path))
+			}
+		})
+	}
+}
+
+// A parameter called for an argument of a method stays local, and the argument
+// goes to the method of the receiver. A timer of the time package is no Timer of
+// another package here.
+func TestGoLocalCallbackAsArgumentFollowsTheReceiver(t *testing.T) {
+	files := map[string]string{
+		"go.mod": "module example.com/shop\n\ngo 1.24\n",
+		"pb/timer.go": `package pb
+
+type Timer struct{}
+
+func (x *Timer) Reset() {}
+`,
+		"clock/alarm.go": `package clock
+
+type Alarm struct{}
+
+func NewAlarm(d int) *Alarm { return nil }
+
+func (a *Alarm) Reset(d int) {}
+`,
+		"retry/std.go": `package retry
+
+import "time"
+
+func backoff(n int) time.Duration { return 0 }
+
+func std(backoff func(int) time.Duration) {
+	timer := time.NewTimer(0)
+	timer.Reset(backoff(1))
+}
+`,
+		"retry/own.go": `package retry
+
+import "example.com/shop/clock"
+
+func own(backoff func(int) int) {
+	alarm := clock.NewAlarm(0)
+	alarm.Reset(backoff(1))
+}
+`,
+	}
+	links := func(g graph.Store) []string {
+		var out []string
+		for _, e := range g.AllEdges() {
+			if !strings.HasPrefix(e.FilePath, "retry/") || e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeArgOf ||
+				!strings.Contains(e.To, "Reset") && !strings.Contains(e.To, "backoff") {
+				continue
+			}
+			from, _, _ := strings.Cut(e.From, "@")
+			to, _, _ := strings.Cut(e.To, "@")
+			out = append(out, string(e.Kind)+" "+from+" -> "+to)
+		}
+		slices.Sort(out)
+		return out
+	}
+	want := []string{
+		"arg_of retry/own.go::own#param:backoff -> clock/alarm.go::Alarm.Reset#param:d",
+		"arg_of retry/std.go::std#param:backoff -> unresolved::*.Reset",
+		"calls retry/own.go::own -> clock/alarm.go::Alarm.Reset",
+		"calls retry/own.go::own -> unresolved::backoff",
+		"calls retry/std.go::std -> unresolved::*.Reset",
+		"calls retry/std.go::std -> unresolved::backoff",
+	}
+
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, body := range files {
+				path := filepath.Join(dir, name)
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				writeFile(t, path, body)
+			}
+			idx := newTestIndexer(graph.New())
+			if backend == "sqlite" {
+				idx, _ = newSQLiteIndexer(t)
+			}
+			_, err := idx.Index(dir)
+			require.NoError(t, err)
+			require.Equal(t, want, links(idx.Graph()), "after the index")
+
+			for _, name := range []string{"retry/std.go", "pb/timer.go"} {
+				path := filepath.Join(dir, name)
+				bumpMtime(t, path, files[name]+"\n// saved\n")
+				_, err := idx.IncrementalReindexPaths(dir, []string{path})
+				require.NoError(t, err)
+				require.Equal(t, want, links(idx.Graph()), "after saving "+name)
 			}
 		})
 	}

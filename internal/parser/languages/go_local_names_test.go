@@ -14,6 +14,7 @@ func TestGoLocalNamesDeclared(t *testing.T) {
 		want       bool
 	}{
 		{"nothing", `func run() { f("") }`, false},
+		{"part of other names", `func run(t T, ff int) { _ = t.f; _ = ff; f("") }`, false},
 		{"parameter", `func run(f func(string)) { f("") }`, true},
 		{"parameter of a method", `func (t T) run(f func(string)) { f("") }`, true},
 		{"receiver", `func (f T) run() { f("") }`, true},

@@ -40,7 +40,8 @@ func (l *goLocalNames) declared(name string, pos uint32) bool {
 
 // mayBeDeclared reports whether the text of the function has name without a
 // parenthesis after it. Most builtins and package functions are only called, and
-// gofmt puts a space after a declared name.
+// gofmt puts a space after a declared name. Without gofmt, `var f(int)` is missed
+// and a call of f keeps its link to the package function.
 func (l *goLocalNames) mayBeDeclared(name string) bool {
 	if may, known := l.mayDeclare[name]; known {
 		return may

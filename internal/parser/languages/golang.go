@@ -433,6 +433,8 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// ctorByVar: local variable → the constructor its tenv type is guessed
 	// from (`NewFoo` or `pkg.NewFoo`).
 	ctorByVar := map[string]string{}
+	// varDecls: the variable declarations, in source order.
+	var varDecls []goVarDecl
 	// paramsByFunc: enclosing-function ID → (param/receiver name → type).
 	// Function parameters and method receivers shadow file-wide tenv at
 	// call resolution time so each function's locals stay sandboxed.
@@ -726,12 +728,17 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["var.def"] != nil:
 			e.emitVar(m, filePath, fileID, result, tenv, ctorByVar)
+			if name := m.Captures["var.name"]; name != nil {
+				varDecls = append(varDecls, goVarDecl{name: name.Text, line: name.StartLine + 1})
+			}
 
 		case m.Captures["const.def"] != nil:
 			e.emitConst(m, filePath, fileID, src, result)
 
 		case m.Captures["svar.def"] != nil:
-			e.recordShortVarType(m, src, tenv, ctorByVar, imports)
+			if decl, ok := e.recordShortVarType(m, src, tenv, ctorByVar, imports); ok {
+				varDecls = append(varDecls, decl)
+			}
 			recordGoGRPCStubVar(m, src, grpcStubVars)
 
 		case m.Captures["comp.expr"] != nil:
@@ -913,9 +920,16 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		t, ok := tenv[name]
 		return t, ok
 	}
+	varDeclsByFunc := map[string][]goVarDecl{}
+	for _, decl := range varDecls {
+		id := findEnclosingFunc(funcRanges, decl.line)
+		varDeclsByFunc[id] = append(varDeclsByFunc[id], decl)
+	}
 	// stampRecvType records the receiver's type on edge. A type guessed from a
 	// constructor name also keeps the constructor, so the resolver can read the
-	// type it returns.
+	// type it returns. Both may come from a variable of this name in another
+	// function. The import of the constructor never does, so the resolver can rely
+	// on it.
 	stampRecvType := func(edge *graph.Edge, callerID, name string) bool {
 		recvType, ok := lookupRecvType(callerID, name)
 		if !ok {
@@ -925,8 +939,21 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			edge.Meta = map[string]any{}
 		}
 		edge.Meta["receiver_type"] = recvType
-		if _, isParam := paramsByFunc[callerID][name]; !isParam && ctorByVar[name] != "" {
+		if _, isParam := paramsByFunc[callerID][name]; isParam {
+			return true
+		}
+		if ctorByVar[name] != "" {
 			edge.Meta["receiver_ctor"] = ctorByVar[name]
+		}
+		var declared goVarDecl
+		for _, decl := range varDeclsByFunc[callerID] {
+			if decl.name == name && decl.line <= edge.Line {
+				declared = decl
+			}
+		}
+		if declared.ctorImport != "" {
+			edge.Meta["receiver_ctor"] = declared.ctor
+			edge.Meta["receiver_ctor_import"] = declared.ctorImport
 		}
 		return true
 	}
@@ -2535,25 +2562,37 @@ func isGoIdentByte(b byte) bool {
 // it in tenv so subsequent selector-call edges attach a receiver_type
 // meta. No graph output — short-var-declared locals are not first-class
 // nodes in the current schema.
-func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv typeEnv, ctorByVar, imports map[string]string) {
+func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv typeEnv, ctorByVar, imports map[string]string) (goVarDecl, bool) {
 	name := m.Captures["svar.name"].Text
 	valueCap := m.Captures["svar.value"]
 	if valueCap == nil || valueCap.Node == nil {
-		return
+		return goVarDecl{}, false
 	}
 	// The query pairs every name with every value. Only those at the same
 	// position belong together: in `a, b := NewA(), NewB()` b is not an A, and
 	// in `x, err := NewFoo()` only x gets the constructed value.
 	if namedPosition(m.Captures["svar.name"].Node) != namedPosition(valueCap.Node) {
-		return
+		return goVarDecl{}, false
 	}
-	if inferred := inferTypeFromGoExpr(valueCap.Node, src); inferred != "" {
-		tenv[name] = inferred
-		delete(ctorByVar, name)
-		if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
-			ctorByVar[name] = ctor
-		}
+	decl := goVarDecl{name: name, line: m.Captures["svar.name"].StartLine + 1}
+	inferred := inferTypeFromGoExpr(valueCap.Node, src)
+	if inferred == "" {
+		return decl, true
 	}
+	tenv[name] = inferred
+	delete(ctorByVar, name)
+	decl.ctor, decl.ctorImport = goConstructorName(valueCap.Node, src, imports)
+	if decl.ctor != "" {
+		ctorByVar[name] = decl.ctor
+	}
+	return decl, true
+}
+
+// goVarDecl is a declaration of a variable. If it takes the result of a
+// constructor, ctor names that as goConstructorName does.
+type goVarDecl struct {
+	name, ctor, ctorImport string
+	line                   int
 }
 
 // namedPosition returns how many named siblings come before n.
@@ -2567,26 +2606,27 @@ func namedPosition(n *sitter.Node) int {
 
 // goConstructorName returns the constructor that call invokes, as `NewFoo` for a
 // function of the same package or `pkg.NewFoo` for one of an imported package.
-// It returns "" for any other expression, a method called NewFoo included.
-func goConstructorName(call *sitter.Node, src []byte, imports map[string]string) string {
+// It returns "" for any other expression, a method called NewFoo included. The
+// second result is the path of the imported package.
+func goConstructorName(call *sitter.Node, src []byte, imports map[string]string) (string, string) {
 	if call.Type() != "call_expression" {
-		return ""
+		return "", ""
 	}
 	fn := call.ChildByFieldName("function")
 	if fn == nil {
-		return ""
+		return "", ""
 	}
 	name := fn.Content(src)
 	pkg, _, qualified := strings.Cut(name, ".")
 	switch fn.Type() {
 	case "identifier":
-		return name
+		return name, ""
 	case "selector_expression":
-		if _, imported := imports[pkg]; qualified && imported {
-			return name
+		if path, imported := imports[pkg]; qualified && imported {
+			return name, path
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // --- gRPC stub call extraction (M4) --------------------------------

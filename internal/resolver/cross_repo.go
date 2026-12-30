@@ -2995,7 +2995,7 @@ func (cr *CrossRepoResolver) typeNear(name string, from *graph.Node) *graph.Node
 }
 
 func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string, stats *CrossRepoStats) {
-	if pythonBuiltinReceiverCall(e) {
+	if pythonBuiltinReceiverCall(e) || goStdlibReceiver(e) {
 		stats.Unresolved++
 		return
 	}
