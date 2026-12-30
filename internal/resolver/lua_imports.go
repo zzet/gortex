@@ -55,14 +55,15 @@ func (f luaRepoFiles) at(p string) string {
 	return ""
 }
 
-// uniqueSuffix returns the one file whose path ends with `/`+p, or "".
+// uniqueSuffix returns the one file whose path ends with `/`+p, or "". A pass can
+// list a file twice, which doesn't make it ambiguous.
 func (f luaRepoFiles) uniqueSuffix(p string) string {
 	match := ""
 	for _, file := range f.byBase[path.Base(p)] {
 		if file.RepoPrefix != f.repo || !strings.HasSuffix(file.FilePath, "/"+p) {
 			continue
 		}
-		if match != "" {
+		if match != "" && match != file.ID {
 			return "" // ambiguous across package roots
 		}
 		match = file.ID
@@ -113,7 +114,7 @@ func resolveLuaRobloxRequire(files luaRepoFiles, leaf string) string {
 			if file.RepoPrefix != files.repo {
 				continue
 			}
-			if match != "" {
+			if match != "" && match != file.ID {
 				return "" // ambiguous module name in the repo
 			}
 			match = file.ID

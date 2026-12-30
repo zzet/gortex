@@ -186,3 +186,19 @@ func TestResolveLuaRequires_OwnRepositoryOnly(t *testing.T) {
 	assert.Equal(t, "unresolved::import::../../other/Foo", outside.To)
 	assert.Equal(t, "unresolved::import::only", foreign.To)
 }
+
+// TestResolveLuaRequire_FileListedTwice pins that a second entry of the same file,
+// which a forced refresh in a scoped pass can add, doesn't make it ambiguous.
+func TestResolveLuaRequire_FileListedTwice(t *testing.T) {
+	r := New(graph.New())
+	for range 2 {
+		for _, f := range []string{"src/lib/util.lua", "ui/Foo.luau"} {
+			lang := strings.TrimPrefix(path.Ext(f), ".")
+			r.indexLuaModule(graph.FileNodeIdentity{ID: f, FilePath: f, Language: lang})
+		}
+	}
+	edge := &graph.Edge{From: "main.lua", FilePath: "main.lua", Kind: graph.EdgeImports}
+	assert.Equal(t, "src/lib/util.lua", r.resolveLuaRequire(edge, "", "lib.util"))
+	edge.Meta = map[string]any{"roblox_path": "script.Parent.Foo"}
+	assert.Equal(t, "ui/Foo.luau", r.resolveLuaRequire(edge, "", "Foo"))
+}
