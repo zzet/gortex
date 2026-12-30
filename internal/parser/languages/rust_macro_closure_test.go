@@ -26,11 +26,15 @@ other![move |_: Context, item: &mut Entry| { item.reset(); }];`)
 	assert.Equal(t, "scenario", calls["unresolved::*.create"].Meta["via_macro"])
 	assert.Equal(t, "check", calls["unresolved::*.status"].Meta["via_macro"])
 	assert.Equal(t, 5, calls["unresolved::*.status"].Line)
-	for _, method := range []string{"send", "forward"} {
-		call := calls[graph.UnresolvedMarker+graph.RustOpaqueMacroSelectorPrefix+method]
-		require.NotNil(t, call, method)
-		assert.NotContains(t, call.Meta, "receiver_type", method)
-	}
+	send := calls[graph.UnresolvedMarker+graph.RustOpaqueMacroSelectorPrefix+"send"]
+	require.NotNil(t, send)
+	assert.Equal(t, "Client", send.Meta["rust_chain_root"])
+	assert.Equal(t, "client.connect", send.Meta["rust_recv_expr"])
+	assert.NotContains(t, send.Meta, "receiver_type")
+	forward := calls[graph.UnresolvedMarker+graph.RustOpaqueMacroSelectorPrefix+"forward"]
+	require.NotNil(t, forward)
+	assert.NotContains(t, forward.Meta, "receiver_type")
+	assert.NotContains(t, forward.Meta, "rust_recv_expr")
 }
 
 func TestRsExtractor_MacroClosureReceiverScope(t *testing.T) {

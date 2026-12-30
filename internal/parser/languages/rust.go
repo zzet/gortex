@@ -575,13 +575,15 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				edge.Meta = bindings.selector(c)
 				// A graph edge is keyed by caller, target, kind, file and line.
 				// Keep each receiver until we know if the targets really coincide.
-				if strings.HasPrefix(target, "*.") {
-					site := selectorSite{c.line, c.name}
-					if ordinal := selectors[site]; ordinal != 0 {
+				site := selectorSite{c.line, target}
+				if ordinal := selectors[site]; ordinal != 0 {
+					if strings.HasPrefix(target, graph.RustOpaqueMacroSelectorPrefix) {
+						edge.To = graph.UnresolvedMarker + graph.RustOpaqueMacroSelectorPrefix + strconv.Itoa(ordinal) + "." + c.name
+					} else {
 						edge.To = graph.UnresolvedMarker + "rust_recvsel/" + strconv.Itoa(ordinal) + "/" + target
 					}
-					selectors[site]++
 				}
+				selectors[site]++
 			}
 			// A typed synchronous chain already has its lexical anchor;
 			// keep it, including for aliases of Result and Option.

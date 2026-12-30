@@ -191,7 +191,9 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		} else {
 			targetID = idx.resolve(e, caller)
 		}
-		if targetID == "" {
+		// Token-only receivers must prove every hop, even if the method
+		// has a unique name in this repository.
+		if targetID == "" && !strings.HasPrefix(graph.UnresolvedName(e.To), graph.RustOpaqueMacroSelectorPrefix) {
 			targetID = idx.onlyNamed(e, caller)
 		}
 		if targetID == "" || targetID == e.To {
@@ -1730,13 +1732,14 @@ func (idx *rustScopeIndex) callerShadows(callerID, name string) bool {
 }
 
 // selectorCallName extracts the method name from a selector-call
-// placeholder, either `*.<name>` or `rust_self_field/self.<field>.<name>`.
+// placeholder, including self fields and selectors in macro token trees.
 // graph.UnresolvedName also handles repo-prefixed placeholders.
 func selectorCallName(to string) string {
 	name := graph.UnresolvedName(to)
 	if name == "" {
 		return ""
 	}
+	name = strings.TrimPrefix(name, graph.RustOpaqueMacroSelectorPrefix)
 	name = strings.TrimPrefix(name, "*.")
 	if i := strings.LastIndex(name, "."); i >= 0 {
 		name = name[i+1:]
