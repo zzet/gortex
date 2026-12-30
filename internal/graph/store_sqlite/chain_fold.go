@@ -663,7 +663,7 @@ DELETE FROM generation_node_tombstones
 		docids := f.docids
 		if docids == nil {
 			filter, args := flattenFTSFilter(docidMap, member, f.to, f.exclude)
-			read, err := readDocidsTx(ctx, tx,
+			read, err := readDocids(ctx, tx,
 				`SELECT fts_rowid FROM `+docidMap.ids+` WHERE `+viewGenColumnName+` = ?`+filter+` ORDER BY fts_rowid`,
 				append([]any{member}, args...)...)
 			if err != nil {
@@ -888,50 +888,6 @@ func flattenFTSFilter(docidMap ftsDocidMap, member, to int64, exclude *flattenEx
 		return ` AND file_path NOT IN (SELECT p FROM ` + scratch + `_hidden_paths)`, nil
 	}
 	return "", nil
-}
-
-// copyFTSDocidsTx copies the listed documents of one docid map into `to`
-// under freshly minted docids.
-func copyFTSDocidsTx(ctx context.Context, tx *sql.Tx, docidMap ftsDocidMap, to int64, docids []int64) (int64, error) {
-	if len(docids) == 0 {
-		return 0, nil
-	}
-	mapColumns, err := generationCopyColumns(ctx, tx, docidMap.ids)
-	if err != nil {
-		return 0, err
-	}
-	carried := make([]string, 0, len(mapColumns))
-	for _, column := range mapColumns {
-		if column == viewGenColumnName || column == "fts_rowid" {
-			continue
-		}
-		carried = append(carried, column)
-	}
-	ftsColumns, err := generationCopyColumns(ctx, tx, docidMap.fts)
-	if err != nil {
-		return 0, err
-	}
-	next, err := nextFTSRowIDTx(tx, docidMap.fts)
-	if err != nil {
-		return 0, err
-	}
-	var moved int64
-	for start := 0; start < len(docids); start += generationCopyFTSChunk {
-		end := min(start+generationCopyFTSChunk, len(docids))
-		chunk, err := generationCopyFTSChunkRows(ctx, tx, docidMap, carried, ftsColumns, docids[start:end])
-		if err != nil {
-			return moved, err
-		}
-		if len(chunk) == 0 {
-			continue
-		}
-		written, err := generationCopyWriteFTSChunk(ctx, tx, docidMap, carried, ftsColumns, chunk, to, &next)
-		if err != nil {
-			return moved, err
-		}
-		moved += written
-	}
-	return moved, nil
 }
 
 // chainFoldMetadataHook is a serialized test seam: false before metadata reads,

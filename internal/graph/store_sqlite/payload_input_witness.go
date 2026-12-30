@@ -15,9 +15,12 @@ var ErrPayloadInputChanged = fmt.Errorf("%w: payload input changed", ErrCatalogS
 // PayloadInputWitness binds selected ancestor rows to one live store core.
 // It is process-local proof, not persisted cache authority.
 type PayloadInputWitness struct {
-	core      *storeCore
-	admin     uint64
-	revisions []payloadInputRevision
+	core             *storeCore
+	admin            uint64
+	revisions        []payloadInputRevision
+	initialCopyID    int64
+	initialRepo      string
+	initialCopyReady int64
 }
 type payloadInputRevision struct {
 	generation                    int64
@@ -116,7 +119,7 @@ func (s *Store) CapturePayloadInputWitness(ctx context.Context, generationIDs []
 }
 
 func (w *PayloadInputWitness) validateLocked(s *Store, ctx context.Context) error {
-	if w.core != s.storeCore || len(w.revisions) == 0 || w.admin != s.payloadInputAdminRevision.Load() {
+	if w == nil || w.core != s.storeCore || (len(w.revisions) == 0 && w.initialCopyID == 0) || w.admin != s.payloadInputAdminRevision.Load() {
 		return ErrPayloadInputChanged
 	}
 	conn, release, err := s.activeWriteConnLocked(ctx)
@@ -124,6 +127,9 @@ func (w *PayloadInputWitness) validateLocked(s *Store, ctx context.Context) erro
 		return err
 	}
 	defer release()
+	if w.initialCopyID != 0 {
+		return w.validateInitialCopy(ctx, conn)
+	}
 	for _, r := range w.revisions {
 		if r.generation > 0 {
 			var state string
@@ -178,6 +184,9 @@ func (c *Catalog) execGuardedWithInputWitness(ctx context.Context, w *PayloadInp
 	defer c.store.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if w.initialCopyReady > 0 {
+		return c.publishInitialCopyLocked(ctx, w, subject, query, args...)
 	}
 	if err := w.validateLocked(c.store, ctx); err != nil {
 		return err

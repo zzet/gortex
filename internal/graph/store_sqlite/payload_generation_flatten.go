@@ -759,63 +759,25 @@ func flattenFTSTx(ctx context.Context, tx *sql.Tx, member, to int64, exclude *fl
 // copyFTSRowsFilteredTx is the FTS copy with an extra predicate over the
 // source map's rows.
 func copyFTSRowsFilteredTx(ctx context.Context, tx *sql.Tx, docidMap ftsDocidMap, from, to int64, filter string, filterArgs ...any) (int64, error) {
-	mapColumns, err := generationCopyColumns(ctx, tx, docidMap.ids)
-	if err != nil {
-		return 0, err
-	}
-	carried := make([]string, 0, len(mapColumns))
-	for _, column := range mapColumns {
-		if column == viewGenColumnName || column == "fts_rowid" {
-			continue
-		}
-		carried = append(carried, column)
-	}
-	ftsColumns, err := generationCopyColumns(ctx, tx, docidMap.fts)
-	if err != nil {
-		return 0, err
-	}
-	docids, err := readDocidsTx(ctx, tx,
+	docids, err := readDocids(ctx, tx,
 		`SELECT fts_rowid FROM `+docidMap.ids+` WHERE `+viewGenColumnName+` = ?`+filter+` ORDER BY fts_rowid`,
 		append([]any{from}, filterArgs...)...)
 	if err != nil {
 		return 0, fmt.Errorf("store_sqlite: read %s docids for a copy: %w", docidMap.ids, err)
 	}
-	if len(docids) == 0 {
-		return 0, nil
-	}
-	next, err := nextFTSRowIDTx(tx, docidMap.fts)
-	if err != nil {
-		return 0, err
-	}
-	var moved int64
-	for start := 0; start < len(docids); start += generationCopyFTSChunk {
-		end := min(start+generationCopyFTSChunk, len(docids))
-		chunk, err := generationCopyFTSChunkRows(ctx, tx, docidMap, carried, ftsColumns, docids[start:end])
-		if err != nil {
-			return moved, err
-		}
-		if len(chunk) == 0 {
-			continue
-		}
-		written, err := generationCopyWriteFTSChunk(ctx, tx, docidMap, carried, ftsColumns, chunk, to, &next)
-		if err != nil {
-			return moved, err
-		}
-		moved += written
-	}
-	return moved, nil
+	return copyFTSDocidsTx(ctx, tx, docidMap, to, docids)
 }
 
-// readDocidsTx reads one column of FTS docids, whole, before any write.
-func readDocidsTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, query, args...)
+// readDocids reads one column of FTS docids, whole, before any write.
+func readDocids(ctx context.Context, q symbolFTSQueryer, query string, args ...any) ([]int64, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var docids []int64
+	var docid int64
 	for rows.Next() {
-		var docid int64
 		if err := rows.Scan(&docid); err != nil {
 			return nil, err
 		}

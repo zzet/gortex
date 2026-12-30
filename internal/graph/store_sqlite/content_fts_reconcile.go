@@ -61,8 +61,13 @@ AND fts_rowid IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`
 			updates = append(updates, contentSectionUpdate{docid: match.docid, body: item.Body})
 		}
 	}
-	if err := updateContentBodiesTx(tx, updates); err != nil {
-		return nil, err
+	if len(updates) != 0 {
+		if err := updateContentBodiesTx(tx, updates); err != nil {
+			return nil, err
+		}
+		if err := s.noteContentBodyChangeTx(tx, repoPrefix); err != nil {
+			return nil, err
+		}
 	}
 	return insert, nil
 }

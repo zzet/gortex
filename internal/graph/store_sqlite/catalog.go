@@ -2038,6 +2038,9 @@ func (c *Catalog) publishViewGenerationWithInputWitness(ctx context.Context, gen
 	if generationID <= 0 {
 		return fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, generationID)
 	}
+	if witness != nil && witness.initialCopyRepo() != "" && (witness.core != c.store.storeCore || witness.initialCopyReady != generationID) {
+		return ErrPayloadInputChanged
+	}
 	return c.execGuardedWithInputWitness(ctx, witness, fmt.Sprintf("view generation %d is not building", generationID), `
 UPDATE view_generations SET state = ?, published_at = ?
  WHERE generation_id = ? AND state = ?`,

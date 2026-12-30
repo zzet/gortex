@@ -3,8 +3,10 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,11 +47,7 @@ func (s *Store) logGenerationCopy(kind string, sources []int64, to int64, counts
 		kind, to, sources, counts.Rows, counts.Nodes, counts.Edges, counts.WALBytes, outcome, time.Since(started).Round(time.Millisecond))
 }
 
-// generationCopyFTSChunk bounds the rows one FTS copy statement carries.
-// content_fts is the widest map/vtable pair (fts_rowid + repo_prefix +
-// file_path on the map, node_id + repo_prefix + file_path + ordinal + body on
-// the vtable), so 100 rows stays under SQLite's conservative 999-variable
-// limit with room for a wider projection landing later.
+// Bound materialized FTS bodies independently of the transaction row budget.
 const generationCopyFTSChunk = 100
 
 // CopyPayloadGeneration materialises one payload generation's rows as another
@@ -115,17 +113,6 @@ const generationCopyFTSChunk = 100
 // write gate is held for the length of a payload the caller has already
 // decided to write in one piece.
 func (s *Store) CopyPayloadGeneration(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
-	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, false)
-}
-
-// CopyPayloadGenerationCooperatively preserves the atomic copy, but rolls it
-// back if another writer queues. Initial-base callers may then reparse through
-// bounded write batches; retrying an entire copy indefinitely could starve it.
-func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
-	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, true)
-}
-
-func (s *Store) copyPayloadGeneration(ctx context.Context, from, to int64, repoPrefix string, cooperative bool) (GenerationCopyCounts, error) {
 	var counts GenerationCopyCounts
 	if ctx == nil {
 		return counts, fmt.Errorf("%w: nil context", ErrCatalogInvalidValue)
@@ -161,23 +148,6 @@ func (s *Store) copyPayloadGeneration(ctx context.Context, from, to int64, repoP
 		return counts, err
 	}
 
-	if cooperative {
-		err := s.withInitialCopyTx(ctx, destination, func(step context.Context, tx *sql.Tx) error {
-			empty, err := generationPayloadEmptyTx(step, tx, to)
-			if err != nil {
-				return err
-			}
-			if !empty {
-				return fmt.Errorf("%w: generation %d", ErrGenerationBulkLoadPopulated, to)
-			}
-			counts, err = copyGenerationPayloadTx(step, tx, from, to, repoPrefix)
-			return err
-		})
-		if err != nil {
-			return GenerationCopyCounts{}, err
-		}
-		return counts, nil
-	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	tx, err := destination.beginWriteContext(ctx)
@@ -252,7 +222,7 @@ func copyGenerationPayloadTx(ctx context.Context, tx *sql.Tx, from, to int64, re
 	}
 
 	for _, docidMap := range generationFTSDocidMaps {
-		moved, err := copyGenerationFTSTx(ctx, tx, docidMap, from, to, repoPrefix)
+		moved, err := copyFTSRowsFilteredTx(ctx, tx, docidMap, from, to, " AND repo_prefix = ?", repoPrefix)
 		if err != nil {
 			return counts, err
 		}
@@ -440,33 +410,38 @@ func copyGenerationSharedTx(ctx context.Context, tx *sql.Tx, from, to int64, rep
 	return total, nil
 }
 
+// Both the atomic copy and the page cursor substitute the generation,
+// omit physical edge IDs and carry every writable column.
+func generationCopyInsert(ctx context.Context, tx *sql.Tx, table, alias string) (string, error) {
+	cols, err := generationCopyColumns(ctx, tx, table)
+	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(cols, viewGenColumnName) {
+		return "", fmt.Errorf("store_sqlite: %s is not generation-keyed, so a generation copy cannot scope it", table)
+	}
+	if table == "edges" {
+		cols = slices.DeleteFunc(cols, func(col string) bool { return col == "id" })
+	}
+	insert := "INSERT INTO " + table + " (" + strings.Join(cols, ", ") + ") SELECT "
+	for i, col := range cols {
+		if col == viewGenColumnName {
+			cols[i] = "?1"
+		} else {
+			cols[i] = alias + "." + col
+		}
+	}
+	return insert + strings.Join(cols, ", "), nil
+}
+
 // copyGenerationSelectionTx copies the rows of one table that fromSQL selects
 // under alias. The destination is the statement's first parameter.
 func copyGenerationSelectionTx(ctx context.Context, tx *sql.Tx, table, alias, fromSQL string, to, from int64, repoPrefix string) (int64, error) {
-	columns, err := generationCopyColumns(ctx, tx, table)
+	insert, err := generationCopyInsert(ctx, tx, table, alias)
 	if err != nil {
 		return 0, err
 	}
-	insert := make([]string, 0, len(columns))
-	projection := make([]string, 0, len(columns))
-	generationKeyed := false
-	for _, column := range columns {
-		if table == "edges" && column == "id" {
-			continue
-		}
-		insert = append(insert, column)
-		if column == viewGenColumnName {
-			generationKeyed = true
-			projection = append(projection, "?1")
-			continue
-		}
-		projection = append(projection, alias+"."+column)
-	}
-	if !generationKeyed {
-		return 0, fmt.Errorf("store_sqlite: %s is not generation-keyed, so a generation copy cannot scope it", table)
-	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO `+table+` (`+strings.Join(insert, ", ")+`)
-SELECT `+strings.Join(projection, ", ")+fromSQL, to, from, repoPrefix)
+	result, err := tx.ExecContext(ctx, insert+fromSQL, to, from, repoPrefix)
 	noteTableRows(table, result, err)
 	if err != nil {
 		return 0, fmt.Errorf("store_sqlite: copy %s from generation %d to %d: %w", table, from, to, err)
@@ -474,188 +449,82 @@ SELECT `+strings.Join(projection, ", ")+fromSQL, to, from, repoPrefix)
 	return result.RowsAffected()
 }
 
-// copyGenerationFTSTx copies one FTS5 projection and its docid map.
-//
-// The virtual table carries no generation column, so the map is the only
-// address the copy has for its rows — and the docids themselves cannot be
-// carried: symbol_fts_rowid_by_rowid is GLOBALLY unique on purpose, because a
-// docid names one row of one shared virtual table. So the copy mints a fresh
-// contiguous docid range through the same allocator the incremental FTS writer
-// uses (nextFTSRowIDTx) and writes the new docid into both the vtable row and
-// the map row.
-//
-// It runs in bounded chunks read through the map rather than as one
-// INSERT … SELECT for two reasons: the statement would be reading the very
-// virtual table it inserts into, and an FTS5 body column is unbounded, so a
-// whole-generation projection is not a row set to materialise at once.
-func copyGenerationFTSTx(ctx context.Context, tx *sql.Tx, docidMap ftsDocidMap, from, to int64, repoPrefix string) (int64, error) {
-	mapColumns, err := generationCopyColumns(ctx, tx, docidMap.ids)
-	if err != nil {
-		return 0, err
-	}
-	carried := make([]string, 0, len(mapColumns))
-	for _, column := range mapColumns {
-		if column == viewGenColumnName || column == "fts_rowid" {
-			continue
-		}
-		carried = append(carried, column)
-	}
-	ftsColumns, err := generationCopyColumns(ctx, tx, docidMap.fts)
-	if err != nil {
-		return 0, err
-	}
-
-	docids, err := generationCopySourceDocids(ctx, tx, docidMap.ids, from, repoPrefix)
-	if err != nil {
-		return 0, err
-	}
+// copyFTSDocidsTx assigns a fresh range to each bounded chunk. Materialize
+// the source documents before writing the same virtual table; no body crosses
+// the driver boundary. The JSON array index identifies a document in both
+// inserts even when an orphan map entry leaves a hole in the range.
+func copyFTSDocidsTx(ctx context.Context, tx *sql.Tx, m ftsDocidMap, to int64, docids []int64) (int64, error) {
 	if len(docids) == 0 {
 		return 0, nil
 	}
-	next, err := nextFTSRowIDTx(tx, docidMap.fts)
+	columns, err := generationCopyColumns(ctx, tx, m.fts)
 	if err != nil {
-		return 0, fmt.Errorf("store_sqlite: allocate %s docids for a generation copy: %w", docidMap.fts, err)
+		return 0, err
 	}
-
+	owners, err := generationCopyColumns(ctx, tx, m.ids)
+	if err != nil {
+		return 0, err
+	}
+	ownerInsert := "INSERT INTO " + m.ids + " (" + strings.Join(owners, ",") + ") SELECT "
+	for i, col := range owners {
+		switch col {
+		case viewGenColumnName:
+			owners[i] = "?1"
+		case "fts_rowid":
+			owners[i] = "?2+p.key"
+		default:
+			owners[i] = "src." + col
+		}
+	}
+	ownerInsert += strings.Join(owners, ",") + " FROM json_each(?3) p CROSS JOIN " + m.ids + " src ON src.fts_rowid=p.value"
+	names := strings.Join(columns, ",")
+	insert := `INSERT INTO ` + m.fts + ` (rowid,` + names + `)
+ WITH docs AS MATERIALIZED (
+   SELECT p.key AS pos, f.* FROM json_each(?2) p CROSS JOIN ` + m.fts + ` f ON f.rowid=p.value
+ ) SELECT ?1+pos,` + names + ` FROM docs`
+	next, err := nextFTSRowIDTx(tx, m.fts)
+	if err != nil {
+		return 0, fmt.Errorf("store_sqlite: allocate %s docids for a generation copy: %w", m.fts, err)
+	}
+	// An orphaned mapping can be above the last document in the virtual table.
+	var nextOwner int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(max(fts_rowid),0)+1 FROM "+m.ids).Scan(&nextOwner); err != nil {
+		return 0, fmt.Errorf("store_sqlite: read highest docid in %s: %w", m.ids, err)
+	}
+	next = max(next, nextOwner)
 	var moved int64
-	for start := 0; start < len(docids); start += generationCopyFTSChunk {
-		end := start + generationCopyFTSChunk
-		if end > len(docids) {
-			end = len(docids)
-		}
-		chunk := docids[start:end]
-		rows, err := generationCopyFTSChunkRows(ctx, tx, docidMap, carried, ftsColumns, chunk)
+	for ids := range slices.Chunk(docids, generationCopyFTSChunk) {
+		raw, err := json.Marshal(ids)
 		if err != nil {
-			return moved, err
+			return 0, err
 		}
-		if len(rows) == 0 {
-			continue
-		}
-		written, err := generationCopyWriteFTSChunk(ctx, tx, docidMap, carried, ftsColumns, rows, to, &next)
+		page := string(raw)
+		result, err := tx.ExecContext(ctx, insert, next, page)
+		noteTableRows(m.fts, result, err)
 		if err != nil {
-			return moved, err
+			return 0, fmt.Errorf("store_sqlite: copy %s documents: %w", m.fts, err)
 		}
-		moved += written
+		n, err := result.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("store_sqlite: count copied %s documents: %w", m.fts, err)
+		}
+		query := ownerInsert
+		if n != int64(len(ids)) {
+			query += " WHERE EXISTS(SELECT 1 FROM " + m.fts + " WHERE rowid=?2+p.key)"
+		}
+		owners, err := tx.ExecContext(ctx, query, to, next, page)
+		if err != nil {
+			return 0, fmt.Errorf("store_sqlite: copy %s ownership: %w", m.fts, err)
+		}
+		if written, err := owners.RowsAffected(); err != nil {
+			return 0, fmt.Errorf("store_sqlite: count copied %s owners: %w", m.ids, err)
+		} else if written != n {
+			return 0, fmt.Errorf("store_sqlite: copied %d %s documents but %d owners", n, m.fts, written)
+		}
+		next += int64(len(ids))
+		moved += n
 	}
 	return moved, nil
-}
-
-// generationCopySourceDocids lists the docids one generation's repository owns,
-// in a stable order. It is read whole before any insert so the chunked reads
-// below never walk a cursor over a table this copy is writing into.
-func generationCopySourceDocids(ctx context.Context, tx *sql.Tx, table string, from int64, repoPrefix string) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT fts_rowid FROM `+table+` WHERE `+viewGenColumnName+` = ? AND repo_prefix = ? ORDER BY fts_rowid`,
-		from, repoPrefix)
-	if err != nil {
-		return nil, fmt.Errorf("store_sqlite: read %s docids for a generation copy: %w", table, err)
-	}
-	defer rows.Close()
-	var docids []int64
-	for rows.Next() {
-		var docid int64
-		if err := rows.Scan(&docid); err != nil {
-			return nil, err
-		}
-		docids = append(docids, docid)
-	}
-	return docids, rows.Err()
-}
-
-// generationCopyFTSRow is one source row: the map's carried columns followed by
-// the virtual table's own columns, both read as driver values so a column added
-// later needs no type here.
-type generationCopyFTSRow struct {
-	carried []any
-	body    []any
-}
-
-// generationCopyFTSChunkRows reads one bounded batch of source rows. The join
-// is the map's, so a map row whose virtual-table row is missing is dropped
-// rather than copied as a row of NULLs.
-func generationCopyFTSChunkRows(
-	ctx context.Context, tx *sql.Tx, docidMap ftsDocidMap,
-	carried, ftsColumns []string, docids []int64,
-) ([]generationCopyFTSRow, error) {
-	projection := make([]string, 0, len(carried)+len(ftsColumns))
-	for _, column := range carried {
-		projection = append(projection, "m."+column)
-	}
-	for _, column := range ftsColumns {
-		projection = append(projection, "f."+column)
-	}
-	query := `SELECT ` + strings.Join(projection, ", ") + `
-  FROM ` + docidMap.ids + ` m
-  JOIN ` + docidMap.fts + ` f ON f.rowid = m.fts_rowid
- WHERE m.fts_rowid IN (` + sqlInt64List(docids) + `)
- ORDER BY m.fts_rowid`
-	rows, err := tx.QueryContext(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("store_sqlite: read %s rows for a generation copy: %w", docidMap.fts, err)
-	}
-	defer rows.Close()
-	out := make([]generationCopyFTSRow, 0, len(docids))
-	for rows.Next() {
-		values := make([]any, len(carried)+len(ftsColumns))
-		targets := make([]any, len(values))
-		for i := range values {
-			targets[i] = &values[i]
-		}
-		if err := rows.Scan(targets...); err != nil {
-			return nil, err
-		}
-		out = append(out, generationCopyFTSRow{
-			carried: values[:len(carried)],
-			body:    values[len(carried):],
-		})
-	}
-	return out, rows.Err()
-}
-
-// generationCopyWriteFTSChunk writes one batch into the virtual table and its
-// map under freshly minted docids. Both statements consume the same docid for
-// the same row, which is what keeps the map an exact address of what landed.
-func generationCopyWriteFTSChunk(
-	ctx context.Context, tx *sql.Tx, docidMap ftsDocidMap,
-	carried, ftsColumns []string, rows []generationCopyFTSRow, to int64, next *int64,
-) (int64, error) {
-	var documents strings.Builder
-	documents.WriteString(`INSERT INTO ` + docidMap.fts + ` (rowid, ` + strings.Join(ftsColumns, ", ") + `) VALUES `)
-	documentArgs := make([]any, 0, len(rows)*(len(ftsColumns)+1))
-
-	var owners strings.Builder
-	owners.WriteString(`INSERT INTO ` + docidMap.ids + ` (` + viewGenColumnName + `, fts_rowid`)
-	for _, column := range carried {
-		owners.WriteString(", ")
-		owners.WriteString(column)
-	}
-	owners.WriteString(`) VALUES `)
-	ownerArgs := make([]any, 0, len(rows)*(len(carried)+2))
-
-	for i, row := range rows {
-		docid := *next
-		*next++
-		if i > 0 {
-			documents.WriteByte(',')
-			owners.WriteByte(',')
-		}
-		documents.WriteString("(?" + strings.Repeat(", ?", len(ftsColumns)) + ")")
-		documentArgs = append(documentArgs, docid)
-		documentArgs = append(documentArgs, row.body...)
-
-		owners.WriteString("(?, ?" + strings.Repeat(", ?", len(carried)) + ")")
-		ownerArgs = append(ownerArgs, to, docid)
-		ownerArgs = append(ownerArgs, row.carried...)
-	}
-	result, err := tx.ExecContext(ctx, documents.String(), documentArgs...)
-	noteTableRows(docidMap.fts, result, err)
-	if err != nil {
-		return 0, fmt.Errorf("store_sqlite: write %s rows for a generation copy: %w", docidMap.fts, err)
-	}
-	if _, err := tx.ExecContext(ctx, owners.String(), ownerArgs...); err != nil {
-		return 0, fmt.Errorf("store_sqlite: write %s rows for a generation copy: %w", docidMap.ids, err)
-	}
-	return int64(len(rows)), nil
 }
 
 // generationPayloadEmptyTx is generationPayloadEmpty inside the caller's own

@@ -642,7 +642,7 @@ func (s *Store) publishSealedGeneration(ctx context.Context, catalog *Catalog, g
 	if err := handle.validateGenerationMasksTimed(timings); err != nil {
 		return err
 	}
-	if err := handle.requireProducersSettled(ctx); err != nil {
+	if err := handle.requireProducersSettled(ctx, witness); err != nil {
 		return err
 	}
 	timings.mark(publishStepProducers)
@@ -713,12 +713,18 @@ func (t *publishTimings) log(generationID int64) {
 // requireProducersSettled refuses a generation a producer has not finished
 // contributing to. The probe is a leading-key seek on the completeness table's
 // primary key, so it costs one index range regardless of graph size.
-func (s *Store) requireProducersSettled(ctx context.Context) error {
+func (s *Store) requireProducersSettled(ctx context.Context, witness *PayloadInputWitness) error {
+	// Only the finishing copier can remove its own building fence, and
+	// only in the guarded ready transaction. Every other producer must settle.
+	var exclude string
+	if witness != nil && witness.initialCopyReady == s.viewGen {
+		exclude = initialCopyProducer
+	}
 	var producer string
 	err := s.db.QueryRowContext(ctx, `
 SELECT producer FROM generation_producer_completeness
- WHERE view_gen = ? AND state = ? ORDER BY producer LIMIT 1`,
-		s.viewGen, string(ProducerStateBuilding)).Scan(&producer)
+ WHERE view_gen = ? AND state = ? AND producer <> ? ORDER BY producer LIMIT 1`,
+		s.viewGen, string(ProducerStateBuilding), exclude).Scan(&producer)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -1094,7 +1100,7 @@ func (s *Store) retirePayloadGeneration(
 	// emptiness after sealing instead of waiting behind payload reclamation
 	// before every empty step. Nonempty and quantum retirement keep their policy.
 	if budget.quantum == nil {
-		present, err := s.payloadGenerationHasRows(ctx, generationID)
+		present, err := payloadGenerationHasRows(ctx, s.db, generationID)
 		if err != nil {
 			return s.noteRetirementFailure(generationID, err)
 		}

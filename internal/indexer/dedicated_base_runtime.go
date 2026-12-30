@@ -408,24 +408,54 @@ func (p *dedicatedBasePublisher) ensureObserved(ctx context.Context, observe fun
 	if err != nil {
 		return out, err
 	}
-	// A failed claim's generation is referenced by nothing once the claim
-	// above rebound: retire it now (builder_dedicated_claimed_resume.go).
-	var inUse func(int64) bool
-	if r.leases != nil {
-		inUse = r.leases.InUse
+	// Both the ordinary claim and the copy fallback can drop the last
+	// reference to a failed generation. Retire only after a successful bind.
+	retirePrevious := func(previous store_sqlite.DedicatedBaseBuildClaim, state string, current store_sqlite.DedicatedBaseBuildClaim) {
+		var inUse func(int64) bool
+		if r.leases != nil {
+			inUse = r.leases.InUse
+		}
+		if retired, retireErr := retireReplacedDedicatedClaim(ctx, r.store, previous, state, current, inUse); retireErr != nil {
+			observation.Builder.Logger.Warn("dedicated base: could not retire a replaced failed claim; the retirement sweep collects it",
+				zap.Int64("generation", previous.GenerationID), zap.Error(retireErr))
+		} else if retired {
+			observation.Builder.Logger.Info("dedicated base: retired a replaced failed claim",
+				zap.Int64("generation", previous.GenerationID), zap.Int64("claim", current.GenerationID))
+		}
 	}
-	if retired, retireErr := retireReplacedDedicatedClaim(ctx, r.store, publication.Claim, publication.AttemptState, out.Claim, inUse); retireErr != nil {
-		observation.Builder.Logger.Warn("dedicated base: could not retire a replaced failed claim; the retirement sweep collects it",
-			zap.Int64("generation", publication.Claim.GenerationID), zap.Error(retireErr))
-	} else if retired {
-		observation.Builder.Logger.Info("dedicated base: retired a replaced failed claim",
-			zap.Int64("generation", publication.Claim.GenerationID), zap.Int64("claim", out.Claim.GenerationID))
-	}
+	retirePrevious(publication.Claim, publication.AttemptState, out.Claim)
 	if leases == nil && (out.Claim.BaseGenerationID != 0 || out.Claim.LayerID != "" || out.Claim.LowerViewFingerprint != "") {
 		return out, fmt.Errorf("%w: initial runtime cannot consume a claimed delta", store_sqlite.ErrDedicatedBaseCandidate)
 	}
 	release() // No graph observation gate across physical work or follower waits.
 	id, report, err := p.buildObservedClaim(ctx, observation, out.Claim, leases)
+	if errors.Is(err, store_sqlite.ErrInitialCopyAbandoned) && ctx.Err() == nil && out.Claim.BaseGenerationID == 0 {
+		// The flight failed its generation before waking followers. Rebind
+		// once under the original desire and active-pointer guards. Never
+		// re-index over partial pages, or retry on a new owner or desire.
+		observation.Builder.Logger.Info("discarding interrupted or stale initial copy",
+			zap.Int64("generation", out.Claim.GenerationID), zap.Error(err))
+		if _, err := rand.Read(token[:]); err != nil {
+			return out, fmt.Errorf("indexer: generate replacement base token: %w", err)
+		}
+		claimRequest.AttemptToken = hex.EncodeToString(token[:])
+		claimRequest.BaseGenerationID, claimRequest.LayerID, claimRequest.LowerViewFingerprint = 0, "", ""
+		fresh, claimErr := catalog.ClaimDedicatedBaseBuild(ctx, claimRequest)
+		if claimErr != nil {
+			return out, claimErr
+		}
+		if fresh.GenerationID == out.Claim.GenerationID {
+			return out, err
+		}
+		retirePrevious(out.Claim, "failed", fresh)
+		out.Claim = fresh
+		if fresh.BaseGenerationID != 0 {
+			id, report, err = p.buildObservedClaim(ctx, observation, fresh, leases)
+		} else {
+			request := p.initialBaseRequest(observation, fresh)
+			id, report, err = observation.Builder.buildClaimedBaseWithRetry(ctx, request, "the previous initial copy lost its source or cursor")
+		}
+	}
 	out.Report = report
 	if err != nil {
 		// A canceled flight follower does not own the physical attempt. Never

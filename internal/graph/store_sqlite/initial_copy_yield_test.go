@@ -11,6 +11,18 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+func copyAndPublishForTest(ctx context.Context, store *Store, to int64) error {
+	w, err := store.CaptureInitialCopyWitness(ctx, copyFixtureRepo)
+	if err != nil {
+		return err
+	}
+	defer w.ReleaseInitialCopyWitness(store)
+	if _, err := store.CopyPayloadGenerationCooperatively(ctx, to, w, nil); err != nil {
+		return err
+	}
+	return store.PublishPayloadGenerationWithInputWitness(ctx, to, 100, w)
+}
+
 func TestInitialCopyYieldsAfterSQLAndRollsBackBeforeWriter(t *testing.T) {
 	store := openCatalogStore(t)
 	store.stopCheckpointLoop()
@@ -70,7 +82,7 @@ func TestInitialCopyYieldsAfterSQLAndRollsBackBeforeWriter(t *testing.T) {
 	if store.GetNode("foreground") == nil {
 		t.Fatal("foreground write was lost")
 	}
-	if _, err := store.CopyPayloadGenerationCooperatively(t.Context(), 0, to, copyFixtureRepo); err != nil {
+	if err := copyAndPublishForTest(t.Context(), store, to); err != nil {
 		t.Fatalf("bulk connection unusable after rollback: %v", err)
 	}
 	for _, table := range append([]string{"nodes", "edges"}, payloadSweepTables()...) {
@@ -154,8 +166,7 @@ func TestYieldedInitialCopyAddsNothingToTheCommittedLog(t *testing.T) {
 	before := store.WALWriteMark()
 	copied, writer := make(chan error, 1), make(chan error, 1)
 	go func() {
-		_, err := store.CopyPayloadGenerationCooperatively(t.Context(), 0, to, copyFixtureRepo)
-		copied <- err
+		copied <- copyAndPublishForTest(t.Context(), store, to)
 	}()
 	<-entered
 	go func() {
@@ -176,7 +187,7 @@ func TestYieldedInitialCopyAddsNothingToTheCommittedLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	afterWriter := store.WALWriteMark()
-	if _, err := store.CopyPayloadGenerationCooperatively(t.Context(), 0, to, copyFixtureRepo); err != nil {
+	if err := copyAndPublishForTest(t.Context(), store, to); err != nil {
 		t.Fatalf("retry after the yield: %v", err)
 	}
 	afterCopy := store.WALWriteMark()
