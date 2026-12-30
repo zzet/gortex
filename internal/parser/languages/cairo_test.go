@@ -77,6 +77,8 @@ func TestCairoExtractor_GroupedUseImportsEachName(t *testing.T) {
 		"};\n" +
 		"    use core::array::*;\n" +
 		"use core::{Self as c, option::Option};\n" +
+		"use a::{self, b};\r\n" +
+		"use a::b::{self as m};\r\n" +
 		"use dangling::{open, \n")
 	res, err := NewCairoExtractor().Extract("a.cairo", src)
 	require.NoError(t, err)
@@ -103,6 +105,9 @@ func TestCairoExtractor_GroupedUseImportsEachName(t *testing.T) {
 		{p + "core::array", 8},
 		{p + "core", 9},
 		{p + "core::option::Option", 9},
-		{p + "dangling::open", 10},
+		{p + "a", 10},
+		{p + "a::b", 10},
+		{p + "a::b", 11},
+		{p + "dangling::open", 12},
 	}, got)
 }

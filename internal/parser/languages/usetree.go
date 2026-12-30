@@ -29,6 +29,7 @@ func useImportEdges(filePath string, src []byte, re *regexp.Regexp) []*graph.Edg
 
 // useParser reads one use tree: a path, then a `{...}` group of trees, an
 // `as` alias or a `*`. `a::{b, c::{d, Self}}` gives a::b, a::c::d and a::c.
+// The group path itself is spelled `Self` in Move and `self` in Cairo.
 type useParser struct {
 	src []byte
 	pos int
@@ -101,7 +102,7 @@ func (p *useParser) item(prefix string) {
 		return
 	}
 	full := prefix + path
-	if path == "Self" {
+	if path == "Self" || path == "self" {
 		full = prefix
 	}
 	full = strings.TrimSuffix(strings.TrimSuffix(full, "*"), "::")
