@@ -99,15 +99,23 @@ func TestDedicatedFreshNativeCertificate(t *testing.T) {
 		release, ok := mi.TryRepositoryMutationLanes([]string{"repo"})
 		require.True(t, ok)
 		defer release()
+		checkWarm := func(stage string) {
+			t.Helper()
+			warm := call(time.Second)
+			require.False(t, warm.IsError, "%s: %s", stage, resultText(warm))
+			fields := resultFreshness(t, warm)
+			require.Equal(t, true, fields["fresh"], stage)
+			require.Equal(t, true, fields["exact"], stage)
+			require.EqualValues(t, 0, resultJSON(t, warm)["total_affected"], stage)
+		}
+		// Prove the initial read issued a usable certificate before attributing
+		// a refusal to either kind of Git notification.
+		checkWarm("before Git object writes")
 		// A loose object reaches our filter. A temporary object is filtered
 		// by the backend first. Neither changes the indexed sources or HEAD.
 		for _, name := range []string{"unreferenced", "incoming.tmp"} {
-			require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "objects", name), []byte("object"), 0o644))
-			warm := call(time.Second)
-			require.False(t, warm.IsError, resultText(warm))
-			require.Equal(t, true, resultFreshness(t, warm)["fresh"])
-			require.Equal(t, true, resultFreshness(t, warm)["exact"])
-			require.EqualValues(t, 0, resultJSON(t, warm)["total_affected"])
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "objects", name), []byte("object"), 0o644), name)
+			checkWarm("after .git/objects/" + name)
 		}
 		require.NoError(t, os.WriteFile(filepath.Join(root, "caller.gortex-watcher-handshake-test.go"), []byte("package repo\nfunc Added() { Old() }\n"), 0o644))
 		blocked := call(150 * time.Millisecond)

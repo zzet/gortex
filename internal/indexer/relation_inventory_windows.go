@@ -44,6 +44,9 @@ func observeRelationFile(path string, _ os.DirEntry) (s relationFileObservation,
 	// FILE_BASIC_INFO.ChangeTime also catches a link added and removed
 	// between reads even if the writer restored LastWriteTime.
 	var basic struct {
+		// FILE_BASIC_INFO requires LARGE_INTEGER alignment. Filetime has
+		// only uint32 alignment, which can cause ERROR_NOACCESS under -race.
+		_                                   [0]int64
 		created, accessed, written, changed windows.Filetime
 		attributes, padding                 uint32
 	}
