@@ -3787,12 +3787,17 @@ func (mi *MultiIndexer) repoRootPath(repoPrefix string) string {
 	return ""
 }
 
-// setReplacementFailure records the error message from a failed
-// whole-repository replacement so callers querying the incomplete index can
-// report why it failed.
+// setReplacementFailure logs the full rebuild error to the daemon logger and
+// records it for diagnostics.
 func (mi *MultiIndexer) setReplacementFailure(repoPrefix, reason string) {
 	if mi == nil || repoPrefix == "" {
 		return
+	}
+	if mi.logger != nil && reason != "" {
+		mi.logger.Warn("whole-repository index replacement failed",
+			zap.String("repo", repoPrefix),
+			zap.String("error", reason),
+		)
 	}
 	mi.mu.Lock()
 	if mi.replacementFailures == nil {

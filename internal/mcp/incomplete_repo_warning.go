@@ -57,10 +57,9 @@ func (s *Server) allIncompleteRepoIndexes() []incompleteRepoInfo {
 			continue
 		}
 		reason := ""
-		if s.multiIndexer != nil {
-			reason = s.multiIndexer.ReplacementFailure(row.RepoPrefix)
-		}
-		if reason == "" {
+		if s.multiIndexer != nil && s.multiIndexer.ReplacementFailure(row.RepoPrefix) != "" {
+			reason = "index rebuild failed"
+		} else {
 			reason = row.Summary()
 		}
 		out = append(out, incompleteRepoInfo{
@@ -119,16 +118,18 @@ func matchRepoPrefix(path string, prefixes []string) string {
 }
 
 // isCrossRepoTraversalTool reports whether name can traverse edges across
-// repositories in scope (e.g. callers/usages/impact in another repo pointing at
-// a target symbol in a healthy repo). For these tools, target IDs must not
-// narrow away other in-scope incomplete repositories.
+// repositories in scope (e.g. callers/usages/hierarchy/impact in another repo
+// pointing at a target symbol in a healthy repo). It derives from the shared
+// toolIntent mapping for IntentReach tools plus additional cross-repo analysis
+// traversals, so target IDs never narrow away other in-scope incomplete repos.
 func isCrossRepoTraversalTool(name string) bool {
+	if toolIntentForName(name) == IntentReach {
+		return true
+	}
 	switch name {
-	case "get_callers", "find_usages", "get_call_chain", "trace_call_chain",
-		"get_dependencies", "get_dependents", "find_implementations", "walk_graph",
-		"explain_change_impact", "impact_analysis", "trace_flow", "flow_between",
-		"get_edit_plan", "check_guards", "get_test_targets", "verify_change",
-		"taint_paths":
+	case "trace_call_chain", "explain_change_impact", "impact_analysis",
+		"trace_flow", "flow_between", "get_edit_plan", "check_guards",
+		"get_test_targets", "verify_change", "taint_paths":
 		return true
 	default:
 		return false
@@ -232,14 +233,14 @@ func (s *Server) incompleteIndexWarningForRequest(ctx context.Context, name stri
 	if len(all) == 0 {
 		return nil
 	}
-	intent := IntentLocate
+	intent := toolIntentForName(name)
 	crossRepo := isCrossRepoTraversalTool(name)
 	if crossRepo {
 		intent = IntentReach
 	}
 	resolved, err := s.resolveScopeForRequest(ctx, req, intent)
 	if err != nil {
-		resolved = ResolvedScope{}
+		return nil
 	}
 	_, ids, files := freshnessTargets(name, req)
 	if path := strings.TrimSpace(req.GetString("path", "")); path != "" {
@@ -292,7 +293,7 @@ func decorateIncompleteIndexResult(result *mcp.CallToolResult, warning map[strin
 // incompleteIndexCaveatForID returns a ZeroEdgeCoverageIncomplete caveat when
 // id (or the active scope) depends on a repository whose index replacement did
 // not complete, replacing any mistyped-id or likely-unused claim.
-func (s *Server) incompleteIndexCaveatForID(ctx context.Context, id string) *graph.ZeroEdgeCaveat {
+func (s *Server) incompleteIndexCaveatForID(ctx context.Context, resolved ResolvedScope, id string) *graph.ZeroEdgeCaveat {
 	if s == nil {
 		return nil
 	}
@@ -300,7 +301,7 @@ func (s *Server) incompleteIndexCaveatForID(ctx context.Context, id string) *gra
 	if strings.TrimSpace(id) != "" {
 		ids = []string{id}
 	}
-	matched := s.incompleteReposForTargets(ctx, ResolvedScope{}, ids, nil, false)
+	matched := s.incompleteReposForTargets(ctx, resolved, ids, nil, false)
 	if len(matched) == 0 {
 		return nil
 	}
@@ -315,8 +316,8 @@ func (s *Server) incompleteIndexCaveatForID(ctx context.Context, id string) *gra
 // symbolNotFoundGuidanceFor returns an incomplete-index guidance result when
 // the target symbol's repository has an unfinished replacement, replacing the
 // mistyped-id guidance. Otherwise it falls back to symbolNotFoundGuidance.
-func (s *Server) symbolNotFoundGuidanceFor(ctx context.Context, id string) *mcp.CallToolResult {
-	if caveat := s.incompleteIndexCaveatForID(ctx, id); caveat != nil {
+func (s *Server) symbolNotFoundGuidanceFor(ctx context.Context, resolved ResolvedScope, id string) *mcp.CallToolResult {
+	if caveat := s.incompleteIndexCaveatForID(ctx, resolved, id); caveat != nil {
 		return newRecoverableResult(RecoverableGuidance{
 			Condition:      ErrCodeIndexIncomplete,
 			Message:        caveat.Message,
@@ -327,8 +328,8 @@ func (s *Server) symbolNotFoundGuidanceFor(ctx context.Context, id string) *mcp.
 	return symbolNotFoundGuidance(id)
 }
 
-func (s *Server) symbolLookupMissFor(ctx context.Context, requested, id, full string) *mcp.CallToolResult {
-	if caveat := s.incompleteIndexCaveatForID(ctx, id); caveat != nil {
+func (s *Server) symbolLookupMissFor(ctx context.Context, resolved ResolvedScope, requested, id, full string) *mcp.CallToolResult {
+	if caveat := s.incompleteIndexCaveatForID(ctx, resolved, id); caveat != nil {
 		return newRecoverableResult(RecoverableGuidance{
 			Condition:      ErrCodeIndexIncomplete,
 			Message:        caveat.Message,
