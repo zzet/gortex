@@ -7248,7 +7248,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		}
 	}
 	markerBatch.recordMethodOwners(batch)
-	mergeRestubbedMemberCalls(batch)
+	batch = mergeRestubbedMemberCalls(idx.graph, batch)
 	markerBatch.recordDropped(idx.applyParkingReindexes(batch))
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {

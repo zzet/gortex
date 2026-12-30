@@ -3,6 +3,7 @@ package indexer
 import (
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -15,8 +16,9 @@ import (
 // call that got its own link back is no longer open and keeps its own row.
 // The full index and every save run it, so both store the same rows.
 //
-// The edge carrying a receiver type wins, otherwise the first; calls whose
-// metadata equals the survivor's add nothing. Only calls are merged: a
+// The survivor is the call a graph without the merge keeps
+// (openMemberSurvivor); calls whose metadata equals the survivor's add
+// nothing. Only calls are merged: a
 // bare-name reference carries binding evidence that must not be mixed. The
 // input slice is not modified; the survivor's Meta is replaced, not mutated.
 func mergeOpenMemberCalls(edges []*graph.Edge) []*graph.Edge {
@@ -304,28 +306,63 @@ func withoutDuplicateReusedCalls(edges []*graph.Edge, groups map[openMemberKey][
 // with the others' metadata in graph.CoReceiversMeta. Every move of the group
 // carries that same payload, so the row the store keeps when they meet is the
 // same in every store.
-func mergeRestubbedMemberCalls(moves []graph.EdgeReindex) {
+//
+// A line may already hold an open row on that key (an untyped call that never
+// bound). The store keeps that row when the moves reach it and drops the
+// moves, so it joins the group, ahead of the moves as the earlier call, and
+// gets the merged payload by a refresh of its own, returned with the moves.
+func mergeRestubbedMemberCalls(g graph.Store, moves []graph.EdgeReindex) []graph.EdgeReindex {
 	edges := make([]*graph.Edge, len(moves))
 	for i := range moves {
 		edges[i] = moves[i].Edge
 	}
-	for _, members := range openMemberCallGroups(edges) {
-		if len(members) < 2 {
-			continue
+	var refreshes []graph.EdgeReindex
+	for k, members := range openMemberCallGroups(edges) {
+		group := make([]*graph.Edge, 0, len(members)+1)
+		parked := parkedOpenMemberRow(g, k, edges, members)
+		if parked != nil {
+			group = append(group, parked)
 		}
-		group := make([]*graph.Edge, len(members))
-		for j, i := range members {
-			group[j] = edges[i]
+		for _, i := range members {
+			group = append(group, edges[i])
+		}
+		if len(group) < 2 {
+			continue
 		}
 		keep := *group[openMemberSurvivor(group)]
 		if meta, merged := mergedOpenMemberMeta(&keep, group); merged {
 			keep.Meta = meta
 		}
-		for _, e := range group {
-			*e = keep
-			e.Meta = maps.Clone(keep.Meta)
+		for _, i := range members {
+			*edges[i] = keep
+			edges[i].Meta = maps.Clone(keep.Meta)
+		}
+		if parked != nil {
+			refreshed := *parked
+			refreshed.Meta = maps.Clone(keep.Meta)
+			refreshes = append(refreshes, graph.EdgeReindex{Edge: &refreshed, OldTo: parked.To})
 		}
 	}
+	return append(moves, refreshes...)
+}
+
+// parkedOpenMemberRow is the row the store already holds on key k that is
+// not one of the moves, or nil.
+func parkedOpenMemberRow(g graph.Store, k openMemberKey, edges []*graph.Edge, members []int) *graph.Edge {
+	if g == nil {
+		return nil
+	}
+	for _, e := range g.GetOutEdges(k.from) {
+		if e == nil || e.To != k.to || e.Kind != k.kind || e.FilePath != k.file || e.Line != k.line {
+			continue
+		}
+		if slices.ContainsFunc(members, func(i int) bool { return edges[i] == e }) {
+			continue
+		}
+		c := *e
+		return &c
+	}
+	return nil
 }
 
 // openMemberCallGroups groups the open member calls (`unresolved::*.name`,
@@ -353,9 +390,21 @@ type openMemberKey struct {
 	line           int
 }
 
-// openMemberSurvivor picks the call a group keeps, as in #3012: the first
-// with a receiver type, otherwise the first.
+// openMemberSurvivor picks the call a group keeps: the one a graph without
+// the merge keeps on that line, so the merged row binds as that row did, and
+// its payload decides where a later declaration moves it, as there. Go's
+// extractor keeps the first call with a receiver type, otherwise the first
+// (dedupeGoFieldEdges); in the other languages the later row replaces the
+// earlier one. The resolver still tries the other receivers when the
+// survivor stays open (resolveMergedEdge), so the pick decides only whose
+// payload a row two calls bind to carries.
 func openMemberSurvivor(group []*graph.Edge) int {
+	if len(group) == 0 {
+		return 0
+	}
+	if ExtractorLangForFile(group[0].FilePath) != "go" {
+		return len(group) - 1
+	}
 	for i, e := range group {
 		if _, typed := e.Meta["receiver_type"]; typed {
 			return i

@@ -36,23 +36,34 @@ func TestMergeOpenMemberCallsKeepsEveryReceiver(t *testing.T) {
 		return &graph.Edge{From: "f.php::use", To: open, Kind: graph.EdgeCalls, FilePath: "f.php", Line: 3, Meta: meta}
 	}
 
-	t.Run("the typed call wins", func(t *testing.T) {
-		in := []*graph.Edge{call(open, 3, graph.EdgeCalls, untyped), call(open, 3, graph.EdgeCalls, typedA)}
+	t.Run("Go keeps the first typed call", func(t *testing.T) {
+		in := []*graph.Edge{call(open, 3, graph.EdgeCalls, untyped), call(open, 3, graph.EdgeCalls, typedA), call(open, 3, graph.EdgeCalls, typedB)}
 		before := slices.Clone(in)
 		out := mergeOpenMemberCalls(in)
 		require.Len(t, out, 1)
 		assert.Same(t, in[1], out[0])
 		assert.Equal(t, "A", out[0].Meta["receiver_type"])
-		assert.Equal(t, []map[string]any{untyped}, graph.CoReceivers(out[0]))
+		assert.Equal(t, []map[string]any{untyped, typedB}, graph.CoReceivers(out[0]))
 		assert.Equal(t, before, in, "the input slice is not modified")
 		assert.Equal(t, map[string]any{"receiver_type": "A"}, typedA, "the survivor's Meta is replaced, not mutated")
 	})
-	t.Run("otherwise the first", func(t *testing.T) {
-		in := []*graph.Edge{call(open, 3, graph.EdgeCalls, typedA), call(open, 3, graph.EdgeCalls, typedB)}
+	t.Run("Go keeps the first without a typed call", func(t *testing.T) {
+		other := map[string]any{"receiver": "d"}
+		in := []*graph.Edge{call(open, 3, graph.EdgeCalls, untyped), call(open, 3, graph.EdgeCalls, other)}
 		out := mergeOpenMemberCalls(in)
 		require.Len(t, out, 1)
-		assert.Equal(t, "A", out[0].Meta["receiver_type"])
-		assert.Equal(t, []map[string]any{typedB}, graph.CoReceivers(out[0]))
+		assert.Same(t, in[0], out[0])
+		assert.Equal(t, []map[string]any{other}, graph.CoReceivers(out[0]))
+	})
+	t.Run("other languages keep the last", func(t *testing.T) {
+		pyCall := func(meta map[string]any) *graph.Edge {
+			return &graph.Edge{From: "f.py::use", To: open, Kind: graph.EdgeCalls, FilePath: "f.py", Line: 3, Meta: meta}
+		}
+		in := []*graph.Edge{pyCall(typedA), pyCall(typedB), pyCall(untyped)}
+		out := mergeOpenMemberCalls(in)
+		require.Len(t, out, 1)
+		assert.Same(t, in[2], out[0])
+		assert.Equal(t, []map[string]any{typedA, typedB}, graph.CoReceivers(out[0]))
 	})
 	t.Run("same metadata adds nothing", func(t *testing.T) {
 		out := mergeOpenMemberCalls([]*graph.Edge{call(open, 3, graph.EdgeCalls, typedA), call(open, 3, graph.EdgeCalls, maps.Clone(typedA))})
@@ -164,6 +175,11 @@ func TestOpenMemberCallsStayConfirmedOverASave(t *testing.T) {
 				"func use(a A, b Ext) int { return a.Size() + b.Size() }\n"},
 		// An open call first on the line was open before the save too: it
 		// takes no row from the typed calls after it.
+		// The first call's type is not declared and the only Len method is
+		// A's: the first call binds there by name and gives way to a's link.
+		{name: "after an undeclared type", want: []string{"repo/p.go::A.Len"},
+			src: "package p\n\ntype A struct{}\n\nfunc (A) Len() int { return 1 }\n\n" +
+				"func use(b Ext, a A) int { return b.Len() + a.Len() }\n"},
 		{name: "after an open call", want: []string{"repo/p.go::A.Size", "repo/p.go::B.Size"},
 			src: "package p\n\ntype A struct{}\n\nfunc (A) Size() int { return 1 }\n\ntype B struct{}\n\nfunc (B) Size() int { return 2 }\n\n" +
 				"func use(m map[string]A, a A, b B) int { return m[\"k\"].Size() + a.Size() + b.Size() }\n"},
@@ -270,6 +286,7 @@ func indexOpenMemberRepo(t *testing.T, storeKind, dir string) (graph.Store, *Ind
 	registry.Register(languages.NewPythonExtractor())
 	registry.Register(languages.NewTypeScriptExtractor())
 	registry.Register(languages.NewJavaExtractor())
+	registry.Register(languages.NewKotlinExtractor())
 	idx := New(store, registry, config.Default().Index, zap.NewNop())
 	idx.SetRepoPrefix("repo")
 	_, err := idx.Index(dir)
@@ -493,8 +510,11 @@ func TestOpenMemberCallsBindPastAnOpenSurvivor(t *testing.T) {
 		"go":     {"p.go", "package p\n\ntype A struct{}\n\nfunc (A) Size() int { return 1 }\n\ntype B struct{}\n\nfunc (B) Size() int { return 2 }\n\nfunc use(s Lib, a A) int { return s.Size() + a.Size() }\n", "// saved\n", "A.Size line="},
 		// The untyped call comes first: after a save, the open row still
 		// belongs to s, as in a fresh index.
-		"python, untyped first": {"p.py", "class A:\n    def size(self): return 1\n\nclass B:\n    def size(self): return 2\n\ndef use(x, s: Lib, a: A):\n    return x.size() + s.size() + a.size()\n", "# saved\n", "A.size line="},
-		"java":                  {"P.java", "class A { int size() { return 1; } }\nclass B { int size() { return 2; } }\nclass P {\n  int use(Lib s, A a) { return s.size() + a.size(); }\n}\n", "// saved\n", ""},
+		"python, untyped first": {"p.py", "class A:\n    def size(self): return 1\n\nclass B:\n    def size(self): return 2\n\ndef use(x, a: A, s: Lib):\n    return x.size() + a.size() + s.size()\n", "# saved\n", "A.size line="},
+		// The only size method: the last call is the survivor, as on main,
+		// so the row carries a's typed payload, not s's guess by name.
+		"python, one method": {"p.py", "class A:\n    def size(self): return 1\n\ndef use(s: Lib, a: A):\n    return s.size() + a.size()\n", "# saved\n", "A.size line=5 origin=\"ast_resolved\""},
+		"java":               {"P.java", "class A { int size() { return 1; } }\nclass B { int size() { return 2; } }\nclass P {\n  int use(Lib s, A a) { return s.size() + a.size(); }\n}\n", "// saved\n", ""},
 	}
 	for _, name := range slices.Sorted(maps.Keys(cases)) {
 		c := cases[name]
@@ -518,6 +538,224 @@ func TestOpenMemberCallsBindPastAnOpenSurvivor(t *testing.T) {
 					if c.want != "" {
 						assert.True(t, linked(want), "a fresh index of the saved file links %s: %v", c.want, want)
 					}
+				})
+			}
+		}
+	}
+}
+
+// The receiver that can bind is declared in a later save, so the merged row
+// waits on a stub of another file: binding it there tries the listed
+// receivers too, and a later save of the caller matches a fresh index.
+func TestOpenMemberCallsBindPastAnOpenSurvivorOnALaterDeclaration(t *testing.T) {
+	const before = "class B:\n    def size(self): return 2\n\nclass C:\n    def size(self): return 3\n"
+	const after = "class A:\n    def size(self): return 1\n\n" + before
+	const use = "from ab import A, B, C\nfrom ext import Ext\n\n\ndef use(x, a: A, s: Ext):\n    return x.size() + a.size() + s.size()\n"
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", storeKind, batch), func(t *testing.T) {
+				dir := t.TempDir()
+				writeFileMk(t, filepath.Join(dir, "ab.py"), before)
+				writeFileMk(t, filepath.Join(dir, "use.py"), use)
+				store, idx := indexOpenMemberRepo(t, storeKind, dir)
+				writeFileMk(t, filepath.Join(dir, "ab.py"), after)
+				saveOpenMemberFile(t, idx, dir, "ab.py", batch)
+				writeFileMk(t, filepath.Join(dir, "use.py"), use+"# saved\n")
+				saveOpenMemberFile(t, idx, dir, "use.py", batch)
+				fresh, _ := indexOpenMemberRepo(t, storeKind, dir)
+				want := openMemberEdgeState(fresh, graph.EdgeCalls)
+				assert.True(t, slices.ContainsFunc(want, func(s string) bool { return strings.Contains(s, "A.size line=") }), "a fresh index links A.size: %v", want)
+				assert.Equal(t, want, openMemberEdgeState(store, graph.EdgeCalls))
+			})
+		}
+	}
+}
+
+// Two calls on a line bind to one method, and a later save declares one
+// call's own method. After that save the line has main's links, and the
+// graph matches a fresh index except where gap says. In the gaps, the calls
+// bind to one method before the declaration exists and share one row, as on
+// main; the save moves that row as main does and has no row left for the
+// others. A fresh index, which sees the declaration from the start, keeps
+// them all.
+func TestOpenMemberCallsAfterALaterDeclarationMatchAFreshIndex(t *testing.T) {
+	cases := map[string]struct {
+		files       map[string]string
+		save, later string
+		want        []string
+		gap         []string // targets a fresh index links that the save cannot
+	}{
+		// Main keeps a's row: use -> A.size.
+		"python": {
+			files: map[string]string{
+				"a.py":   "class A:\n    def size(self): return 1\n",
+				"use.py": "from a import A\nfrom lib import Lib\n\n\ndef use(s: Lib, a: A):\n    return s.size() + a.size()\n",
+			},
+			save: "lib.py", later: "class Lib:\n    def size(self): return 9\n",
+			want: []string{"a.py::A.size", "lib.py::Lib.size"},
+		},
+		// Main keeps b's row, which the declaration moves to B.Len.
+		"go": {
+			files: map[string]string{
+				"a.go":   "package p\n\ntype A struct{}\n\nfunc (A) Len() int { return 1 }\n",
+				"b.go":   "package p\n\ntype B struct{ A }\n",
+				"use.go": "package p\n\nfunc use(b B, a A) int { return b.Len() + a.Len() }\n",
+			},
+			save: "b.go", later: "package p\n\ntype B struct{ A }\n\nfunc (B) Len() int { return 2 }\n",
+			want: []string{"a.go::A.Len", "b.go::B.Len"},
+			gap:  []string{"repo/a.go::A.Len"},
+		},
+		// Main keeps s's typed row behind the untyped m["k"] call, and the
+		// declaration of Ext moves it to Ext.Size. All three calls bind to
+		// A.Size before Ext exists, so the save has no row left for a or m.
+		"go, untyped first": {
+			files: map[string]string{
+				"a.go":   "package p\n\ntype A struct{}\n\nfunc (A) Size() int { return 1 }\n",
+				"use.go": "package p\n\nfunc use(m map[string]A, s Ext, a A) int { return m[\"k\"].Size() + s.Size() + a.Size() }\n",
+			},
+			save: "ext.go", later: "package p\n\ntype Ext struct{}\n\nfunc (Ext) Size() int { return 2 }\n",
+			want: []string{"ext.go::Ext.Size"},
+			gap:  []string{"repo/a.go::A.Size", "unresolved::*.Size"},
+		},
+		// Java records no receiver type: the line stays open, as on main.
+		"java": {
+			files: map[string]string{
+				"A.java":   "class A {\n    int size() { return 1; }\n}\n",
+				"Use.java": "class Use {\n    int use(Lib s, A a) {\n        return s.size() + a.size();\n    }\n}\n",
+			},
+			save: "Lib.java", later: "class Lib {\n    int size() { return 9; }\n}\n",
+		},
+		// Main keeps a's row, the last: use -> A.size. As in Go's case, s's
+		// call shares that row before Lib exists, so the save has no row left
+		// for Lib.size.
+		"kotlin": {
+			files: map[string]string{
+				"A.kt":   "class A {\n    fun size(): Int = 1\n}\n",
+				"Use.kt": "fun use(s: Lib, a: A): Int {\n    return s.size() + a.size()\n}\n",
+			},
+			save: "Lib.kt", later: "class Lib {\n    fun size(): Int = 9\n}\n",
+			want: []string{"A.kt::A.size", "Lib.kt::Lib.size"},
+			gap:  []string{"repo/Lib.kt::Lib.size"},
+		},
+	}
+	for _, name := range slices.Sorted(maps.Keys(cases)) {
+		c := cases[name]
+		for _, storeKind := range []string{"memory", "sqlite"} {
+			for _, batch := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/batch=%v", name, storeKind, batch), func(t *testing.T) {
+					dir := t.TempDir()
+					for f, src := range c.files {
+						writeFileMk(t, filepath.Join(dir, f), src)
+					}
+					store, idx := indexOpenMemberRepo(t, storeKind, dir)
+					writeFileMk(t, filepath.Join(dir, c.save), c.later)
+					saveOpenMemberFile(t, idx, dir, c.save, batch)
+					fresh, _ := indexOpenMemberRepo(t, storeKind, dir)
+					want := openMemberEdgeState(fresh, graph.EdgeCalls)
+					for _, target := range c.want {
+						assert.True(t, slices.ContainsFunc(want, func(s string) bool { return strings.Contains(s, "-> repo/"+target+" ") }), "a fresh index links %s: %v", target, want)
+					}
+					for _, gap := range c.gap {
+						want = slices.DeleteFunc(want, func(s string) bool { return strings.Contains(s, "-> "+gap+" ") })
+					}
+					assert.Equal(t, want, openMemberEdgeState(store, graph.EdgeCalls))
+				})
+			}
+		}
+	}
+}
+
+// A method renamed away and back. After each save the line keeps at least as
+// many links and confirmations as main, which keeps one row per line from the
+// start (want: main's count of each); the line may end on the other method of
+// the two (Not covered). The caller's next save, with both methods there,
+// brings back every link a fresh index has.
+func TestOpenMemberCallsKeepTheirLinksOverARenameAwayAndBack(t *testing.T) {
+	goAB := "package p\n\ntype A struct{}\n\nfunc (A) Size() int { return 1 }\n\ntype B struct{}\n\nfunc (B) Size() int { return 2 }\n"
+	pyAB := "class A:\n    def size(self): return 1\n\nclass B:\n    def size(self): return 2\n"
+	goTwo := "package p\n\nfunc use(a A, b B) int { return a.Size() + b.Size() }\n"
+	type step struct{ links, confirmed int } // main's, after the save
+	cases := map[string]struct {
+		caller, src, decl, declSrc, renamed, from, comment string
+		confirm                                            bool
+		away, back                                         step
+	}{
+		// Main: A.Size after both saves.
+		"go": {
+			caller: "use.go", src: goTwo, decl: "ab.go", declSrc: goAB, comment: "// saved\n",
+			renamed: strings.Replace(goAB, "(B) Size()", "(B) Size2()", 1), from: "repo/use.go::use",
+			away: step{1, 0}, back: step{1, 0},
+		},
+		// Main: A.Size after both saves; the untyped call's open row was there
+		// before the save (mergeRestubbedMemberCalls).
+		"go, untyped first": {
+			caller: "use.go", src: "package p\n\nfunc use(m map[string]A, a A, b B) int { return m[\"k\"].Size() + a.Size() + b.Size() }\n",
+			decl: "ab.go", declSrc: goAB, comment: "// saved\n",
+			renamed: strings.Replace(goAB, "(B) Size()", "(B) Size2()", 1), from: "repo/use.go::use",
+			away: step{1, 0}, back: step{1, 0},
+		},
+		// Main: A.size by name after the rename away, none after the rename back.
+		"python, untyped last": {
+			caller: "use.py", src: "from ab import A, B\n\ndef use(a: A, b: B, x):\n    return a.size() + b.size() + x.size()\n",
+			decl: "ab.py", declSrc: pyAB, comment: "# saved\n",
+			renamed: strings.Replace(pyAB, "def size(self): return 2", "def size2(self): return 2", 1), from: "repo/use.py::use",
+			away: step{1, 0}, back: step{0, 0},
+		},
+		// Confirmed by the type check, then A.Size renamed away and back. Main:
+		// B.Size by name, then A.Size confirmed again.
+		"go, confirmed, the other method renamed": {
+			caller: "use.go", src: goTwo, decl: "ab.go", declSrc: goAB, comment: "// saved\n", confirm: true,
+			renamed: strings.Replace(goAB, "(A) Size()", "(A) Size2()", 1), from: "repo/use.go::use",
+			away: step{1, 0}, back: step{1, 1},
+		},
+	}
+	links := func(store graph.Store, from string) (n, confirmed int) {
+		for _, e := range store.GetOutEdges(from) {
+			if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+				n++
+				if e.Origin == "lsp_resolved" {
+					confirmed++
+				}
+			}
+		}
+		return n, confirmed
+	}
+	for _, name := range slices.Sorted(maps.Keys(cases)) {
+		c := cases[name]
+		for _, storeKind := range []string{"memory", "sqlite"} {
+			for _, batch := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/batch=%v", name, storeKind, batch), func(t *testing.T) {
+					dir := t.TempDir()
+					writeFileMk(t, filepath.Join(dir, c.caller), c.src)
+					writeFileMk(t, filepath.Join(dir, c.decl), c.declSrc)
+					store, idx := indexOpenMemberRepo(t, storeKind, dir)
+					if c.confirm {
+						var calls []*graph.Edge
+						for _, e := range store.GetOutEdges(c.from) {
+							if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+								semantic.ConfirmEdge(e, "go-types")
+								calls = append(calls, e)
+							}
+						}
+						if persister, ok := store.(graph.EdgeMetaBatchPersister); ok {
+							persister.PersistEdgeAttributesBatch(calls)
+						}
+					}
+					for _, s := range []struct {
+						label, src string
+						main       step
+					}{{"after the rename away", c.renamed, c.away}, {"after the rename back", c.declSrc, c.back}} {
+						writeFileMk(t, filepath.Join(dir, c.decl), s.src)
+						saveOpenMemberFile(t, idx, dir, c.decl, batch)
+						n, confirmed := links(store, c.from)
+						assert.GreaterOrEqual(t, n, s.main.links, "links %s", s.label)
+						assert.GreaterOrEqual(t, confirmed, s.main.confirmed, "confirmations %s", s.label)
+					}
+
+					writeFileMk(t, filepath.Join(dir, c.caller), c.src+c.comment)
+					saveOpenMemberFile(t, idx, dir, c.caller, batch)
+					fresh, _ := indexOpenMemberRepo(t, storeKind, dir)
+					assert.Subset(t, openMemberCallTargets(store, c.from), openMemberCallTargets(fresh, c.from), "after the caller's next save")
 				})
 			}
 		}

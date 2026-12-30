@@ -1763,7 +1763,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	}
 	// These moves go to the store with the file replacement, not through
 	// applyRestubMoves, so they get the same merge here.
-	mergeRestubbedMemberCalls(moves)
+	moves = mergeRestubbedMemberCalls(idx.graph, moves)
 	var priorPartials []resolver.PriorCSharpPartial
 	for _, stage := range stages {
 		nodes = append(nodes, stage.sharedNodes...)
@@ -2949,7 +2949,7 @@ func planIncomingRestub(
 // applyRestubMoves parks the references a restub planned.
 func applyRestubMoves(g graph.Store, moves []graph.EdgeReindex, markerBatch *reparsePendingEnrichmentBatch) {
 	markerBatch.recordMethodOwners(moves)
-	mergeRestubbedMemberCalls(moves)
+	moves = mergeRestubbedMemberCalls(g, moves)
 	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, moves))
 	recordParkedReferences(g, moves)
 }
