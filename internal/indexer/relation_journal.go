@@ -18,7 +18,6 @@ const relationPathLimit = 64
 
 type relationJournal struct {
 	coverageLost atomic.Bool
-	filteredGit  atomic.Int64
 	events       atomic.Uint64
 	active       atomic.Bool
 
@@ -131,7 +130,9 @@ func (j *relationJournal) plan(idx *Indexer, source graphview.BaseSourceStamp, s
 		return nil, nil, false
 	}
 	if len(j.dirty) == 0 {
-		if stamp != cert.watch {
+		// Filtered events alone do not require a mutation. Validate rechecks
+		// the whole corpus before the reader can return an exact answer.
+		if stamp.events != cert.watch.events || stamp.admitted != cert.watch.admitted {
 			return nil, nil, false
 		}
 		return cert, nil, false

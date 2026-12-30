@@ -99,12 +99,16 @@ func TestDedicatedFreshNativeCertificate(t *testing.T) {
 		release, ok := mi.TryRepositoryMutationLanes([]string{"repo"})
 		require.True(t, ok)
 		defer release()
-		// A loose object can appear without moving HEAD or source bytes.
-		require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "objects", "unreferenced"), []byte("object"), 0o644))
-		warm := call(time.Second)
-		require.False(t, warm.IsError, resultText(warm))
-		require.Equal(t, true, resultFreshness(t, warm)["fresh"])
-		require.EqualValues(t, 0, resultJSON(t, warm)["total_affected"])
+		// A loose object reaches our filter. A temporary object is filtered
+		// by the backend first. Neither changes the indexed sources or HEAD.
+		for _, name := range []string{"unreferenced", "incoming.tmp"} {
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "objects", name), []byte("object"), 0o644))
+			warm := call(time.Second)
+			require.False(t, warm.IsError, resultText(warm))
+			require.Equal(t, true, resultFreshness(t, warm)["fresh"])
+			require.Equal(t, true, resultFreshness(t, warm)["exact"])
+			require.EqualValues(t, 0, resultJSON(t, warm)["total_affected"])
+		}
 		require.NoError(t, os.WriteFile(filepath.Join(root, "caller.gortex-watcher-handshake-test.go"), []byte("package repo\nfunc Added() { Old() }\n"), 0o644))
 		blocked := call(150 * time.Millisecond)
 		assertToolError(t, blocked, graphview.CodeViewBuilding)
@@ -134,6 +138,27 @@ func TestDedicatedFreshNativeCertificate(t *testing.T) {
 	markers, err := filepath.Glob(filepath.Join(root, ".git", ".gortex-watcher-handshake-*"))
 	require.NoError(t, err)
 	require.Empty(t, markers)
+}
+
+// The backend filters names beginning with ~ before the journal sees them.
+// A filtered event may still represent an indexed source, not Git traffic.
+func TestDedicatedFreshNativeFilteredSourceChange(t *testing.T) {
+	stack, call := nativeRelationFixture(t)
+	path := filepath.Join(stack.repoRoot, "~caller.go")
+	require.NoError(t, os.WriteFile(path, []byte("package repo\nfunc Filtered() { Old() }\n"), 0644))
+	before := call(5 * time.Second)
+	require.False(t, before.IsError, resultText(before))
+	require.Contains(t, resultText(before), "repo/~caller.go::Filtered")
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	release, ok := stack.srv.multiIndexer.TryRepositoryMutationLanes([]string{"repo"})
+	require.True(t, ok)
+	defer release()
+	require.NoError(t, os.WriteFile(path, []byte("package repo\nfunc Filtered() { New() }\n"), 0644))
+	require.NoError(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+	blocked := call(250 * time.Millisecond)
+	assertToolError(t, blocked, graphview.CodeViewBuilding)
+	require.NotContains(t, resultText(blocked), "total_affected")
 }
 
 func TestDedicatedFreshImpactAcrossWorkingTreeAndHEAD(t *testing.T) {

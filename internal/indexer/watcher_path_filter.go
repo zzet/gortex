@@ -43,14 +43,12 @@ func (f *watcherExcludeFilter) ShouldInclude(path string) bool {
 	}
 	ignore := slices.Contains(dirIgnoreFiles, filepath.Base(path))
 	include := m == nil || ignore || excludes.IsAgentConfigMCPDir(rel) || excludes.IsAgentConfigMCPFile(rel) || !m.MatchRelEither(rel)
-	// Record before aggregation: a second save can move notification of the
-	// first behind our barrier. Git's object store, reflogs and fetch metadata cannot hold
-	// admitted sources. Windows also echoes the marker's parent directory.
+	// Record before aggregation. Git object and reflog traffic cannot
+	// contain admitted sources. Windows also echoes the marker's parent.
 	if rel == ".git" || !include && relationGitNoise(rel) {
-		if !include {
-			w.relations.filteredGit.Add(1)
-		}
-	} else if !include || ignore || rel == ".gortex.yaml" || !filepath.IsLocal(rel) {
+		return include
+	}
+	if !include || ignore || rel == ".gortex.yaml" || !filepath.IsLocal(rel) {
 		w.relations.invalidate()
 	} else {
 		w.relations.record(rel)

@@ -21,16 +21,17 @@ type relationCertificate struct {
 }
 
 type relationCoverage struct {
-	status                  *RepoWatchStatus
-	policy                  *excludes.Matcher
-	reconciled              uint64
-	filtered, dropped, lost int64
-	head                    string
+	status        *RepoWatchStatus
+	policy        *excludes.Matcher
+	reconciled    uint64
+	dropped, lost int64
+	head          string
 }
 
 type relationWatchStamp struct {
 	relationCoverage
 	events, admitted uint64
+	filtered         int64
 }
 
 // RelationRead carries a proved baseline across the walk. Its use is always
@@ -100,9 +101,10 @@ func (r *RelationRead) Validate(ctx context.Context, pin *graphview.BasePin) err
 		_, err := idx.validateRelationSources(ctx)
 		return err
 	}
-	// A recent change stamp permits skipping redundant discovery,
-	// but not skipping the independent byte and membership check.
-	if r.base != nil && !r.base.inventory.rehash && r.base.inventory.unchanged(ctx) {
+	// The backend can filter a path before our journal sees it. A changed
+	// counter requires a full byte and membership check, just like a racy
+	// timestamp. Never subtract a separately sampled count of Git events.
+	if r.base != nil && r.base.watch.filtered == r.start.filtered && !r.base.inventory.rehash && r.base.inventory.unchanged(ctx) {
 		if err := idx.validateRelationDelta(ctx, r.delta); err != nil {
 			return err
 		}
@@ -196,9 +198,9 @@ func (w *Watcher) relationStamp(idx *Indexer) relationWatchStamp {
 	return relationWatchStamp{
 		relationCoverage: relationCoverage{
 			status: status, policy: idx.excludeMatcher(), reconciled: reconciled, head: ref.signature,
-			filtered: stats.EventsFiltered - w.relations.filteredGit.Load(), dropped: stats.EventsDropped, lost: stats.EventsLost,
+			dropped: stats.EventsDropped, lost: stats.EventsLost,
 		},
-		events: w.relations.events.Load(), admitted: admitted,
+		events: w.relations.events.Load(), admitted: admitted, filtered: stats.EventsFiltered,
 	}
 }
 
