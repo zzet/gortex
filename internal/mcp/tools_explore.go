@@ -3237,9 +3237,15 @@ func (s *Server) selectExploreTargets(
 	// while the index itself is fine. A one-shot verb must not answer
 	// "nothing matched" for an index that is merely re-warming, so relax in
 	// two steps — unscoped ranked, then unscoped BM25 — re-applying the
-	// repo boundary as a post-filter to preserve multi-repo hygiene.
+	// repo boundary as a post-filter to preserve multi-repo hygiene. A scope
+	// that names only a workspace is bounded by that workspace's repositories.
+	repos := resolved.RepoAllow
+	bounded := len(repos) > 0
+	if !bounded && resolved.WorkspaceID != "" && s.multiIndexer != nil {
+		repos, bounded = s.multiIndexer.ReposInWorkspace(resolved.WorkspaceID), true
+	}
 	repoAllowed := func(n *graph.Node) bool {
-		return len(resolved.RepoAllow) == 0 || repoNarrowAdmits(resolved.RepoAllow, n.RepoPrefix)
+		return !bounded || n.RepoPrefix == "" || repos[n.RepoPrefix]
 	}
 	if len(ranked) == 0 && ctx.Err() == nil {
 		var unscoped []*rerank.Candidate
