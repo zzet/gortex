@@ -3849,7 +3849,9 @@ func (s *Server) prepareTool(tool *mcp.Tool, handler server.ToolHandlerFunc) ser
 	// that never took a position so the published contract states what the
 	// guard below enforces. Facade names are exempt: their compatibility
 	// wrapper deliberately accepts legacy call shapes the facade schema
-	// does not declare, and their options envelopes are open by design.
+	// does not declare, and their options envelopes are open by design. The
+	// facade dispatcher applies the same guard per operation instead (see
+	// facadeIgnoredOptions).
 	guarded := !isFacadeToolName(tool.Name)
 	if guarded && tool.RawInputSchema == nil && tool.InputSchema.AdditionalProperties == nil {
 		tool.InputSchema.AdditionalProperties = false
