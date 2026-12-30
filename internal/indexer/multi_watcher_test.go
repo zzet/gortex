@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,6 +178,63 @@ func ModifiedC() {}
 	ev := waitForMultiEvent(t, mw, 3*time.Second)
 	assert.Equal(t, ChangeModified, ev.Kind)
 	assert.NotEmpty(t, mi.Graph().FindNodesByName("ModifiedC"))
+}
+
+// The comparison after a start takes one repository at a time, and a stop
+// during one of them starts no other.
+func TestMultiWatcher_CatchUpTakesOneRepositoryAtATime(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stop=%t", stop), func(t *testing.T) {
+			mw, _, _, _ := setupMultiWatcherTest(t)
+			require.NoError(t, mw.Start())
+			t.Cleanup(func() { _ = mw.Stop() })
+			entered, release := make(chan string, 2), make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(free) // before the Stop above, which waits for the comparisons
+			compared := func() string {
+				select {
+				case prefix := <-entered:
+					return prefix
+				case <-time.After(10 * time.Second):
+					return "none"
+				}
+			}
+			for prefix, w := range mw.watchers {
+				w.reconcileMu.Lock()
+				w.reconcileFn = func() {
+					entered <- prefix
+					<-release
+				}
+				w.reconcileMu.Unlock()
+			}
+
+			mw.CatchUpStartedWatchers("test")
+			require.Equal(t, "repo-a", compared())
+			next := mw.watchers["repo-b"]
+			next.reconcileMu.Lock()
+			pending := next.reconcilePending
+			next.reconcileMu.Unlock()
+			require.False(t, pending, "repo-b was scheduled while repo-a was still being compared")
+
+			if !stop {
+				free()
+				require.Equal(t, "repo-b", compared())
+				return
+			}
+			stopped := make(chan error, 1)
+			go func() { stopped <- mw.Stop() }()
+			passed := make(chan struct{})
+			go func() { mw.catchingUp.Wait(); close(passed) }()
+			select {
+			case <-passed:
+			case <-time.After(10 * time.Second):
+				require.Fail(t, "the stop waits for the comparison before it can interrupt it")
+			}
+			free()
+			require.NoError(t, <-stopped)
+			require.Empty(t, entered, "repo-b was compared after the stop")
+		})
+	}
 }
 
 func TestMultiWatcher_AddRepo_AlreadyExists(t *testing.T) {

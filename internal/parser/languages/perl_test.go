@@ -204,3 +204,62 @@ sub new { my $self = SUPER::new(@_); init() }
 		{"Gen.pm::new_L17", "unresolved::init"},
 	}, calls)
 }
+
+func TestPerlExtractor_QuoteLikeOperatorsAndVariablesAreNoCalls(t *testing.T) {
+	src := []byte(`package Shape;
+use List::Util qw(first any);
+sub area {
+    use POSIX qw(floor
+        ceil);
+    my @l = qw (a b c);
+    my $s = q(text) . qq(a $b) . qx(ls);
+    my $r = qr(^\d+$);
+    $s =~ s(a)(b);
+    $s =~ tr(a-z)(A-Z);
+    $s =~ m(^x);
+    $obj->y(1);
+    $obj
+        ->s(2);
+    &y(3);
+    &q(7);
+    Text::q(6);
+    return $ok && q(yes);
+    return $ok &&
+        m(no);
+    my %h = (q => compute(1), m => 2);
+    for my $item (@l) { }
+    foreach my $s ( 1 ) { }
+    $obj->$cb(4);
+    $$self{x}->$name ( 5 );
+    return real($s);
+}
+sub real { }
+`)
+	res, err := NewPerlExtractor().Extract("Shape.pm", src)
+	require.NoError(t, err)
+
+	var calls []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			calls = append(calls, ed.To)
+		}
+	}
+	assert.Equal(t, []string{
+		"unresolved::y", "unresolved::s", "unresolved::y", "unresolved::q", "unresolved::q",
+		"unresolved::compute", "unresolved::real",
+	}, calls)
+}
+
+func TestPerlExtractor_LogicalAndBeforeQuoteLikeIsNoCallCRLF(t *testing.T) {
+	src := []byte("package P;\r\nsub f {\r\n    return $ok &&\r\n        q(no);\r\n    &q(1);\r\n}\r\n")
+	res, err := NewPerlExtractor().Extract("P.pm", src)
+	require.NoError(t, err)
+
+	var calls []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			calls = append(calls, ed.To)
+		}
+	}
+	assert.Equal(t, []string{"unresolved::q"}, calls)
+}

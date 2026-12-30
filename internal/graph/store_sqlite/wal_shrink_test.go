@@ -459,6 +459,47 @@ func TestShrinkWALPassBudgetAndRegrowthAbortUnblockReclaimLoop(t *testing.T) {
 	})
 }
 
+func TestShrinkWALRetriesJournalLimitAfterWriterGateTimeout(t *testing.T) {
+	previousWait, previousMark, previousHook := walReclaimWriterWait, walShrinkInPlaceBytes, walShrinkBeforeRestore
+	walReclaimWriterWait, walShrinkInPlaceBytes = 25*time.Millisecond, walShrinkKeepBytes+walShrinkMinSlice
+	t.Cleanup(func() {
+		walReclaimWriterWait, walShrinkInPlaceBytes, walShrinkBeforeRestore = previousWait, previousMark, previousHook
+	})
+	s, db := f2CheckpointFixture(t)
+	engaged, err := s.BeginGenerationBulkLoad(77)
+	require.NoError(t, err)
+	require.True(t, engaged)
+	t.Cleanup(func() { require.NoError(t, s.EndGenerationBulkLoadFor(77)) })
+	writer := s.bulkConn
+	require.NotNil(t, writer)
+	makeF2WALDeadTail(t, s, walShrinkInPlaceBytes)
+
+	held := make(chan struct{})
+	walShrinkBeforeRestore = func() {
+		s.writeMu.Lock()
+		close(held)
+	}
+	finish := f2Async(t, func() error {
+		_, err := s.shrinkWALUntilStopped(walReclaimConfig{thresholdBytes: 1 << 20}, db)
+		return err
+	})
+	f2Wait(t, held, "the gap after the final shrink slice")
+	func() {
+		defer s.writeMu.Unlock()
+		require.Eventually(t, func() bool { return s.writeMu.reclaimWaiters.Load() > 0 }, time.Second, time.Millisecond)
+		time.Sleep(2 * walReclaimWriterWait)
+		require.Equal(t, walShrinkKeepBytes, walFileSize(s.dbPath+"-wal"))
+		require.True(t, s.walShrinkPending.Load())
+		var limit int64
+		require.NoError(t, writer.QueryRowContext(t.Context(), `PRAGMA journal_size_limit`).Scan(&limit))
+		require.EqualValues(t, -1, limit)
+	}()
+	require.NoError(t, finish(), "restoration must resume within the same shrink pass")
+	require.Same(t, writer, s.bulkConn)
+	require.Equal(t, walShrinkKeepBytes, writerJournalLimit(t, s))
+	require.False(t, s.walShrinkPending.Load())
+}
+
 func TestRestoreWriterJournalLimitKeepsLimitLiftedOnRegrownLargeWAL(t *testing.T) {
 	previous := walShrinkInPlaceBytes
 	walShrinkInPlaceBytes = walShrinkKeepBytes + (4 << 20)

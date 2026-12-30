@@ -359,6 +359,7 @@ type Watcher struct {
 	reconcileMu         sync.Mutex
 	reconcilePending    bool
 	reconcileGeneration uint64
+	reconcileDone       chan struct{} // closed when the worker in flight exits
 	reconcileFn         func()
 	reconcilePace       reconcilePace
 
@@ -464,10 +465,13 @@ type RepoWatchStatus struct {
 	Retrying       bool      `json:"retrying,omitempty"`
 }
 
+// A stable random tag distinguishes this process's delayed cleanup events
+// from files left by other watchers, even after PID reuse.
+var watcherProbePrefix = fmt.Sprintf("%s%d-%d-", probeMarker, os.Getpid(), rand.Uint64())
 var watcherProbeSeq atomic.Uint64
 
 func nextProbeBase(index int) string {
-	return fmt.Sprintf("%s%d-%d-%d-%d", probeMarker, os.Getpid(), time.Now().UnixNano(), watcherProbeSeq.Add(1), index)
+	return fmt.Sprintf("%s%d-%d", watcherProbePrefix, watcherProbeSeq.Add(1), index)
 }
 
 // Startup barrier & background live-watcher promotion defaults.
@@ -692,7 +696,7 @@ func backendPartialCount(fsw fswatcher.Watcher) int64 {
 	return fsw.Stats().EventsPartial
 }
 
-// probeMarker is the substring embedded in handshake-probe filenames
+// probeMarker is the prefix of handshake-probe filenames
 // (see confirmBackendWatchActive and reconcileInitialReplayThroughMarkers)
 // and used by handleEvent to absorb their create/remove events without
 // touching the indexer.
@@ -1551,7 +1555,13 @@ func (w *Watcher) confirmBackendWatchActive(
 		for !confirmed && time.Now().Before(deadline) {
 			probeBase := nextProbeBase(i)
 			probe := filepath.Join(root, probeBase)
-			if err := os.WriteFile(probe, nil, 0o600); err != nil {
+			f, err := os.OpenFile(probe, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err == nil {
+				if err = f.Close(); err != nil {
+					_ = os.Remove(probe)
+				}
+			}
+			if err != nil {
 				if w.logger != nil {
 					w.logger.Warn("watcher: could not write probe; continuing without confirmation",
 						zap.String("root", root), zap.Error(err))
@@ -1596,7 +1606,10 @@ func (w *Watcher) confirmBackendWatchActive(
 						_ = os.Remove(probe)
 						return buffered, overflow, fmt.Errorf("watcher: event stream closed while confirming %s", root)
 					}
-					if _, matched := probes[filepath.Base(event.Path)]; matched {
+					if w.isProbeMarkerPath(event.Path) {
+						if _, matched := probes[filepath.Base(event.Path)]; !matched {
+							continue
+						}
 						if !stepTimer.Stop() {
 							select {
 							case <-stepTimer.C:
@@ -1606,9 +1619,6 @@ func (w *Watcher) confirmBackendWatchActive(
 						_ = os.Remove(probe)
 						confirmed = true
 						break waitLoop
-					}
-					if isProbeMarkerPath(event.Path) {
-						continue
 					}
 					if len(buffered) < maxBufferedEvents {
 						buffered = append(buffered, event)
@@ -1690,7 +1700,7 @@ func (w *Watcher) drainInitialReplayFrom(
 
 func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent, event fswatcher.WatchEvent) {
 	path := filepath.Clean(w.eventPath(event.Path))
-	if isProbeMarkerPath(path) || (path == "." && !hasEventType(event.Types, fswatcher.EventOverflow)) {
+	if w.isProbeMarkerPath(path) || (path == "." && !hasEventType(event.Types, fswatcher.EventOverflow)) {
 		return
 	}
 	event.Path = path
@@ -1875,12 +1885,8 @@ func (w *Watcher) reconcileInitialReplayThroughMarkersFrom(
 				return incomplete("event stream closed")
 			}
 			observed++
-			base := filepath.Base(event.Path)
-			if root, matched := markerBaseToRoot[base]; matched {
+			if root, matched := markerBaseToRoot[filepath.Base(event.Path)]; matched && w.isProbeMarkerPath(event.Path) {
 				delete(outstandingRoots, root)
-				continue
-			}
-			if isProbeMarkerPath(event.Path) {
 				continue
 			}
 			w.mergeInitialReplayEvent(deferred, event)
@@ -1990,7 +1996,17 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 	dirs := make(map[string]struct{})
 	for _, path := range paths {
 		event := events[path]
-		if isGortexAtomicTemp(path) || w.isExcluded(path) {
+		if isGortexAtomicTemp(path) {
+			continue
+		}
+		info, statErr := os.Lstat(path)
+		if w.isExcludedWithInfo(path, info, statErr) {
+			continue
+		}
+		if dir, discover := w.directoryEvent(path, event.Types, info); dir {
+			if discover {
+				dirs[path] = struct{}{}
+			}
 			continue
 		}
 		kind := pickKind(event.Types)
@@ -2003,14 +2019,6 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 		if kind == ChangeCreated {
 			if _, existed := indexed[path]; existed {
 				kind = ChangeModified
-			}
-		}
-		if kind == ChangeCreated || kind == ChangeModified {
-			if info, err := os.Stat(path); err == nil && info.IsDir() {
-				if hasEventType(event.Types, fswatcher.EventCreate) {
-					dirs[path] = struct{}{}
-				}
-				continue
 			}
 		}
 		if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
@@ -2603,24 +2611,31 @@ func (w *Watcher) triggerOverflowReconcile(reason string) {
 }
 
 // triggerFullTreeReconcile schedules the walk. An expected one answers a known
-// change of state rather than lost events, so it does not wait for the pause.
-func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
+// change of state rather than lost events, so it does not wait for the pause. The
+// channel is closed once the worker covering this request has finished, or at
+// once when the watcher is stopping.
+func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) <-chan struct{} {
 	if !w.beginReconcileWork() {
-		return
+		stopped := make(chan struct{})
+		close(stopped)
+		return stopped
 	}
 	w.reconcileGeneration++
 	if expected {
 		w.reconcilePace.hurry()
 	}
 	if w.reconcilePending {
+		done := w.reconcileDone
 		w.reconcileMu.Unlock()
 		w.asyncWork.Done()
-		return
+		return done
 	}
 	w.reconcilePending = true
 	now := time.Now()
 	w.reconcilePace.signalled(now)
 	delay := w.reconcilePace.delay(now)
+	done := make(chan struct{})
+	w.reconcileDone = done
 	w.reconcileMu.Unlock()
 
 	if w.logger != nil {
@@ -2638,6 +2653,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 
 	go func() {
 		defer w.asyncWork.Done()
+		defer close(done)
 		normalExit := false
 		defer func() {
 			if normalExit {
@@ -2690,6 +2706,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 			w.reconcileMu.Unlock()
 		}
 	}()
+	return done
 }
 
 // dirScanEscalateCap bounds the scoped new-directory scan: a burst that
@@ -2855,7 +2872,7 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	// the registered waiter; their remove event (after Start removes
 	// the file) is silently absorbed so it never reaches user-visible
 	// event consumers.
-	if isProbeMarkerPath(path) {
+	if w.isProbeMarkerPath(path) {
 		if v, loaded := w.probeWaiters.LoadAndDelete(filepath.Base(path)); loaded {
 			if ch, ok := v.(chan struct{}); ok {
 				close(ch)
@@ -2879,7 +2896,8 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	// what the old code split across inExcludedDir + isExcluded. The rules
 	// run first: they are cheap, and an excluded path was never indexed, so
 	// it has no rows the confinement check below could need to purge.
-	if info, err := os.Lstat(path); w.isExcludedByRules(path, info, err) {
+	info, err := os.Lstat(path)
+	if w.isExcludedByRules(path, info, err) {
 		return
 	}
 
@@ -2894,31 +2912,15 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		return
 	}
 
+	if dir, discover := w.directoryEvent(path, event.Types, info); dir {
+		if discover {
+			w.enqueueDirScan(path)
+		}
+		return
+	}
 	kind := pickKind(event.Types)
 	if kind == "" {
 		return
-	}
-
-	// Directory events. fswatcher with WatchNested attaches the watch
-	// for a new directory itself, so we never re-attach. But on Linux
-	// inotify that watch lands only AFTER the directory's create event is
-	// read, so a file written into the directory in that gap fires no
-	// event and would stay invisible until the hourly janitor. When the
-	// event carries a Create, scan the new directory's subtree on disk so
-	// those pre-watch files are picked up regardless of whether an event
-	// ever fired ("watch first, then scan": files created after the watch
-	// fire normal events, files created before are caught by the scan,
-	// and the overlap is at worst a redundant idempotent re-index). A dir
-	// event without a Create — a bare mtime bump on an existing dir —
-	// needs no scan: entry changes inside it fire their own file events.
-	// Either way the directory event itself reaches no indexer logic.
-	if kind == ChangeCreated || kind == ChangeModified {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			if hasEventType(event.Types, fswatcher.EventCreate) {
-				w.enqueueDirScan(path)
-			}
-			return
-		}
 	}
 
 	// Removals must still evict previously indexed files.
@@ -2927,6 +2929,33 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 	}
 
 	w.scheduleNativeEvent(path, kind)
+}
+
+// directoryEvent recognizes the destination of a move by what exists now.
+// A backend can report Rename alone or together with Create. A missing
+// source path must still reach normal file eviction.
+func (w *Watcher) directoryEvent(path string, types []fswatcher.EventType, info os.FileInfo) (directory, discover bool) {
+	if info == nil || info.Mode().IsRegular() {
+		return false, false
+	}
+	if info.Mode().Type() != os.ModeDir {
+		// Junctions and other reparse points need not carry ModeSymlink.
+		target, err := os.Stat(path)
+		if err != nil || !target.IsDir() {
+			return false, false
+		}
+	}
+	if hasEventType(types, fswatcher.EventCreate) || hasEventType(types, fswatcher.EventRename) {
+		return true, true
+	}
+	if runtime.GOOS == "linux" && hasEventType(types, fswatcher.EventChmod) {
+		// IN_ATTRIB includes timestamps and ownership changes. Retry only a
+		// failed walk. This recovers the current contents; it cannot attach a
+		// missing inotify watch for future writes.
+		idx := w.currentMutationIndexer()
+		return true, idx != nil && idx.hasFileIndexFailure(path)
+	}
+	return true, false
 }
 
 // supportsFile matches the scoped walk after exclusion and confinement checks.
@@ -5104,13 +5133,17 @@ func pickKind(types []fswatcher.EventType) ChangeKind {
 // Every admission site (startup replay, native events, direct daemon
 // mutations) funnels through here, so one check covers them all.
 func (w *Watcher) isExcluded(path string) bool {
-	root := w.indexer.rootPath
 	// One Lstat serves both the folder check and the link check. The cheap
 	// rules run first; only a path they admit pays for confinement, which
 	// resolves the whole path, not only a linked final component: a
 	// directory above it may have been replaced by a link out of the
 	// repository after the walk that admitted it.
 	info, err := os.Lstat(path)
+	return w.isExcludedWithInfo(path, info, err)
+}
+
+func (w *Watcher) isExcludedWithInfo(path string, info os.FileInfo, err error) bool {
+	root := w.indexer.rootPath
 	if w.isExcludedByRules(path, info, err) {
 		return true
 	}

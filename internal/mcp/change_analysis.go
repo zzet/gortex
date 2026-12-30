@@ -48,8 +48,17 @@ func diffPrediction(repoPrefix string, diff *analysis.DiffResult) *prediction {
 func (s *Server) predictDiff(ctx context.Context, p *prediction) {
 	p.nodes = s.nodesForIDs(ctx, p.impactIDs)
 	if len(p.impactIDs) > 0 {
-		p.impact = s.labelImpact(p.impactIDs, p.impactWalk(ctx, s.readerFor(ctx)))
+		s.predictImpact(ctx, p)
 	}
+}
+
+// Keep the request alive for guard evaluation and the envelope. Reach has
+// its own lookup timeout; allow time to hydrate tiers it finished before
+// that timeout, even when the remaining frontier was cut off.
+func (s *Server) predictImpact(ctx context.Context, p *prediction) {
+	walkCtx, cancel := withDiffImpactBudget(ctx, s.diffImpactBudgetCap()+diffImpactSerializeReserve)
+	defer cancel()
+	p.impact = s.labelImpact(p.impactIDs, p.impactWalk(walkCtx, s.readerFor(ctx)))
 }
 
 // impactWalk returns the blast radius of the prediction's seeds. Every caller

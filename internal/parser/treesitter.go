@@ -225,8 +225,17 @@ func (pq *PreparedQuery) Close() {
 // QueryCursor is stateless across Matches() calls — each call starts
 // fresh iteration — so pooling is safe.
 var cursorPool = sync.Pool{
-	New: func() any { return ts.NewQueryCursor() },
+	New: func() any {
+		c := ts.NewQueryCursor()
+		c.SetMatchLimit(maxOpenMatches)
+		return c
+	},
 }
+
+// maxOpenMatches is how many unfinished matches a cursor may hold. Tree-sitter
+// numbers them with 16 bits and does not check for more, which corrupts its
+// memory. At the limit it gives up the oldest unfinished match instead.
+const maxOpenMatches = 1<<16 - 1
 
 func getCursor() *ts.QueryCursor  { return cursorPool.Get().(*ts.QueryCursor) }
 func putCursor(c *ts.QueryCursor) { cursorPool.Put(c) }

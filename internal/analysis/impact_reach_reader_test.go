@@ -20,25 +20,26 @@ type hidingImpactReader struct {
 }
 
 func (r *hidingImpactReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	if !r.miss {
+		q = q.WithVisibility(func(ctx context.Context, rows []*graph.Edge) ([]*graph.Edge, error) {
+			out := rows[:0]
+			for _, edge := range rows {
+				if edge.From != r.hidden {
+					out = append(out, edge)
+				}
+			}
+			return out, ctx.Err()
+		})
+	}
 	return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
 }
 
-func (r *hidingImpactReader) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
+func (r *hidingImpactReader) ImpactReachContext(ctx context.Context, seedIDs []string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
 	r.probes++
 	if r.miss {
 		return nil, nil, nil, false, reach.Status{}
 	}
-	return reach.LookupFilteredContext(ctx, r.store, seedID, func(rows map[string][]*graph.Edge) map[string][]*graph.Edge {
-		out := make(map[string][]*graph.Edge, len(rows))
-		for to, edges := range rows {
-			for _, edge := range edges {
-				if edge.From != r.hidden {
-					out[to] = append(out[to], edge)
-				}
-			}
-		}
-		return out
-	})
+	return reach.LookupSelectedContext(ctx, r.store, seedIDs, r)
 }
 
 func newHidingImpactGraph() *graph.Graph {
@@ -71,11 +72,11 @@ func TestAnalyzeImpactUsesTheReadersReachTraversal(t *testing.T) {
 		}
 	}
 
-	// Several seeds take the same traversal per seed.
+	// Several seeds share a traversal without exposing the hidden caller.
 	reader.probes = 0
 	multi := AnalyzeImpactContext(t.Context(), reader, []string{"a.go::Seed", "c.go::Middle"}, nil, nil)
-	if reader.probes != 2 {
-		t.Fatalf("reach probes = %d, want 2", reader.probes)
+	if reader.probes != 1 {
+		t.Fatalf("reach probes = %d, want one shared traversal", reader.probes)
 	}
 	if got := idSet(multi.ByDepth[1]); !setsEqual(got, []string{"b.go::Direct", "d.go::Outer"}) {
 		t.Fatalf("depth 1 = %v, want Direct and Outer", got)
