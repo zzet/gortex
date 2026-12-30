@@ -1752,6 +1752,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		_ = mw.Stop()
 		return nil, timings
 	}
+	// The repositories were compared with the disk before the derived passes
+	// and the first base copies, and a file saved since then reached no watcher
+	// (#2933). Compare once more now that every later save reaches one.
+	mw.CatchUpStartedWatchers("startup")
 	// Attach the live watcher before publishing watcher_started. This makes
 	// readiness truthful: once clients observe the phase, mutation handlers
 	// can already enqueue path-scoped work instead of falling back to a costly
