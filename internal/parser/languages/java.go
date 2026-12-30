@@ -389,11 +389,15 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		if v.defNode == nil {
 			continue
 		}
+		// First creation in document order = the outermost one; a nested
+		// `new` inside constructor arguments must not override it.
+		done := false
 		walkNodes(v.defNode, func(n *sitter.Node) {
-			if n.Type() == "object_creation_expression" {
+			if !done && n.Type() == "object_creation_expression" {
 				typeName := inferTypeFromJavaNewExpr(n, src)
 				if typeName != "" {
 					tenv[v.name] = typeName
+					done = true
 				}
 			}
 		})
@@ -582,6 +586,11 @@ func (e *JavaExtractor) emitClass(m parser.QueryResult, filePath, fileID string,
 	if parent := extractJavaParentClass(def.Node, src); parent != "" {
 		meta["scope_parent"] = parent
 	}
+	if outer := findEnclosingJavaTypeContainer(def.Node, src); outer != nil {
+		if outerName := javaContainerName(outer, src); outerName != "" {
+			meta["scope_outer"] = outerName
+		}
+	}
 	meta["type_flavor"] = "class"
 	anns := javaCollectAnnotations(def.Node, src)
 	node := &graph.Node{
@@ -615,17 +624,23 @@ func (e *JavaExtractor) emitAnonymousClass(m parser.QueryResult, filePath, fileI
 		return
 	}
 	line := def.StartLine + 1
-	name := fmt.Sprintf("%s$anon@%d", baseType, line)
+	name := javaAnonymousClassName(def.Node, src)
 	id := filePath + "::" + name
 	if seen[id] {
 		return
 	}
 	seen[id] = true
+	meta := map[string]any{"anonymous": true, "scope_parent": baseType, "type_flavor": "anonymous_class"}
+	if outer := findEnclosingJavaTypeContainer(def.Node, src); outer != nil {
+		if outerName := javaContainerName(outer, src); outerName != "" {
+			meta["scope_outer"] = outerName
+		}
+	}
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
 		FilePath: filePath, StartLine: line, EndLine: def.EndLine + 1,
 		Language: "java",
-		Meta:     map[string]any{"anonymous": true, "scope_parent": baseType, "type_flavor": "anonymous_class"},
+		Meta:     meta,
 	})
 	result.Edges = append(result.Edges,
 		&graph.Edge{From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: line},
@@ -930,12 +945,11 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 	}
 	seen[lineKey] = true
 
-	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "interface_declaration", "enum_declaration", "record_declaration")
+	enclosing := findEnclosingJavaTypeContainer(def.Node, src)
 
-	// Inside a class — emit as receiver-qualified method (the only
-	// container the legacy extractor's class-method query matched).
-	if enclosing != nil && enclosing.Type() == "class_declaration" {
-		className := javaIdentifierName(enclosing, src)
+	// Inside a class or anonymous class — emit as receiver-qualified method.
+	if enclosing != nil && (enclosing.Type() == "class_declaration" || enclosing.Type() == "object_creation_expression") {
+		className := javaContainerName(enclosing, src)
 		if className == "" {
 			return
 		}
@@ -1171,11 +1185,11 @@ func (e *JavaExtractor) emitConstructor(m parser.QueryResult, filePath, fileID s
 
 func (e *JavaExtractor) emitField(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	def := m.Captures["fvar.def"]
-	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "enum_declaration", "record_declaration")
-	if enclosing == nil {
+	enclosing := findEnclosingJavaTypeContainer(def.Node, src)
+	if enclosing == nil || enclosing.Type() == "interface_declaration" {
 		return
 	}
-	className := javaIdentifierName(enclosing, src)
+	className := javaContainerName(enclosing, src)
 	if className == "" {
 		return
 	}
@@ -1421,6 +1435,55 @@ func findEnclosingJavaContainerAny(n *sitter.Node, types ...string) *sitter.Node
 	return nil
 }
 
+// findEnclosingJavaTypeContainer walks up from n to the nearest enclosing
+// Java type declaration or named anonymous class (`object_creation_expression`
+// entered through its `class_body`). If an anonymous class has no inferable
+// base type name (so emitAnonymousClass does not emit a node for it), the walk
+// continues to the next enclosing type rather than dropping its members.
+func findEnclosingJavaTypeContainer(n *sitter.Node, src []byte) *sitter.Node {
+	if n == nil {
+		return nil
+	}
+	prev := n
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		switch p.Type() {
+		case "class_declaration", "interface_declaration", "enum_declaration", "record_declaration":
+			return p
+		case "object_creation_expression":
+			if prev.Type() == "class_body" && javaAnonymousClassName(p, src) != "" {
+				return p
+			}
+		}
+		prev = p
+	}
+	return nil
+}
+
+// javaAnonymousClassName returns the synthetic type name for an anonymous class
+// `object_creation_expression`, matching emitAnonymousClass.
+func javaAnonymousClassName(node *sitter.Node, src []byte) string {
+	if node == nil {
+		return ""
+	}
+	baseType := inferTypeFromJavaNewExpr(node, src)
+	if baseType == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s$anon@%d", baseType, int(node.StartPoint().Row)+1)
+}
+
+// javaContainerName returns the type name for a Java declaration or anonymous
+// class container node.
+func javaContainerName(node *sitter.Node, src []byte) string {
+	if node == nil {
+		return ""
+	}
+	if node.Type() == "object_creation_expression" {
+		return javaAnonymousClassName(node, src)
+	}
+	return javaIdentifierName(node, src)
+}
+
 // javaIdentifierName returns the source text of the `name` field
 // (typically an `identifier`) on a Java declaration node, or "" if
 // missing.
@@ -1662,15 +1725,36 @@ func extractJavaParentClass(classNode *sitter.Node, src []byte) string {
 }
 
 // inferTypeFromJavaNewExpr extracts the class name from an object_creation_expression node.
-// new User(...) -> "User", new ArrayList<String>() -> "ArrayList"
+// new User(...) -> "User", new ArrayList<String>() -> "ArrayList", new pkg.Foo<T>() -> "Foo"
 func inferTypeFromJavaNewExpr(node *sitter.Node, src []byte) string {
-	for i, _nc := 0, int(node.NamedChildCount()); i < _nc; i++ {
-		child := node.NamedChild(i)
-		if child.Type() == "type_identifier" {
-			name := child.Content(src)
-			if len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z' {
-				return name
+	if node == nil {
+		return ""
+	}
+	extract := func(child *sitter.Node) string {
+		if child == nil {
+			return ""
+		}
+		switch child.Type() {
+		case "type_identifier", "generic_type", "scoped_type_identifier":
+			text := strings.TrimSpace(child.Content(src))
+			if i := strings.IndexByte(text, '<'); i > 0 {
+				text = text[:i]
 			}
+			if i := strings.LastIndexByte(text, '.'); i >= 0 {
+				text = text[i+1:]
+			}
+			if len(text) > 0 && text[0] >= 'A' && text[0] <= 'Z' {
+				return text
+			}
+		}
+		return ""
+	}
+	if name := extract(node.ChildByFieldName("type")); name != "" {
+		return name
+	}
+	for i, _nc := 0, int(node.NamedChildCount()); i < _nc; i++ {
+		if name := extract(node.NamedChild(i)); name != "" {
+			return name
 		}
 	}
 	return ""

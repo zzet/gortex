@@ -64,6 +64,11 @@ const (
 	// disambiguation.
 	MetaScopeParentClass = "scope_parent"
 
+	// MetaScopeOuterClass — name of the lexically enclosing class for a
+	// nested or anonymous Java class. Used when a bare call inside the
+	// inner/anonymous class refers to a method of an enclosing class.
+	MetaScopeOuterClass = "scope_outer"
+
 	// MetaScopeBases — comma-separated direct bases of a C++ class or
 	// struct, in the order of its base clause.
 	MetaScopeBases = "scope_bases"
@@ -489,44 +494,71 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 	if rt := edgeReceiverType(e); rt != "" && rt != enclosing {
 		return nil
 	}
-	// Pass 1: exact same enclosing class.
-	for _, c := range candidates {
-		if c.Kind != graph.KindMethod {
-			continue
-		}
-		if scopeMetaString(c.Meta, MetaScopeClass) == enclosing {
-			return c
-		}
-		if receiverEquals(c, enclosing) {
-			return c
-		}
-	}
-	// Pass 2: super-class chain. We follow EdgeExtends from the
-	// enclosing class to walk up the inheritance tree until either a
-	// matching method is found or the chain runs out.
-	visited := map[string]struct{}{enclosing: {}}
-	current := enclosing
-	for hops := 0; hops < 8; hops++ {
-		parent := r.javaParentClass(caller, current)
-		if parent == "" {
-			break
-		}
-		if _, seen := visited[parent]; seen {
-			break
-		}
-		visited[parent] = struct{}{}
+	matchClass := func(cls string, sameFileOnly bool) *graph.Node {
+		var fallback *graph.Node
 		for _, c := range candidates {
 			if c.Kind != graph.KindMethod {
 				continue
 			}
-			if scopeMetaString(c.Meta, MetaScopeClass) == parent {
+			if scopeMetaString(c.Meta, MetaScopeClass) != cls && !receiverEquals(c, cls) {
+				continue
+			}
+			if c.FilePath == caller.FilePath {
 				return c
 			}
-			if receiverEquals(c, parent) {
-				return c
+			if !sameFileOnly && fallback == nil {
+				fallback = c
 			}
 		}
-		current = parent
+		return fallback
+	}
+	matchHierarchy := func(start string, sameFileStart bool) *graph.Node {
+		if c := matchClass(start, sameFileStart); c != nil {
+			return c
+		}
+		visited := map[string]struct{}{start: {}}
+		current := start
+		for hops := 0; hops < 8; hops++ {
+			parent := r.javaParentClass(caller, current)
+			if parent == "" {
+				break
+			}
+			if _, seen := visited[parent]; seen {
+				break
+			}
+			visited[parent] = struct{}{}
+			if c := matchClass(parent, false); c != nil {
+				return c
+			}
+			current = parent
+		}
+		return nil
+	}
+	// Pass 1 & 2: enclosing class and its super-class chain.
+	// An enclosing class (including an anonymous class whose `T$anon@L` name
+	// is only unique within one file) lives in the caller's file, so never
+	// fall back to a same-named class in another file for `start`.
+	if c := matchHierarchy(enclosing, true); c != nil {
+		return c
+	}
+	// Pass 3: lexically enclosing outer classes (for anonymous and nested
+	// classes) and their super-class chains. Lexically enclosing classes are
+	// always in the caller's file.
+	visitedOuter := map[string]struct{}{enclosing: {}}
+	current := enclosing
+	for hops := 0; hops < 8; hops++ {
+		outer := r.javaOuterClass(caller, current)
+		if outer == "" {
+			break
+		}
+		if _, seen := visitedOuter[outer]; seen {
+			break
+		}
+		visitedOuter[outer] = struct{}{}
+		if c := matchHierarchy(outer, true); c != nil {
+			return c
+		}
+		current = outer
 	}
 	return nil
 }
@@ -620,21 +652,44 @@ func receiverEquals(candidate *graph.Node, name string) bool {
 
 // javaParentClass returns the Java parent class name for `child`, by
 // looking at the child class's MetaScopeParentClass stamp on its
-// graph node. Caller is just used to constrain the search to the
-// caller's file/package when stamp data is incomplete.
+// graph node.
 func (r *Resolver) javaParentClass(caller *graph.Node, child string) string {
-	for _, n := range r.graph.FindNodesByName(child) {
+	return r.javaTypeMeta(caller, child, MetaScopeParentClass, false)
+}
+
+// javaOuterClass returns the lexically enclosing Java class name for `inner`,
+// from its MetaScopeOuterClass stamp. A lexically enclosing class is always
+// in the caller's file.
+func (r *Resolver) javaOuterClass(caller *graph.Node, inner string) string {
+	return r.javaTypeMeta(caller, inner, MetaScopeOuterClass, true)
+}
+
+func (r *Resolver) javaTypeMeta(caller *graph.Node, typeName, key string, sameFileOnly bool) string {
+	var fallback string
+	var sawSameFile bool
+	for _, n := range r.graph.FindNodesByName(typeName) {
 		if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
 			continue
 		}
 		if n.Language != "java" {
 			continue
 		}
-		if parent := scopeMetaString(n.Meta, MetaScopeParentClass); parent != "" {
-			return parent
+		val := scopeMetaString(n.Meta, key)
+		if caller != nil && n.FilePath == caller.FilePath {
+			if val != "" {
+				return val
+			}
+			sawSameFile = true
+			continue
+		}
+		if !sameFileOnly && fallback == "" && val != "" {
+			fallback = val
 		}
 	}
-	return ""
+	if sawSameFile || sameFileOnly {
+		return ""
+	}
+	return fallback
 }
 
 // splitNamespaceFromQualifiedName splits a possibly-namespaced
