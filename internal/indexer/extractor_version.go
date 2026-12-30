@@ -55,7 +55,7 @@ var extractorVersions = map[string]int{
 	"mql":        2,  // the arguments of a call are counted without comments and without the commas in template arguments (was: unversioned, the implicit baseline 1)
 	"thrift":     2,  // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     4,  // signatures are the declared header with its real parameter list; every clause of a function records its calls, including `, do:` clauses, and same-named functions of separate top-level `defimpl` or `defprotocol` blocks keep their own node (was: Phoenix plug and HEEx component edges are emitted in a stable order)
-	"haskell":    3,  // the arrow of a type signature is no function, so `area :: a -> Double` no longer adds a function called a (was: two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1))
+	"haskell":    4,  // an operator definition such as `a ~~> b = ...` is named after its operator (was: the arrow of a type signature is no function, so `area :: a -> Double` no longer adds a function called a (was: two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)))
 	"groovy":     2,  // a method is named by its own name, not by the return type before it, so `List<String> names()` is the function names (was: unversioned, the implicit baseline 1)
 	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
@@ -69,7 +69,7 @@ var extractorVersions = map[string]int{
 	"v":          2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"stata":      2,  // a program is a function also when `capture program drop` comes before it, and calls of the programs in a file are recorded (was: unversioned, the implicit baseline 1)
 	"swift":      7,  // record attributes on imports, parameter types and inherited protocols
-	"java":       10, // the file node lists the types it imports one by one (was: untyped class calls keep the receiver name for incremental resolution (was: records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls))))))
+	"java":       11, // the methods and fields of an anonymous class belong to it instead of the class around it (was: the file node lists the types it imports one by one (was: untyped class calls keep the receiver name for incremental resolution (was: records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls)))))))
 	"kotlin":     8,  // property annotations link to the property or its enclosing symbol
 	"dart":       3,  // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: a type's `implements` clause emits declared implements edges)
 	"twig":       2,  // a tag that opens with a whitespace control modifier, as in `{%- block content -%}`, keeps its block, macro and imports (was: unversioned, the implicit baseline 1)
@@ -161,6 +161,8 @@ var extractorRestateVersions = map[string]int{
 	"rust":   16, // replace Rust links from the previous resolution rules
 	"php":    10, // drop calls on parent that an earlier save bound to self
 	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
+	"cpp":    12, // drop calls on temporaries and through aliases that ended at a method of another class
+	"java":   11, // drop links of anonymous-class members stored under the class around them
 	"lua":    2,  // drop requires that ended outside the repository
 	"luau":   2,  // drop requires that ended outside the repository
 }
