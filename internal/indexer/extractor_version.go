@@ -73,7 +73,7 @@ var extractorVersions = map[string]int{
 	"kotlin":     8,  // property annotations link to the property or its enclosing symbol
 	"dart":       3,  // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: a type's `implements` clause emits declared implements edges)
 	"twig":       2,  // a tag that opens with a whitespace control modifier, as in `{%- block content -%}`, keeps its block, macro and imports (was: unversioned, the implicit baseline 1)
-	"ada":        2,  // every form of a context clause is an import and an aspect is none, private packages have a node, and a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"ada":        3,  // a renamed package, as in `package IO renames Ada.Text_IO;`, is no package (was: every form of a context clause is an import and an aspect is none, private packages have a node, and a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1))
 	"solidity":   4,  // `returns`, `override`, `catch` and `type` before a parenthesis are not calls (was: a declaration after a blank line starts at its own line (was: names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1)))
 	"clojure":    2,  // definitions and namespaces with metadata before the name, such as `(defn ^:private f [x] x)`, are indexed (was: unversioned, the implicit baseline 1)
 	"racket":     2,  // a definition ends at its closing parenthesis, `struct` gives a type, and every module of a `require` is imported (was: unversioned, the implicit baseline 1)
