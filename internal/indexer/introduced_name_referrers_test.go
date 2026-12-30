@@ -153,6 +153,79 @@ func TestIntroducedNameReferrersCapKeepsWholeNames(t *testing.T) {
 	assert.Empty(t, cut)
 }
 
+// Under the row budget the file cap takes the names in name order, as without
+// the budget: the order by declaration count decides only what is read.
+// alpha has three declarations and zeta one; with room for two files, alpha's
+// two callers fit first and zeta's two then don't.
+func TestIntroducedNameReferrersCapTakesNamesInNameOrder(t *testing.T) {
+	g := graph.New()
+	var added []declarationKey
+	for name, decls := range map[string][]string{"alpha": {"A", "B", "C"}, "zeta": {"Z"}} {
+		for i, recv := range decls {
+			target := "repo/svc/" + strings.ToLower(recv) + ".py::" + recv + "." + name
+			g.AddNode(introducedNameMethod(target, "repo/svc/"+strings.ToLower(recv)+".py", name, "python"))
+			callers := map[string][]string{"alpha": {"p", "q", "p"}, "zeta": {"r", "s"}}[name]
+			if name == "zeta" {
+				for _, f := range callers {
+					g.AddEdge(introducedNameCallEdge(g, "repo/"+f+".py::f", name, target))
+				}
+			} else {
+				g.AddEdge(introducedNameCallEdge(g, "repo/"+callers[i]+".py::f", name, target))
+			}
+		}
+		added = append(added, declarationKey{kind: graph.KindMethod, receiver: "Other", name: name, language: "python"})
+	}
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	idx.SetRepoPrefix("repo")
+	kept, cut := idx.introducedNameReferrers(added, nil, nil, 2)
+	require.Len(t, kept, 1)
+	assert.Equal(t, "alpha", kept[0].name)
+	assert.Equal(t, []string{"repo/p.py", "repo/q.py"}, kept[0].files)
+	require.Len(t, cut, 1)
+	assert.Equal(t, "zeta", cut[0].name)
+	assert.False(t, cut[0].unread, "zeta was read; the files cap left it alone")
+}
+
+// Once the file cap is full, a name the cap can't take stops being read at its
+// first chunk, so the rows stay under the budget and a later name that adds no
+// files is still kept: a has the cap's ten files, b's 192 declarations call
+// from another file, and c's one call is from a file a already holds.
+func TestIntroducedNameReferrersCapStopsReadingUnderTheBudget(t *testing.T) {
+	g := graph.New()
+	add := func(name string, i int) string {
+		target := fmt.Sprintf("repo/svc/d%d.py::R%d.%s", i%7, i, name)
+		g.AddNode(introducedNameMethod(target, fmt.Sprintf("repo/svc/d%d.py", i%7), name, "python"))
+		return target
+	}
+	a := add("a", 0)
+	for f := 1; f <= 10; f++ {
+		g.AddEdge(introducedNameCallEdge(g, fmt.Sprintf("repo/f%d.py::a%d", f, f), "a", a))
+	}
+	for i := 0; i < 3*introducedNameReadChunk; i++ {
+		g.AddEdge(introducedNameCallEdge(g, fmt.Sprintf("repo/f11.py::b%d", i), "b", add("b", i)))
+	}
+	for i := 0; i < 3*introducedNameReadChunk; i++ {
+		c := add("c", i)
+		if i == 0 {
+			g.AddEdge(introducedNameCallEdge(g, "repo/f1.py::c0", "c", c))
+		}
+	}
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	idx.SetRepoPrefix("repo")
+	var added []declarationKey
+	for _, name := range []string{"a", "b", "c"} {
+		added = append(added, declarationKey{kind: graph.KindMethod, receiver: "Other", name: name, language: "python"})
+	}
+	kept, cut := idx.introducedNameReferrers(added, nil, nil, 10)
+	require.Len(t, kept, 2)
+	assert.Equal(t, "a", kept[0].name)
+	assert.Equal(t, "c", kept[1].name)
+	require.Len(t, cut, 1)
+	assert.Equal(t, "b", cut[0].name)
+	assert.False(t, cut[0].unread)
+	assert.Equal(t, []string{"repo/f11.py"}, cut[0].files)
+}
+
 // The calls the filters drop add no files, so the lookup also counts the rows
 // it reads against a budget set from the cap: a name with declarations left
 // unread past it is left alone whole, and so is every name after it.
