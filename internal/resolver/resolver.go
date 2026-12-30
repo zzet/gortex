@@ -9159,12 +9159,15 @@ func memberMethodInfosByType(g graph.Store) map[string][]graph.MemberMethodInfo 
 		if method == nil || method.Kind != graph.KindMethod {
 			continue
 		}
+		isStatic, _ := method.Meta["is_static"].(bool)
 		out[e.To] = append(out[e.To], graph.MemberMethodInfo{
 			MethodID:   method.ID,
 			Name:       method.Name,
 			FilePath:   method.FilePath,
 			StartLine:  method.StartLine,
 			RepoPrefix: method.RepoPrefix,
+			Language:   method.Language,
+			IsStatic:   isStatic,
 		})
 	}
 	return out
