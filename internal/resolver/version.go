@@ -188,7 +188,11 @@ import (
 // Every overload of a method overrides the overload that it matches, not only the last one.
 // A Lua or Luau require binds to its file also on a save, and only to a file of its
 // own repository.
-const ResolutionSemanticsVersion = 50
+// A C++ call through a namespace alias, or on a temporary such as `T(1).c()`, binds inside the
+// namespace or class that it names.
+// A bare call inside an anonymous or nested Java class binds to that class and its parents, then to
+// the classes around it.
+const ResolutionSemanticsVersion = 51
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
