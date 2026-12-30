@@ -3814,11 +3814,18 @@ func (p *Provider) GetCodeActions(req CodeActionsRequest) ([]CodeActionOrCommand
 	if p.Client() == nil {
 		return nil, fmt.Errorf("LSP client not initialized")
 	}
+	diags := req.Diagnostics
+	if diags == nil {
+		// LastDiagnostics returns nil before the first publication;
+		// context.diagnostics is a required array, so it must go on
+		// the wire as [] rather than null.
+		diags = []Diagnostic{}
+	}
 	params := CodeActionParams{
 		TextDocument: TextDocumentIdentifier{URI: pathToURI(req.AbsPath)},
 		Range:        req.Range,
 		Context: CodeActionContext{
-			Diagnostics: req.Diagnostics,
+			Diagnostics: diags,
 			Only:        req.Only,
 			TriggerKind: 1, // Invoked.
 		},

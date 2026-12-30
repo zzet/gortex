@@ -57,6 +57,86 @@ func TestProvider_GetCodeActions_RoundTrip(t *testing.T) {
 	require.NotNil(t, actions[0].Edit)
 }
 
+// TestProvider_GetCodeActions_DiagnosticsWireFormat confirms the
+// context.diagnostics field goes on the wire as [] when no diagnostics
+// are available (nil, as LastDiagnostics returns before the first
+// publication), and is preserved verbatim when non-empty — along with
+// only and triggerKind.
+func TestProvider_GetCodeActions_DiagnosticsWireFormat(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(src, []byte("package main\nvar x = 1\n"), 0o644))
+
+	captured := make(chan json.RawMessage, 2)
+	server := newFakeLSPServer()
+	server.handle("textDocument/codeAction", func(params json.RawMessage) (any, *jsonRPCError) {
+		captured <- append(json.RawMessage(nil), params...)
+		return []CodeActionOrCommand{}, nil
+	})
+
+	p, cleanup := providerWithFakeServer(t, server, []string{"go"})
+	defer cleanup()
+	require.NoError(t, p.openDocument(dir, "main.go"))
+
+	type contextWire struct {
+		Context struct {
+			Diagnostics json.RawMessage `json:"diagnostics"`
+			Only        []string        `json:"only"`
+			TriggerKind int             `json:"triggerKind"`
+		} `json:"context"`
+	}
+	nextWire := func() contextWire {
+		t.Helper()
+		select {
+		case raw := <-captured:
+			var wire contextWire
+			require.NoError(t, json.Unmarshal(raw, &wire))
+			return wire
+		case <-time.After(codeActionWaitTimeout):
+			t.Fatal("server did not receive a codeAction request")
+			return contextWire{}
+		}
+	}
+
+	// Nil diagnostics (no publication yet): must serialize as [],
+	// not null, preserving only and triggerKind.
+	_, err := p.GetCodeActions(CodeActionsRequest{
+		AbsPath: src,
+		Range:   Range{Start: Position{Line: 0, Character: 0}, End: Position{Line: 0, Character: 0}},
+		Only:    []string{CodeActionKindQuickFix},
+	})
+	require.NoError(t, err)
+	wire := nextWire()
+	require.Equal(t, "[]", string(wire.Context.Diagnostics))
+	require.Equal(t, []string{CodeActionKindQuickFix}, wire.Context.Only)
+	require.Equal(t, 1, wire.Context.TriggerKind)
+
+	// Non-empty diagnostics: preserved as sent.
+	want := Diagnostic{
+		Severity: DiagSeverityError,
+		Message:  "boom",
+		Range:    Range{Start: Position{Line: 1, Character: 2}, End: Position{Line: 1, Character: 6}},
+	}
+	_, err = p.GetCodeActions(CodeActionsRequest{
+		AbsPath:     src,
+		Range:       Range{Start: Position{Line: 0, Character: 0}, End: Position{Line: 0, Character: 0}},
+		Diagnostics: []Diagnostic{want},
+		Only:        []string{CodeActionKindQuickFix},
+	})
+	require.NoError(t, err)
+	wire = nextWire()
+	require.NotEqual(t, "null", string(wire.Context.Diagnostics))
+	require.NotEqual(t, "[]", string(wire.Context.Diagnostics))
+	var got []Diagnostic
+	require.NoError(t, json.Unmarshal(wire.Context.Diagnostics, &got))
+	require.Len(t, got, 1)
+	require.Equal(t, "boom", got[0].Message)
+	require.Equal(t, DiagSeverityError, got[0].Severity)
+	require.Equal(t, want.Range, got[0].Range)
+	require.Equal(t, []string{CodeActionKindQuickFix}, wire.Context.Only)
+	require.Equal(t, 1, wire.Context.TriggerKind)
+}
+
 // TestProvider_PublishDiagnostics_NotificationFanout confirms the
 // publishDiagnostics notification handler updates LastDiagnostics and
 // wakes a WaitForDiagnostics caller.
