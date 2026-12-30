@@ -70,7 +70,13 @@ func TestMakefileExtractor_IncludeFiles(t *testing.T) {
 		"include\tspaced.mk\t\n" +
 		"include stars\\#1.mk\n" +
 		"include inline.mk # other.mk\n" +
-		"DEP = a\n")
+		"include crlf.mk\r\n" +
+		"include one.mk \\\r\n  two.mk # x\r\n" +
+		"include $(ROOT)/conf/$(ARCH).mk\n" +
+		"include conf-$(ARCH).mk\n" +
+		"DEP = a\n" +
+		"include\n" +
+		"CFLAGS = -O2\n")
 	res, err := NewMakefileExtractor().Extract("Makefile", src)
 	require.NoError(t, err)
 	var got []string
@@ -88,6 +94,10 @@ func TestMakefileExtractor_IncludeFiles(t *testing.T) {
 		"unresolved::import::spaced.mk",
 		"unresolved::import::stars#1.mk",
 		"unresolved::import::inline.mk",
+		"unresolved::import::crlf.mk",
+		"unresolved::import::one.mk",
+		"unresolved::import::two.mk",
+		"unresolved::import::$(ROOT)/conf/$(ARCH).mk",
 	}, got)
 }
 

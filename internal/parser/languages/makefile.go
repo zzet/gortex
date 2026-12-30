@@ -17,7 +17,7 @@ import (
 var (
 	makeTargetRe  = regexp.MustCompile(`(?m)^([A-Za-z_][\w./-]*(?:\.[A-Za-z_][\w./-]*)?)\s*:(?:[^=]|$)`)
 	makeDefineRe  = regexp.MustCompile(`(?m)^define\s+([A-Za-z_]\w*)`)
-	makeIncludeRe = regexp.MustCompile(`(?m)^(?:-include|sinclude|include)\s+(.+)$`)
+	makeIncludeRe = regexp.MustCompile(`(?m)^(?:-include|sinclude|include)[ \t]+(.+)$`)
 	makeVarRefRe  = regexp.MustCompile(`^\$(?:\([\w.-]+\)|\{[\w.-]+\})`)
 	makeVarRe     = regexp.MustCompile(`(?m)^([A-Za-z_][\w]*)\s*(?::=|\?=|\+=|=)\s*`)
 
@@ -208,8 +208,9 @@ type makeTopHit struct {
 // or `${...}` reference may hold spaces and stays in one word, a `#` outside
 // one starts a comment, and `include = x` is an assignment. A word made of
 // a function call or a reference alone (`$(wildcard *.d)`, `$(DEP)`) names no
-// file; `$(DIR)/x.mk` keeps its file part, and any other word that holds a
-// reference is dropped.
+// file. A word that starts with a plain reference is kept whole
+// (`$(ROOT)/conf/$(ARCH).mk`); any other word that holds a reference is
+// dropped (`conf-$(ARCH).mk`).
 func makeIncludeFiles(arg string) []string {
 	if t := strings.TrimLeft(arg, " \t"); strings.HasPrefix(t, "=") || strings.HasPrefix(t, ":=") || strings.HasPrefix(t, "::=") || strings.HasPrefix(t, "?=") || strings.HasPrefix(t, "+=") || strings.HasPrefix(t, "!=") {
 		return nil
