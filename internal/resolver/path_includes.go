@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -88,29 +89,31 @@ func (f includeFiles) join(dir, rel string) string {
 	return f.repo + "/" + joined
 }
 
-// resolvePathInclude links e to the file that it names by its path. It reports whether it has.
-func (r *Resolver) resolvePathInclude(e *graph.Edge, importPath, repo string) bool {
+// resolvePathInclude links e to the file that it names by its path. It reports whether it has,
+// and whether e is an import that only a file can satisfy: a PHP path never means a folder.
+func (r *Resolver) resolvePathInclude(e *graph.Edge, importPath, repo string) (linked, onlyFile bool) {
 	kind, _ := e.Meta["include_kind"].(string)
-	if kind != "quoted" && kind != "system" && !isPhpPathInclude(importPath) {
-		return false
+	// The path comes before the node: the relative imports of other languages end here.
+	if kind != "quoted" && kind != "system" && !IsPathInclude(e.FilePath, importPath) {
+		return false, false
 	}
 	source := r.cachedGetNode(e.From)
 	if source == nil {
-		return false
+		return false, false
 	}
 	php := source.Language == "php"
 	if php != (kind == "") || !php && !isCFamilyLanguage(source.Language) {
-		return false
+		return false, false
 	}
 	// A standard header never means a file of the project with the same name.
 	if kind == "system" && IsCppStdlibHeader(importPath) {
-		return false
+		return false, false
 	}
 	r.ensurePendingDirIndex()
 	files := includeFiles{byBase: r.includesByBase, repo: repo, php: php}
 	target, includeDir := r.includedFile(files, source.FilePath, importPath, kind == "quoted")
 	if target == "" {
-		return false
+		return false, php
 	}
 	e.To, e.Origin = target, graph.OriginASTResolved
 	if includeDir != "" {
@@ -121,25 +124,57 @@ func (r *Resolver) resolvePathInclude(e *graph.Edge, importPath, repo string) bo
 			e.Meta["resolved_via"] = "heuristic"
 		}
 	}
-	return true
+	return true, true
 }
 
-// IncludesOneOf reports whether an include or require in the file importer can mean one of files.
-// All of them are graph paths.
-func (r *Resolver) IncludesOneOf(files map[string]struct{}, repo, importer, spec string) bool {
-	language := IncludeLanguage(importer)
-	if language == "" || language == "php" && !isPhpPathInclude(spec) {
-		return false
+// IsPathInclude reports whether an import in the file importer names a file by its path: any
+// include of the C family, and a require or include of a file in PHP.
+func IsPathInclude(importer, spec string) bool {
+	switch IncludeLanguage(importer) {
+	case "c":
+		return true
+	case "php":
+		return isPhpPathInclude(spec)
 	}
+	return false
+}
+
+// IncludedNow returns the file that a path include in the file importer means if these are the
+// files of the repository with its name, or "". All of them are graph paths.
+func (r *Resolver) IncludedNow(files []string, repo, importer, spec string, quoted bool) string {
+	if !IsPathInclude(importer, spec) || !quoted && IsCppStdlibHeader(spec) {
+		return ""
+	}
+	language := IncludeLanguage(importer)
 	among := includeFiles{byBase: map[string][]graph.FileNodeIdentity{}, repo: repo, php: language == "php"}
-	for file := range files {
+	for _, file := range files {
 		if IncludeLanguage(file) == language {
 			base := path.Base(file)
 			among.byBase[base] = append(among.byBase[base], graph.FileNodeIdentity{ID: file, FilePath: file, RepoPrefix: repo, Language: language})
 		}
 	}
-	target, _ := r.includedFile(among, importer, spec, true)
-	return target != ""
+	target, _ := r.includedFile(among, importer, spec, quoted)
+	return target
+}
+
+// IncludeNames returns the base names under which an include can name file, and those of the
+// files that such an include can mean as well.
+func IncludeNames(file string) (names, rivals []string) {
+	base := path.Base(file)
+	stem := strings.TrimSuffix(base, path.Ext(base))
+	switch IncludeLanguage(file) {
+	case "c":
+		names, rivals = []string{base}, []string{base}
+		if all := headerNames(stem); slices.Contains(all, base) {
+			names, rivals = append(names, stem), all
+		}
+	case "php":
+		names, rivals = []string{base}, []string{base}
+		if strings.HasSuffix(strings.ToLower(base), ".php") {
+			names = append(names, stem)
+		}
+	}
+	return names, rivals
 }
 
 // IncludeLanguage returns "php" for a PHP file, "c" for one of C, C++ or Objective-C, and "" for
@@ -275,7 +310,8 @@ func (r *Resolver) forgetCppIncludePaths() {
 
 // phpInclude returns the file that a require or include means: seen from the folder of its
 // own file (`__DIR__ . '/x.php'` comes without the constant), then from the root of the
-// repository, then the only one whose path ends with it.
+// repository, then the only one whose path ends with it. A bare name says too little for that:
+// PHP looks for it in the include path and next to the script, not in every folder.
 func (f includeFiles) phpInclude(dir, rel string) string {
 	names := []string{rel}
 	if !strings.HasSuffix(strings.ToLower(rel), ".php") {
@@ -287,6 +323,9 @@ func (f includeFiles) phpInclude(dir, rel string) string {
 				return id
 			}
 		}
+	}
+	if !strings.Contains(rel, "/") {
+		return ""
 	}
 	return f.endingWith(names[len(names)-1])
 }

@@ -236,9 +236,11 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// The importers of an added file join the forced files until the batch ends
 	// (added_importers.go).
 	defer func(prior map[string]struct{}) {
-		idx.forcedReparse, idx.addedFiles, idx.passMustRead = prior, nil, nil
+		idx.forcedReparse, idx.passMustRead = prior, nil
+		idx.addedFiles, idx.deletedFiles = nil, nil
 		idx.addedImporters, idx.addedNodes = nil, nil
 	}(idx.forcedReparse)
+	idx.deletedFiles = idx.graphFilePaths(deletedFiles)
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes

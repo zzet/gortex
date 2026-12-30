@@ -743,8 +743,10 @@ type Indexer struct {
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
 	addedFiles []string
+	// deletedFiles are the graph paths that the batch deletes, for the same use.
+	deletedFiles []string
 	// addedImporters are the unchanged files (absolute, cleaned) that the batch
-	// reads again because they import an added file, and addedNodes are the nodes
+	// reads again because of added and deleted files, and addedNodes are the nodes
 	// of those added files by graph path (added_importers.go).
 	addedImporters map[string]struct{}
 	addedNodes     map[string][]*graph.Node

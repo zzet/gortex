@@ -6456,8 +6456,12 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		return
 	}
 	callerRepo := r.callerRepoPrefix(e)
-	if r.resolvePathInclude(e, importPath, callerRepo) {
+	if linked, onlyFile := r.resolvePathInclude(e, importPath, callerRepo); linked {
 		stats.Resolved++
+		return
+	} else if onlyFile {
+		e.To = "external::" + importPath
+		stats.External++
 		return
 	}
 	callerWorkspace := r.callerWorkspaceID(e)

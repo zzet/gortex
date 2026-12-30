@@ -118,6 +118,10 @@ func (r *Resolver) incrementalSkipped(e *graph.Edge) bool {
 	if r.incrementalSkip == nil || e == nil || jsCallHasScopeEvidence(e) {
 		return false
 	}
-	_, ok := r.incrementalSkip[r.edgeShape(e)]
-	return ok
+	if _, ok := r.incrementalSkip[r.edgeShape(e)]; !ok {
+		return false
+	}
+	// The shape has only the end of an import's name, so `missing.h` looks like every other header.
+	spec, isImport := strings.CutPrefix(graph.UnresolvedName(e.To), "import::")
+	return e.Kind != graph.EdgeImports || !isImport || !IsPathInclude(e.FilePath, spec)
 }

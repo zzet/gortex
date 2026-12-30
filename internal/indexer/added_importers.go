@@ -68,13 +68,85 @@ func (idx *Indexer) cargoExampleImporters(before map[string]*graph.Node) []strin
 	return idx.forceImporterReads(importers)
 }
 
+// pathIncluders returns the files with an include or require of a path that can lead elsewhere now
+// that the batch has added and deleted files. An added file can be nearer than the one that an
+// include has led to, or make it ambiguous. A deleted one can leave a single file to choose. The
+// graph has the spelling of an include only while it is external. A linked one is read again if its
+// file has the name of an added file.
+func (idx *Indexer) pathIncluders(added, deleted []string) map[string]struct{} {
+	names, rivals := map[string]struct{}{}, map[string]struct{}{}
+	for i, file := range slices.Concat(added, deleted) {
+		included, others := resolver.IncludeNames(file)
+		for _, name := range included {
+			names[name] = struct{}{}
+		}
+		// An include that a deleted file did not have goes on leading to the same one.
+		if i < len(added) {
+			for _, name := range others {
+				rivals[name] = struct{}{}
+			}
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	named := map[string][]string{} // the files of the repository by their base name
+	for _, file := range graph.ReadRepoFilePaths(idx.graph, idx.repoPrefix, "", []string{"c", "cpp", "objc", "php"}, nil) {
+		named[path.Base(file)] = append(named[path.Base(file)], file)
+	}
+	var targets []string
+	for name := range rivals {
+		for _, file := range named[name] {
+			if !slices.Contains(added, file) {
+				targets = append(targets, file)
+			}
+		}
+	}
+	for _, target := range graph.ExternalImportTargets(idx.graph) {
+		if _, ok := names[path.Base(externalSpecifier(target))]; ok {
+			targets = append(targets, target)
+		}
+	}
+	out := map[string]struct{}{}
+	for target, edges := range idx.graph.GetInEdgesByNodeIDs(targets) {
+		specifier, external := "", strings.HasPrefix(target, "external::")
+		var files []string
+		if external {
+			specifier = externalSpecifier(target)
+			for _, base := range []string{"", ".h", ".hpp", ".hh", ".hxx", ".php"} {
+				files = append(files, named[path.Base(specifier)+base]...)
+			}
+		}
+		for _, e := range edges {
+			if e == nil || e.Kind != graph.EdgeImports || !strings.HasPrefix(e.FilePath, idx.prefixPath("")) {
+				continue
+			}
+			if external && idx.resolver.IncludedNow(files, idx.repoPrefix, e.FilePath, specifier, e.Meta["include_kind"] != "system") == "" ||
+				!external && resolver.IncludeLanguage(e.FilePath) != resolver.IncludeLanguage(target) {
+				continue
+			}
+			out[e.FilePath] = struct{}{}
+		}
+	}
+	return out
+}
+
 // importersOfAddedFiles returns the absolute paths of the files with an import that led nowhere
 // and that means a file which the batch has added by now, and has them read again whatever their
-// fingerprints say. The files that the batch has read already are left out: their imports are
-// looked up after it anyway.
+// fingerprints say. So are those of pathIncluders. The files that the batch has read already are
+// left out: their imports are looked up after it anyway.
 func (idx *Indexer) importersOfAddedFiles(read []string) []string {
-	added := idx.addedFiles
-	idx.addedFiles = nil
+	added, deleted := idx.addedFiles, idx.deletedFiles
+	idx.addedFiles, idx.deletedFiles = nil, nil
+	importers := map[string]struct{}{}
+	take := func(abs string) {
+		if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+			importers[abs] = struct{}{}
+		}
+	}
+	for file := range idx.pathIncluders(added, deleted) {
+		take(filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(strings.TrimPrefix(file, idx.prefixPath(""))))))
+	}
 	names := addedFileNames{map[string]struct{}{}, map[string]string{}}
 	rustModules := make(map[string]struct{})
 	for _, file := range added {
@@ -88,7 +160,11 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 		names.add(file, strings.TrimPrefix(file, idx.prefixPath("")))
 	}
 	if len(names.files) == 0 {
-		return nil
+		if len(importers) == 0 {
+			return nil
+		}
+		idx.markAddedImporters(importers, nil)
+		return idx.forceImporterReads(importers)
 	}
 	root := idx.addedGoRootPackage(added)
 	var targets []string
@@ -127,7 +203,7 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			}
 		}
 	}
-	importers, guessed := map[string]struct{}{}, map[string]int{}
+	guessed := map[string]int{}
 	for _, name := range slices.SortedFunc(maps.Keys(found), func(a, b string) int {
 		return cmp.Or(len(found[a])-len(found[b]), strings.Compare(a, b))
 	}) {
@@ -137,9 +213,7 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			}
 		}
 		for abs := range found[name] {
-			if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
-				importers[abs] = struct{}{}
-			}
+			take(abs)
 		}
 	}
 	idx.markAddedImporters(importers, names.files)
@@ -271,8 +345,8 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		}
 		return "", means
 	}
-	if idx.resolver.IncludesOneOf(names.files, idx.repoPrefix, importer, specifier) {
-		return "", true
+	if resolver.IsPathInclude(importer, specifier) {
+		return "", false // pathIncluders has it
 	}
 	ext := path.Ext(importer)
 	if ext == ".rs" {

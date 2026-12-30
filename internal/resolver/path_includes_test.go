@@ -37,7 +37,7 @@ func TestPathInclude_CQuotedInclude(t *testing.T) {
 // cInclude builds a quoted #include import edge for the C-include tests.
 func cInclude(g graph.Store, from, rel string) *graph.Edge {
 	e := &graph.Edge{
-		From: from, To: "unresolved::import::" + rel, Kind: graph.EdgeImports,
+		From: from, FilePath: from, To: "unresolved::import::" + rel, Kind: graph.EdgeImports,
 		Meta: map[string]any{"include_kind": "quoted"},
 	}
 	g.AddEdge(e)
@@ -232,7 +232,7 @@ func TestPathInclude_CIncludeAngleSuffixFallback(t *testing.T) {
 
 // phpImport builds a PHP require/include or use import edge for the tests.
 func phpImport(g graph.Store, from, target string) *graph.Edge {
-	e := &graph.Edge{From: from, To: "unresolved::import::" + target, Kind: graph.EdgeImports}
+	e := &graph.Edge{From: from, FilePath: from, To: "unresolved::import::" + target, Kind: graph.EdgeImports}
 	g.AddEdge(e)
 	return e
 }
@@ -381,25 +381,87 @@ func TestPathInclude_StaysInItsRepositoryAndLanguage(t *testing.T) {
 	assert.Equal(t, "external::tool.php", php.To)
 }
 
-func TestIncludesOneOf(t *testing.T) {
+func TestIncludedNow(t *testing.T) {
 	r := New(graph.New())
-	r.SetCppFallbackIncludeDirs([]string{"inc"})
-	added := map[string]struct{}{"src/a.h": {}, "inc/b.h": {}, "x/y/c.h": {}, "lib/d.php": {}}
+	r.SetCppFallbackIncludeDirs([]string{"inc", "src"})
+	files := []string{"src/a.h", "inc/b.h", "x/y/c.h", "lib/d.php", "inc/two.h", "src/two.h", "inc/stdio.h"}
 	for _, tc := range []struct {
 		importer, spec string
-		want           bool
+		want           string
 	}{
-		{"src/main.c", "a.h", true},
-		{"other/main.c", "a.h", false},
-		{"other/main.c", "b.h", true},
-		{"other/main.c", "c.h", false},
-		{"other/main.c", "y/c.h", true},
-		{"other/main.c", "lib/d.php", false},
-		{"lib/run.php", "/d.php", true},
-		{"lib/run.php", "d", false},
-		{"other/run.php", "lib/d.php", true},
-		{"src/main.go", "a.h", false},
+		{"src/main.c", "a.h", "src/a.h"},
+		{"other/main.c", "b.h", "inc/b.h"},
+		{"other/main.c", "c.h", ""},
+		{"other/main.c", "y/c.h", "x/y/c.h"},
+		{"other/main.c", "two.h", ""},
+		{"src/main.c", "two.h", "src/two.h"},
+		{"other/main.c", "lib/d.php", ""},
+		{"lib/run.php", "/d.php", "lib/d.php"},
+		{"lib/run.php", "d", ""},
+		{"other/run.php", "lib/d.php", "lib/d.php"},
+		{"src/main.go", "a.h", ""},
 	} {
-		assert.Equal(t, tc.want, r.IncludesOneOf(added, "", tc.importer, tc.spec), "%s: %s", tc.importer, tc.spec)
+		assert.Equal(t, tc.want, r.IncludedNow(files, "", tc.importer, tc.spec, true), "%s: %s", tc.importer, tc.spec)
+	}
+	assert.Empty(t, r.IncludedNow(files, "", "other/main.c", "stdio.h", false), "a standard header")
+}
+
+func TestIncludeNames(t *testing.T) {
+	for file, want := range map[string][2][]string{
+		"inc/a.h":     {{"a.h", "a"}, {"a", "a.h", "a.hpp", "a.hh", "a.hxx"}},
+		"src/a.c":     {{"a.c"}, {"a.c"}},
+		"web/run.php": {{"run.php", "run"}, {"run.php"}},
+		"web/run.inc": {{"run.inc"}, {"run.inc"}},
+		"main.go":     {nil, nil},
+	} {
+		names, rivals := IncludeNames(file)
+		assert.Equal(t, want, [2][]string{names, rivals}, file)
+	}
+}
+
+// A bare name says too little to take the only file of that name in another part of the repository.
+func TestPathInclude_PhpBareNameStaysNear(t *testing.T) {
+	g := graph.New()
+	seedFile(g, "shop/run.php", "php")
+	seedFile(g, "blog/config.php", "php")
+	seedFile(g, "root.php", "php")
+	far, root := phpImport(g, "shop/run.php", "config.php"), phpImport(g, "shop/run.php", "root.php")
+
+	New(g).ResolveAll()
+
+	assert.Equal(t, "external::config.php", far.To)
+	assert.Equal(t, "root.php", root.To)
+}
+
+// A folder can have the name of a missing file, or of its folder.
+func TestPathInclude_PhpMissingFileIsNoFolder(t *testing.T) {
+	g := graph.New()
+	seedFile(g, "run.php", "php")
+	seedFile(g, "other/missing.php/decoy.php", "php")
+	e := phpImport(g, "run.php", "missing.php")
+
+	New(g).ResolveAll()
+
+	assert.Equal(t, "external::missing.php", e.To)
+}
+
+// An import that was open before a save says nothing about an include next to it.
+func TestPathInclude_AfterAnUnresolvedImport(t *testing.T) {
+	for _, tc := range []struct{ file, language, missing, spec, want string }{
+		{"src/main.c", "c", "missing.h", "util.h", "src/util.h"},
+		{"src/run.php", "php", "missing.php", "util.php", "src/util.php"},
+	} {
+		g := graph.New()
+		seedFile(g, tc.file, tc.language)
+		seedFile(g, tc.want, tc.language)
+		r := New(g)
+		r.SetIncrementalSkip([]*graph.Edge{{From: tc.file, FilePath: tc.file, Kind: graph.EdgeImports, To: "unresolved::import::" + tc.missing}})
+		add := cInclude
+		if tc.language == "php" {
+			add = phpImport
+		}
+		add(g, tc.file, tc.spec)
+		r.ResolveFile(tc.file)
+		assert.Equal(t, tc.want, g.GetOutEdges(tc.file)[0].To)
 	}
 }
