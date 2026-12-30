@@ -4655,16 +4655,18 @@ func collectIncrementalFileFrontierKeys(
 	return frontier
 }
 
-// resolveFilesAndIncoming runs the forward and reverse passes for a
+// ResolveFilesAndIncomingUntil runs the forward and reverse passes for a
 // batch of files under one lock, one build of the per-pass indexes, and
 // one run of the attribution passes. The affected-by re-resolution path
 // uses this: calling ResolveFileAndIncoming per file would rebuild the
 // four pass indexes and re-run the whole-graph attribution sweeps once
 // per file, turning a bounded fan-out into N whole-graph passes.
-func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(started, acquired time.Time), maxWait time.Duration) *ResolveStats {
+// Between complete incoming pages, stop may leave the remaining keys in
+// the backlog. The caller must not publish the interrupted pass as final.
+func (r *Resolver) ResolveFilesAndIncomingUntil(filePaths []string, observe func(started, acquired time.Time), maxWait time.Duration, stop func() bool) *ResolveStats {
 	stats := &ResolveStats{pageIncoming: true}
 	r.resolveFilesAndIncomingPass(filePaths, stats, observe, maxWait)
-	r.finishIncomingLeg(stats, filePaths, func() RetryTakeOpts { return r.retryOptsForFilesLocked(filePaths) }, observe, maxWait)
+	r.finishIncomingLeg(stats, filePaths, func() RetryTakeOpts { return r.retryOptsForFilesLocked(filePaths) }, &incomingPageHooks{observe: observe, stop: stop}, maxWait)
 	return stats
 }
 

@@ -74,6 +74,7 @@ var (
 type catchupHold struct {
 	began      time.Time
 	budget     time.Duration
+	stopped    reindexStop
 	forceAfter time.Duration
 	// newer reports a queued edit of path past generation.
 	newer func(path string, generation uint64) bool
@@ -405,7 +406,7 @@ func (idx *Indexer) applyAndRunCatchup(
 		}
 		idx.logger.Debug("indexer: newer edit overtook a body", zap.String("repo", idx.repoPrefix), zap.Bool("covers_ticket", proven))
 	}
-	if mode.onRelations != nil && proven {
+	if mode.onRelations != nil && proven && !result.leftUnread {
 		work.onRelations = append(work.onRelations, mode.onRelations)
 	}
 	if hold != nil && hold.landing != nil {
@@ -578,7 +579,7 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 		idx.activeResolution.Store(work.batch.resolution.inputs)
 	}
 	park := func() bool {
-		if hold == nil || !idx.canPark(work, run != nil) || !idx.recordCatchupOwed() {
+		if hold == nil || hold.stopped.requested() || !idx.canPark(work, run != nil) || !idx.recordCatchupOwed() {
 			return false
 		}
 		idx.parkCatchup(work)
@@ -603,10 +604,40 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 		run = work.start(work)
 		c.set(nil, run)
 	}
+	// A shutdown may also park a storm or a shared reconcile whose last
+	// waiter stopped. A pass cut during parsing still finishes its claimed
+	// files: only the unread ones should need another read.
+	requested := work.mode.stopped
+	if hold != nil {
+		requested = hold.stopped
+	}
+	interrupted := false
+	if requested != nil && !work.result.leftUnread {
+		work.batch.stopCatchup = func() bool {
+			if requested != nil && requested.pastGrace() {
+				// If we cannot leave a durable record, finish this hold.
+				requested = nil
+				interrupted = idx.canPark(work, true) && idx.recordCatchupOwed()
+			}
+			return interrupted
+		}
+		defer func() { work.batch.stopCatchup = nil }()
+	}
 	observation := beginDerivedFanoutObservation(idx)
 	defer observation.close()
 	for len(run.steps) > 0 {
-		run.steps[0]()
+		if work.batch.stopCatchup == nil || !work.batch.stopCatchup() {
+			run.steps[0]()
+		}
+		if interrupted {
+			// Keep the current step, not just its successors: a resolver
+			// page or a derived pass may have been the last completed unit.
+			work.fanout = mergeDerivedFanout(work.fanout, observation.close())
+			idx.parkCatchup(work)
+			topology.add(true, work.touchedFiles())
+			done = true
+			return true, errReindexStopped
+		}
 		run.steps = run.steps[1:]
 		if len(run.steps) > 0 && hold.spent() && park() {
 			work.fanout = mergeDerivedFanout(work.fanout, observation.close())
@@ -679,6 +710,7 @@ func (idx *Indexer) parkCatchup(work *catchupWork) {
 		end()
 	}
 	work.batch.publication, work.mode.publication = nil, nil
+	work.mode.stopped = nil
 	work.batch.pointPreparation, work.mode.pointPreparation = nil, nil
 	work.batch.readRepair, work.mode.readRepair = nil, nil
 	if work.batch.resolutionFenced && idx.resolutionRetry == nil {
@@ -731,6 +763,7 @@ func (work *catchupWork) publishRelations() {
 	for _, publish := range work.onRelations {
 		publish(refused)
 	}
+	work.onRelations = nil
 }
 
 // finishCatchupResolution settles the certificate of the resolution inputs.

@@ -357,6 +357,43 @@ func (s *pageHookStore) ReindexEdgesApplied(batch []graph.EdgeReindex) bool {
 	return !s.refuse && s.Store.ReindexEdgesApplied(batch)
 }
 
+// Cancellation on a page must finish its writes, save the cursor of the
+// next page and let a later unrelated pass pay down that debt.
+func TestIncomingPagesStopAfterCurrentPage(t *testing.T) {
+	const page = graph.MaxIncomingSourceCandidateRows
+	for _, leg := range []string{"same", "cross"} {
+		t.Run(leg, func(t *testing.T) {
+			base, changed := sqliteFanOut(t, page+1)
+			stopped := false
+			store := &pageHookStore{Store: base, hook: func(int) { stopped = true }}
+			backlog := NewIncomingBacklog()
+			files := []string{changed}
+			stop := func() bool { return stopped }
+			var resume func()
+			if leg == "same" {
+				r := New(store)
+				r.SetIncomingBacklog(backlog)
+				r.SetRetryBridgeRepoPrefix("target")
+				stats := r.ResolveFilesAndIncomingUntil(files, nil, 0, stop)
+				require.True(t, stats.IncomingAdmissionRefused)
+				require.Equal(t, 1, stats.IncomingAdmissionDropped)
+				resume = func() { r.ResolveFilesAndIncoming([]string{"pkg/helper.go"}) }
+			} else {
+				cr := NewCrossRepo(store)
+				cr.SetIncomingBacklog(backlog)
+				cr.SetMutation("target", nil)
+				cr.ResolveMutationFrontiersUntil(files, files, files, nil, 0, stop)
+				resume = func() { cr.ResolveFilesAndIncoming([]string{"pkg/helper.go"}) }
+			}
+			require.Len(t, parkedOn(store, closeStub), 1)
+			require.True(t, backlog.Owes("target"))
+			resume()
+			require.Empty(t, parkedOn(store, closeStub))
+			require.False(t, backlog.Owes("target"))
+		})
+	}
+}
+
 // A pass of another repository that waits for the resolve lock gets it between
 // two pages, not after the last one.
 func TestIncomingPagesLetAnotherPassIn(t *testing.T) {

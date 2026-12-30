@@ -87,7 +87,7 @@ type repositoryMutationWaiter struct {
 	done       chan repositoryMutationOutcome
 	readRepair *repositoryReadRepairRequest
 	sourceEdit *repositorySourceEditWaiter
-	stop       context.Context
+	stop       *watcherStop
 }
 
 // repositoryMutationCoordinator is the stable single mutation lane for one repository.
@@ -124,7 +124,7 @@ type repositoryMutationCoordinator struct {
 	batchAdmissionHook func()
 	executor           repositoryMutationExecutor
 	observedExecutor   func([]string, *ReadRepairObservation, *repositorySourceEditReads) (*IndexResult, error)
-	stoppableExecutor  func([]string, func() bool) (*IndexResult, error)
+	stoppableExecutor  func([]string, reindexStop) (*IndexResult, error)
 	logger             *zap.Logger
 	// outputGeneration wraps ONE executed coalesced batch in an
 	// output-generation receipt. The coalescing lane, not the queuing caller,
@@ -175,7 +175,7 @@ func (c *repositoryMutationCoordinator) reconcileWaiter(
 	ctx context.Context,
 	paths []string,
 	readRepair *repositoryReadRepairRequest,
-	stop context.Context,
+	stop *watcherStop,
 ) (*IndexResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -686,7 +686,7 @@ func (mi *MultiIndexer) repositoryMutationCoordinator(repoPrefix string) *reposi
 		if mi.logger != nil {
 			coordinator.logger = mi.logger.With(zap.String("repo", repoPrefix))
 		}
-		coordinator.stoppableExecutor = func(paths []string, stopped func() bool) (*IndexResult, error) {
+		coordinator.stoppableExecutor = func(paths []string, stopped reindexStop) (*IndexResult, error) {
 			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, incrementalPathMode{detectDeletions: true, stopped: stopped})
 		}
 		// Attach before publishing the slot: every execution through this stable
@@ -706,6 +706,21 @@ func (mi *MultiIndexer) repositoryMutationCoordinator(repoPrefix string) *reposi
 		mi.repositoryMutations[repoPrefix] = coordinator
 	}
 	return coordinator
+}
+
+// A cooperative stop is between completed writes. Keep the receipts
+// unaccepted until the parked catch-up finishes, but close their windows.
+// A real failure could have interrupted an evict/add pair and needs repair.
+func (j *contractCoreInputJournal) finishFailedBody(err error) {
+	if j == nil {
+		return
+	}
+	if errors.Is(err, errReindexStopped) {
+		j.settle()
+		j.written()
+		return
+	}
+	j.orphan()
 }
 
 // withRepositoryOutputGenerationSource opens a receipt for one tracked
@@ -764,9 +779,7 @@ func (mi *MultiIndexer) withRepositoryOutputGenerationSource(
 		mi.endInstalledContractCoreWrites(repoPrefix)
 	}
 	if !bodyDone && err != nil {
-		// As on the Indexer's own lane: a failed body leaves its windows
-		// open and marks them orphaned.
-		mi.orphanInstalledContractCoreWrites(repoPrefix)
+		mi.installedContractCoreInputs(repoPrefix).finishFailedBody(err)
 	}
 	if err != nil {
 		return err
@@ -1126,7 +1139,7 @@ func (idx *Indexer) repositoryMutations() *repositoryMutationCoordinator {
 			if idx.logger != nil {
 				idx.repositoryMutation.logger = idx.logger.With(zap.String("repo", idx.repoPrefix))
 			}
-			idx.repositoryMutation.stoppableExecutor = func(paths []string, stopped func() bool) (*IndexResult, error) {
+			idx.repositoryMutation.stoppableExecutor = func(paths []string, stopped reindexStop) (*IndexResult, error) {
 				return idx.incrementalWatcherPaths(idx.rootPath, paths, incrementalPathMode{detectDeletions: true, stopped: stopped})
 			}
 		}
@@ -2303,8 +2316,7 @@ func (idx *Indexer) withOutputGenerationSource(
 		return err
 	}
 	// Begin was the last wait; what follows is the work.
-	ctx, endWork := laneWorkContext(ctx)
-	defer endWork()
+	ctx = laneWorkContext(ctx)
 	current := idx
 	if idx.contractCoreRuntime.Load() != nil && entry != OutputEntryRepositoryTopology {
 		// Point/watch doors use the live executor after acquiring their lane.
@@ -2358,12 +2370,7 @@ func (idx *Indexer) withOutputGenerationSource(
 		}
 	}
 	if !bodyDone && err != nil {
-		// A body that failed after it began receipts may have stopped
-		// between an evict and its add: their windows stay open, marked
-		// orphaned, since nothing of this mutation will close them.
-		if journal := current.contractCoreInputs; journal != nil {
-			journal.orphan()
-		}
+		current.contractCoreInputs.finishFailedBody(err)
 	}
 	if err != nil {
 		return err

@@ -469,7 +469,7 @@ func (idx *Indexer) reindexIncrementalStalePass(
 	var reparsed, failed, versionChanged []string
 	var read []string // the files of the pass, also those that a stop has left out
 	for start, withImporters := 0, false; ; {
-		if idx.passStopped != nil && idx.passStopped() {
+		if idx.passStopped.requested() {
 			read = append(read, files...)
 			files, start = slices.DeleteFunc(slices.Clone(files[start:]), idx.leaveUnread), 0
 		}

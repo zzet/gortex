@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zzet/gortex/internal/config"
@@ -822,36 +823,42 @@ func TestConcurrentUntrackRepoLeavesFreshRetrackLaneOpen(t *testing.T) {
 }
 
 func TestStoppedByAllWaitersKeepsSharedPassForOtherCallers(t *testing.T) {
-	first, cancelFirst := context.WithCancel(context.Background())
-	second, cancelSecond := context.WithCancel(context.Background())
-	defer cancelFirst()
-	defer cancelSecond()
-
-	if stoppedByAllWaiters([]*repositoryMutationWaiter{{stop: first}, {}}) != nil {
-		t.Fatal("a caller without a stop context must keep the pass running to the end")
-	}
-	stopped := stoppedByAllWaiters([]*repositoryMutationWaiter{{stop: first}, {stop: second}})
-	cancelFirst()
-	if stopped() {
-		t.Fatal("one stopped caller ended a pass another caller still waits for")
-	}
-	cancelSecond()
-	if !stopped() {
-		t.Fatal("the pass must end once every caller has stopped")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		first, second := newWatcherStop(), newWatcherStop()
+		if stoppedByAllWaiters([]*repositoryMutationWaiter{{stop: first}, {}}) != nil {
+			t.Fatal("a caller without a stop context must keep the pass running to the end")
+		}
+		stop := stoppedByAllWaiters([]*repositoryMutationWaiter{{stop: first}, {stop: second}})
+		first.request(time.Now())
+		time.Sleep(3 * time.Second)
+		if stop.requested() || stop.pastGrace() {
+			t.Fatal("one stopped caller ended a pass another caller still waits for")
+		}
+		second.request(time.Now())
+		if !stop.requested() {
+			t.Fatal("parsing must stop as soon as every caller has stopped")
+		}
+		time.Sleep(2*time.Second - time.Nanosecond)
+		if stop.pastGrace() {
+			t.Fatal("a short catch-up would leave a whole-repository resolve on restart")
+		}
+		time.Sleep(time.Nanosecond)
+		if !stop.pastGrace() {
+			t.Fatal("a long catch-up ignored the last caller's stop")
+		}
+	})
 }
 
 func TestStopReportsPassItCannotEnd(t *testing.T) {
 	core, logs := observer.New(zap.InfoLevel)
-	stop, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	stop := newWatcherStop()
 	reportStopsWaitingForPass([]*repositoryMutationWaiter{{stop: stop}}, zap.New(core))()
 	end := reportStopsWaitingForPass([]*repositoryMutationWaiter{{stop: stop}, {}}, zap.New(core))
 	defer end()
 	if logs.Len() != 0 {
 		t.Fatal("reported before any stop")
 	}
-	cancel()
+	stop.request(time.Now())
 	deadline := time.Now().Add(10 * time.Second)
 	for logs.Len() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)

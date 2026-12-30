@@ -439,7 +439,7 @@ type Indexer struct {
 	// a caller restub or a deleted file's eviction. Like a refused contract
 	// restatement it stops the batch; batchRefusal reads both.
 	bindingWriteErr error
-	passStopped     func() bool
+	passStopped     reindexStop
 	passUnread      []string
 	passMustRead    map[string]struct{}
 	unreadAfterStop atomic.Bool
@@ -8279,7 +8279,7 @@ type incrementalPathMode struct {
 	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
 	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused
 	onRepairedFiles        func(absPaths []string, all bool)
-	stopped                func() bool
+	stopped                reindexStop
 	// hold lets a watcher point attempt park its catch-up (catchup_carry.go);
 	// nil runs it to the end. carried and overtaken are its per-apply halves:
 	// the parked evidence this apply joins, and whether a newer edit is queued.

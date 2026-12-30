@@ -272,7 +272,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		idx.resolveWithDeferredEvidence(batch, func() {
 			stats := resolveFiles(files)
 			batch.retainUncertainParentBindings(files, stats)
-			out.rebound = idx.reboundFactFiles(stats)
+			out.rebound = appendUniqueSorted(out.rebound, idx.reboundFactFiles(stats)...)
 			batch.recordResolveStats(stats)
 			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
 				out.refused = true
@@ -1009,7 +1009,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 			if idx.incrementalResolveFilesHook != nil {
 				return idx.incrementalResolveFilesHook(frontier)
 			}
-			stats := idx.resolver.ResolveFilesAndIncomingObserved(frontier, batch.publicationStamps().mutationResolveMutexObserver())
+			stats := idx.resolver.ResolveFilesAndIncomingUntil(frontier, batch.publicationStamps().mutationResolveMutexObserver(), 0, batch.stopCatchup)
 			idx.observePointRebind(batch, stats)
 			return stats
 		})
@@ -1158,8 +1158,11 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 			work.publishRelations()
 			idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
 			result.derivedWAL = mode.runDerivedPatchLap(idx.graph, func() {
-				idx.runStandaloneIncrementalDerivedPassesWithPrior(result.DerivedInvalidation, result.capabilityPrior)
+				idx.runStandaloneIncrementalDerivedPassesWithPrior(result.DerivedInvalidation, result.capabilityPrior, batch.stopCatchup)
 			})
+			if batch.stopCatchup != nil && batch.stopCatchup() {
+				return
+			}
 			if mode.onRepairedFiles != nil && (result == nil || result.resolutionErr == nil) && (repairedAll || len(repairedFiles) > 0) {
 				mode.onRepairedFiles(idx.absPathsForGraphPaths(repairedFiles), repairedAll)
 			}
@@ -1277,7 +1280,7 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 		if !force && idx.deferGlobalPasses.Load() {
 			w.markDeferredMutationTiers(frontier)
 		}
-		mode := incrementalPathMode{detectDeletions: true, forceExplicitFiles: force, returnResolutionRefusal: true, publication: stamps,
+		mode := incrementalPathMode{stopped: w.stopCtx.parkDeadline, detectDeletions: true, forceExplicitFiles: force, returnResolutionRefusal: true, publication: stamps,
 			onRelations: func(refused bool) {
 				if !refused {
 					w.markRelationsFrontier(frontier)
@@ -1299,6 +1302,11 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 		}
 		return err
 	})
+	// As on the shared reconcile lane, the files we did read are complete.
+	// Accept those receipts before telling the watcher to retry the rest.
+	if err == nil && result != nil && result.leftUnread {
+		return result, DerivedFanoutCompleteness{}, errReindexStopped
+	}
 	return result, fanout, err
 }
 
@@ -1654,6 +1662,9 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			}
 		}
 	}
+	stop := func() bool {
+		return batch != nil && batch.stopCatchup != nil && batch.stopCatchup()
+	}
 	afterCatchup := func() {}
 	// incomingEvidence spares the cross-repo pass the references that wait on
 	// names whose declarations did not change. It holds only if the pass over the
@@ -1669,7 +1680,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			if idx.incrementalResolveFilesHook != nil {
 				return idx.incrementalResolveFilesHook(frontier)
 			}
-			stats := mi.runMasterResolveFilesForRepoObserved(repoPrefix, frontier, false, idx.resolver, batch.publicationStamps().mutationResolveMutexObserver())
+			stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, frontier, false, idx.resolver, batch.publicationStamps().mutationResolveMutexObserver(), 0, stop)
 			if exact && !hadCarriedRetry && len(vanished) == 0 && batch != nil && !batch.csharpDependentsResolved {
 				incomingEvidence = stats.IncomingEvidence()
 			}
@@ -1780,11 +1791,14 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		}
 		if !masterFailed && (crossRuns || len(semanticFiles) > 0) {
 			if idx != nil {
+				if stop() {
+					return
+				}
 				idx.observeIncrementalCatchup("cross_repo", ownCrossRepoFiles)
 			}
 			cross := batch.publicationStamps().beginPatchLap(patchResolve)
 			if !retryWide && len(ownCrossRepoFiles) > 0 {
-				if stats := mi.runCrossRepoResolveForRepo(repoPrefix, incomingEvidence, ownCrossRepoFiles, batch.publicationStamps().mutationResolveMutexObserver(), 0); stats != nil && stats.WriteRefused {
+				if stats := mi.runCrossRepoResolveMutation(repoPrefix, incomingEvidence, ownCrossRepoFiles, ownCrossRepoFiles, ownCrossRepoFiles, batch.publicationStamps().mutationResolveMutexObserver(), 0, stop); stats != nil && stats.WriteRefused {
 					recordErr(resolver.ErrReindexWriteRefused)
 				}
 			} else {
@@ -1800,6 +1814,9 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			}
 			cross.end()
 			syncBatchErr()
+			if stop() {
+				return
+			}
 			if result == nil || result.resolutionErr == nil {
 				var foreignPostCrossRepo []string
 				if len(foreignRepoRenamed) > 0 {
@@ -1883,7 +1900,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 					otherRefused = stats.WriteRefused || len(stats.DroppedFiles) > 0
 				}
 			} else {
-				stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, selectedOther, false, nil, nil, opportunisticRetryResolveTimeout)
+				stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, selectedOther, false, nil, nil, opportunisticRetryResolveTimeout, nil)
 				noteBound(stats)
 				batch.recordParentRebinds(stats)
 				otherRefused = stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0)

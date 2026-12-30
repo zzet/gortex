@@ -689,7 +689,7 @@ func TestReattachedWatcherReadsFilesLeftUnread(t *testing.T) {
 	mw.onWatcherCreated = func(_ string, w *Watcher) {
 		w.slowWatchMountFn = func(string) bool { return true }
 		reindex := w.treeReindex
-		w.treeReindex = func(stop context.Context) (*IndexResult, error) {
+		w.treeReindex = func(stop *watcherStop) (*IndexResult, error) {
 			result, err := reindex(stop)
 			reconciled <- err
 			return result, err

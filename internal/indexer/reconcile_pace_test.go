@@ -36,11 +36,11 @@ func newPacedWalks(t *testing.T, logger *zap.Logger) *pacedWalks {
 	w.degradedNoFsnotify = true
 	// A walk may still wait for its turn when a test ends.
 	t.Cleanup(func() {
-		w.cancelStop()
+		w.stopCtx.cancel()
 		w.asyncWork.Wait()
 	})
 	p := &pacedWalks{w: w, begun: time.Now()}
-	w.treeReindex = func(stop context.Context) (*IndexResult, error) {
+	w.treeReindex = func(stop *watcherStop) (*IndexResult, error) {
 		p.mu.Lock()
 		p.starts = append(p.starts, time.Since(p.begun))
 		call := len(p.starts)

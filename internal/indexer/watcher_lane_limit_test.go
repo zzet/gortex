@@ -111,8 +111,8 @@ func TestBranchSwitchCopiesTheIndexAfterALongWaitForTheLane(t *testing.T) {
 	require.NoError(t, first, "the batch finished its work")
 }
 
-// A stop of the watcher ends a batch that is at work, whether or not the limit
-// of its wait has passed: no further file is written, nothing is accepted.
+// A slow catch-up must park whether the lane wait's deadline has passed or
+// not. A parked receipt is neither accepted nor an orphan needing repair.
 func TestStopEndsABatchAtWork(t *testing.T) {
 	for name, tc := range map[string]struct {
 		limit time.Duration
@@ -123,23 +123,14 @@ func TestStopEndsABatchAtWork(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newLaneLimitFixture(t)
+			f.watcher.degradedNoFsnotify = true
+			f.watcher.stopCtx.grace = 0
 			err := f.switchBranch(tc.limit, func(limitEnds time.Time) {
 				tc.wait(limitEnds)
-				journal := f.idx.contractCoreInputs
-				require.NoError(t, journal.begin(nil), "the work outlives the limit of the wait")
-				close(f.watcher.done)
-				select {
-				case <-journal.ctx.Done():
-				case <-time.After(5 * time.Second):
-					t.Error("the stop did not reach the batch")
-				}
-				require.ErrorIs(t, journal.begin(nil), context.Canceled, "each file asks this before its first write")
+				require.NoError(t, f.watcher.Stop())
 			})
-			require.ErrorIs(t, err, context.Canceled)
-			state, found, err := f.store.ContractInputStateContext(context.Background(), "fixture", "")
-			require.NoError(t, err)
-			require.True(t, found)
-			require.False(t, state.Accepted)
+			require.ErrorIs(t, err, errReindexStopped)
+			checkStoppedContractReceipt(t, f.contractJobFixture, f.idx, "consts.go")
 		})
 	}
 }

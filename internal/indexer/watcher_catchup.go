@@ -21,7 +21,7 @@ type catchupDrain struct {
 const catchupDrainRecheck = 250 * time.Millisecond
 
 func (w *Watcher) newCatchupHold(landing *catchupLanding) *catchupHold {
-	hold := &catchupHold{began: time.Now(), budget: w.catchupBudget, forceAfter: w.catchupForce, newer: w.newerGenerationQueued, landing: landing}
+	hold := &catchupHold{stopped: w.stopCtx.parkDeadline, began: time.Now(), budget: w.catchupBudget, forceAfter: w.catchupForce, newer: w.newerGenerationQueued, landing: landing}
 	if hold.budget == 0 {
 		hold.budget = catchupHoldBudget
 	}

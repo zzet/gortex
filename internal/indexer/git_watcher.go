@@ -130,7 +130,7 @@ type GitWatcher struct {
 	// with the number of files patched. nil in production.
 	drained      func(int)
 	batchReindex watcherBatchReindex // MultiWatcher installs shared resolver + derived catch-up
-	stop         context.Context
+	stop         *watcherStop
 }
 
 // NewGitWatcher creates a watcher for repoPath/.git/HEAD. idx is the already

@@ -17,11 +17,13 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/analysis"
@@ -44,6 +46,7 @@ type catchupCarryFixture struct {
 	mi      *MultiIndexer
 	idx     *Indexer
 	watcher *Watcher
+	stop    func() error
 	logs    *observer.ObservedLogs
 }
 
@@ -74,7 +77,8 @@ func newCatchupCarryFixtureFor(t *testing.T, registry *parser.Registry, files ma
 	require.NoError(t, err)
 	f.idx, f.watcher = f.mi.GetIndexer("repo"), mw.watchers["repo"]
 	require.NoError(t, f.watcher.Start([]string{t.TempDir()}))
-	t.Cleanup(func() { require.NoError(t, f.watcher.Stop()) })
+	f.stop = sync.OnceValue(f.watcher.Stop)
+	t.Cleanup(func() { require.NoError(t, f.stop()) })
 	return f
 }
 
@@ -605,6 +609,144 @@ func TestContinuousEditsStillCatchUp(t *testing.T) {
 	}
 }
 
+// Stop in the real multi-file watcher lane. Neither the committed mtimes nor
+// an already published relations tier means the derived pass finished.
+func TestWatcherStopParksActiveCatchupForRestart(t *testing.T) {
+	for _, phase := range []string{"resolve_incoming", "derived"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newCatchupCarryFixture(t, map[string]string{
+				"main.go":  "package sample\nfunc Target() {}\n",
+				"other.go": "package sample\nfunc Use() { Added() }\n",
+				"types.go": "package sample\ntype Runner interface { Run() }\n",
+			})
+			f.watcher.stopCtx.grace = 0 // stop at the next safe point
+			main := filepath.Join(f.root, "main.go")
+			types := filepath.Join(f.root, "types.go")
+			writeFileMk(t, main, "package sample\nfunc Target() {}\nfunc Added() { Target() }\n")
+			writeFileMk(t, types, "package sample\ntype Runner interface { Run() }\ntype Task struct{}\nfunc (Task) Run() {}\n")
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			defer resume()
+			pause := sync.OnceFunc(func() {
+				close(entered)
+				<-release
+			})
+			f.logs.TakeAll()
+			f.mi.logger = f.mi.logger.WithOptions(zap.Hooks(func(e zapcore.Entry) error {
+				if phase == "resolve_incoming" && e.Message == "resolver: incremental phase starting" &&
+					f.logs.FilterField(zap.String("phase", phase)).Len() > 0 {
+					pause()
+				}
+				return nil
+			}))
+			var stages []string
+			f.idx.incrementalCatchupHook = func(kind string, _ []string) {
+				stages = append(stages, kind)
+				if kind == phase {
+					pause()
+				}
+			}
+			tickets, err := f.watcher.EnqueueFileMutations(t.Context(), []string{main, types})
+			require.NoError(t, err)
+			require.Len(t, tickets, 2)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("watcher did not reach " + phase)
+			}
+			stopped := make(chan error, 1)
+			go func() { stopped <- f.stop() }()
+			<-f.watcher.done
+			for _, ticket := range tickets {
+				require.ErrorIs(t, (<-ticket.Done).Err, errWatcherStopped)
+				state := ticket.TierState()
+				require.True(t, state.DerivedAt.IsZero())
+				require.Equal(t, phase == "resolve_incoming", state.RelationsAt.IsZero())
+			}
+			started := time.Now()
+			resume()
+			require.NoError(t, <-stopped)
+			t.Logf("stop after releasing %s: %v", phase, time.Since(started))
+			if phase == "resolve_incoming" {
+				require.NotContains(t, stages, "dataflow")
+				require.NotContains(t, stages, "derived")
+			}
+			require.Zero(t, f.logs.FilterMessage("incremental derived passes complete").Len())
+			require.True(t, f.idx.catchup.parked())
+
+			store := f.crashImage(t)
+			restarted := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), f.cm, zap.NewNop())
+			restarted.BeginParallelBatch()
+			result, err := restarted.ReconcileRepoCtx(t.Context(), f.entry, store.LoadFileMtimes("repo"))
+			require.NoError(t, err)
+			require.Contains(t, result.RearmedDeferredPasses, graph.DeferredPassResolve)
+			require.NoError(t, restarted.RunPreEnrichResolve(t.Context(), nil, nil))
+			restarted.RunDeferredPassesAllResult(t.Context())
+			require.NoError(t, restarted.EndBatchContext(t.Context()))
+			_, owed := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+			require.False(t, owed)
+
+			fresh := openTestSqlite(t)
+			_, err = NewMultiIndexer(fresh, newTestRegistry(), search.NewNull(), f.cm, zap.NewNop()).IndexAll()
+			require.NoError(t, err)
+			require.Equal(t, allEdges(fresh), allEdges(store))
+			require.Contains(t, strings.Join(catchupEdges(store), "\n"), "repo/other.go::Use -calls-> repo/main.go::Added")
+		})
+	}
+}
+
+// The file the parser claimed must be accepted even though the batch must
+// report the remaining files as unread. Their old receipts must not move.
+func TestWatcherStopAcceptsOnlyCompletedFiles(t *testing.T) {
+	extractor := &gatedGoExtractor{GoExtractor: languages.NewGoExtractor()}
+	reg := parser.NewRegistry()
+	reg.Register(extractor)
+	files := map[string]string{"a.go": "package fixture\nfunc A() {}\n", "b.go": "package fixture\nfunc B() {}\n"}
+	job := newContractJobFixtureWithRegistry(t, files, reg)
+	job.mi.ResetBatch()
+	mw, err := NewMultiWatcher(job.mi, map[string]config.WatchConfig{"fixture": {Enabled: true}}, zap.NewNop())
+	require.NoError(t, err)
+	w := mw.watchers["fixture"]
+	w.degradedNoFsnotify = true
+	paths := []string{filepath.Join(job.root, "a.go"), filepath.Join(job.root, "b.go")}
+	for _, path := range paths {
+		writeFile(t, path, files[filepath.Base(path)]+"// changed\n")
+	}
+	entered, release := extractor.arm()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := w.reindexExplicitMutationPaths(paths)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("no file reached the parser")
+	}
+	err = w.Stop()
+	close(release)
+	require.NoError(t, err)
+	require.ErrorIs(t, <-done, errReindexStopped)
+	read := extractor.readFiles()
+	require.Len(t, read, 1)
+	for file, content := range files {
+		if file == read[0] {
+			content += "// changed\n"
+		}
+		row, known, err := job.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", "fixture/"+file)
+		require.NoError(t, err)
+		require.True(t, known)
+		require.NotNil(t, row)
+		sum := sha256.Sum256([]byte(content))
+		require.Equal(t, hex.EncodeToString(sum[:]), row.SourceFingerprint, file)
+		require.True(t, row.Accepted, file)
+	}
+	require.Empty(t, job.store.OpenContractCoreWindows("fixture"))
+}
+
 // A daemon killed with a catch-up parked, before it started or between any two
 // of its stages, resolves the edit on its next start from the store alone.
 func TestRestartFinishesParkedCatchup(t *testing.T) {
@@ -929,6 +1071,104 @@ func TestContractHeaderWaitsForParkedCatchup(t *testing.T) {
 	mutate(func() error { idx.finishParkedCatchup(); return nil })
 	require.True(t, accepted())
 	require.Greater(t, job.epoch.Load(), before)
+}
+
+func checkStoppedContractReceipt(t *testing.T, job *contractJobFixture, idx *Indexer, file string) {
+	t.Helper()
+	check := func(accepted bool) {
+		t.Helper()
+		row, known, err := job.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", "fixture/"+file)
+		require.NoError(t, err)
+		require.True(t, known)
+		require.NotNil(t, row)
+		data, err := os.ReadFile(filepath.Join(job.root, file))
+		require.NoError(t, err)
+		sum := sha256.Sum256(data)
+		require.Equal(t, hex.EncodeToString(sum[:]), row.SourceFingerprint)
+		require.Equal(t, accepted, row.Accepted)
+		if !accepted {
+			header, found, err := job.store.ContractInputStateContext(t.Context(), "fixture", "")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.False(t, header.Accepted)
+		}
+		require.Empty(t, job.store.OpenContractCoreWindows("fixture"))
+	}
+	require.True(t, idx.catchup.parked())
+	check(false)
+	// Even an otherwise successful lane turn must not accept the parked rows.
+	require.NoError(t, idx.coordinateRepositoryMutation(t.Context(), OutputEntryWatcherPatchGraph, func() error { return nil }))
+	check(false)
+	require.NoError(t, idx.coordinateRepositoryMutation(t.Context(), OutputEntryWatcherPatchGraph, func() error {
+		require.True(t, idx.finishParkedCatchup())
+		return nil
+	}))
+	check(true)
+}
+
+func TestStoppedRepositoryReceiptClosesWindowsUntilResume(t *testing.T) {
+	job := newRouteConstantFixture(t)
+	job.mi.ResetBatch()
+	idx := job.mi.GetIndexer("fixture")
+	path := filepath.Join(job.root, "consts.go")
+	writeFile(t, path, "package fixture\nconst RoutePath = \"/changed\"\n")
+	stop := newWatcherStop()
+	idx.incrementalCatchupHook = func(kind string, _ []string) {
+		if kind == "derived" && stop.Err() == nil {
+			stop.request(time.Now().Add(-catchupStopGrace))
+		}
+	}
+	err := job.mi.withRepositoryOutputGenerationSource(t.Context(), "fixture", OutputEntryRepositoryReconcileLane, func(func(*OutputSourceContent)) error {
+		_, err := job.mi.incrementalReindexRepoRawMode("fixture", []string{path}, incrementalPathMode{
+			forceExplicitFiles: true, stopped: stop.parkDeadline,
+		})
+		return err
+	})
+	require.ErrorIs(t, err, errReindexStopped)
+	checkStoppedContractReceipt(t, job, idx, "consts.go")
+}
+
+func TestShortPointSaveFinishesDuringWatcherStop(t *testing.T) {
+	job := newRouteConstantFixture(t)
+	job.mi.ResetBatch()
+	mw, err := NewMultiWatcher(job.mi, map[string]config.WatchConfig{"fixture": {Enabled: true, DebounceMs: 1}}, zap.NewNop())
+	require.NoError(t, err)
+	w, idx := mw.watchers["fixture"], job.mi.GetIndexer("fixture")
+	w.degradedNoFsnotify = true
+	// The watcher fails the ticket on stop, but should finish the admitted
+	// save rather than make the next process repair it.
+	entered, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	idx.incrementalCatchupHook = func(kind string, _ []string) {
+		if kind == "resolve" {
+			close(entered)
+			<-release
+		}
+	}
+	path := filepath.Join(job.root, "consts.go")
+	writeFile(t, path, "package fixture\nconst RoutePath = \"/short\"\n")
+	ticket, err := w.EnqueueToolMutation(t.Context(), path)
+	require.NoError(t, err)
+	require.NotNil(t, ticket)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("point save never entered the resolver")
+	}
+	done := make(chan error, 1)
+	go func() { done <- w.Stop() }()
+	require.ErrorIs(t, (<-ticket.Done).Err, errWatcherStopped)
+	resume()
+	require.NoError(t, <-done)
+	require.False(t, idx.catchup.parked())
+	row, found, err := job.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", "fixture/consts.go")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, row.Accepted)
+	require.Empty(t, job.store.OpenContractCoreWindows("fixture"))
+	work, _ := graph.FindRepoWork(job.store.RepoWork("fixture"), graph.RepoWorkDeferredPasses)
+	require.False(t, work.HasPass(graph.DeferredPassResolve), "short save forced a repository resolve on restart")
 }
 
 // The hold that finishes parked relations accepts the receipts of the files
