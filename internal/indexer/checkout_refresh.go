@@ -77,7 +77,12 @@ type checkoutRefreshRequest struct {
 	// commit), or its admission when it brought no sample of its own start.
 	// A cycle may decide on, and complete the ticket with, any sample begun at
 	// or after it.
-	freshAfter    time.Time
+	freshAfter time.Time
+	// planAfter, when set, is the start of the working-copy sample a refused
+	// freshness proof lent this ticket. It is earlier than freshAfter, and it
+	// bounds only what a cycle may plan with (planningSample): the ticket is
+	// still completed by a sample begun at or after freshAfter.
+	planAfter     time.Time
 	contentHash   string
 	batchFiles    []CheckoutBatchFile
 	physicalBatch *physicalBatchLease
@@ -179,7 +184,7 @@ func (m *CheckoutMutation) committedRefreshRequest(ctx context.Context, path str
 // may be missing, pending or failed. Identity and availability remain strict,
 // but graph readiness is deliberately not a precondition for graph recovery.
 func (l *CheckoutLifecycle) RequestCheckoutRefresh(ctx context.Context, checkoutID, expectedRoot string) (*CheckoutRefreshTicket, error) {
-	return l.requestCheckoutRefresh(ctx, checkoutID, expectedRoot, nil)
+	return l.requestCheckoutRefresh(ctx, checkoutID, expectedRoot, nil, nil)
 }
 
 // RequestCheckoutRefreshFromSample is RequestCheckoutRefresh admitting the
@@ -192,11 +197,13 @@ func (l *CheckoutLifecycle) RequestCheckoutRefresh(ctx context.Context, checkout
 func (l *CheckoutLifecycle) RequestCheckoutRefreshFromSample(
 	ctx context.Context, checkoutID, expectedRoot string, sample gitstate.DirtySnapshot,
 ) (*CheckoutRefreshTicket, error) {
-	return l.requestCheckoutRefresh(ctx, checkoutID, expectedRoot, &sample)
+	return l.requestCheckoutRefresh(ctx, checkoutID, expectedRoot, &sample, nil)
 }
 
+// requestCheckoutRefresh admits a ticket against sample, or a new sample when
+// it is nil. proof is the refused proof that lent sample, if one did.
 func (l *CheckoutLifecycle) requestCheckoutRefresh(
-	ctx context.Context, checkoutID, expectedRoot string, sample *gitstate.DirtySnapshot,
+	ctx context.Context, checkoutID, expectedRoot string, sample *gitstate.DirtySnapshot, proof *CheckoutFreshProof,
 ) (*CheckoutRefreshTicket, error) {
 	if l == nil || l.catalog == nil || checkoutID == "" || expectedRoot == "" {
 		return nil, fmt.Errorf("%w: checkout identity and root are required", ErrCheckoutMutationStale)
@@ -214,6 +221,7 @@ func (l *CheckoutLifecycle) requestCheckoutRefresh(
 		return nil, err
 	}
 	request.interactiveEdit = editRefreshDemand(ctx)
+	request.planAfter = proof.planningBound(checkout, rootInfo)
 	return c.enqueueCheckoutRefresh(request, false)
 }
 
@@ -695,6 +703,13 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 		// cycle, which an outpaced publication has already signalled.
 		if out.cycleStarted.IsZero() {
 			return
+		}
+		if !out.DirtyBuilt && plannedOnLentSample(owed) {
+			// The cycle settled, or re-routed a layer it already had, on the
+			// sample a proof lent it. No build fenced that decision, so the
+			// tree's newer state was found only here: nothing else has asked
+			// for the cycle these tickets now wait for.
+			c.SignalDemand("the working tree moved past the sample a refresh was planned with")
 		}
 		waiting := make([]*checkoutRefreshRequest, 0, len(owed)+len(riders))
 		waiting = append(append(waiting, owed...), riders...)
