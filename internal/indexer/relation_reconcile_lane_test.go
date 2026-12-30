@@ -78,20 +78,33 @@ func TestRelationReconcileMixedFullPassKeepsForcedFileAndRecounts(t *testing.T) 
 	require.NoError(t, os.Chtimes(main, info.ModTime(), info.ModTime()))
 	require.False(t, idx.IsStale("main.go"))
 
-	var reader, ordinary <-chan repositoryMutationOutcome
+	// The same full walk must honor a deletion with no mtime and a
+	// reader's forced reparse, without forcing the rest of the tree.
+	const asset = "media/cover.png"
+	idx.emitContentSkipNodes([]skippedFile{{relPath: asset, lang: "image", reason: skipReasonUntrackedAsset}})
+	require.NotNil(t, idx.graph.GetNode(idx.prefixPath(asset)))
+	require.False(t, idx.IsTracked(asset))
+	var reader, ordinary, deletion <-chan repositoryMutationOutcome
 	require.NoError(t, lane.runExclusive(t.Context(), func() error {
 		ordinary = queueRelationLaneCall(t, lane, func() (*IndexResult, error) {
 			return lane.reconcile(t.Context(), nil)
+		})
+		deletion = queueRelationLaneCall(t, lane, func() (*IndexResult, error) {
+			return idx.IncrementalReindexPaths(root, []string{asset})
 		})
 		reader = queueRelationLaneCall(t, lane, func() (*IndexResult, error) {
 			return lane.reconcileRelations(t.Context(), []string{"main.go"}, nil)
 		})
 		return nil
 	}))
-	a, b := <-ordinary, <-reader
+	a, b, d := <-ordinary, <-reader, <-deletion
 	require.NoError(t, a.err)
 	require.NoError(t, b.err)
+	require.NoError(t, d.err)
+	require.Same(t, a.result, d.result)
 	require.Same(t, a.result, b.result)
+	require.Nil(t, idx.graph.GetNode(idx.prefixPath(asset)))
+	require.Contains(t, a.result.EvictedFiles, filepath.Join(root, asset))
 	require.False(t, a.result.CountsCached)
 	require.NotNil(t, idx.graph.GetNode("authority-repo/main.go::Extra"))
 	require.Nil(t, idx.graph.GetNode("authority-repo/main.go::Hello"))

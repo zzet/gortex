@@ -55,6 +55,40 @@ func TestReconcileCollectsOnlyOwnFreshAppliedEditBytes(t *testing.T) {
 	require.False(t, edits.wants(&Indexer{}, "first.go"), "an unrelated owner cannot collect this edit's bytes")
 }
 
+func TestCommittedFileReconcileFullPreservesExplicitAssetDeletion(t *testing.T) {
+	t.Setenv("GORTEX_MERKLE", "0")
+	root := setupRepoDir(t, "fixture")
+	repo := config.RepoEntry{Path: root, Name: "fixture"}
+	mi, store := newSqliteMultiIndexer(t, []config.RepoEntry{repo})
+	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	_, err := mi.TrackRepo(repo)
+	require.NoError(t, err)
+	main := filepath.Join(root, "main.go")
+	idx, prefix := mi.IndexerForFile(main)
+	require.NotNil(t, idx)
+	const asset = "media/cover.png"
+	idx.emitContentSkipNodes([]skippedFile{{relPath: asset, lang: "image", reason: skipReasonUntrackedAsset}})
+	require.NotNil(t, store.GetNode(idx.prefixPath(asset)))
+	const changed = "package main\nfunc Changed() {}\n"
+	bumpMtime(t, main, changed)
+
+	lane := idx.repositoryMutations()
+	done := make(chan repositoryMutationOutcome, 1)
+	var edit <-chan CommittedFileReconcileResult
+	require.NoError(t, lane.runExclusive(t.Context(), func() error {
+		edit, err = mi.EnqueueCommittedFileReconcile(t.Context(), prefix, idx, main, readRepairBlobSHA([]byte(changed)))
+		if err != nil {
+			return err
+		}
+		return lane.enqueueReconcile(t.Context(), []string{".", asset}, &repositoryMutationWaiter{done: done})
+	}))
+	outcome := <-done
+	require.NoError(t, outcome.err)
+	require.Equal(t, CommittedFileReconcileResult{Reindexed: true}, <-edit)
+	require.Equal(t, []string{filepath.Join(root, asset)}, outcome.result.EvictedFiles)
+	require.Nil(t, store.GetNode(idx.prefixPath(asset)))
+}
+
 func TestCommittedFileReconcileSettlesTheExactCoalescedEdit(t *testing.T) {
 	root := t.TempDir()
 	first := filepath.Join(root, "first.go")

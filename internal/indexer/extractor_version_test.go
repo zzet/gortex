@@ -43,6 +43,14 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("missing_annotation_sites", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"csharp": 31, "kotlin": 7, "rust": 17, "swift": 6})
+		want := []string{"csharp", "kotlin", "rust", "swift"}
+		if got := ExtractorVersionStaleLangs(old); !reflect.DeepEqual(got, want) {
+			t.Errorf("stale languages before annotation fixes = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("rust_asserted_fields_upgrade", func(t *testing.T) {
 		old := snapshotJSON(t, map[string]int{"rust": 3, "toml": 2})
 		if got, want := ExtractorVersionStaleLangs(old), []string{"rust", "toml"}; !reflect.DeepEqual(got, want) {
@@ -335,10 +343,20 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		policySalt := "_post_extraction_policy@2"
-		for _, path := range []string{"script.lua", "tool.bash"} {
+		for _, path := range []string{"script.sh", "tool.bash"} {
 			if got := merkleSaltFor(path); got != policySalt {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
+		}
+		if got, want := merkleSaltFor("script.lua"), policySalt+"|lua@2"; got != want {
+			t.Errorf("Lua extractor salt = %q, want %q", got, want)
+		}
+		if got, want := merkleSaltFor("script.luau"), policySalt+"|luau@2"; got != want {
+			t.Errorf("Luau extractor salt = %q, want %q", got, want)
+		}
+		// Stores from before the two had a version of their own.
+		if got, want := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "lua", "luau")), []string{"lua", "luau"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("stale languages of a store without Lua versions = %v, want %v", got, want)
 		}
 		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@4"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
@@ -371,18 +389,18 @@ func TestStaleLangsDetection(t *testing.T) {
 			"App.astro":    policySalt + "|astro@11",
 			"model.py":     policySalt + "|python@19",
 			"model.pyi":    policySalt + "|python@19",
-			"Model.java":   policySalt + "|java@9",
-			"Client.kt":    policySalt + "|kotlin@7",
+			"Model.java":   policySalt + "|java@10",
+			"Client.kt":    policySalt + "|kotlin@8",
 			"app.dart":     policySalt + "|dart@3",
-			"Client.swift": policySalt + "|swift@6",
+			"Client.swift": policySalt + "|swift@7",
 			"Client.scala": policySalt + "|scala@5",
 			"index.htm":    policySalt + "|html@5",
 			"_helpers.tpl": policySalt + "|helm@2",
 			"model.ml":     policySalt + "|ocaml@3",
 			"model.mli":    policySalt + "|ocaml@3",
 			"app.json5":    policySalt + "|json@3",
-			"app.d":        policySalt + "|d@2",
-			"app.di":       policySalt + "|d@2",
+			"app.d":        policySalt + "|d@3",
+			"app.di":       policySalt + "|d@3",
 			"app.gleam":    policySalt + "|gleam@2",
 			"app.res":      policySalt + "|rescript@2",
 			"app.resi":     policySalt + "|rescript@2",
@@ -404,7 +422,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		for _, path := range []string{"src/Handler.cs", "Views/Page.razor", "Views/Page.cshtml"} {
-			want := policySalt + "|csharp@31"
+			want := policySalt + "|csharp@32"
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
@@ -494,6 +512,39 @@ func TestShaderExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "shader")); !reflect.DeepEqual(got, []string{"shader"}) {
 		t.Fatalf("an index without a shader version must restage shader only: got %v", got)
+	}
+}
+
+func TestNixExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewNixExtractor().Extensions() {
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "nix" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|nix@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "nix")); !reflect.DeepEqual(got, []string{"nix"}) {
+		t.Fatalf("an index without a nix version must restage nix only: got %v", got)
+	}
+}
+
+func TestAssemblyExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewAssemblyExtractor().Extensions() {
+		if ext == ".inc" {
+			continue // counted as PHP
+		}
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "assembly" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|assembly@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "assembly")); !reflect.DeepEqual(got, []string{"assembly"}) {
+		t.Fatalf("an index without an assembly version must restage assembly only: got %v", got)
 	}
 }
 
@@ -638,7 +689,7 @@ func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
 		t.Fatalf("language of a .sol file: got %q", got)
 	}
-	if got := merkleSaltFor("src/Vault.sol"); !strings.Contains(got, "|solidity@3") {
+	if got := merkleSaltFor("src/Vault.sol"); !strings.Contains(got, "|solidity@4") {
 		t.Fatalf("salt of a .sol file: got %q", got)
 	}
 	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "solidity"))
@@ -833,7 +884,7 @@ func TestVimExtractorVersionReachesUnchangedFiles(t *testing.T) {
 
 func TestContractLanguageVersionsReachUnchangedFiles(t *testing.T) {
 	for path, want := range map[string]string{
-		"dir/file.sol":   "solidity@3",
+		"dir/file.sol":   "solidity@4",
 		"dir/file.move":  "move@2",
 		"dir/file.cairo": "cairo@2",
 		"dir/file.nr":    "noir@3",
@@ -907,5 +958,52 @@ func TestAutoHotkeyExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "autohotkey")); !reflect.DeepEqual(got, []string{"autohotkey"}) {
 		t.Fatalf("an index without an autohotkey version must restage autohotkey only: got %v", got)
+	}
+}
+
+// v0.64.15 could mix up files of these languages that it read at the same time,
+// so a store it wrote reads them again once, and no others.
+func TestFilesReadTogetherAreReadAgainAfterV06415(t *testing.T) {
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"properties": 2}, "d", "vhdl"))
+	if want := []string{"d", "properties", "vhdl"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("languages to read again: got %v, want %v", got, want)
+	}
+	for path, want := range map[string]string{
+		"conf/messages.properties": "|properties@3",
+		"source/app.d":             "|d@3",
+		"rtl/counter.vhd":          "|vhdl@2",
+		"rtl/PACKAGE.VHDL":         "|vhdl@2",
+	} {
+		if salt := merkleSaltFor(path); !strings.HasSuffix(salt, want) {
+			t.Errorf("salt of %s: got %q, want the suffix %q", path, salt, want)
+		}
+	}
+}
+
+func TestNimExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"src/app.nim", "config.nims", "app.nimble"} {
+		if got := ExtractorLangForFile(path); got != "nim" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|nim@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "nim")); !reflect.DeepEqual(got, []string{"nim"}) {
+		t.Fatalf("an index without a Nim version must restage Nim only: got %v", got)
+	}
+}
+
+func TestGroovyExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"src/Repo.groovy", "build.gradle", "script.gvy", "script.gy"} {
+		if got := ExtractorLangForFile(path); got != "groovy" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|groovy@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "groovy")); !reflect.DeepEqual(got, []string{"groovy"}) {
+		t.Fatalf("an index without a Groovy version must restage Groovy only: got %v", got)
 	}
 }

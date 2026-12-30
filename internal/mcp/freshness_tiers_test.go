@@ -144,6 +144,118 @@ func TestFreshnessRiderLabelsEveryOutputMode(t *testing.T) {
 	require.Equal(t, "pending", resultJSON(t, jsonResult)["freshness"].(map[string]any)["graph_freshness"])
 }
 
+func TestRequireFreshErrorNamesStartupRelationsBlocker(t *testing.T) {
+	s, _ := newRelationFixture(t)
+	mi := &indexer.MultiIndexer{}
+	s.multiIndexer = mi
+	mi.BeginParallelBatch()
+	defer mi.CompleteStartupRelations()
+	ctx := t.Context()
+	id := targetID(t, s)
+
+	label := s.freshnessFor(ctx, "relations", []string{id}, nil)
+	require.Equal(t, "pending", label.state)
+	require.Empty(t, label.files)
+	require.True(t, label.workspacePending)
+
+	fields := map[string]any{}
+	label.apply(fields)
+	require.Equal(t, "workspace_relations_pending", fields["reason"])
+	require.Equal(t, 0, fields["pending_file_count"])
+
+	// A deadline already passed labels with the current elapsed time and
+	// no wait: the refusal names the startup blocker instead of ending
+	// in an empty file list.
+	waited := s.awaitRelationFreshness(ctx, []string{id}, nil, time.Now().Add(-time.Second))
+	require.Equal(t, "pending", waited.state)
+	text := resultText(waited.requireFreshError())
+	require.Contains(t, text, "after waiting")
+	require.Contains(t, text, "waiting for workspace relations from startup or recovery")
+	require.False(t, strings.HasSuffix(text, ": ") || strings.HasSuffix(text, ":") || strings.HasSuffix(text, ";"), text)
+
+	// File scope measures the file tier only; the relations blocker does
+	// not leak into it.
+	require.Empty(t, s.freshnessFor(ctx, "file", nil, []string{"target.go"}).state)
+}
+
+func TestRequireFreshErrorNamesWorkspaceRelationsFromSnapshot(t *testing.T) {
+	s, _ := newRelationFixture(t)
+	mi := &indexer.MultiIndexer{}
+	s.multiIndexer = mi
+	finishRecovery := mi.BeginRecoveryRelations()
+	captured := s.captureToolFreshness(t.Context())
+
+	// The live blocker clears after capture; the snapshot taken at
+	// request admission must still name it.
+	finishRecovery()
+	require.False(t, mi.RelationsPending())
+
+	id := targetID(t, s)
+	label := s.freshnessFor(captured, "relations", []string{id}, nil, []*mutationReceipt{})
+	require.Equal(t, "pending", label.state)
+	require.Empty(t, label.files)
+	require.True(t, label.workspacePending)
+
+	fields := map[string]any{}
+	label.apply(fields)
+	require.Equal(t, "workspace_relations_pending", fields["reason"])
+	text := resultText(label.requireFreshError())
+	require.Contains(t, text, "workspace relations")
+	require.False(t, strings.HasSuffix(text, ": ") || strings.HasSuffix(text, ":"), text)
+
+	require.Empty(t, s.freshnessFor(t.Context(), "relations", []string{id}, nil).state)
+}
+
+func TestRequireFreshErrorKeepsFileBackedAndFailedBlockers(t *testing.T) {
+	s, root := newRelationFixture(t)
+	s.SetWatcher(&watchedTierFixture{paths: map[string]indexer.MutationTierState{
+		filepath.Join(root, "caller.go"): {Generation: 1, AckAt: time.Now(), FileGraphAt: time.Now()},
+		filepath.Join(root, "other.go"):  {Generation: 1, Failed: true},
+	}})
+
+	pending := s.freshnessFor(t.Context(), "relations", nil, []string{"caller.go"})
+	require.Equal(t, "pending", pending.state)
+	require.Equal(t, []string{"caller.go"}, pending.files)
+	require.False(t, pending.workspacePending)
+	pending.waited = 41 * time.Millisecond
+	text := resultText(pending.requireFreshError())
+	require.Contains(t, text, "after waiting 41 ms: caller.go")
+	require.NotContains(t, text, "workspace relations")
+	require.True(t, strings.HasSuffix(text, "caller.go"), text)
+
+	failed := s.freshnessFor(t.Context(), "relations", nil, []string{"other.go"})
+	require.Equal(t, "failed", failed.state)
+	require.Equal(t, []string{"other.go"}, failed.files)
+	failed.waited = 41 * time.Millisecond
+	text = resultText(failed.requireFreshError())
+	require.Contains(t, text, "other.go")
+	require.Contains(t, text, "terminally failed generations do not recover by waiting")
+	require.NotContains(t, text, "workspace relations")
+	require.NotContains(t, text, ": ;")
+}
+
+func TestRequireFreshErrorMergedLabelsKeepBlockers(t *testing.T) {
+	fileLabel := func() relationFreshness {
+		return relationFreshness{scope: "relations", state: "pending", files: []string{"caller.go"}, waited: 5 * time.Millisecond}
+	}
+
+	merged := fileLabel().merge(relationFreshness{scope: "relations", state: "pending", workspacePending: true, waited: 7 * time.Millisecond})
+	require.Equal(t, 12*time.Millisecond, merged.waited)
+	require.Equal(t, []string{"caller.go"}, merged.files)
+	require.True(t, merged.workspacePending)
+	text := resultText(merged.requireFreshError())
+	require.Contains(t, text, "after waiting 12 ms")
+	require.Contains(t, text, "caller.go")
+	require.Contains(t, text, "workspace relations")
+
+	// A pending label with no known blocker at all ends at the elapsed
+	// time — no trailing colon, list separator, or guessed cause.
+	bare := relationFreshness{scope: "relations", state: "pending", waited: 9 * time.Millisecond}
+	text = resultText(bare.requireFreshError())
+	require.True(t, strings.HasSuffix(text, "after waiting 9 ms"), text)
+	require.NotContains(t, text, "workspace relations")
+}
+
 func TestMutationIDsAreEpochSeeded(t *testing.T) {
 	// Counters beginning at one can reuse a previous process's receipt after a
 	// restart, turning an explicitly lost write into an unrelated live write.

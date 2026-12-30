@@ -503,6 +503,7 @@ func TestGoModuleRetryDroppedBatch(t *testing.T) {
 		cr.ResolveMutationFrontiers(nil, []string{"a/test_test.go"}, nil)
 		assert.Equal(t, 1, g.scans, "the next mutation must not repeat the terminal sweep")
 		assert.True(t, state.complete, "a dropped batch must not invalidate the terminal sweep")
+		assert.Equal(t, pass == 0, state.NeedsPass(1), "only the dropped batch still needs a pass at this revision")
 		assert.Equal(t, 512, g.maxBatch)
 		if pass == 0 {
 			assert.Len(t, g.GetOutEdges("a/test_test.go::TestFn"), 514, "513 base calls and only one successful cross-repo materialization")

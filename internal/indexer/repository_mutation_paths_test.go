@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -71,6 +72,67 @@ func TestCanonicalRepositoryMutationPathsValidation(t *testing.T) {
 		}
 		require.ErrorContains(t, err, want)
 	})
+}
+
+func TestIncrementalReindexPathsFullPreservesExplicitAssetDeletion(t *testing.T) {
+	t.Setenv("GORTEX_MERKLE", "0")
+	const asset = "media/cover.png"
+	for _, scope := range []string{"paths-first", "full-first", "explicit-root", "overflow", "overflow-empty-walk", "asset-present"} {
+		t.Run(scope, func(t *testing.T) {
+			idx, _, root := newAuthorityTestIndexer(t, nil)
+			idx.emitContentSkipNodes([]skippedFile{{relPath: asset, lang: "image", reason: skipReasonUntrackedAsset}})
+			require.NotNil(t, idx.graph.GetNode(idx.prefixPath(asset)))
+			require.False(t, idx.IsTracked(asset))
+
+			var result *IndexResult
+			var err error
+			switch scope {
+			case "asset-present":
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "media"), 0755))
+				require.NoError(t, os.WriteFile(filepath.Join(root, asset), []byte("cover"), 0644))
+				result, err = idx.IncrementalReindexPaths(root, []string{root, asset})
+			case "explicit-root":
+				result, err = idx.IncrementalReindexPaths(root, []string{"main.go", root, asset})
+			case "overflow", "overflow-empty-walk":
+				if scope == "overflow-empty-walk" {
+					require.NoError(t, os.Remove(filepath.Join(root, "main.go")))
+				}
+				paths := []string{"main.go"}
+				for i := 0; i < repositoryMutationPathCap; i++ {
+					paths = append(paths, fmt.Sprintf("missing/%04d.go", i))
+				}
+				result, err = idx.IncrementalReindexPaths(root, append(paths, asset))
+			default:
+				lane := idx.repositoryMutations()
+				requests := [][]string{{"main.go", asset}, nil}
+				if scope == "full-first" {
+					requests[0], requests[1] = requests[1], requests[0]
+				}
+				done := make(chan repositoryMutationOutcome, 2)
+				require.NoError(t, lane.runExclusive(t.Context(), func() error {
+					for _, paths := range requests {
+						if err := lane.enqueueReconcile(t.Context(), paths, &repositoryMutationWaiter{done: done}); err != nil {
+							return err
+						}
+					}
+					return nil
+				}))
+				first, second := <-done, <-done
+				require.NoError(t, first.err)
+				require.Same(t, first.result, second.result)
+				result, err = second.result, second.err
+			}
+			require.NoError(t, err)
+			if scope == "asset-present" || scope == "overflow-empty-walk" {
+				require.NotContains(t, result.EvictedFiles, filepath.Join(root, asset))
+				require.NotNil(t, idx.graph.GetNode(idx.prefixPath(asset)))
+				return
+			}
+			require.Equal(t, []string{filepath.Join(root, asset)}, result.EvictedFiles)
+			require.Zero(t, result.StaleFileCount, "explicit files must not become forced reparses")
+			require.Nil(t, idx.graph.GetNode(idx.prefixPath(asset)))
+		})
+	}
 }
 
 func TestIncrementalReindexPathsValidatesBeforeCoordinatorAdmission(t *testing.T) {

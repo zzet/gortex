@@ -29,44 +29,48 @@ var errRepositoryMutationCoordinatorClosed = errors.New("repository mutation coo
 type repositoryMutationExecutor func(paths []string) (*IndexResult, error)
 
 type repositoryMutationScope struct {
-	full  bool
-	paths map[string]struct{}
+	full     bool
+	overflow bool
+	paths    map[string]bool
 }
 
 func (s *repositoryMutationScope) merge(paths []string) error {
-	// Explicit paths are validated before any shared scope mutation. Even a
-	// pending full request must not let a malformed waiter join its outcome.
+	// Even a full request must not let a malformed waiter join its outcome.
 	for _, path := range paths {
 		if path == "" {
 			return errEmptyRepositoryMutationPath
 		}
 	}
-	if s.full {
-		return nil
-	}
 	if len(paths) == 0 {
 		s.full = true
-		s.paths = nil
+		return nil
+	}
+	// A full walk replaces discovery, not explicit deletion probes. Keep
+	// the same bounded set whether the full request came first or last.
+	if s.overflow {
 		return nil
 	}
 	if s.paths == nil {
-		s.paths = make(map[string]struct{}, len(paths))
+		s.paths = make(map[string]bool, min(len(paths), repositoryMutationPathCap))
 	}
 	for _, path := range paths {
-		s.paths[filepath.Clean(path)] = struct{}{}
-		if len(s.paths) > repositoryMutationPathCap {
+		path = filepath.ToSlash(filepath.Clean(path))
+		if path == "." {
 			s.full = true
-			s.paths = nil
+			continue
+		}
+		if len(s.paths) == repositoryMutationPathCap && !s.paths[path] {
+			*s = repositoryMutationScope{full: true, overflow: true}
 			return nil
 		}
+		s.paths[path] = true
 	}
 	return nil
 }
 
 func (s *repositoryMutationScope) take() []string {
 	if s.full {
-		s.full = false
-		s.paths = nil
+		*s = repositoryMutationScope{}
 		return nil
 	}
 	paths := make([]string, 0, len(s.paths))
@@ -127,7 +131,6 @@ type repositoryMutationCoordinator struct {
 	// coordinators leave it nil; tests set it before admitting concurrent work.
 	batchAdmissionHook func()
 	executor           repositoryMutationExecutor
-	observedExecutor   func([]string, *ReadRepairObservation, *repositorySourceEditReads) (*IndexResult, error)
 	modeExecutor       func([]string, incrementalPathMode) (*IndexResult, error)
 	logger             *zap.Logger
 	// outputGeneration wraps ONE executed coalesced batch in an
@@ -329,6 +332,7 @@ func (c *repositoryMutationCoordinator) drain() {
 			return
 		}
 		generation := c.requestedGeneration
+		scope := c.pending
 		paths := c.pending.take()
 		waiters := c.waiters
 		c.waiters = nil
@@ -337,7 +341,6 @@ func (c *repositoryMutationCoordinator) drain() {
 		sourceEditPending := c.sourceEditPending
 		c.sourceEditPending = false
 		executor := c.executor
-		observedExecutor := c.observedExecutor
 		modeExecutor := c.modeExecutor
 		logger := c.logger
 		outputGeneration := c.outputGeneration
@@ -365,10 +368,18 @@ func (c *repositoryMutationCoordinator) drain() {
 			publication = beginReconcilePublication(waiters)
 		}
 		force := slices.ContainsFunc(waiters, func(w *repositoryMutationWaiter) bool { return len(w.forcePaths) > 0 })
-		if modeExecutor != nil && (stopped != nil || force || publication != nil) {
-			mode := reconcilePathMode(observation, sourceEdits.reads)
-			mode.stopped = stopped
-			mode.relationsOnly = relationsOnly
+		widened := scope.full && (len(scope.paths) != 0 || scope.overflow)
+		if modeExecutor != nil && (widened || observation != nil || sourceEdits.reads != nil || stopped != nil || force || publication != nil) {
+			mode := incrementalPathMode{
+				detectDeletions: true, readRepair: observation, sourceEditReads: sourceEdits.reads, stopped: stopped,
+				relationsOnly: relationsOnly,
+			}
+			if observation != nil {
+				mode.publication = observation.collector
+			}
+			if widened {
+				mode.explicitDeletes = scope
+			}
 			if force {
 				mode.forceRelationPaths(waiters)
 			}
@@ -384,10 +395,6 @@ func (c *repositoryMutationCoordinator) drain() {
 				// Only accepted files announce a change, even on a partial pass.
 				publication.publish()
 				return result, err
-			}
-		} else if observedExecutor != nil && (observation != nil || sourceEdits.reads != nil) {
-			executor = func(paths []string) (*IndexResult, error) {
-				return observedExecutor(paths, observation, sourceEdits.reads)
 			}
 		}
 		var outcome repositoryMutationOutcome
@@ -760,14 +767,6 @@ func (mode *incrementalPathMode) forceRelationPaths(waiters []*repositoryMutatio
 	}
 }
 
-func reconcilePathMode(observation *ReadRepairObservation, edits *repositorySourceEditReads) incrementalPathMode {
-	mode := incrementalPathMode{detectDeletions: true, readRepair: observation, sourceEditReads: edits}
-	if observation != nil {
-		mode.publication = observation.collector
-	}
-	return mode
-}
-
 func (mi *MultiIndexer) repositoryMutationCoordinator(repoPrefix string) *repositoryMutationCoordinator {
 	mi.repositoryMutationMu.Lock()
 	defer mi.repositoryMutationMu.Unlock()
@@ -786,14 +785,11 @@ func (mi *MultiIndexer) repositoryMutationCoordinator(repoPrefix string) *reposi
 		coordinator = newRepositoryMutationCoordinator(func(paths []string) (*IndexResult, error) {
 			return mi.incrementalReindexRepoRaw(repoPrefix, paths)
 		})
-		coordinator.observedExecutor = func(paths []string, observation *ReadRepairObservation, edits *repositorySourceEditReads) (*IndexResult, error) {
-			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, reconcilePathMode(observation, edits))
+		coordinator.modeExecutor = func(paths []string, mode incrementalPathMode) (*IndexResult, error) {
+			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, mode)
 		}
 		if mi.logger != nil {
 			coordinator.logger = mi.logger.With(zap.String("repo", repoPrefix))
-		}
-		coordinator.modeExecutor = func(paths []string, mode incrementalPathMode) (*IndexResult, error) {
-			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, mode)
 		}
 		// Attach before publishing the slot: every execution through this stable
 		// lane must participate in the owning MultiIndexer's batch transition.

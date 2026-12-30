@@ -42,8 +42,8 @@ var extractorVersions = map[string]int{
 	"c":          4,  // member calls through structs declared in a header or named by a typedef are function-pointer calls (was: generated parser projection covers all strictly detected table sizes); never below generatedParserProjectionPolicyVersion
 	"cobol":      2,  // COPY, CALL and PERFORM in a comment are no imports or calls (was: unversioned, the implicit baseline 1)
 	"php":        10, // keep parent:: and self:: calls apart when reusing a target; a constructor parameter with only `readonly` or `final` is a promoted property (was: nullable types lose the leading `?` in full names (was: the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)))))
-	"csharp":     31, // a comparison with a constant (`count is 5`) is no type reference, and an enum value no longer takes the attributes of its member (was: partial fragments store their own outgoing rows, because an older index dropped a duplicate parent row and cannot rebuild it from the merged node (was: `partial` types carry their namespace, enclosing types and arity, so only parts of one type merge; nested types carry the name of the type around them))
-	"rust":       17, // refresh Rust declaration and path evidence (was: the members of an impl block name a type that the file does not declare, and a reference with a lifetime, such as &'a Foo, is typed as Foo)
+	"csharp":     32, // attributes link to properties, fields, constructors and enum members
+	"rust":       18, // field attributes link to the named field, and declaration shapes and module paths are read again (was: refresh Rust declaration and path evidence)
 	"vbnet":      3,  // a call through a receiver keeps its edge inside a member of the same name, as `_conn.Dispose()` inside `Dispose` (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"dfm":        2,  // a control after a collection with items keeps its parent instead of becoming a form of its own (was: unversioned, the implicit baseline 1)
 	"css":        2,  // an @import path ends at its own quote or `)` (was: unversioned, the implicit baseline 1)
@@ -54,7 +54,8 @@ var extractorVersions = map[string]int{
 	"mql":        2,  // the arguments of a call are counted without comments and without the commas in template arguments (was: unversioned, the implicit baseline 1)
 	"thrift":     2,  // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     4,  // signatures are the declared header with its real parameter list; every clause of a function records its calls, including `, do:` clauses, and same-named functions of separate top-level `defimpl` or `defprotocol` blocks keep their own node (was: Phoenix plug and HEEx component edges are emitted in a stable order)
-	"haskell":    2,  // two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)
+	"haskell":    3,  // the arrow of a type signature is no function, so `area :: a -> Double` no longer adds a function called a (was: two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1))
+	"groovy":     2,  // a method is named by its own name, not by the return type before it, so `List<String> names()` is the function names (was: unversioned, the implicit baseline 1)
 	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
 	"ruby":       4,  // setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
@@ -66,13 +67,13 @@ var extractorVersions = map[string]int{
 	"apex":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"v":          2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"stata":      2,  // a program is a function also when `capture program drop` comes before it, and calls of the programs in a file are recorded (was: unversioned, the implicit baseline 1)
-	"swift":      6,  // the members of an extension name a type that the file does not declare; tree-sitter-swift 0.7.6 reads typed throws, sending and isolated deinit, and a callee inside an operator expression still emits its call edge (was: dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls))
-	"java":       9,  // untyped class calls keep the receiver name for incremental resolution (was: records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls)))))
-	"kotlin":     7,  // bare calls of a function that the file imports by name carry the import, and functions carry their package; untyped class calls keep the receiver name for incremental resolution; a function type (`(Int) -> Unit`) is no type name, so it emits no type link (was: receivers that name a parameter or a constructor property carry its declared type, and bare calls in an extension function carry the extended type (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; a class's or object's bare supertypes and `by` delegations emit declared implements edges))
+	"swift":      7,  // record attributes on imports, parameter types and inherited protocols
+	"java":       10, // the file node lists the types it imports one by one (was: untyped class calls keep the receiver name for incremental resolution (was: records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls))))))
+	"kotlin":     8,  // property annotations link to the property or its enclosing symbol
 	"dart":       3,  // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: a type's `implements` clause emits declared implements edges)
 	"twig":       2,  // a tag that opens with a whitespace control modifier, as in `{%- block content -%}`, keeps its block, macro and imports (was: unversioned, the implicit baseline 1)
 	"ada":        2,  // every form of a context clause is an import and an aspect is none, private packages have a node, and a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
-	"solidity":   3,  // a declaration after a blank line starts at its own line (was: names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1))
+	"solidity":   4,  // `returns`, `override`, `catch` and `type` before a parenthesis are not calls (was: a declaration after a blank line starts at its own line (was: names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1)))
 	"clojure":    2,  // definitions and namespaces with metadata before the name, such as `(defn ^:private f [x] x)`, are indexed (was: unversioned, the implicit baseline 1)
 	"racket":     2,  // a definition ends at its closing parenthesis, `struct` gives a type, and every module of a `require` is imported (was: unversioned, the implicit baseline 1)
 	"objc":       4,  // a declaration after a blank line starts at its own line (was: the same method in a second @implementation gets its own node and keeps its calls)
@@ -85,8 +86,10 @@ var extractorVersions = map[string]int{
 	"autohotkey": 2,  // functions of every form have a node and the right end, hotkeys and labels keep their calls, and comments and strings give neither nodes nor calls (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
 	"cmake":      2,  // a declaration after a blank line starts at its own line; calls of functions and macros are recorded, and text in strings and bracket comments is no code (was: unversioned, the implicit baseline 1)
-	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
+	"sql":        5,  // materialized views are indexed as views (was: retain schema-qualified routine identity and overloads for SQL call sites)
 	"nelua":      1,  // initial Tree-sitter extractor
+	"lua":        2,  // re-read stored files so each require and the calls through it get their link (was: unversioned, the implicit baseline 1)
+	"luau":       2,  // re-read stored files so each require and the calls through it get their link (was: unversioned, the implicit baseline 1)
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"r":          2,  // an R6Class without a class name takes the name it is assigned to (was: unversioned, the implicit baseline 1)
 	"noir":       3,  // a declaration after a blank line starts at its own line (was: a second `fn` with the same short name in a file, such as `new` in two `impl` blocks, gets its own node (was: unversioned, the implicit baseline 1))
@@ -107,10 +110,13 @@ var extractorVersions = map[string]int{
 	"rescript":   2,  // the current grammar reads dict, spread and other newer syntax and a last line without a newline (was: unversioned, the implicit baseline 1)
 	"fsharp":     3,  // the current grammar reads far more F#, among it types and functions the old one lost to parse errors (was: 2, a type with attributes is named after itself)
 	"gleam":      2,  // the current grammar (was: unversioned, the implicit baseline 1)
-	"d":          2,  // the current grammar, whose query also indexes aliases and mixin templates (was: unversioned, the implicit baseline 1)
+	"d":          3,  // files read at the same time could be given up (was: 2, the current grammar, whose query also indexes aliases and mixin templates)
 
 	"shader":       2, // calls are recorded with their function, a declaration has its own start and end, HLSL resources and interface blocks are indexed, and comments give nothing (was: unversioned, the implicit baseline 1)
+	"nix":          2, // comments and string contents define and import nothing, a comparison is no binding, and a binding starts at its own line after a blank line (was: unversioned, the implicit baseline 1)
+	"assembly":     2, // a call has its own line and its target no @PLT suffix, a global or extern list gives every name, and block comments give nothing (was: unversioned, the implicit baseline 1)
 	"coffeescript": 2, // a function whose default value has parentheses, such as `f = (a, b = (1)) -> a`, is a function, and `f = (g (x) -> x)` is not (was: unversioned, the implicit baseline 1)
+	"nim":          2, // every module of a comma list, a `std/[os, strutils]` group or a list that goes on at the next line has its own import (was: unversioned, the implicit baseline 1)
 
 	// Config files: node metadata (signatures, search signatures) now has
 	// credential values redacted at extraction, so stores re-extract them
@@ -120,7 +126,8 @@ var extractorVersions = map[string]int{
 	"toml":       5, // Cargo test target discovery and path mounts (was: Cargo manifest and target evidence for Rust references)
 	"json":       3, // JSON5 keys written without quotes or in single quotes are top-level keys too
 	"hcl":        2,
-	"properties": 2,
+	"properties": 3, // files read at the same time could mix up their keys (was: 2, the redaction policy)
+	"vhdl":       2, // files read at the same time could lose declarations (was: unversioned, the implicit baseline 1)
 	"ini":        2,
 	// 5: commented `# VAR=value` lines in .env.example-style template files
 	// yield optional env-var providers.
@@ -153,6 +160,8 @@ var extractorRestateVersions = map[string]int{
 	"rust":   16, // replace Rust links from the previous resolution rules
 	"php":    10, // drop calls on parent that an earlier save bound to self
 	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
+	"lua":    2,  // drop requires that ended outside the repository
+	"luau":   2,  // drop requires that ended outside the repository
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language
@@ -163,6 +172,10 @@ var extractorRestateVersions = map[string]int{
 var extractorSaltExtLang = map[string]string{
 	".go":     "go",
 	".hs":     "haskell",
+	".groovy": "groovy",
+	".gvy":    "groovy",
+	".gy":     "groovy",
+	".gradle": "groovy",
 	".lhs":    "haskell",
 	".el":     "elisp",
 	".elc":    "elisp",
@@ -213,6 +226,12 @@ var extractorSaltExtLang = map[string]string{
 	".fxh":    "shader",
 	".hlsli":  "shader",
 	".psh":    "shader",
+	".nix":    "nix",
+	".asm":    "assembly",
+	".s":      "assembly",
+	".nasm":   "assembly",
+	".masm":   "assembly",
+	".a65":    "assembly",
 	".ahk":    "autohotkey",
 	".ahkl":   "autohotkey",
 	".ah2":    "autohotkey",
@@ -281,9 +300,12 @@ var extractorSaltExtLang = map[string]string{
 	".cljc":   "clojure",
 	".edn":    "clojure",
 	".twig":   "twig",
+	".vhd":    "vhdl",
+	".vhdl":   "vhdl",
 	".m":      "objc",
 	".mm":     "objcpp",
 	".lua":    "lua",
+	".luau":   "luau",
 	".nelua":  "nelua",
 	".nr":     "noir",
 	".dart":   "dart",
@@ -295,6 +317,9 @@ var extractorSaltExtLang = map[string]string{
 	".r":      "r",
 	".rmd":    "r",
 	".coffee": "coffeescript",
+	".nim":    "nim",
+	".nims":   "nim",
+	".nimble": "nim",
 	".f":      "fortran",
 	".for":    "fortran",
 	".ftn":    "fortran",

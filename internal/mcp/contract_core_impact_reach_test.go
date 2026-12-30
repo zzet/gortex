@@ -4,15 +4,20 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/query"
@@ -147,6 +152,80 @@ func TestImpactThroughContractCoreReaderReachesEveryDepth(t *testing.T) {
 	}
 }
 
+// A held gate used to spend one three-second lookup per changed type.
+// Exercise the real filtered reader and require a guard on the last change
+// to survive even when no traversal can start.
+func TestChangeContractRustBatchDuringPublication(t *testing.T) {
+	t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
+	synctest.Test(t, func(t *testing.T) {
+		store := newImpactReachStore(t)
+		srv := NewServer(query.NewEngine(store), store, nil, nil, zap.NewNop(), nil)
+		installContractCoreKindTestRuntime(t, srv)
+		ids := make([]string, 39)
+		nodes := make([]*graph.Node, len(ids))
+		edges := make([]*graph.Edge, len(ids))
+		for i := range ids {
+			name := "Policy" + strconv.Itoa(i)
+			path := "repo/src/types.rs"
+			if i == len(ids)-1 {
+				path = "repo/src/policy.rs"
+			}
+			ids[i] = path + "::" + name
+			nodes[i] = &graph.Node{ID: ids[i], Name: name, Kind: graph.KindType, FilePath: path, Language: "rust", RepoPrefix: "repo"}
+			edges[i] = &graph.Edge{From: impactReachDepth1, To: ids[i], Kind: graph.EdgeReferences, Confidence: 1}
+		}
+		store.AddBatch(nodes, edges)
+		finish := reach.BeginRepoTopologyMutation(store, "repo")
+		reach.ParkRepoTopology(store, "repo")
+		finish(false, nil)
+		defer reach.UnparkRepoTopology(store, "repo")
+		args := map[string]any{"source": "symbols", "symbols": strings.Join(ids, ","), "format": "json"}
+		started := time.Now()
+		env := contractEnvelope(t, srv, args)
+		require.Equal(t, time.Duration(0), time.Since(started), "parked relations alone must not wait")
+		require.Equal(t, float64(3), env.Blast["total_affected"], "shared callers counted once; masked callers excluded")
+		require.Equal(t, true, env.Blast["pending"])
+		require.Equal(t, true, env.Blast["lower_bound"])
+		require.Equal(t, verdictAllow, env.Verdict)
+		require.Len(t, env.Reasons, 1)
+		require.Equal(t, "impact_pending", env.Reasons[0].Family)
+		require.Equal(t, "info", env.Reasons[0].Severity)
+
+		defer reach.BeginRepoTopologyMutation(store, "repo")(false, nil)
+		for _, tc := range []struct {
+			count int
+			limit time.Duration
+		}{{39, 59 * time.Second}, {22, time.Second}} {
+			args["symbols"] = strings.Join(ids[len(ids)-tc.count:], ",")
+			ctx, cancel := context.WithTimeout(t.Context(), tc.limit)
+			started := time.Now()
+			res, err := srv.handleChangeContract(ctx, makeReq("change_contract", args))
+			require.NoError(t, err)
+			require.NoError(t, ctx.Err(), "impact exhausted the tool deadline")
+			cancel()
+			require.LessOrEqual(t, time.Since(started), 3*time.Second)
+			require.False(t, res.IsError, toolResultText(res))
+			var got changeEnvelope
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &got))
+			require.Len(t, got.ChangedSymbols, tc.count)
+			require.Equal(t, true, got.Blast["lower_bound"])
+			require.Equal(t, true, got.Blast["pending"])
+			require.Equal(t, string(analysis.RiskMedium), got.Blast["risk"])
+			require.Equal(t, verdictWarn, got.Verdict)
+			require.True(t, slices.ContainsFunc(got.Reasons, func(r changeReason) bool {
+				return r.Family == "impact_incomplete" && r.Severity == "warn" && strings.Contains(r.Message, "save")
+			}), "missing save warning: %+v", got.Reasons)
+		}
+
+		srv.guardRules = []config.GuardRule{{Kind: "co-change", Source: "repo/src/policy.rs", Target: "repo/tests.rs", Severity: "error", Message: "tests required"}}
+		guarded := contractEnvelope(t, srv, args)
+		require.Equal(t, verdictRefuse, guarded.Verdict)
+		require.True(t, slices.ContainsFunc(guarded.Reasons, func(r changeReason) bool {
+			return r.Severity == "error" && r.Message == "tests required"
+		}))
+	})
+}
+
 // An overlay is not the store, so its wrapper reports a reach miss and impact
 // walks the overlay's own edges: a caller only the buffer has is counted.
 func TestImpactThroughContractCoreOverlayReaderWalksLive(t *testing.T) {
@@ -171,10 +250,10 @@ func TestImpactThroughContractCoreOverlayReaderWalksLive(t *testing.T) {
 
 	reader := srv.readerFor(ctx)
 	probe, ok := reader.(interface {
-		ImpactReachContext(context.Context, string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
+		ImpactReachContext(context.Context, []string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
 	})
 	require.True(t, ok, "every wrapper variant carries the probe")
-	_, _, _, hit, status := probe.ImpactReachContext(ctx, impactReachSeed)
+	_, _, _, hit, status := probe.ImpactReachContext(ctx, []string{impactReachSeed})
 	require.False(t, hit, "an overlay must not be answered from the base store")
 	require.False(t, status.Incomplete())
 

@@ -1193,10 +1193,11 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	}
 	switch {
 	case res.outcome == walReclaimSkipped:
-		// set by the lane body (bulk connection pinned)
+		// The lane already classified this refusal (e.g. a pinned bulk connection).
 	case errors.Is(err, ErrMaintenanceBusy), errors.Is(err, errWALReclaimReadersInFlight),
-		errors.Is(err, errWALReclaimInteractiveRead), errors.Is(err, errWALReclaimEditBurst),
-		errors.Is(err, errSQLiteCheckpointIncomplete), errors.Is(err, context.DeadlineExceeded), isSQLiteBusyErr(err):
+		errors.Is(err, errWALReclaimWriterWaiting), errors.Is(err, errWALReclaimInteractiveRead),
+		errors.Is(err, errWALReclaimEditBurst), errors.Is(err, errSQLiteCheckpointIncomplete),
+		errors.Is(err, context.DeadlineExceeded), isSQLiteBusyErr(err):
 		res.outcome = walReclaimDeferred
 	default:
 		res.outcome = walReclaimFailed

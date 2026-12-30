@@ -101,7 +101,7 @@ public class OrderService {`+members+`}
 
 	var restamped map[string]int
 	require.NoError(t, json.Unmarshal([]byte(store.st.ExtractorVersions), &restamped))
-	assert.Equal(t, 31, restamped["csharp"])
+	assert.Equal(t, extractorVersionForLang("csharp"), restamped["csharp"])
 
 	read := ordersRead("Svc.cs")
 	assert.Equal(t, "AppDbContext", read.Meta["receiver_type"])
