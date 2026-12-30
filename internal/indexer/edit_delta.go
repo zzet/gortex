@@ -346,8 +346,8 @@ type EditDeltaReport struct {
 	// Dependents are the unchanged files the delta re-derived because the
 	// change can move their own rows (editDeltaDependents).
 	Dependents []string
-	// ImportersRead is how many files the plan of the dependents read to see
-	// whether they spell a name the change moved.
+	// ImportersRead is how many times the plan of the dependents read a file
+	// to see whether it spells a name the change moved.
 	ImportersRead int
 	// DependentsTruncated reports that the cap left dependents out.
 	DependentsTruncated bool
@@ -1153,6 +1153,12 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	out.DependentsWalked = dependents.walked
 	out.ImportersRead = dependents.importersRead
 	out.DependentsTruncated = dependents.truncated
+	if dependents.incomplete {
+		// Files that use what the change moved keep their old rows: the
+		// generation says so, and the next save builds on the commit again.
+		report.ClosureTruncated, report.ClosureDependentsTruncated = true, true
+		report.ClosureCap, report.ClosureCapSource = dependents.cap, dependents.capSource
+	}
 	lap("dependents_plan")
 	if len(dependents.files) > 0 {
 		if err := rederive("dependent", dependents.files); err != nil {

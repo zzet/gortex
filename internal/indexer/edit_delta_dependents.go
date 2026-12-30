@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"maps"
 	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -16,9 +17,9 @@ import (
 //   - the importers of a changed file that introduces an importable name, as
 //     far as they spell it (editDeltaImporters) — a caller written against a
 //     function the edit adds, bound until now to the package's external
-//     placeholder (the walk's reverse arm, restricted to
-//     the present changed files' own file nodes; a deleted file's importers
-//     the engine re-derives itself, deletion_importers.go).
+//     placeholder (the walk's reverse arm, restricted to the present changed
+//     files' own file nodes; a deleted file's importers the engine re-derives
+//     itself, deletion_importers.go).
 //
 // The resolver's incoming leg re-binds such a reference without re-deriving
 // its file, but a whole index derives the file's type-resolved facts against
@@ -73,17 +74,10 @@ func (b *SparseGenerationBuilder) editDeltaDependents(ctx context.Context, req B
 		return out, walk.err
 	}
 	named := editDeltaImporters{b: b, req: req, current: current, goPackage: goPackage}
-	if err := named.collect(ctx, importable, found); err != nil {
+	if err := named.collect(ctx, importable); err != nil {
 		return out, err
 	}
-	out.importersRead = named.read
-	for _, graphPath := range walk.admitAll(found, closureDependent) {
-		if rel, owned := builderRelPath(req.RepoPrefix, graphPath); owned {
-			out.files = append(out.files, rel)
-		}
-	}
-	sort.Strings(out.files)
-	out.truncated = walk.dependentsTruncated
+	out.admit(walk, found, &named)
 	if editDeltaDependentsCheck != nil {
 		walked, err := b.editDeltaDependentsWalk(ctx, req, plan, current, goPackage, &editDeltaDependentsPlan{})
 		editDeltaDependentsCheck(out.files, walked, err)
@@ -96,11 +90,33 @@ type editDeltaDependentsPlan struct {
 	files []string
 	// walked reports that the closure walk planned them.
 	walked bool
-	// importersRead is how many files were read to see whether they spell a
-	// name the change moved, the changed files among them.
+	// importersRead is how many times a file was read to see whether it
+	// spells a name the change moved, the changed files among them.
 	importersRead int
-	// truncated reports that the cap left dependents out.
-	truncated bool
+	// truncated reports that the cap left dependents out, incomplete that some
+	// of them are known to use what the change moved. The difference is a file
+	// whose importers were all taken because nothing tells which ones use it.
+	truncated, incomplete bool
+	cap                   int
+	capSource             string
+}
+
+// admit takes the files waiting for a new name and the importers under the
+// walk's cap. The importers that get a name through another one come last.
+func (p *editDeltaDependentsPlan) admit(walk *closureWalk, waiting map[string]struct{}, named *editDeltaImporters) {
+	p.importersRead = named.read
+	maps.Copy(waiting, named.direct)
+	for _, round := range []map[string]struct{}{waiting, named.through} {
+		for _, graphPath := range walk.admitAll(round, closureDependent) {
+			if rel, owned := builderRelPath(walk.req.RepoPrefix, graphPath); owned {
+				p.files = append(p.files, rel)
+			}
+		}
+	}
+	sort.Strings(p.files)
+	p.truncated = walk.dependentsTruncated
+	p.incomplete = p.truncated && !named.everyone
+	p.cap, p.capSource = walk.b.builderClosureCap(walk.req)
 }
 
 // editDeltaDependentsCheck, when set (tests), is handed every plan read from
@@ -212,24 +228,16 @@ func (b *SparseGenerationBuilder) editDeltaDependentsWalk(ctx context.Context, r
 		}
 	}
 	sort.Strings(fileSeeds)
+	named := editDeltaImporters{b: b, req: req, current: current, goPackage: goPackage}
 	if current == nil {
 		if err := b.collectDependents(ctx, req, fileSeeds, dependents); err != nil {
 			return nil, err
 		}
 	} else {
-		named := editDeltaImporters{b: b, req: req, current: current, goPackage: goPackage}
-		if err := named.collect(ctx, fileSeeds, dependents); err != nil {
+		if err := named.collect(ctx, fileSeeds); err != nil {
 			return nil, err
 		}
-		report.importersRead = named.read
 	}
-	var out []string
-	for _, graphPath := range walk.admitAll(dependents, closureDependent) {
-		if rel, owned := builderRelPath(req.RepoPrefix, graphPath); owned {
-			out = append(out, rel)
-		}
-	}
-	sort.Strings(out)
-	report.truncated = walk.dependentsTruncated
-	return out, nil
+	report.admit(walk, dependents, &named)
+	return report.files, nil
 }

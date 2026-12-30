@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -18,10 +20,11 @@ import (
 // Which importers of a saved file a new name can move.
 //
 // An unchanged file binds what a save introduces in two ways: it spells a name
-// the save added, or it spells a declaration of the saved file that leads
-// there (`Old()`, which now returns the new type). So the importers to derive
-// again are the ones whose text has one of these names (editDeltaReachedNames).
-// Reading a file is enough to tell; nothing is parsed.
+// the save added, or it spells something else the save made mean another
+// declaration (`Old()`, which now returns the new type; `run`, which the file
+// now re-exports from another module). So the importers to derive again are the
+// ones whose text has one of these names (moved). Reading a file is enough to
+// tell; nothing is parsed.
 //
 // A file that passes names on is followed: an importer of `export * from './a'`
 // never names a.ts, and one of `export { fresh as nice } from './a'` never
@@ -29,8 +32,8 @@ import (
 //
 // Where a name can be reached without being spelled, every importer is taken,
 // as before: a language whose rules are not known here (importerNameLanguage),
-// a default or CommonJS export, whose importers choose the name themselves, and
-// a name that is not a plain ASCII identifier.
+// a default or CommonJS export, whose importers choose the name themselves, a
+// wildcard whose module changed, and a name that is not a plain identifier.
 
 // importerNameLanguage is the group of languages p belongs to among those whose
 // files name what they bind to. "" is any other language.
@@ -46,6 +49,39 @@ func importerNameLanguage(p string) string {
 	return ""
 }
 
+// importReach is what of a file its importers can find moved.
+type importReach struct {
+	// every is set when they can use it under names that cannot be listed.
+	every bool
+	names map[string]struct{}
+}
+
+func (r importReach) empty() bool { return !r.every && len(r.names) == 0 }
+
+// without returns the part of r that known does not have.
+func (r importReach) without(known importReach) importReach {
+	if known.every {
+		return importReach{}
+	}
+	left := importReach{every: r.every, names: make(map[string]struct{})}
+	for name := range r.names {
+		if _, has := known.names[name]; !has {
+			left.names[name] = struct{}{}
+		}
+	}
+	return left
+}
+
+// with returns r and more together.
+func (r importReach) with(more importReach) importReach {
+	both := importReach{every: r.every || more.every, names: maps.Clone(more.names)}
+	if both.names == nil {
+		both.names = make(map[string]struct{}, len(r.names))
+	}
+	maps.Copy(both.names, r.names)
+	return both
+}
+
 // editDeltaImporters plans the importers one delta derives again (collect).
 type editDeltaImporters struct {
 	b       *SparseGenerationBuilder
@@ -56,147 +92,166 @@ type editDeltaImporters struct {
 	// package are those of all its files.
 	goPackage func(dir string) []string
 
-	text map[string][]byte // by graph path; nil is a file that does not read
-	read int               // how many files were read to decide
+	// direct are the importers of the saved files, through those that get a
+	// name from another importer.
+	direct, through map[string]struct{}
+	read            int // how many times a file was read to decide
+	// everyone reports that a saved file's importers were all taken, because
+	// the names they use it under cannot be listed.
+	everyone bool
 }
 
-// collect adds to out the importers that importable, the saved files that
-// introduce an importable name (graph paths), can move.
-func (c *editDeltaImporters) collect(ctx context.Context, importable []string, out map[string]struct{}) error {
+// collect finds the importers that importable, the saved files that introduce
+// an importable name (graph paths), can move.
+func (c *editDeltaImporters) collect(ctx context.Context, importable []string) error {
+	c.direct, c.through = make(map[string]struct{}), make(map[string]struct{})
 	if len(importable) == 0 {
 		return nil
 	}
-	c.text = make(map[string][]byte)
 	below := c.req.Base.GetFileNodesByPaths(importable)
 	for _, saved := range importable {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		language := importerNameLanguage(saved)
-		names, spelled := map[string]struct{}(nil), false
-		if language != "" {
-			var err error
-			if names, spelled, err = c.reachedNames(ctx, saved, language, below[saved]); err != nil {
-				return err
-			}
+		importers, err := c.importersOf(ctx, saved, language)
+		if err != nil {
+			return err
 		}
-		if !spelled {
-			if err := c.b.collectDependents(ctx, c.req, []string{saved}, out); err != nil {
-				return err
-			}
+		if len(importers) == 0 && language != "js" {
 			continue
 		}
-		if err := c.collectSpelling(ctx, saved, language, names, out); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// collectSpelling adds the importers of saved that spell one of names, and
-// those of the files that pass one on.
-func (c *editDeltaImporters) collectSpelling(ctx context.Context, saved, language string, names map[string]struct{}, out map[string]struct{}) error {
-	type step struct {
-		file  string
-		names map[string]struct{} // nil: every importer
-	}
-	seen := map[string]struct{}{saved: {}}
-	for queue := []step{{saved, names}}; len(queue) > 0; queue = queue[1:] {
-		at := queue[0]
-		sources := []string{at.file}
-		if language == "go" {
-			sources = append(sources, c.goPackage(path.Dir(at.file))...)
-		}
-		importers := make(map[string]struct{})
-		if err := c.b.collectDependents(ctx, c.req, sources, importers); err != nil {
-			return err
-		}
-		ordered := make([]string, 0, len(importers))
-		for file := range importers {
-			ordered = append(ordered, file)
-		}
-		sort.Strings(ordered)
-		ordered = slices.DeleteFunc(ordered, func(file string) bool {
-			_, done := seen[file]
-			// Only the files beside a Go test file can import its names: the
-			// package's external tests.
-			return done || strings.HasSuffix(at.file, "_test.go") && path.Dir(file) != path.Dir(at.file)
-		})
-		if at.names != nil {
-			c.readAhead(ctx, language, ordered)
-		}
-		for _, file := range ordered {
-			if err := ctx.Err(); err != nil {
+		moved := importReach{every: true}
+		if language != "" {
+			if moved, err = c.moved(ctx, saved, language, below[saved]); err != nil {
 				return err
 			}
-			if importerNameLanguage(file) != language || at.names == nil {
-				seen[file] = struct{}{}
-				out[file] = struct{}{}
-				continue
-			}
-			src := c.source(file)
-			wildcard := passesEverythingOn(src, language)
-			if src != nil && !wildcard && !spellsAny(src, at.names) {
-				// Not seen: another file on the way may pass the name on
-				// under a name this one spells.
-				continue
-			}
-			seen[file] = struct{}{}
-			out[file] = struct{}{}
-			if language == "go" {
-				continue // an import does not reach through another package
-			}
-			passed, chosen := renamedNames(src, at.names)
-			if chosen {
-				passed = nil
-			}
-			queue = append(queue, step{file, passed})
+		}
+		if moved.empty() {
+			continue
+		}
+		c.everyone = c.everyone || moved.every
+		if err := c.follow(ctx, saved, language, importers, moved); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// importerReaders is how many importers are read at a time. A popular package
-// has a thousand, and one save waits for all of them.
-const importerReaders = 8
+// importersOf lists the files that import file, for Go any file of its
+// package, sorted.
+func (c *editDeltaImporters) importersOf(ctx context.Context, file, language string) ([]string, error) {
+	sources := []string{file}
+	if language == "go" {
+		sources = append(sources, c.goPackage(path.Dir(file))...)
+	}
+	importers := make(map[string]struct{})
+	if err := c.b.collectDependents(ctx, c.req, sources, importers); err != nil {
+		return nil, err
+	}
+	delete(importers, file)
+	if strings.HasSuffix(file, "_test.go") {
+		// Only the files beside a Go test file can import its names: the
+		// package's external tests.
+		maps.DeleteFunc(importers, func(importer string, _ struct{}) bool { return path.Dir(importer) != path.Dir(file) })
+	}
+	return slices.Sorted(maps.Keys(importers)), nil
+}
 
-// readAhead reads the files of language among files that are not read yet.
-func (c *editDeltaImporters) readAhead(ctx context.Context, language string, files []string) {
-	var missing []string
+// follow takes the importers of saved that spell what moved, and those of the
+// files that pass it on. A file can get names on several ways, so it is
+// followed again for the ones it did not have yet.
+func (c *editDeltaImporters) follow(ctx context.Context, saved, language string, importers []string, moved importReach) error {
+	type step struct {
+		file      string
+		importers []string // nil is not known yet
+		reach     importReach
+	}
+	followed := map[string]importReach{saved: {every: true}}
+	out := c.direct
+	for queue := []step{{saved, importers, moved}}; len(queue) > 0; queue = queue[1:] {
+		at := queue[0]
+		if at.importers == nil {
+			var err error
+			if at.importers, err = c.importersOf(ctx, at.file, language); err != nil {
+				return err
+			}
+		}
+		if language == "js" {
+			at.importers = c.withReExportersOf(at.file, at.importers, at.reach)
+		}
+		spelling, forwarding, err := c.sift(ctx, language, at.importers, at.reach)
+		if err != nil {
+			return err
+		}
+		for _, file := range spelling {
+			out[file] = struct{}{}
+		}
+		for file, passed := range c.passedOn(language, at.file, forwarding, at.reach) {
+			out[file] = struct{}{}
+			fresh := passed.without(followed[file])
+			if fresh.empty() {
+				continue
+			}
+			followed[file] = followed[file].with(fresh)
+			queue = append(queue, step{file: file, reach: fresh})
+		}
+		out = c.through
+	}
+	return nil
+}
+
+// sift returns the files that use what reach has, and those that may pass it
+// on. A file that does not read, or of another language, counts as using it.
+func (c *editDeltaImporters) sift(ctx context.Context, language string, files []string, reach importReach) (spelling, forwarding []string, err error) {
+	var ask []string
 	for _, file := range files {
-		if _, known := c.text[file]; !known && importerNameLanguage(file) == language {
-			missing = append(missing, file)
+		switch {
+		case importerNameLanguage(file) != language:
+			spelling = append(spelling, file)
+		case reach.every:
+			spelling, forwarding = append(spelling, file), append(forwarding, file)
+		default:
+			ask = append(ask, file)
 		}
 	}
-	texts := make([][]byte, len(missing))
+	type answer struct{ spells, forwards bool }
+	answers := make([]answer, len(ask))
+	err = c.readEach(ctx, ask, func(i int, src []byte) {
+		spells := src == nil || spellsAny(src, reach.names)
+		answers[i] = answer{spells, spells || forwardsUnnamed(src, language)}
+	})
+	for i, file := range ask {
+		if answers[i].spells {
+			spelling = append(spelling, file)
+		}
+		if answers[i].forwards {
+			forwarding = append(forwarding, file)
+		}
+	}
+	return spelling, forwarding, err
+}
+
+// importerReaders is how many files are read at a time. A popular package has
+// a thousand importers, and one save waits for all of them. No more than this
+// many are in memory together.
+const importerReaders = 8
+
+// readEach calls visit with the index and the text of each file, nil for one
+// that does not read, from several goroutines.
+func (c *editDeltaImporters) readEach(ctx context.Context, files []string, visit func(i int, src []byte)) error {
 	var next atomic.Int64
 	var wg sync.WaitGroup
-	for range min(importerReaders, len(missing)) {
+	for range min(importerReaders, len(files)) {
 		wg.Go(func() {
-			for i := int(next.Add(1)) - 1; i < len(missing) && ctx.Err() == nil; i = int(next.Add(1)) - 1 {
-				texts[i] = c.readText(missing[i])
+			for i := int(next.Add(1)) - 1; i < len(files) && ctx.Err() == nil; i = int(next.Add(1)) - 1 {
+				visit(i, c.readText(files[i]))
 			}
 		})
 	}
 	wg.Wait()
-	if ctx.Err() != nil {
-		return // the caller stops too; what was not read must not look unreadable
-	}
-	for i, file := range missing {
-		c.text[file] = texts[i]
-	}
-	c.read += len(missing)
-}
-
-// source returns the text of the file at graphPath, nil when it does not read.
-func (c *editDeltaImporters) source(graphPath string) []byte {
-	src, known := c.text[graphPath]
-	if !known {
-		src = c.readText(graphPath)
-		c.text[graphPath] = src
-		c.read++
-	}
-	return src
+	c.read += len(files)
+	return ctx.Err()
 }
 
 // readText reads the file at graphPath. Its bytes decide the plan, so the
@@ -223,51 +278,199 @@ func (c *editDeltaImporters) readText(graphPath string) []byte {
 
 var (
 	plainIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	goIdentifier    = regexp.MustCompile(`^[\pL_][\pL\p{Nd}_]*$`)
 	// renamedAs matches the `fresh as nice` of an import or export list.
 	renamedAs = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	// defaultExport matches the start of an export its importers name freely.
 	defaultExport = regexp.MustCompile(`\bexport\s+default\b|\bexport\s*=|\bexports\b`)
+	blankLine     = regexp.MustCompile(`\n[ \t\r]*\n`)
 )
 
-// reachedNames returns the names through which another file can reach what the
-// save of the file at saved introduced: the names it adds, removes or declares
-// differently, and those of its declarations that mention one. spelled is
-// false when an importer need not spell any of them.
-func (c *editDeltaImporters) reachedNames(ctx context.Context, saved, language string, below []*graph.Node) (names map[string]struct{}, spelled bool, err error) {
-	src := c.source(saved)
+// moved returns what the importers of the saved file can find moved: the names
+// it adds, removes or declares differently, those it takes from another module
+// than before, and those of its declarations that mention one.
+func (c *editDeltaImporters) moved(ctx context.Context, saved, language string, below []*graph.Node) (importReach, error) {
+	every := importReach{every: true}
+	src := c.readText(saved)
+	c.read++
 	if src == nil {
-		return nil, false, nil
+		return every, nil
 	}
 	now := c.current.GetFileNodes(saved)
 	before, after := semanticShapeNodes(below), semanticShapeNodes(now)
 	beforeAdj, err := builderLoadSymbolShapeAdjacency(ctx, c.req.Base, before, below)
 	if err != nil {
-		return nil, false, err
+		return every, err
 	}
-	names = movedDeclarations(before, after, beforeAdj, loadSymbolShapeAdjacency(c.current, after, now))
-	if len(names) == 0 {
-		return nil, false, nil // the file was planned for something else
+	names := movedDeclarations(before, after, beforeAdj, loadSymbolShapeAdjacency(c.current, after, now))
+	was := bindingsOf(language, saved, below, c.req.Base.GetOutEdges(saved))
+	is := bindingsOf(language, saved, now, c.current.GetOutEdges(saved))
+	locals, exports, unlisted := was.movedTo(is)
+	if unlisted {
+		return every, nil
 	}
-	addMentioning(names, after, src, language)
-	names, chosen := renamedNames(src, names)
-	if chosen {
-		return nil, false, nil
+	inFile := names.clone()
+	for name := range locals {
+		inFile.add(name, false)
 	}
-	for name := range names {
-		if !plainIdentifier.MatchString(name) {
-			return nil, false, nil
+	rest := outwardDeclarations(after, src, language)
+	inFile.addMentioning(rest)
+	for name := range inFile.all {
+		if _, imported := locals[name]; imported && language != "python" {
+			continue // what the file imports is its own, unless it exports it
+		}
+		names.add(name, inFile.members(name))
+	}
+	if language == "go" {
+		if err := c.reachPackage(ctx, saved, names); err != nil {
+			return every, err
+		}
+		maps.DeleteFunc(names.all, func(name string, _ struct{}) bool {
+			first, _ := utf8.DecodeRuneInString(name)
+			return !unicode.IsUpper(first)
+		})
+	}
+	for name := range exports {
+		names.add(name, false)
+	}
+	for name, from := range is.exports {
+		if local, own := strings.CutPrefix(from, ownBinding); own {
+			if _, moves := inFile.all[local]; moves {
+				names.add(name, false)
+			}
 		}
 	}
-	return names, true, nil
+	if language == "js" {
+		if exportsFreely(src, inFile.all) {
+			return every, nil
+		}
+		names.addRenamed(src)
+	}
+	identifier := plainIdentifier
+	if language == "go" {
+		identifier = goIdentifier
+	}
+	for name := range names.all {
+		if unlistedExport(name) || !identifier.MatchString(name) {
+			return every, nil
+		}
+	}
+	if len(names.all) == 0 && language != "go" {
+		return every, nil // the file was planned for something else
+	}
+	return importReach{names: names.all}, nil
+}
+
+// reachPackage adds the declarations of the other files of saved's Go package
+// that mention one of names: `func Current() Chosen` in one file moves with
+// `type Chosen = Fresh` in another.
+func (c *editDeltaImporters) reachPackage(ctx context.Context, saved string, names *movedNames) error {
+	var left []string
+	for _, file := range c.goPackage(path.Dir(saved)) {
+		// What a test file declares, only the other test files can use.
+		if file != saved && (strings.HasSuffix(file, "_test.go") || !strings.HasSuffix(saved, "_test.go")) {
+			left = append(left, file)
+		}
+	}
+	var rest []outwardDeclaration
+	for grown := true; grown && len(left) > 0; {
+		texts := make([][]byte, len(left))
+		if err := c.readEach(ctx, left, func(i int, src []byte) {
+			if spellsAny(src, names.all) {
+				texts[i] = src
+			}
+		}); err != nil {
+			return err
+		}
+		var silent, spelling []string
+		for i, file := range left {
+			if texts[i] == nil {
+				silent = append(silent, file)
+			} else {
+				spelling = append(spelling, file)
+			}
+		}
+		declared := c.current.GetFileNodesByPaths(spelling)
+		for i, file := range left {
+			if texts[i] != nil {
+				rest = append(rest, outwardDeclarations(semanticShapeNodes(declared[file]), texts[i], "go")...)
+			}
+		}
+		left = silent
+		rest, grown = names.addMentioning(rest)
+	}
+	return nil
+}
+
+// movedNames are names of declarations a save moved.
+type movedNames struct {
+	all map[string]struct{}
+	// free are the ones that a type or a signature can mention: those of Go
+	// methods and fields need a value in front of them.
+	free map[string]struct{}
+}
+
+func (n *movedNames) add(name string, member bool) {
+	n.all[name] = struct{}{}
+	if !member {
+		n.free[name] = struct{}{}
+	}
+}
+
+// members reports whether name is only known as a member.
+func (n *movedNames) members(name string) bool {
+	_, free := n.free[name]
+	return !free
+}
+
+func (n *movedNames) clone() *movedNames {
+	return &movedNames{all: maps.Clone(n.all), free: maps.Clone(n.free)}
+}
+
+// addRenamed adds the names that src gives one of n in an import or export list.
+func (n *movedNames) addRenamed(src []byte) {
+	for _, m := range renamedAs.FindAllSubmatch(src, -1) {
+		if _, moved := n.all[string(m[1])]; moved {
+			n.add(string(m[2]), false)
+		}
+	}
+}
+
+// addMentioning adds the declarations that mention one of n, until none is
+// left: a caller elsewhere can reach the name through them without spelling
+// it. It returns the ones that do not.
+func (n *movedNames) addMentioning(rest []outwardDeclaration) (left []outwardDeclaration, grown bool) {
+	for again := true; again; {
+		again = false
+		rest = slices.DeleteFunc(rest, func(d outwardDeclaration) bool {
+			mentioned := n.all
+			if d.typesOnly {
+				mentioned = n.free
+			}
+			if !spellsAny(d.text, mentioned) {
+				return false
+			}
+			before := len(n.all) + len(n.free)
+			n.add(d.name, d.member)
+			again = again || len(n.all)+len(n.free) > before
+			return true
+		})
+		grown = grown || again
+	}
+	return rest, grown
 }
 
 // movedDeclarations returns the bare names of the declarations that only one
 // side has, or that the two sides declare differently.
-func movedDeclarations(before, after []*graph.Node, beforeAdj, afterAdj symbolShapeAdjacency) map[string]struct{} {
-	describe := func(nodes []*graph.Node, adj symbolShapeAdjacency) map[string]string {
-		out := make(map[string]string, len(nodes))
+func movedDeclarations(before, after []*graph.Node, beforeAdj, afterAdj symbolShapeAdjacency) *movedNames {
+	type declaration struct {
+		kind, receiver, name string
+		member               bool
+	}
+	describe := func(nodes []*graph.Node, adj symbolShapeAdjacency) map[declaration]string {
+		out := make(map[declaration]string, len(nodes))
 		for _, n := range nodes {
-			key := string(n.Kind) + "\x00" + stringMeta(n.Meta, "receiver") + "\x00" + n.Name
+			key := declaration{string(n.Kind), stringMeta(n.Meta, "receiver"), n.Name, isMember(n)}
 			out[key] += symbolShapeFromAdjacency(n, adj) + "\x00" + stringMeta(n.Meta, "field_type") + "\x00"
 			if !hasHeaderSignature(n) {
 				// The declaration of a type or a variable. It can run into the
@@ -278,53 +481,54 @@ func movedDeclarations(before, after []*graph.Node, beforeAdj, afterAdj symbolSh
 		return out
 	}
 	old, now := describe(before, beforeAdj), describe(after, afterAdj)
-	names := make(map[string]struct{})
-	add := func(key string) {
-		names[bareDeclarationName(key[strings.LastIndexByte(key, 0)+1:])] = struct{}{}
-	}
+	names := &movedNames{all: make(map[string]struct{}), free: make(map[string]struct{})}
 	for key, shape := range now {
 		if was, kept := old[key]; !kept || was != shape {
-			add(key)
+			names.add(bareDeclarationName(key.name), key.member)
 		}
 	}
 	for key := range old {
 		if _, kept := now[key]; !kept {
-			add(key)
+			names.add(bareDeclarationName(key.name), key.member)
 		}
 	}
 	return names
+}
+
+// isMember reports whether n is reached through a value of its type alone. An
+// embedded field is not: it has the name of a type, and gives its owner that
+// type's members.
+func isMember(n *graph.Node) bool {
+	embedded := n.Kind == graph.KindField && bareTypeName(strings.TrimLeft(stringMeta(n.Meta, "field_type"), "*")) == n.Name
+	return stringMeta(n.Meta, "receiver") != "" && !embedded
 }
 
 func bareDeclarationName(name string) string {
 	return name[strings.LastIndexByte(name, '.')+1:]
 }
 
-// addMentioning adds the declarations of the file that mention one of names,
-// until none is left: a caller elsewhere can reach the name through them
-// without spelling it.
-func addMentioning(names map[string]struct{}, declarations []*graph.Node, src []byte, language string) {
+// outwardDeclaration is a declaration and the part of it its users depend on.
+type outwardDeclaration struct {
+	name   string
+	member bool // of a type, so it is reached through a value
+	text   []byte
+	// typesOnly reports that text holds no expression, in Go everything but
+	// variables and constants.
+	typesOnly bool
+}
+
+func outwardDeclarations(nodes []*graph.Node, src []byte, language string) []outwardDeclaration {
 	lines := strings.SplitAfter(string(src), "\n")
-	type declaration struct {
-		name string
-		text []byte
-	}
-	var rest []declaration
-	for _, n := range declarations {
-		rest = append(rest, declaration{bareDeclarationName(n.Name), []byte(outwardText(n, declarations, lines, language))})
-	}
-	for grown := true; grown; {
-		grown = false
-		rest = slices.DeleteFunc(rest, func(d declaration) bool {
-			if _, known := names[d.name]; known {
-				return true
-			}
-			if !spellsAny(d.text, names) {
-				return false
-			}
-			names[d.name], grown = struct{}{}, true
-			return true
+	out := make([]outwardDeclaration, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, outwardDeclaration{
+			name:      bareDeclarationName(n.Name),
+			member:    isMember(n),
+			text:      []byte(outwardText(n, nodes, lines, language)),
+			typesOnly: language == "go" && n.Kind != graph.KindVariable && n.Kind != graph.KindConstant,
 		})
 	}
+	return out
 }
 
 // outwardText is the part of a declaration its users can depend on. A Go
@@ -346,7 +550,7 @@ func outwardText(n *graph.Node, declarations []*graph.Node, lines []string, lang
 			if stringMeta(member.Meta, "receiver") != n.Name || member.StartLine <= first {
 				continue
 			}
-			if member.Kind == graph.KindField && bareTypeName(strings.TrimLeft(stringMeta(member.Meta, "field_type"), "*")) == member.Name {
+			if !isMember(member) {
 				continue
 			}
 			for line := member.StartLine; line <= max(member.EndLine, member.StartLine) && line <= last; line++ {
@@ -357,45 +561,35 @@ func outwardText(n *graph.Node, declarations []*graph.Node, lines []string, lang
 	return strings.Join(own, "")
 }
 
-// renamedNames returns names with those src gives one of them in an import or
-// export list. chosen reports that src exports one so that the importers choose
-// its name: as the default, or through CommonJS.
-func renamedNames(src []byte, names map[string]struct{}) (out map[string]struct{}, chosen bool) {
-	out = make(map[string]struct{}, len(names))
-	for name := range names {
-		out[name] = struct{}{}
-	}
-	for _, m := range renamedAs.FindAllSubmatch(src, -1) {
-		if _, moved := names[string(m[1])]; !moved {
-			continue
-		}
-		if string(m[2]) == "default" {
-			return out, true
-		}
-		out[string(m[2])] = struct{}{}
-	}
+// exportsFreely reports whether src exports one of names so that the importers
+// choose its name: as the default, or through CommonJS.
+func exportsFreely(src []byte, names map[string]struct{}) bool {
 	for _, at := range defaultExport.FindAllIndex(src, -1) {
 		// Up to the next blank line: `export default connect(\n  Fresh)`.
 		statement := src[at[0]:]
 		if end := blankLine.FindIndex(statement); end != nil {
 			statement = statement[:end[0]]
 		}
-		if spellsAny(statement, out) {
-			return out, true
+		if spellsAny(statement, names) {
+			return true
 		}
 	}
-	return out, false
+	return false
 }
 
-var blankLine = regexp.MustCompile(`\n[ \t\r]*\n`)
-
-// passesEverythingOn reports whether src hands on what it imports without
-// spelling it: `export * from` in JavaScript and TypeScript, `import *` in
-// Python. A JavaScript `import * as ns` does not, its users spell the name
-// behind ns.
-func passesEverythingOn(src []byte, language string) bool {
+// forwardsUnnamed reports whether src may pass on what it imports without
+// spelling it: `export * from` or a CommonJS export in JavaScript and
+// TypeScript, `import *` in Python. A JavaScript `import * as ns` does not, its
+// users spell the name behind ns.
+func forwardsUnnamed(src []byte, language string) bool {
 	keyword := map[string]string{"js": "export", "python": "import"}[language]
-	for i := 0; keyword != ""; i++ {
+	if keyword == "" {
+		return false
+	}
+	if language == "js" && bytes.Contains(src, []byte("export")) && bytes.Contains(src, []byte("require")) {
+		return true // module.exports = require('./a')
+	}
+	for i := 0; ; i++ {
 		at := bytes.IndexByte(src[i:], '*')
 		if at < 0 {
 			return false
@@ -405,7 +599,6 @@ func passesEverythingOn(src []byte, language string) bool {
 			return true
 		}
 	}
-	return false
 }
 
 // spellsAny reports whether src has one of names as a whole word.
