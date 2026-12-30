@@ -1,6 +1,8 @@
 package indexer
 
 import (
+	"strings"
+
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/artifacts"
@@ -44,11 +46,11 @@ func (idx *Indexer) linkContentToCode() {
 // repository identity to scope by).
 type lazySymbolNameIndex struct {
 	built        bool
-	names        map[string][]string
+	names        map[string][]artifacts.SymbolInfo
 	repoPrefixes map[string]bool
 }
 
-func (l *lazySymbolNameIndex) get(g graph.Store) map[string][]string {
+func (l *lazySymbolNameIndex) get(g graph.Store) map[string][]artifacts.SymbolInfo {
 	if !l.built {
 		if len(l.repoPrefixes) == 0 {
 			l.names = artifacts.SymbolNameIndex(g, "")
@@ -96,7 +98,7 @@ func (idx *Indexer) linkContentToCodeIndexed(g graph.Store, names *lazySymbolNam
 	var edges []*graph.Edge
 	added := 0
 	truncated := false
-	var nameIndex map[string][]string
+	var nameIndex map[string][]artifacts.SymbolInfo
 	budget := 0
 	initialized := false
 
@@ -135,41 +137,7 @@ func (idx *Indexer) linkContentToCodeIndexed(g graph.Store, names *lazySymbolNam
 		return true
 	}
 
-	if cs := idx.contentSearcher(); cs != nil {
-		// Disk path: read FULL section bodies from the content index — the
-		// graph node keeps only a snippet — streamed so a content-heavy
-		// repo's hundreds of thousands of sections never materialise here.
-		// contentSearcher() resolves the disk sink even while idx.graph is
-		// the in-memory shadow (where the content rows were streamed to disk).
-		_ = cs.ScanContent(idx.repoPrefix, func(nodeID, filePath, body string) bool {
-			return emit(nodeID, filePath, body)
-		})
-	} else {
-		// In-memory fallback: with no content index the full text is still on
-		// the nodes (streamContentSections leans only when a content searcher
-		// exists). Prefer the compound repo+content predicate; adapter stores
-		// still enumerate only KindDoc rows and never snapshot the node corpus.
-		visit := func(chunk *graph.Node) bool {
-			if !graph.IsContentNode(chunk) || chunk.RepoPrefix != idx.repoPrefix {
-				return true
-			}
-			text, _ := chunk.Meta["section_text"].(string)
-			return emit(chunk.ID, chunk.FilePath, text)
-		}
-		if reader, ok := g.(graph.ContentNodeReader); ok {
-			for _, chunk := range reader.GetRepoContentNodes(idx.repoPrefix) {
-				if !visit(chunk) {
-					break
-				}
-			}
-		} else {
-			for chunk := range g.NodesByKind(graph.KindDoc) {
-				if !visit(chunk) {
-					break
-				}
-			}
-		}
-	}
+	idx.scanContentChunks(g, emit)
 
 	if len(edges) > 0 {
 		g.AddBatch(nil, edges)
@@ -182,5 +150,107 @@ func (idx *Indexer) linkContentToCodeIndexed(g graph.Store, names *lazySymbolNam
 			zap.Int("budget", budget), zap.Int("emitted", added))
 	} else if added > 0 {
 		idx.logger.Info("indexer: content->code why-links emitted (global)", zap.Int("edges", added))
+	}
+}
+
+// scanContentChunks streams this repository's content chunks (full bodies)
+// to emit: from the disk content index when one exists, else from the
+// section_text left on the doc nodes. emit returning false stops the scan.
+func (idx *Indexer) scanContentChunks(g graph.Store, emit func(chunkID, filePath, text string) bool) {
+	if cs := idx.contentSearcher(); cs != nil {
+		// Disk path: read FULL section bodies from the content index — the
+		// graph node keeps only a snippet — streamed so a content-heavy
+		// repo's hundreds of thousands of sections never materialise here.
+		// contentSearcher() resolves the disk sink even while idx.graph is
+		// the in-memory shadow (where the content rows were streamed to disk).
+		_ = cs.ScanContent(idx.repoPrefix, func(nodeID, filePath, body string) bool {
+			return emit(nodeID, filePath, body)
+		})
+		return
+	}
+	// In-memory fallback: with no content index the full text is still on
+	// the nodes (streamContentSections leans only when a content searcher
+	// exists). Prefer the compound repo+content predicate; adapter stores
+	// still enumerate only KindDoc rows and never snapshot the node corpus.
+	visit := func(chunk *graph.Node) bool {
+		if !graph.IsContentNode(chunk) || chunk.RepoPrefix != idx.repoPrefix {
+			return true
+		}
+		text, _ := chunk.Meta["section_text"].(string)
+		return emit(chunk.ID, chunk.FilePath, text)
+	}
+	if reader, ok := g.(graph.ContentNodeReader); ok {
+		for _, chunk := range reader.GetRepoContentNodes(idx.repoPrefix) {
+			if !visit(chunk) {
+				break
+			}
+		}
+	} else {
+		for chunk := range g.NodesByKind(graph.KindDoc) {
+			if !visit(chunk) {
+				break
+			}
+		}
+	}
+}
+
+// relinkContentToFiles re-mints EdgeMotivates from this repository's
+// content documents to the symbols declared in graphPaths (files a save
+// just rewrote) under the current scanner rules. A save evicts the file's
+// nodes — and every edge touching them, the documents' why-links included
+// — then re-adds fresh nodes, so without this pass the links would stay
+// lost until the next full index. The name index is built only from the
+// saved files' own symbols and chunks naming none of them are skipped by
+// a substring prefilter, so no whole-graph symbol scan happens per save.
+func (idx *Indexer) relinkContentToFiles(graphPaths []string) {
+	if idx == nil || len(graphPaths) == 0 {
+		return
+	}
+	g := idx.graph
+	if g == nil {
+		return
+	}
+	nameIndex := artifacts.SymbolInfosForFiles(g, graphPaths)
+	if len(nameIndex) == 0 {
+		return
+	}
+	names := make([]string, 0, len(nameIndex))
+	for name := range nameIndex {
+		names = append(names, name)
+	}
+	budget := contentLinkEdgeBudget(g.EdgeCount())
+	var edges []*graph.Edge
+	idx.scanContentChunks(g, func(chunkID, filePath, text string) bool {
+		if text == "" {
+			return true
+		}
+		mentions := false
+		for _, name := range names {
+			if strings.Contains(text, name) {
+				mentions = true
+				break
+			}
+		}
+		if !mentions {
+			return true
+		}
+		signal := mineDocSignal(text)
+		for _, sym := range artifacts.ScanSymbolRefs([]byte(text), nameIndex) {
+			if sym == chunkID {
+				continue
+			}
+			if len(edges) >= budget {
+				return false
+			}
+			edges = append(edges, &graph.Edge{
+				From: chunkID, To: sym, Kind: graph.EdgeMotivates,
+				FilePath: filePath, Origin: graph.OriginTextMatched,
+				Meta: map[string]any{"signal": signal},
+			})
+		}
+		return true
+	})
+	if len(edges) > 0 {
+		g.AddBatch(nil, edges)
 	}
 }

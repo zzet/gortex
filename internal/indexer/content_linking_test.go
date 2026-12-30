@@ -36,7 +36,7 @@ func contentLinkFixture() *graph.Graph {
 	g := graph.New()
 	g.AddBatch([]*graph.Node{
 		{ID: "repoA/pkg/a.go::SharedSymbol", Kind: graph.KindFunction, Name: "SharedSymbol", FilePath: "repoA/pkg/a.go", RepoPrefix: "repoA"},
-		{ID: "repoB/pkg/b.go::SharedSymbol", Kind: graph.KindMethod, Name: "SharedSymbol", FilePath: "repoB/pkg/b.go", RepoPrefix: "repoB"},
+		{ID: "repoB/pkg/b.go::SharedSymbol", Kind: graph.KindMethod, Name: "SharedSymbol", QualName: "Worker.SharedSymbol", FilePath: "repoB/pkg/b.go", RepoPrefix: "repoB"},
 		{ID: "repoA/spec.txt::doc:0", Kind: graph.KindDoc, FilePath: "repoA/spec.txt", RepoPrefix: "repoA",
 			Meta: map[string]any{"data_class": "content", "section_text": "SharedSymbol explains the integration."}},
 	}, nil)
@@ -78,15 +78,19 @@ func TestContentLinkingAndGlobalPassAvoidAllNodesWithCrossRepoParity(t *testing.
 
 	// A workspace-scoped holder covering both repositories (as the global
 	// pass supplies for same-workspace repos) retains the cross-repository
-	// link and its cross_repo_motivates parallel.
+	// link and its cross_repo_motivates parallel. The shared name needs
+	// its owner named in the text to disambiguate: "Worker.SharedSymbol"
+	// selects the repoB method, not the repoA function.
 	global := &allNodesCountingGraph{Graph: contentLinkFixture()}
+	if doc := global.GetNode("repoA/spec.txt::doc:0"); doc != nil {
+		doc.Meta["section_text"] = "Worker.SharedSymbol explains the integration."
+	}
 	newIndexer(global).linkContentToCodeIndexed(global, &lazySymbolNameIndex{
 		repoPrefixes: map[string]bool{"repoA": true, "repoB": true},
 	})
 	resolver.DetectCrossRepoEdges(global)
 	require.Zero(t, global.allNodesCalls, "the automatic global cold path must never request a node snapshot")
 	require.Equal(t, []string{
-		"repoA/pkg/a.go::SharedSymbol",
 		"repoB/pkg/b.go::SharedSymbol",
 	}, contentLinkTargets(global, graph.EdgeMotivates))
 	require.Equal(t, []string{"repoB/pkg/b.go::SharedSymbol"},

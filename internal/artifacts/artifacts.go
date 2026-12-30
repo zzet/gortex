@@ -82,7 +82,7 @@ func Materialize(g graph.Store, root string, entries []config.ArtifactEntry, rep
 }
 
 // materializeOne reads one artifact file and projects it onto the graph.
-func materializeOne(g graph.Store, root, rel string, entry config.ArtifactEntry, repoPrefix string, nameIndex map[string][]string) (Artifact, bool) {
+func materializeOne(g graph.Store, root, rel string, entry config.ArtifactEntry, repoPrefix string, nameIndex map[string][]SymbolInfo) (Artifact, bool) {
 	// Re-check confinement at the read itself, not only where the manifest
 	// was expanded: an artifact list can also arrive from a persisted index
 	// built before this guard existed.
@@ -155,11 +155,20 @@ func materializeOne(g graph.Store, root, rel string, entry config.ArtifactEntry,
 	}, true
 }
 
-// SymbolNameIndex builds a name -> []symbolID index over g for callers that
+// SymbolInfo is one indexed symbol's disambiguation context: its ID plus
+// the owner type (methods only) and declaring file the reference scanner
+// needs to choose among same-named declarations.
+type SymbolInfo struct {
+	ID       string
+	Owner    string
+	FilePath string
+}
+
+// SymbolNameIndex builds a name -> []SymbolInfo index over g for callers that
 // scan many texts against one index (e.g. the content -> code linker). An empty
 // repoPrefix unions every repo. Exposes buildSymbolIndex's bounded, code-only
 // (function / method / type / interface) mapping.
-func SymbolNameIndex(g graph.Store, repoPrefix string) map[string][]string {
+func SymbolNameIndex(g graph.Store, repoPrefix string) map[string][]SymbolInfo {
 	return buildSymbolIndex(g, repoPrefix)
 }
 
@@ -168,7 +177,7 @@ func SymbolNameIndex(g graph.Store, repoPrefix string) map[string][]string {
 // caller never sees symbols from other workspaces. An empty set, or a set
 // containing "", unions every repo (the legacy SymbolNameIndex(g, "")
 // behaviour).
-func SymbolNameIndexForRepos(g graph.Store, repoPrefixes map[string]bool) map[string][]string {
+func SymbolNameIndexForRepos(g graph.Store, repoPrefixes map[string]bool) map[string][]SymbolInfo {
 	if len(repoPrefixes) == 0 || repoPrefixes[""] {
 		return buildSymbolIndex(g, "")
 	}
@@ -177,48 +186,129 @@ func SymbolNameIndexForRepos(g graph.Store, repoPrefixes map[string]bool) map[st
 		prefixes = append(prefixes, prefix)
 	}
 	sort.Strings(prefixes)
-	index := make(map[string][]string)
+	index := make(map[string][]SymbolInfo)
 	for _, prefix := range prefixes {
-		for name, ids := range buildSymbolIndex(g, prefix) {
-			index[name] = append(index[name], ids...)
+		for name, infos := range buildSymbolIndex(g, prefix) {
+			index[name] = append(index[name], infos...)
 		}
 	}
 	for name := range index {
-		sort.Strings(index[name])
+		sortSymbolInfos(index[name])
 	}
 	return index
 }
 
-// ScanSymbolRefs returns the IDs of every symbol whose name appears as a whole
-// token in data, capped and bounded exactly like the artifact reference
-// scanner. Pass an index from SymbolNameIndex.
-func ScanSymbolRefs(data []byte, nameIndex map[string][]string) []string {
+func sortSymbolInfos(infos []SymbolInfo) {
+	sort.Slice(infos, func(i, j int) bool { return infos[i].ID < infos[j].ID })
+}
+
+// ScanSymbolRefs returns the IDs of the symbols data references under the
+// scanner rules (see scanReferences), capped and bounded exactly like the
+// artifact reference scanner. Pass an index from SymbolNameIndex.
+func ScanSymbolRefs(data []byte, nameIndex map[string][]SymbolInfo) []string {
 	return scanReferences(data, nameIndex)
 }
 
 // buildSymbolIndex maps every sufficiently-long symbol name to the
-// node IDs that declare it, scoped to repoPrefix.
-func buildSymbolIndex(g graph.Store, repoPrefix string) map[string][]string {
-	index := make(map[string][]string)
+// declarations that carry it, scoped to repoPrefix.
+func buildSymbolIndex(g graph.Store, repoPrefix string) map[string][]SymbolInfo {
+	index := make(map[string][]SymbolInfo)
 	for row := range graph.NodeIDNamesByKindsSeq(g, repoPrefix,
 		graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface) {
 		if len(row.Name) < minRefTokenLen {
 			continue
 		}
-		index[row.Name] = append(index[row.Name], row.ID)
+		index[row.Name] = append(index[row.Name], SymbolInfo{
+			ID:       row.ID,
+			Owner:    symbolOwner(row.QualName, row.Name, row.ID),
+			FilePath: row.FilePath,
+		})
 	}
 	// Both in-memory kind buckets and adapter-store fallbacks may yield in a
 	// backend-specific order. Sort colliding declarations once so callers see
 	// the same deterministic name index as the SQLite ORDER BY path.
 	for name := range index {
-		sort.Strings(index[name])
+		sortSymbolInfos(index[name])
 	}
 	return index
 }
 
-// scanReferences tokenises artifact content and returns the IDs of
-// every symbol whose name appears as a whole token, capped and sorted.
-func scanReferences(data []byte, nameIndex map[string][]string) []string {
+// SymbolInfosForFiles builds the name index restricted to the symbols
+// declared in filePaths — the save path's counterpart of SymbolNameIndex,
+// so a relink after one file changes never scans the whole graph's symbol
+// table. Files with no indexable symbols contribute nothing.
+func SymbolInfosForFiles(g graph.Store, filePaths []string) map[string][]SymbolInfo {
+	if g == nil || len(filePaths) == 0 {
+		return nil
+	}
+	byFile := g.GetFileNodesByPaths(filePaths)
+	if len(byFile) == 0 {
+		return nil
+	}
+	index := make(map[string][]SymbolInfo)
+	for _, nodes := range byFile {
+		for _, n := range nodes {
+			if n == nil || len(n.Name) < minRefTokenLen {
+				continue
+			}
+			switch n.Kind {
+			case graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface:
+			default:
+				continue
+			}
+			index[n.Name] = append(index[n.Name], SymbolInfo{
+				ID:       n.ID,
+				Owner:    symbolOwner(n.QualName, n.Name, n.ID),
+				FilePath: n.FilePath,
+			})
+		}
+	}
+	for name := range index {
+		sortSymbolInfos(index[name])
+	}
+	return index
+}
+
+// symbolOwner extracts the owning type segment from a qualified name
+// ("pkg.Worker.Process" -> "Worker"). The segment before the symbol name
+// only counts as an owner when it reads like a type (capitalised), so a
+// package prefix ("pkg.ProcessOrder") is not mistaken for one. An empty
+// QualName falls back to the ID's tail after "::".
+func symbolOwner(qualName, name, id string) string {
+	q := strings.ReplaceAll(qualName, "::", ".")
+	if q == "" || q == name {
+		if tail := id; tail != "" {
+			if i := strings.LastIndex(tail, "::"); i >= 0 {
+				q = tail[i+2:]
+			}
+		}
+	}
+	suffix := "." + name
+	if !strings.HasSuffix(q, suffix) {
+		return ""
+	}
+	head := strings.TrimSuffix(q, suffix)
+	owner := head
+	if i := strings.LastIndex(head, "."); i >= 0 {
+		owner = head[i+1:]
+	}
+	if owner == "" || owner[0] < 'A' || owner[0] > 'Z' {
+		return ""
+	}
+	return owner
+}
+
+// scanReferences tokenises artifact content and returns the IDs of the
+// symbols it references, capped and sorted. Two prose traps are filtered:
+//
+//   - An ordinary lowercase word (no underscore, no internal capital, e.g.
+//     "each", "from", "state") counts only when the text marks it as code:
+//     backticks, a call "name(", or a qualified "Type.name". Names with an
+//     underscore or an internal capital count as plain whole tokens.
+//   - A name shared by several symbols links only the declarations whose
+//     owner type or declaring file the text also names; with neither, it
+//     links nothing rather than guessing.
+func scanReferences(data []byte, nameIndex map[string][]SymbolInfo) []string {
 	if len(nameIndex) == 0 {
 		return nil
 	}
@@ -226,10 +316,55 @@ func scanReferences(data []byte, nameIndex map[string][]string) []string {
 	if len(scan) > maxScanBytes {
 		scan = scan[:maxScanBytes]
 	}
+	text := string(scan)
+	present := make(map[string]bool)
+	matched := make(map[string]bool)
+	start := -1
+	flush := func(end int) {
+		if start < 0 {
+			return
+		}
+		tok := text[start:end]
+		present[tok] = true
+		if len(tok) >= minRefTokenLen {
+			if _, ok := nameIndex[tok]; ok {
+				codeMarked := (start > 0 && (text[start-1] == '`' || text[start-1] == '.')) ||
+					(end < len(text) && text[end] == '(')
+				if codeMarked || !isOrdinaryWord(tok) {
+					matched[tok] = true
+				}
+			}
+		}
+		start = -1
+	}
+	for i := 0; i < len(text); i++ {
+		if isIdentByte(text[i]) {
+			if start < 0 {
+				start = i
+			}
+		} else {
+			flush(i)
+		}
+	}
+	flush(len(text))
+	if len(matched) == 0 {
+		return nil
+	}
 	hits := make(map[string]bool)
-	for _, tok := range identifierTokens(string(scan)) {
-		for _, id := range nameIndex[tok] {
-			hits[id] = true
+	for name := range matched {
+		cands := nameIndex[name]
+		if len(cands) == 1 {
+			hits[cands[0].ID] = true
+			continue
+		}
+		for _, cand := range cands {
+			if cand.Owner != "" && present[cand.Owner] {
+				hits[cand.ID] = true
+				continue
+			}
+			if mentionsFile(text, cand.FilePath) {
+				hits[cand.ID] = true
+			}
 		}
 	}
 	if len(hits) == 0 {
@@ -246,32 +381,53 @@ func scanReferences(data []byte, nameIndex map[string][]string) []string {
 	return out
 }
 
-// identifierTokens splits text into the set of identifier-shaped
-// tokens ([A-Za-z_][A-Za-z0-9_]*).
-func identifierTokens(text string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	var b strings.Builder
-	flush := func() {
-		if b.Len() == 0 {
-			return
-		}
-		tok := b.String()
-		b.Reset()
-		if len(tok) >= minRefTokenLen && !seen[tok] {
-			seen[tok] = true
-			out = append(out, tok)
+func isIdentByte(c byte) bool {
+	return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+// isOrdinaryWord reports whether tok reads as plain prose: it starts with a
+// lowercase letter and carries no underscore and no capital letter.
+func isOrdinaryWord(tok string) bool {
+	if tok == "" || tok[0] < 'a' || tok[0] > 'z' {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] == '_' || (tok[i] >= 'A' && tok[i] <= 'Z') {
+			return false
 		}
 	}
-	for _, r := range text {
-		if r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-		} else {
-			flush()
-		}
+	return true
+}
+
+// mentionsFile reports whether text names filePath, either in full or by
+// its base name at identifier boundaries ("domain.go" does not mention
+// "main.go").
+func mentionsFile(text, filePath string) bool {
+	if filePath == "" {
+		return false
 	}
-	flush()
-	return out
+	if strings.Contains(text, filePath) {
+		return true
+	}
+	base := path.Base(filePath)
+	if base == "" || base == "." || base == "/" {
+		return false
+	}
+	for off := 0; off+len(base) <= len(text); {
+		i := strings.Index(text[off:], base)
+		if i < 0 {
+			return false
+		}
+		i += off
+		after := i + len(base)
+		beforeOK := i == 0 || !isIdentByte(text[i-1])
+		afterOK := after >= len(text) || !isIdentByte(text[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		off = i + 1
+	}
+	return false
 }
 
 // detectKind classifies an artifact file from its path when the

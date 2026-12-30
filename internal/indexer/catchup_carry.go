@@ -611,6 +611,12 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 	}
 	work.fanout = mergeDerivedFanout(work.fanout, observation.close())
 	err = run.finish()
+	if err == nil && work.receipt != nil {
+		// A save evicted and re-added its files' symbols, taking the
+		// content documents' EdgeMotivates links to them along. Re-mint
+		// those links against the saved files' symbols only.
+		idx.relinkContentToFiles(appendUniqueSorted(work.receipt.DefinitionFiles, work.receipt.ChangedFiles...))
+	}
 	topology.add(run.topologyChanged || work.parked, run.frontier)
 	done = true
 	idx.finishCatchup(work, err)

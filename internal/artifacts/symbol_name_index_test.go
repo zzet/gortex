@@ -33,15 +33,22 @@ func TestSymbolNameIndexStreamsExactKindsWithoutAllNodes(t *testing.T) {
 	gotGlobal := SymbolNameIndex(counting, "")
 	require.Equal(t, wantGlobal, gotGlobal, "constant-query fallback must match the native projection")
 	require.Zero(t, counting.allNodesCalls)
+	idsOf := func(infos []SymbolInfo) []string {
+		ids := make([]string, 0, len(infos))
+		for _, info := range infos {
+			ids = append(ids, info.ID)
+		}
+		return ids
+	}
 	require.Equal(t, []string{
 		"repoA/a.go::SharedName",
 		"repoB/z.go::SharedName",
-	}, gotGlobal["SharedName"], "same-name declarations are deterministically ID-sorted")
+	}, idsOf(gotGlobal["SharedName"]), "same-name declarations are deterministically ID-sorted")
 	require.NotContains(t, gotGlobal, "abc", "short names retain the scanner floor")
 
 	gotRepoA := SymbolNameIndex(counting, "repoA")
 	require.Zero(t, counting.allNodesCalls)
-	require.Equal(t, []string{"repoA/a.go::SharedName"}, gotRepoA["SharedName"])
-	require.Equal(t, []string{"repoA/t.go::UsefulType"}, gotRepoA["UsefulType"])
+	require.Equal(t, []string{"repoA/a.go::SharedName"}, idsOf(gotRepoA["SharedName"]))
+	require.Equal(t, []string{"repoA/t.go::UsefulType"}, idsOf(gotRepoA["UsefulType"]))
 	require.NotContains(t, gotRepoA, "UsefulIface")
 }

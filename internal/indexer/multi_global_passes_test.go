@@ -400,10 +400,12 @@ func ProcessOrder() string { return "ok" }
 	dirA1 := repoDir("repo-a1")
 	dirA2 := repoDir("repo-a2")
 	dirB := repoDir("repo-b")
+	// The shared name is disambiguated by naming the declaring files, as
+	// the scanner requires when several symbols carry the same name.
 	writeFile(t, filepath.Join(dirA1, "spec.txt"),
-		"ProcessOrder validates inventory before charging.\n")
+		"ProcessOrder (repo-a1/main.go, repo-a2/main.go) validates inventory before charging.\n")
 	writeFile(t, filepath.Join(dirB, "spec.txt"),
-		"ProcessOrder validates inventory before charging.\n")
+		"ProcessOrder (repo-b/main.go) validates inventory before charging.\n")
 
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{
@@ -468,6 +470,72 @@ func ProcessOrder() string { return "ok" }
 		[]string{symbolByRepo["repo-a2"]},
 		targetsFrom("repo-a1", "spec.txt", graph.EdgeCrossRepoMotivates),
 		"the within-workspace cross-repo link keeps its cross_repo_motivates parallel")
+}
+
+// Content links must survive a code file's save lifecycle: evicting and
+// re-adding the file's symbols (save, or delete + restore) must not lose
+// the EdgeMotivates edges documents minted against them at full index.
+func TestMultiIndexer_SaveAndRestore_KeepsContentLinks(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/savelinks\n\ngo 1.22\n")
+	mainGo := filepath.Join(dir, "main.go")
+	writeFile(t, mainGo, "package main\n\nfunc ProcessOrder() string { return \"ok\" }\n")
+	writeFile(t, filepath.Join(dir, "spec.txt"),
+		"ProcessOrder validates inventory before charging.\n")
+
+	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{
+		Repos: []config.RepoEntry{{Path: dir, Name: "repo"}},
+	}
+	pinRepoYAMLSlugs(gc)
+	gc.SetConfigPath(tmpCfg)
+	require.NoError(t, gc.Save())
+
+	cm, err := config.NewConfigManager(tmpCfg)
+	require.NoError(t, err)
+
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	reg.Register(languages.NewTextExtractor())
+	reg.Register(languages.NewMarkdownExtractor())
+
+	g := graph.New()
+	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+
+	results, err := mi.IndexAll()
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+
+	motivatesTargets := func() []string {
+		var targets []string
+		for edge := range g.EdgesByKind(graph.EdgeMotivates) {
+			targets = append(targets, edge.To)
+		}
+		sort.Strings(targets)
+		return targets
+	}
+	fresh := motivatesTargets()
+	require.NotEmpty(t, fresh, "full index must link the document to ProcessOrder")
+
+	idx := mi.GetIndexer("repo")
+	require.NotNil(t, idx)
+
+	// Save the code file (body changed, symbol kept): its symbols are
+	// evicted and re-added, which must not drop the document links.
+	writeFile(t, mainGo, "package main\n\n// Charge path.\nfunc ProcessOrder() string { return \"ok\" }\n")
+	require.NoError(t, idx.IndexFile(mainGo))
+	assert.Equal(t, fresh, motivatesTargets(),
+		"saving the code file must keep its content links")
+
+	// Delete + restore: links must come back with the restored symbols.
+	require.NoError(t, os.Remove(mainGo))
+	idx.EvictFile(mainGo)
+	assert.Empty(t, motivatesTargets(), "deleted file's symbols and links are gone")
+	writeFile(t, mainGo, "package main\n\nfunc ProcessOrder() string { return \"ok\" }\n")
+	require.NoError(t, idx.IndexFile(mainGo))
+	assert.Equal(t, fresh, motivatesTargets(),
+		"restoring the code file must restore its content links")
 }
 
 // The surviving discard, pinned: a full-coverage batch projection is
