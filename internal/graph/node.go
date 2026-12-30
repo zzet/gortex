@@ -40,6 +40,10 @@ const (
 	// functions, methods, types, and parameters with qualified types, not
 	// the imported package.
 	MetaGoPackage = "go_package"
+	// MetaGoBuild is the build constraint of the declaring file besides the
+	// one in its name, as a //go:build expression (goarity.Constraint), on Go
+	// files, functions and methods. Without a constraint it is left out.
+	MetaGoBuild = "go_build"
 	// MetaFileScopeType distinguishes a unique top-level Java declaration
 	// from nested types whose graph IDs also use the unqualified name.
 	MetaFileScopeType = "file_scope_type"

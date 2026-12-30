@@ -57,11 +57,11 @@ func (m *TargetMarks) mark(target *graph.Node) string {
 }
 
 // declarationMarks returns a checksum for each declaration among the nodes of a file, by
-// its ID: of the ID without the file, kind, module, signature, visibility and parameters
-// of it and of all the others with its name. An ID does not say enough, because the first
-// of some overloads has the plain ID, whichever it is, and the others have their lines. The
-// line is left out, since it changes with every line inserted above, unless nothing else
-// tells two apart.
+// its ID: of the ID without the file, kind, module, signature, visibility, Go build
+// constraint and parameters of it and of all the others with its name. An ID does not say
+// enough, because the first of some overloads has the plain ID, whichever it is, and the
+// others have their lines. The line is left out, since it changes with every line inserted
+// above, unless nothing else tells two apart.
 func declarationMarks(nodes []*graph.Node) map[string]string {
 	params := make(map[string][]string)
 	for _, n := range nodes {
@@ -83,6 +83,9 @@ func declarationMarks(nodes []*graph.Node) map[string]string {
 			for i, n := range same {
 				slices.Sort(params[n.ID])
 				texts[i] = fmt.Sprint(id(symbolOf(n.ID)), "\t", n.Kind, "\t", n.Meta["scope_mod"], "\t", n.Meta["signature"], "\t", n.Meta["visibility"], "\t", params[n.ID])
+				if build := nodeGoBuild(n); build != "" {
+					texts[i] += "\t" + build
+				}
 			}
 			all := slices.Sorted(slices.Values(texts))
 			for i, n := range same {

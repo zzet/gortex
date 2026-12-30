@@ -1,6 +1,7 @@
 package goarity
 
 import (
+	"go/build"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,5 +54,68 @@ func TestBuildTogether(t *testing.T) {
 			assert.Equal(t, tc.want, BuildTogether(a, b))
 			assert.Equal(t, tc.want, BuildTogether(b, a), "order must not matter")
 		})
+	}
+}
+
+func TestConstraint(t *testing.T) {
+	for name, tc := range map[string]struct{ text, want string }{
+		"none":              {"package p\n", ""},
+		"go build":          {"// A comment.\n\n//go:build linux && !cgo\n\npackage p\n", "linux && !cgo"},
+		"older lines":       {"// +build linux darwin\n// +build special\n\npackage p\n", "(linux || darwin) && special"},
+		"both forms":        {"//go:build linux\n// +build linux\n\npackage p\n", "linux"},
+		"cgo":               {"package p\n\nimport \"C\"\n", "cgo"},
+		"go build and cgo":  {"//go:build linux || darwin\n\npackage p\n\nimport \"C\"\n", "(linux || darwin) && cgo"},
+		"below the package": {"package p\n\n//go:build linux\n", ""},
+		"in a string":       {"package p\n\nconst s = `\n//go:build linux\n`\n", ""},
+		"broken file":       {"//go:build linux\n\npackage p\n\nfunc {\n", "linux"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, Constraint([]byte(tc.text)))
+		})
+	}
+}
+
+func TestBuiltHere(t *testing.T) {
+	file := func(name, constraint string) Source {
+		text := "package p\n"
+		if constraint != "" {
+			text = "//go:build " + constraint + "\n\n" + text
+		}
+		return Source{Name: name, Text: []byte(text)}
+	}
+	here, elsewhere := build.Default.GOOS, "windows"
+	if here == elsewhere {
+		elsewhere = "linux"
+	}
+	for name, tc := range map[string]struct {
+		a, b          Source
+		goflags       string
+		plain, tagged bool
+	}{
+		"no constraint":        {a: file("a.go", ""), b: file("b.go", ""), plain: true, tagged: true},
+		"this system":          {a: file("a.go", ""), b: file("b_"+here+".go", ""), plain: true, tagged: true},
+		"another system":       {a: file("a.go", ""), b: file("b_"+elsewhere+".go", "")},
+		"a tag":                {a: file("a.go", ""), b: file("b.go", "special"), tagged: true},
+		"without a tag":        {a: file("a.go", ""), b: file("b.go", "!special"), plain: true, tagged: true},
+		"tag of both":          {a: file("a.go", "special"), b: file("b.go", "special && "+here), tagged: true},
+		"tags that exclude":    {a: file("a.go", "special"), b: file("b.go", "!special")},
+		"tag set by GOFLAGS":   {a: file("a.go", ""), b: file("b.go", "special"), goflags: "-mod=mod -tags=other,special", plain: true, tagged: true},
+		"tag unset by GOFLAGS": {a: file("a.go", ""), b: file("b.go", "!special"), goflags: "--tags=special", tagged: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GOFLAGS", tc.goflags)
+			plain, tagged := BuiltHere(tc.a, tc.b)
+			assert.Equal(t, tc.plain, plain, "plain")
+			assert.Equal(t, tc.tagged, tagged, "tagged")
+		})
+	}
+}
+
+func TestNameLimitsBuild(t *testing.T) {
+	for name, want := range map[string]bool{
+		"x.go": false, "linux.go": false, "x_test.go": false, "x_other.go": false, "x_unix.go": false,
+		"x_linux.go": true, "x_linux_test.go": true, "x_arm64.go": true, "x_windows_amd64.go": true,
+	} {
+		assert.Equal(t, want, NameLimitsBuild(name), name)
 	}
 }

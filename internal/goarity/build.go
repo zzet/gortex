@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -65,6 +66,83 @@ func BuildTogether(a, b Source) bool {
 		}
 	}
 	return false
+}
+
+// BuiltHere reports whether the build for this system includes both files:
+// plain with no tags but those of GOFLAGS, tagged with some set of the tags that
+// the files name. A plain build counts as tagged, too.
+func BuiltHere(a, b Source) (plain, tagged bool) {
+	ctx := build.Default
+	ctx.BuildTags = slices.Concat(ctx.BuildTags, goflagsTags(os.Getenv("GOFLAGS")))
+	if includes(ctx, a) && includes(ctx, b) {
+		return true, true
+	}
+	custom, _, _ := mentionedTags(a, b)
+	if len(custom) > maxCustomTags {
+		return false, false
+	}
+	for set := range 1 << len(custom) {
+		ctx.BuildTags = nil
+		for i, tag := range custom {
+			if set&(1<<i) != 0 {
+				ctx.BuildTags = append(ctx.BuildTags, tag)
+			}
+		}
+		if includes(ctx, a) && includes(ctx, b) {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// NameLimitsBuild reports whether the name of a Go file is a build constraint,
+// as in x_windows.go or x_linux_arm64_test.go.
+func NameLimitsBuild(name string) bool {
+	return !includes(build.Context{GOOS: "none", GOARCH: "none"}, Source{Name: name, Text: []byte("package p\n")})
+}
+
+// goflagsTags returns the tags that a GOFLAGS value sets for every build.
+func goflagsTags(goflags string) []string {
+	var tags []string
+	for _, flag := range strings.Fields(goflags) {
+		if list, ok := strings.CutPrefix(strings.TrimLeft(flag, "-"), "tags="); ok {
+			tags = strings.Split(list, ",")
+		}
+	}
+	return tags
+}
+
+// Constraint returns the condition that a Go file sets for its build besides
+// its name, as one //go:build expression, or "" if there is none. A file that
+// imports "C" needs cgo.
+func Constraint(src []byte) string {
+	if !bytes.Contains(src, []byte("//go:build")) && !bytes.Contains(src, []byte("+build")) && !bytes.Contains(src, []byte(`"C"`)) {
+		return ""
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "", src, parser.ImportsOnly|parser.ParseComments)
+	if file == nil || err != nil && file.Package == token.NoPos {
+		return ""
+	}
+	var all constraint.Expr
+	add := func(expr constraint.Expr) {
+		if all != nil {
+			expr = &constraint.AndExpr{X: all, Y: expr}
+		}
+		all = expr
+	}
+	for _, expr := range constraints(file) {
+		add(expr)
+	}
+	for _, spec := range file.Imports {
+		if spec.Path.Value == `"C"` {
+			add(&constraint.TagExpr{Tag: "cgo"})
+			break
+		}
+	}
+	if all == nil {
+		return ""
+	}
+	return all.String()
 }
 
 func includes(ctx build.Context, src Source) bool {
@@ -125,15 +203,29 @@ func mentionedTags(files ...Source) (custom []string, releases [][]string, needs
 
 func constraints(file *ast.File) []constraint.Expr {
 	var out []constraint.Expr
-	for _, group := range file.Comments {
-		for _, comment := range group.List {
-			if comment.Pos() > file.Package {
-				return out
-			}
-			if expr, err := constraint.Parse(comment.Text); err == nil {
-				out = append(out, expr)
-			}
+	for _, line := range constraintLines(file) {
+		if expr, err := constraint.Parse(line); err == nil {
+			out = append(out, expr)
 		}
 	}
 	return out
+}
+
+// constraintLines returns the lines that decide whether a build has the file:
+// the //go:build line, and only without one the older // +build lines.
+func constraintLines(file *ast.File) []string {
+	var plusBuild []string
+	for _, group := range file.Comments {
+		for _, comment := range group.List {
+			switch {
+			case comment.Pos() > file.Package:
+				return plusBuild
+			case constraint.IsGoBuild(comment.Text):
+				return []string{comment.Text}
+			case constraint.IsPlusBuild(comment.Text):
+				plusBuild = append(plusBuild, comment.Text)
+			}
+		}
+	}
+	return plusBuild
 }

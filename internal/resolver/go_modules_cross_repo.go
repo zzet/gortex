@@ -26,7 +26,11 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 	if caller == "" {
 		caller = cr.goModuleRepos.recording(e)
 	}
-	match := cr.goModuleCandidate(spec[:sep], cr.cachedFindNodesByName(spec[sep+2:]), caller, cr.callerWorkspaceID(e))
+	match := cr.goModuleVersion(e, spec[:sep], cr.cachedFindNodesByName(spec[sep+2:]), caller, cr.callerWorkspaceID(e))
+	if match.open {
+		stats.Unresolved++
+		return ""
+	}
 	if match.node == nil {
 		if isStdlibLike(spec[:sep]) && !trackedGoImport(cr.goModulePaths, spec[:sep]) {
 			e.To = graph.StubID(caller, graph.StubKindStdlib, spec[:sep], spec[sep+2:])
@@ -215,7 +219,7 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 			candidates = cr.graph.FindNodesByName(name)
 			names[name] = candidates
 		}
-		match := cr.goModuleCandidate(spec[:sep], candidates, caller, candidateWorkspaceID(source))
+		match := cr.goModuleVersion(e, spec[:sep], candidates, caller, candidateWorkspaceID(source))
 		if match.node != nil {
 			original := *e
 			original.Meta = maps.Clone(e.Meta)
@@ -495,7 +499,7 @@ func (cr *CrossRepoResolver) resolveGoModuleEdgesLocked(edges []*graph.Edge, sta
 			candidates = cr.cachedFindNodesByName(key[0])
 			names[key] = candidates
 		}
-		match := cr.goModuleCandidate(spec[:sep], candidates, caller, candidateWorkspaceID(source))
+		match := cr.goModuleVersion(e, spec[:sep], candidates, caller, candidateWorkspaceID(source))
 		copy := *e
 		copy.Meta = maps.Clone(e.Meta)
 		if match.node != nil {
@@ -506,7 +510,9 @@ func (cr *CrossRepoResolver) resolveGoModuleEdgesLocked(edges []*graph.Edge, sta
 				continue
 			}
 			copy.CrossRepo, copy.Confidence, copy.ConfidenceLabel, copy.Origin, copy.Tier = false, 0, "", "", ""
-			if isStdlibLike(spec[:sep]) && !trackedGoImport(cr.goModulePaths, spec[:sep]) {
+			if match.open {
+				copy.To = graph.UnresolvedMarker + "extern::" + spec
+			} else if isStdlibLike(spec[:sep]) && !trackedGoImport(cr.goModulePaths, spec[:sep]) {
 				copy.To = graph.StubID(caller, graph.StubKindStdlib, spec[:sep], spec[sep+2:])
 			} else {
 				copy.To = "dep::" + spec
@@ -739,6 +745,16 @@ func (cr *CrossRepoResolver) goModuleCandidate(importPath string, candidates []*
 	return goModuleCandidate(cr.goModules, cr.goModulePaths, importPath, candidates, caller, workspace, cr.crossWorkspaceLookup)
 }
 
+// goModuleVersion is goModuleCandidate for the reference e, with the version of
+// the function that it means.
+func (cr *CrossRepoResolver) goModuleVersion(e *graph.Edge, importPath string, candidates []*graph.Node, caller, workspace string) goModuleMatch {
+	match := cr.goModuleCandidate(importPath, candidates, caller, workspace)
+	if match.node == nil {
+		return match
+	}
+	return match.version(cr.goVersionFor(e, match.node, candidates))
+}
+
 // A module-map demotion does not evict either file, so its old parallel survives
 // ordinary eviction cleanup. Edge identity includes the caller file and line.
 func (cr *CrossRepoResolver) removeRetargetedGoModuleParallels(batch []graph.EdgeReindex) {
@@ -948,7 +964,10 @@ func (cr *CrossRepoResolver) RestoreGoModuleSourceCalls(edges []*graph.Edge) {
 			candidates = cr.graph.FindNodesByName(name)
 			names[name] = candidates
 		}
-		match := cr.goModuleCandidate(spec[:sep], candidates, source.RepoPrefix, candidateWorkspaceID(source))
+		match := cr.goModuleVersion(e, spec[:sep], candidates, source.RepoPrefix, candidateWorkspaceID(source))
+		if match.open {
+			continue
+		}
 		terminal := externalCallPrefix + "dep::" + spec[:sep]
 		if match.node == nil {
 			site := graph.EdgeSite{From: e.From, Line: e.Line, Kind: e.Kind}

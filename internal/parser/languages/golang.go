@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/zzet/gortex/internal/goarity"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -931,6 +932,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// receiver-field-mutation attribution.
 	recvNameByID := map[string]string{}
 	recvTypeByID := map[string]string{}
+	buildConstraint := goarity.Constraint(src)
 	for _, n := range result.Nodes {
 		if packageName != "" && (n.Kind == graph.KindFile || n.Kind == graph.KindFunction ||
 			n.Kind == graph.KindMethod || n.Kind == graph.KindType || n.Kind == graph.KindInterface ||
@@ -939,6 +941,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				n.Meta = map[string]any{}
 			}
 			n.Meta[graph.MetaGoPackage] = packageName
+			if buildConstraint != "" && (n.Kind == graph.KindFile || n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
+				n.Meta[graph.MetaGoBuild] = buildConstraint
+			}
 		}
 		if n.Kind == graph.KindMethod && n.Meta != nil {
 			if rn, _ := n.Meta["recv_name"].(string); rn != "" {

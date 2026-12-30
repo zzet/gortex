@@ -984,6 +984,7 @@ type Resolver struct {
 	goModulePaths             goModulePathIndex
 	goModuleRepos             goModuleRepos
 	goModuleReplacements      map[string][]GoModuleReplacement
+	goBuilds                  goBuilds
 	goModuleReplacementLookup func() map[string][]GoModuleReplacement
 	crossWorkspaceLookup      CrossWorkspaceDepLookup
 	goModuleLookup            func() map[string]string
@@ -6316,6 +6317,10 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 			matches = strings.HasSuffix(dir, "/"+lastPathComponent(importPath)) || dir == importPath || strings.HasSuffix(dir, importPath)
 		}
 		if matches {
+			if c, _ = r.goVersionFor(e, c, candidates); c == nil {
+				stats.Unresolved++
+				return
+			}
 			if preferLocal && crossRepo {
 				if foreignFallback == nil {
 					foreignFallback = c
@@ -7135,6 +7140,12 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			samePkgCount++
 		}
 	}
+	if samePkg != nil && isGoCaller {
+		if samePkg, samePkgCount = r.goVersionFor(e, samePkg, candidates); samePkg == nil {
+			stats.Unresolved++
+			return
+		}
+	}
 	if samePkg != nil {
 		e.To = samePkg.ID
 		stampLocalFunctionPick(e, samePkgCount)
@@ -7155,6 +7166,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			continue
 		}
 		if c.Kind == graph.KindFunction || c.Kind == graph.KindMethod {
+			if c, _ = r.goVersionFor(e, c, candidates); c == nil {
+				break
+			}
 			e.To = c.ID
 			if e.Origin == "" {
 				e.Origin = graph.OriginTextMatched
@@ -7523,6 +7537,10 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 	for _, c := range candidates {
 		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) && r.bareGoNameMeans(e, name, callerGoPkg, c) {
 			if r.dirFor(c.FilePath) == callerDir && (!isGoCaller || !goPackagesConflict(callerGoPkg, r.goPackageForNode(c))) {
+				if c, _ = r.goVersionFor(e, c, candidates); c == nil {
+					stats.Unresolved++
+					return
+				}
 				e.To = c.ID
 				stats.Resolved++
 				return
@@ -7531,6 +7549,9 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 	}
 	for _, c := range candidates {
 		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) && r.bareGoNameMeans(e, name, callerGoPkg, c) {
+			if c, _ = r.goVersionFor(e, c, candidates); c == nil {
+				break
+			}
 			e.To = c.ID
 			stats.Resolved++
 			return

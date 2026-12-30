@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"fmt"
+	"go/build"
 	"iter"
 	"path/filepath"
 	"strings"
@@ -106,7 +107,8 @@ func TestGoModuleExternBindingBoundaries(t *testing.T) {
 			{"constant", map[string]string{"b": "example.org/library"}, []string{"b/lib.go::Hello"}, graph.KindConstant, "dep::example.org/library::Hello"},
 			{"ambiguous", map[string]string{"library": "example.org/library", "fork": "example.org/library"}, []string{"library/lib.go::Hello", "fork/lib.go::Hello"}, graph.KindFunction, "dep::example.org/library::Hello"},
 			{"wrong_module_suffix", map[string]string{"library": "example.org/unrelated"}, []string{"library/lib.go::Hello"}, graph.KindFunction, "dep::example.org/library::Hello"},
-			{"build_tags", map[string]string{"b": "example.org/library"}, []string{"b/hello_linux.go::Hello", "b/hello_darwin.go::Hello"}, graph.KindFunction, "b/hello_darwin.go::Hello"},
+			{"build_tags", map[string]string{"b": "example.org/library"}, []string{"b/hello_plan9.go::Hello", "b/hello_" + build.Default.GOOS + ".go::Hello"}, graph.KindFunction, "b/hello_" + build.Default.GOOS + ".go::Hello"},
+			{"build_tags_elsewhere", map[string]string{"b": "example.org/library"}, []string{"b/hello_plan9.go::Hello", "b/hello_js.go::Hello"}, graph.KindFunction, "unresolved::extern::example.org/library::Hello"},
 			{"nested_module", map[string]string{"b": "example.org", "child": "example.org/library"}, []string{"b/library/lib.go::Hello", "child/lib.go::Hello"}, graph.KindFunction, "child/lib.go::Hello"},
 		} {
 			t.Run(backend+"/"+tc.name, func(t *testing.T) {

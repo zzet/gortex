@@ -74,6 +74,46 @@ func argOfIntoSurvivingOwner(frontier restubFrontier, param *graph.Node, edge *g
 	return &moved
 }
 
+// argOfToOpenCall returns the arg_of edge that another file records into a Go function, or
+// a parameter of it, back at the function's name, if the save decides the call again and it
+// can go elsewhere: the function is gone, or its file has another build constraint now and
+// the call can mean another version of it. nil for any other edge.
+func argOfToOpenCall(frontier restubFrontier, target *graph.Node, edge *graph.Edge) *graph.Edge {
+	if frontier.conservative || target == nil || edge == nil || edge.Kind != graph.EdgeArgOf || !strings.HasSuffix(target.FilePath, ".go") {
+		return nil
+	}
+	owner, _, _ := strings.Cut(target.ID, "#param:")
+	if _, survives := frontier.survivingIDs[owner]; survives && !frontier.rebuilt {
+		return nil
+	}
+	return argOfToName(target, edge)
+}
+
+// argOfToName returns a copy of an arg_of edge into a Go function or a parameter of it
+// that ends at the function's name, in the form a parse of the call gives it. nil for a
+// method: its receiver tells which one is meant.
+func argOfToName(target *graph.Node, edge *graph.Edge) *graph.Edge {
+	owner, _, _ := strings.Cut(target.ID, "#param:")
+	_, name, _ := strings.Cut(owner, "::")
+	if name == "" || strings.Contains(name, ".") {
+		return nil
+	}
+	moved := *edge
+	moved.Meta = maps.Clone(edge.Meta)
+	moved.CrossRepo = false
+	moved.To = graph.UnresolvedMarker + name
+	for _, key := range reuseCarriedMetaKeys {
+		if spec, _ := edge.Meta[key].(string); strings.HasSuffix(spec, "::"+name) {
+			moved.To = graph.UnresolvedMarker + "extern::" + spec
+		}
+	}
+	if positions := graph.ArgPositions(edge); len(positions) > 1 {
+		// As in argOfIntoSurvivingOwner: one edge stands for all of them.
+		moved.Meta[graph.MetaArgPosition] = positions[0]
+	}
+	return &moved
+}
+
 // dataflowOffLostTargets corrects the re-stated dataflow edges whose target the
 // batch replaces too: a field and a function of one saved file, joined by an
 // argument in a file the save does not re-parse. Such an edge is re-stated for
