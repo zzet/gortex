@@ -202,3 +202,26 @@ func TestResolveLuaRequire_FileListedTwice(t *testing.T) {
 	edge.Meta = map[string]any{"roblox_path": "script.Parent.Foo"}
 	assert.Equal(t, "ui/Foo.luau", r.resolveLuaRequire(edge, "", "Foo"))
 }
+
+// A module without a file is a library's only if the repository has nothing of
+// its name. Several matches and a Luau alias leave the call to the name.
+func TestResolveLuaModuleCall_LibraryOrUnknown(t *testing.T) {
+	for module, want := range map[string]string{
+		"pl.path": "", "lib.dup": "own.lua::M.run", "@pkg/Tool": "own.lua::M.run", "@pkg/React": "", "Tool.React": "",
+	} {
+		g := graph.New()
+		for _, file := range []string{"main.lua", "own.lua", "a/lib/dup.lua", "b/lib/dup.lua", "ui/Tool/init.luau", "lib/init.lua"} {
+			seedFile(g, file, "lua")
+		}
+		g.AddNode(&graph.Node{ID: "main.lua::f", Kind: graph.KindFunction, Name: "f", FilePath: "main.lua", Language: "lua"})
+		g.AddNode(&graph.Node{ID: "own.lua::M.run", Kind: graph.KindMethod, Name: "run", FilePath: "own.lua", Language: "lua", Meta: map[string]any{"receiver": "M"}})
+		e := &graph.Edge{From: "main.lua::f", To: "unresolved::*.run", Kind: graph.EdgeCalls, FilePath: "main.lua", Line: 1, Meta: map[string]any{graph.LuaModuleMeta: module}}
+		g.AddEdge(e)
+		New(g).ResolveAll()
+		if want == "" {
+			assert.True(t, graph.IsUnresolvedTarget(e.To), "%s: %s", module, e.To)
+		} else {
+			assert.Equal(t, want, e.To, module)
+		}
+	}
+}

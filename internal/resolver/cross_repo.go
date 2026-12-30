@@ -3088,7 +3088,11 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	// invisible namespace, a shape-conflicted overload) with no
 	// confidence and no origin. The exact-receiver tiers above remain
 	// available to C#.
-	if cr.csharpVerdictCaller(e) {
+	//
+	// Nor does a Lua call through a required module: resolveLuaModuleCall leaves
+	// it open when the module is a library, and a require never leaves its
+	// repository.
+	if cr.csharpVerdictCaller(e) || e.Meta[graph.LuaModuleMeta] != nil {
 		stats.Unresolved++
 		return
 	}

@@ -27,17 +27,61 @@ func isLuaRequireEdge(e *graph.Edge) bool {
 // `<leaf>.luau` file in the repo, refusing on ambiguity. Luau require-by-string
 // paths (`./X`, `../X`, `@self/X`) bind relative to the requiring file.
 func (r *Resolver) resolveLuaRequire(e *graph.Edge, repo, spec string) string {
-	files := luaRepoFiles{byBase: r.luaByBase, repo: repo}
-	if repo != "" {
-		files.prefix = repo + "/"
-	}
+	files := r.luaFiles(repo)
 	if _, isRoblox := e.Meta["roblox_path"]; isRoblox {
 		return resolveLuaRobloxRequire(files, spec)
 	}
 	if isLuauPathRequire(spec) {
-		return resolveLuauPathRequire(files, strings.TrimPrefix(e.From, files.prefix), spec)
+		return resolveLuauPathRequire(files, strings.TrimPrefix(e.FilePath, files.prefix), spec)
 	}
 	return resolveLuaModuleRequire(files, spec)
+}
+
+// resolveLuaModuleCall decides a call whose receiver is a required module
+// (`local x = require("m")`, then `x.name(…)`) and reports whether it did. The
+// call goes to the function that the module's file declares. If the repository
+// has no such file, the function is a library's, and the call stays open. A file
+// that doesn't declare the name often passes on the function of another file, so
+// the rules for names go on from there.
+func (r *Resolver) resolveLuaModuleCall(e *graph.Edge, name string, stats *ResolveStats) bool {
+	spec, _ := e.Meta[graph.LuaModuleMeta].(string)
+	if spec == "" || e.Kind != graph.EdgeCalls {
+		return false
+	}
+	r.ensurePendingDirIndex()
+	repo := r.callerRepoPrefix(e)
+	file := r.resolveLuaRequire(e, repo, spec)
+	if file == "" {
+		if r.luaFiles(repo).mayHave(spec) {
+			return false
+		}
+		stats.Unresolved++
+		return true
+	}
+	target := ""
+	for _, c := range r.cachedFindNodesByNameInRepoForEdge(name, repo, e) {
+		if c.FilePath != file || c.Kind != graph.KindMethod && c.Kind != graph.KindFunction || c.ID == target {
+			continue
+		}
+		if target != "" {
+			return false // two tables of the file have the name
+		}
+		target = c.ID
+	}
+	if target == "" {
+		return false
+	}
+	e.To, e.Origin, e.Confidence = target, graph.OriginASTResolved, 0.95
+	stats.Resolved++
+	return true
+}
+
+func (r *Resolver) luaFiles(repo string) luaRepoFiles {
+	files := luaRepoFiles{byBase: r.luaByBase, repo: repo}
+	if repo != "" {
+		files.prefix = repo + "/"
+	}
+	return files
 }
 
 // luaRepoFiles looks up the Lua files of one repository by their path in it.
@@ -53,6 +97,23 @@ func (f luaRepoFiles) at(p string) string {
 		}
 	}
 	return ""
+}
+
+// mayHave reports a module that got no file although the repository has one of
+// its name: several match, or an alias leads to it.
+func (f luaRepoFiles) mayHave(spec string) bool {
+	if !isLuauPathRequire(spec) {
+		spec = strings.ReplaceAll(spec, ".", "/")
+	}
+	for _, p := range luaFileCandidates(path.Base(spec)) {
+		dir, isInit := strings.CutSuffix(p, "/init"+path.Ext(p))
+		for _, file := range f.byBase[path.Base(p)] {
+			if file.RepoPrefix == f.repo && (!isInit || path.Base(path.Dir(file.FilePath)) == dir) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // uniqueSuffix returns the one file whose path ends with `/`+p, or "". A pass can

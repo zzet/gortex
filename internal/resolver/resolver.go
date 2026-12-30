@@ -7784,6 +7784,9 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
+	if r.resolveLuaModuleCall(e, methodName, stats) {
+		return
+	}
 	if pythonBuiltinReceiverCall(e) {
 		if !r.applyBuiltinIfKnown(e, methodName, stats) {
 			stats.Unresolved++
