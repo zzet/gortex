@@ -34,6 +34,22 @@ enum Color {
 			{"Item.<init>", "Inject", 5},
 			{"Color.Green", "Tag", 8},
 		}},
+		{"partial.cs", NewCSharpExtractor(), `partial class Item {
+    [A] public partial string Name { get; }
+    [B] public partial string Name { get => ""; }
+}`, []site{
+			{"Item.Name", "A", 2},
+			{"Item.Name", "B", 3},
+		}},
+		{"fields.cs", NewCSharpExtractor(), `class Item {
+    [A, B] public int X;
+    [Tag] public int Y, Z;
+}`, []site{
+			{"Item.X", "A", 2},
+			{"Item.X", "B", 2},
+			{"Item.Y", "Tag", 3},
+			{"Item.Z", "Tag", 3},
+		}},
 		{"cli.rs", NewRustExtractor(), `struct Cli {
     #[arg(long)]
     verbose: bool,
@@ -68,6 +84,12 @@ enum class Mode {
 			{"Item.run", "Suppress", 8},
 			{"Item", "Suppress", 11},
 			{"Mode", "Label", 16},
+		}},
+		{"box.kt", NewKotlinExtractor(), `@Key class Box(
+    @Key val key: String)
+`, []site{
+			{"Box", "Key", 1},
+			{"Box", "Key", 2},
 		}},
 		{"use.swift", NewSwiftExtractor(), `@testable import Core
 @MainActor
