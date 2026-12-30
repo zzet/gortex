@@ -55,7 +55,7 @@ var extractorVersions = map[string]int{
 	"mql":        2,  // the arguments of a call are counted without comments and without the commas in template arguments (was: unversioned, the implicit baseline 1)
 	"thrift":     2,  // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     4,  // signatures are the declared header with its real parameter list; every clause of a function records its calls, including `, do:` clauses, and same-named functions of separate top-level `defimpl` or `defprotocol` blocks keep their own node (was: Phoenix plug and HEEx component edges are emitted in a stable order)
-	"haskell":    3,  // the arrow of a type signature is no function, so `area :: a -> Double` no longer adds a function called a (was: two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1))
+	"haskell":    4,  // an operator definition such as `a ~~> b = ...` is named after its operator (was: the arrow of a type signature is no function, so `area :: a -> Double` no longer adds a function called a (was: two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)))
 	"groovy":     2,  // a method is named by its own name, not by the return type before it, so `List<String> names()` is the function names (was: unversioned, the implicit baseline 1)
 	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
@@ -161,6 +161,7 @@ var extractorRestateVersions = map[string]int{
 	"rust":   16, // replace Rust links from the previous resolution rules
 	"php":    10, // drop calls on parent that an earlier save bound to self
 	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
+	"cpp":    12, // drop calls on temporaries and through aliases that ended at a method of another class
 	"lua":    2,  // drop requires that ended outside the repository
 	"luau":   2,  // drop requires that ended outside the repository
 }
