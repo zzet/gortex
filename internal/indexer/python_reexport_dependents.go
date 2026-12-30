@@ -158,7 +158,9 @@ func (idx *Indexer) parkPythonReexportDependents(changes []resolver.PythonReexpo
 			parkPythonReexportReference(e)
 			moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: old})
 			callers = append(callers, e.FilePath)
-			parked[reuseIdentifier(graph.UnresolvedName(e.To))] = struct{}{}
+			name := reuseIdentifier(graph.UnresolvedName(e.To))
+			parked[name] = struct{}{}
+			idx.notePythonReexportReader(e.FilePath, append([]string{name}, importAliasOf(e)...), []string{old})
 		}
 	}
 	if len(moves) == 0 {
@@ -167,7 +169,6 @@ func (idx *Indexer) parkPythonReexportDependents(changes []resolver.PythonReexpo
 	// A deletion parks before the batch's own files are read, so a caller
 	// saved in it sees these references open: they are no carry-over.
 	batch.recordPythonReexportNames(parked)
-	idx.notePythonReexportReaders(callers, parked)
 	batch.recordExportsChanged()
 	batch.recordDropped(idx.applyParkingReindexes(moves))
 	return appendUniqueSorted(nil, callers...)
@@ -225,7 +226,7 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 		return nil, nil
 	}
 	var moves []graph.EdgeReindex
-	var callers, readers []string
+	var callers []string
 	var names map[string]struct{}
 	var reexporters map[string][]pythonReexporter
 	for _, ch := range changes {
@@ -243,6 +244,16 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 			names[name] = struct{}{}
 		}
 		changed := map[string]struct{}{ch.Init.ID: {}}
+		var targets []string // what the woken references bind to now, looked up once
+		noteReader := func(e *graph.Edge) {
+			if targets == nil {
+				targets = []string{}
+				for _, n := range idx.resolver.PythonReexportAddedTargets([]resolver.PythonReexportChange{ch}) {
+					targets = append(targets, n.ID)
+				}
+			}
+			idx.notePythonReexportReader(e.FilePath, append(slices.Clip(spelled), importAliasOf(e)...), targets)
+		}
 		spellsName := make(map[string]bool, len(named))
 		for _, id := range named {
 			spellsName[id] = true
@@ -258,7 +269,7 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 					// line whose edge another reference kept, or one added
 					// while it was missing: read again, its file decides it.
 					if spellsName[id] && stringMeta(e.Meta, graph.PyReexportStubMeta) == "" {
-						readers = append(readers, e.FilePath)
+						noteReader(e)
 					}
 					continue
 				}
@@ -268,10 +279,10 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 					moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: old})
 				}
 				callers = append(callers, e.FilePath)
+				noteReader(e)
 			}
 		}
 	}
-	idx.notePythonReexportReaders(append(callers, readers...), names)
 	if len(moves) > 0 {
 		batch.recordExportsChanged()
 		batch.recordDropped(idx.applyParkingReindexes(moves))
@@ -413,37 +424,62 @@ func pythonReexportSourceIs(src, dir string) bool {
 	return p != "" && (dir == p || strings.HasSuffix(dir, "/"+p))
 }
 
+// importAliasOf returns the local name an import binding gives its name
+// (`from pkg.sub import fetch as get`): the file's calls spell it, so they
+// are decided anew with the binding.
+func importAliasOf(e *graph.Edge) []string {
+	if e == nil || e.Kind != graph.EdgeImports {
+		return nil
+	}
+	if alias := stringMeta(e.Meta, "import_alias"); alias != "" {
+		return []string{alias}
+	}
+	return nil
+}
+
 func stringValue(v any) string {
 	s, _ := v.(string)
 	return s
 }
 
-// notePythonReexportReaders keeps the files of the references a save parked
-// or woke, to be read again from source before the batch ends. The graph
-// keeps one edge for the references of a function that land on one
-// definition on one line (`fetch(x) + load(y)` with fetch re-exporting load,
-// or two names re-exporting it), and the stamps of only one of them, so
-// moving that edge cannot stand for the others. Read again, the file has
-// every reference back and decides its links as a fresh index does.
-func (idx *Indexer) notePythonReexportReaders(files []string, names map[string]struct{}) {
-	noted := false
-	for _, file := range files {
-		if file == "" || !idx.ownGraphPath(file) { // another repository's save decides its own
-			continue
-		}
-		if idx.pythonReexportReaders == nil {
-			idx.pythonReexportReaders = make(map[string]struct{})
-		}
-		idx.pythonReexportReaders[file] = struct{}{}
-		noted = true
-	}
-	if !noted || len(names) == 0 {
+// pythonReexportReader is what a save parked or woke in one reader: the names
+// its references spell (pythonReexportPlaceholders spells a woken one after
+// every package that re-exports it) and the definitions they were bound to
+// before the save, or bind to after it.
+type pythonReexportReader struct {
+	names, targets map[string]struct{}
+}
+
+// notePythonReexportReader keeps the file of a reference a save parked or
+// woke, to be read again from source before the batch ends, with the names
+// and definitions of that reference. The graph keeps one edge for the
+// references of a function that land on one definition on one line
+// (`fetch(x) + load(y)` with fetch re-exporting load, or two names
+// re-exporting it), and the stamps of only one of them, so moving that edge
+// cannot stand for the others. Read again, the file has every reference back
+// and decides those links as a fresh index does.
+func (idx *Indexer) notePythonReexportReader(file string, names, targets []string) {
+	if file == "" || !idx.ownGraphPath(file) { // another repository's save decides its own
 		return
 	}
-	if idx.pythonReexportRereadNames == nil {
-		idx.pythonReexportRereadNames = make(map[string]struct{}, len(names))
+	if idx.pythonReexportReaders == nil {
+		idx.pythonReexportReaders = make(map[string]*pythonReexportReader)
 	}
-	maps.Copy(idx.pythonReexportRereadNames, names)
+	r := idx.pythonReexportReaders[file]
+	if r == nil {
+		r = &pythonReexportReader{names: make(map[string]struct{}), targets: make(map[string]struct{})}
+		idx.pythonReexportReaders[file] = r
+	}
+	for _, name := range names {
+		if name != "" {
+			r.names[name] = struct{}{}
+		}
+	}
+	for _, id := range targets {
+		if id != "" && !graph.IsUnresolvedTarget(id) {
+			r.targets[id] = struct{}{}
+		}
+	}
 }
 
 func (idx *Indexer) ownGraphPath(file string) bool {
@@ -470,41 +506,64 @@ func (idx *Indexer) readersOfPythonReexports() []string {
 	if idx.repoPrefix != "" {
 		prefix = idx.repoPrefix + "/"
 	}
-	readers := make(map[string]struct{}, len(kept))
-	for file := range kept {
+	readers := make(map[string]*pythonReexportReader, len(kept))
+	for file, r := range kept {
 		abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(strings.TrimPrefix(file, prefix))))
 		if idx.importerOnDisk(abs) {
-			readers[abs] = struct{}{}
+			readers[abs] = r
 		}
 	}
 	if len(readers) == 0 {
 		return nil
 	}
 	if idx.pythonReexportRereads == nil {
-		idx.pythonReexportRereads = make(map[string]struct{}, len(readers))
+		idx.pythonReexportRereads = make(map[string]*pythonReexportReader, len(readers))
 	}
-	maps.Copy(idx.pythonReexportRereads, readers)
-	required := maps.Clone(readers)
-	maps.Copy(required, idx.passMustRead)
+	required := maps.Clone(idx.passMustRead)
+	if required == nil {
+		required = make(map[string]struct{}, len(readers))
+	}
+	for abs, r := range readers {
+		if prev := idx.pythonReexportRereads[abs]; prev != nil {
+			maps.Copy(prev.names, r.names)
+			maps.Copy(prev.targets, r.targets)
+		} else {
+			idx.pythonReexportRereads[abs] = r
+		}
+		required[abs] = struct{}{}
+	}
 	idx.passMustRead = required
 	return slices.Sorted(maps.Keys(readers))
 }
 
-// pythonReexportRereadNamesFor returns, for a reader read again in this pass,
-// the names whose earlier links and open references it must not keep: the
-// names the saves parked or woke, and every name the file's fresh references
-// spell on a line with one of them. One edge stood for the references of a
-// line that land on one definition, so its earlier binding may belong to
-// another of them, and its open row may hide one that is no carry-over. The
-// line's references are then resolved together, as in a fresh index. Its
-// other links stay. Nil for any other file.
-func (idx *Indexer) pythonReexportRereadNamesFor(absPath string, fresh []*graph.Edge) map[string]struct{} {
-	if _, reread := idx.pythonReexportRereads[filepath.Clean(absPath)]; !reread || len(idx.pythonReexportRereadNames) == 0 {
+// pythonReexportRereadDrop is what a reader read again in this pass drops
+// from its reuse (pythonReexportRereadDropFor).
+type pythonReexportRereadDrop struct {
+	// names are the names its own parked or woken references spell: their
+	// earlier links are decided anew.
+	names map[string]struct{}
+	// shared are the other names its fresh references spell on a line with
+	// one of names. One edge stood for the references of a line that land on
+	// one definition, so the earlier link of such a name is dropped when it
+	// is one of targets, the definitions the parked or woken references were
+	// bound to before the save or bind to after it.
+	shared, targets map[string]struct{}
+	// lines are the fresh lines that spell one of names, by caller.
+	lines map[pythonReexportSite]struct{}
+}
+
+// pythonReexportSite is a line of a caller.
+type pythonReexportSite struct {
+	from string
+	line int
+}
+
+// pythonReexportRereadDropFor returns, for a reader read again in this pass,
+// what it drops from its reuse. Its other links stay. Nil for any other file.
+func (idx *Indexer) pythonReexportRereadDropFor(absPath string, fresh []*graph.Edge) *pythonReexportRereadDrop {
+	r := idx.pythonReexportRereads[filepath.Clean(absPath)]
+	if r == nil || len(r.names) == 0 {
 		return nil
-	}
-	type site struct {
-		from string
-		line int
 	}
 	refName := func(e *graph.Edge) string {
 		if e == nil || (e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeImports) || !graph.IsUnresolvedTarget(e.To) {
@@ -512,45 +571,59 @@ func (idx *Indexer) pythonReexportRereadNamesFor(absPath string, fresh []*graph.
 		}
 		return reuseIdentifier(graph.UnresolvedName(e.To))
 	}
-	lines := make(map[site]struct{})
+	lines := make(map[pythonReexportSite]struct{})
 	for _, e := range fresh {
-		if _, named := idx.pythonReexportRereadNames[refName(e)]; named {
-			lines[site{e.From, e.Line}] = struct{}{}
+		if _, named := r.names[refName(e)]; named {
+			lines[pythonReexportSite{e.From, e.Line}] = struct{}{}
 		}
 	}
-	names := maps.Clone(idx.pythonReexportRereadNames)
+	drop := &pythonReexportRereadDrop{names: r.names, targets: r.targets, lines: lines}
 	for _, e := range fresh {
-		if _, shared := lines[site{e.From, e.Line}]; shared {
-			if name := refName(e); name != "" {
-				names[name] = struct{}{}
+		if _, onLine := lines[pythonReexportSite{e.From, e.Line}]; !onLine {
+			continue
+		}
+		if name := refName(e); name != "" {
+			if _, own := r.names[name]; !own {
+				if drop.shared == nil {
+					drop.shared = make(map[string]struct{})
+				}
+				drop.shared[name] = struct{}{}
 			}
 		}
 	}
-	return names
+	return drop
 }
 
-// dropReuseOfNames drops the earlier links of these names from reuse.
-func dropReuseOfNames(reuse map[reuseKey]*reuseVal, names map[string]struct{}) {
-	for key := range reuse {
-		if _, ok := names[key.name]; ok {
+// apply drops the earlier links the reader decides anew from reuse.
+func (d *pythonReexportRereadDrop) apply(reuse map[reuseKey]*reuseVal) {
+	for key, val := range reuse {
+		if _, own := d.names[key.name]; own {
 			poisonReuse(reuse, key)
+			continue
+		}
+		if _, shared := d.shared[key.name]; shared && val != nil {
+			if _, target := d.targets[val.to]; target {
+				poisonReuse(reuse, key)
+			}
 		}
 	}
 }
 
-// savedNotReread reports whether absPath is read as a file the batch saved,
-// not read again for another file's sake: the importer of an added file
-// (forcedReparse) and the reader of a changed re-export
-// (pythonReexportRereads) are not the body an overtaken attempt read.
-func (idx *Indexer) savedNotReread(absPath string) bool {
-	if _, forced := idx.forcedReparse[absPath]; forced {
-		return false
-	}
-	_, reread := idx.pythonReexportRereads[filepath.Clean(absPath)]
-	return !reread
+// pendingNames are the names whose open references of the reader are no
+// carry-over: its own and those it shares a line with.
+func (d *pythonReexportRereadDrop) pendingNames() map[string]struct{} {
+	names := maps.Clone(d.names)
+	maps.Copy(names, d.shared)
+	return names
 }
 
-// endPythonReexportRereads forgets the pass's readers and names.
+// readsBody reports whether absPath is the file the point attempt saved
+// (bodyPath), whose read is the body an overtaken attempt read.
+func (b *reparsePendingEnrichmentBatch) readsBody(absPath string) bool {
+	return b != nil && b.bodyPath != "" && filepath.Clean(absPath) == b.bodyPath
+}
+
+// endPythonReexportRereads forgets the readers noted and read again.
 func (idx *Indexer) endPythonReexportRereads() {
-	idx.pythonReexportReaders, idx.pythonReexportRereads, idx.pythonReexportRereadNames = nil, nil, nil
+	idx.pythonReexportReaders, idx.pythonReexportRereads = nil, nil
 }

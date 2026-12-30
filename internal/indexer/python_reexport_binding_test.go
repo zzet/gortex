@@ -25,6 +25,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // A name a package's __init__.py re-exports binds to its definition, bare
@@ -797,6 +798,22 @@ func TestPythonReexportEachSaveMatchesFreshIndex(t *testing.T) {
 				{"pkg/sub/__init__.py": sub},
 				{"pkg/sub/__init__.py": sub + "from .impl import load as get\n"},
 			}},
+		// The caller's import gives the name another local name, and calls it
+		// in a function and at module level.
+		{name: "aliased by the caller",
+			files: map[string]string{
+				"app/use.py": "from pkg.sub import fetch as get\n\n\nclass fetch:\n    pass\n\n\ndef use():\n    return get(\"u\")\n\n\nx = get(\"m\")\n",
+			},
+			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
+		// A method chain on the line of a re-exported call, and the same
+		// methods on another line: only the line's links are decided anew.
+		{name: "a method chain on the line of a re-exported call",
+			files: map[string]string{
+				"app/use.py": "from pkg.sub import fetch\n\n\nclass Query:\n    def where(self, x):\n        return self\n\n\n" +
+					"def select(x):\n    return Query()\n\n\n" +
+					"def use():\n    q = select(1).where(2)\n    return fetch(select(\"u\").where(\"v\")), q\n",
+			},
+			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
 		{name: "a re-export cycle on one line",
 			files: map[string]string{
 				"pkg/sub/__init__.py": sub + "from other import get as again\n",
@@ -920,6 +937,67 @@ func TestPythonReexportReaderKeepsItsOtherLinks(t *testing.T) {
 	}
 }
 
+// A reader decides anew only the links of the names a save parked or woke,
+// and of the other names of their line that were bound to the same
+// definition. Here the calls of a method chain on the line of the re-exported
+// call, and on another line, were confirmed by the type check, and keep that
+// after the re-export goes and comes back.
+func TestPythonReexportReaderKeepsConfirmedLinksOnTheLine(t *testing.T) {
+	const sub = "from .impl import load as fetch\n"
+	files := map[string]string{
+		"pkg/__init__.py":     "",
+		"pkg/sub/__init__.py": sub,
+		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+		"app/use.py": "from pkg.sub import fetch\n\n\nclass Query:\n    def where(self, x):\n        return self\n\n\n" +
+			"def select(x):\n    return Query()\n\n\n" +
+			"def use():\n    q = select(1).where(2)\n    return fetch(select(\"u\").where(\"v\")), q\n",
+	}
+	const reexported = "repo/pkg/sub/impl.py::load"
+	confirmedOf := func(store graph.Store) []string {
+		var out []string
+		for _, e := range store.GetOutEdges("repo/app/use.py::use") {
+			if e.Kind == graph.EdgeCalls && e.To != reexported && e.Origin == "lsp_resolved" {
+				out = append(out, fmt.Sprintf("%s@%d", e.To, e.Line))
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", storeKind, batch), func(t *testing.T) {
+				dir := t.TempDir()
+				for rel, body := range files {
+					writeFileMk(t, filepath.Join(dir, rel), body)
+				}
+				store, idx := indexPythonRepo(t, storeKind, dir)
+				var calls []*graph.Edge
+				for _, e := range store.GetOutEdges("repo/app/use.py::use") {
+					if e.Kind == graph.EdgeCalls && e.To != reexported && !graph.IsUnresolvedTarget(e.To) {
+						semantic.ConfirmEdge(e, "pyright")
+						calls = append(calls, e)
+					}
+				}
+				if persister, ok := store.(graph.EdgeMetaBatchPersister); ok {
+					persister.PersistEdgeAttributesBatch(calls)
+				}
+				before := confirmedOf(store)
+				require.Len(t, before, 4, "select and where on both lines")
+				for _, body := range []string{"# fetch is gone\n", sub} {
+					writeFileMk(t, filepath.Join(dir, "pkg/sub/__init__.py"), body)
+					if batch {
+						_, err := idx.IncrementalReindexPaths(dir, []string{"pkg/sub/__init__.py"})
+						require.NoError(t, err)
+					} else {
+						require.NoError(t, idx.IndexFile(filepath.Join(dir, "pkg/sub/__init__.py")))
+					}
+					assert.Equal(t, before, confirmedOf(store), "after %q", body)
+				}
+			})
+		}
+	}
+}
+
 // An __init__.py read in the pass's last round, as the importer of an added
 // file, can park too; the files it parks are still read in that pass.
 func TestPythonReexportReadersOfTheLastRound(t *testing.T) {
@@ -965,7 +1043,7 @@ func TestPythonReexportReaderIsNotTheBodyRead(t *testing.T) {
 			_, idx := indexPythonRepo(t, storeKind, dir)
 			init := filepath.Join(dir, "pkg/sub/__init__.py")
 			writeFileMk(t, init, "# fetch is gone\n")
-			mb := &reparsePendingEnrichmentBatch{overtaken: func() bool { return false }}
+			mb := &reparsePendingEnrichmentBatch{overtaken: func() bool { return false }, bodyPath: filepath.Clean(init)}
 			idx.reindexIncrementalFilesBatched([]string{init}, nil, mb, false)
 			require.NotNil(t, mb.bodyRead.info)
 			assert.Equal(t, "__init__.py", mb.bodyRead.info.Name())
@@ -997,7 +1075,7 @@ func TestPythonReexportReaderInTheFallbackIsNotTheBodyRead(t *testing.T) {
 			init := filepath.Join(dir, "pkg/sub/__init__.py")
 			const removed = "# fetch is gone\n"
 			writeFileMk(t, init, removed)
-			mb := &reparsePendingEnrichmentBatch{overtaken: func() bool { return false }}
+			mb := &reparsePendingEnrichmentBatch{overtaken: func() bool { return false }, bodyPath: filepath.Clean(init)}
 			idx.reindexIncrementalFilesBatched([]string{init}, nil, mb, false)
 			idx.SetContentSource(nil)
 			fallback := logs.FilterMessage("indexer: reconcile phase complete").FilterField(zap.String("phase", "chunk_fallback_parse_apply")).All()

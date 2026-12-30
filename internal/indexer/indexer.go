@@ -748,16 +748,15 @@ type Indexer struct {
 	// of those added files by graph path (added_importers.go).
 	addedImporters map[string]struct{}
 	addedNodes     map[string][]*graph.Node
-	// pythonReexportReaders are the graph paths of the files whose references
-	// a save parked or woke for a Python re-export, until
-	// readersOfPythonReexports takes them (python_reexport_dependents.go).
-	pythonReexportReaders map[string]struct{}
-	// pythonReexportRereads are the readers taken so far in this pass
-	// (absolute, cleaned), and pythonReexportRereadNames the names those saves
-	// parked or woke: such a reader keeps its reuse, except for these names
-	// (pythonReexportRereadNamesFor).
-	pythonReexportRereads     map[string]struct{}
-	pythonReexportRereadNames map[string]struct{}
+	// pythonReexportReaders are the files whose references a save parked or
+	// woke for a Python re-export, by graph path, with the names and
+	// definitions of those references, until readersOfPythonReexports takes
+	// them (python_reexport_dependents.go). pythonReexportRereads are the
+	// readers taken so far in this pass (absolute, cleaned): such a reader
+	// keeps its reuse, except for what pythonReexportRereadDropFor drops. Both
+	// are set and cleared by the batch, under the repository lane.
+	pythonReexportReaders map[string]*pythonReexportReader
+	pythonReexportRereads map[string]*pythonReexportReader
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6314,9 +6313,9 @@ func (idx *Indexer) indexFile(
 		pruneBuiltinReuse(reuseIdx)
 		priorUnresolved = nil
 	}
-	if names := idx.pythonReexportRereadNamesFor(absPath, result.Edges); len(names) > 0 {
-		dropReuseOfNames(reuseIdx, names)
-		priorUnresolved = pendingWithoutAddedNames(priorUnresolved, names)
+	if drop := idx.pythonReexportRereadDropFor(absPath, result.Edges); drop != nil {
+		drop.apply(reuseIdx)
+		priorUnresolved = pendingWithoutAddedNames(priorUnresolved, drop.pendingNames())
 	}
 
 	// We hold a usable result: evict the old state now, then add the
@@ -6688,7 +6687,7 @@ func (idx *Indexer) indexFile(
 	// the fileMtimes map and IsStale / TrackedFileState all key on the
 	// slash form.
 	fallbackObservation.next(patchMtimes)
-	if markerBatch != nil && idx.savedNotReread(absPath) {
+	if markerBatch.readsBody(absPath) {
 		markerBatch.bodyRead = readVersion
 	}
 	if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
@@ -8303,10 +8302,12 @@ type incrementalPathMode struct {
 	stopped                func() bool
 	// hold lets a watcher point attempt park its catch-up (catchup_carry.go);
 	// nil runs it to the end. carried and overtaken are its per-apply halves:
-	// the parked evidence this apply joins, and whether a newer edit is queued.
+	// the parked evidence this apply joins, and whether a newer edit is queued,
+	// with the file the edit saved (absolute, cleaned).
 	hold      *catchupHold
 	carried   *reparsePendingEnrichmentBatch
 	overtaken func() bool
+	bodyPath  string
 }
 
 // indexedFilesAbsentFromDisk returns the repo-relative keys of files the graph

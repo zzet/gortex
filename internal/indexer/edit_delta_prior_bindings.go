@@ -94,11 +94,8 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 		// the file, and a forced re-parse that drops resolutions must not
 		// short-cut its resolution. A deletion importer keeps the reuse of
 		// keys the deletion did not poison. The importer of an added file has
-		// its confirmed links in the reuse and looks the others up again. A
-		// reader of a changed Python re-export keeps its reuse, but one edge
-		// stood for several references of a line there, so a binding carried
-		// by position could belong to another of them.
-		if stage.reuse == nil || stage.importsAdded || stage.pythonReexportReread ||
+		// its confirmed links in the reuse and looks the others up again.
+		if stage.reuse == nil || stage.importsAdded ||
 			csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
 			continue
 		}
@@ -147,6 +144,13 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 					continue
 				}
 				key := refKey{from: node.ID, kind: edge.Kind, rel: edge.Line - node.StartLine}
+				// A reader of a changed Python re-export keeps its reuse, but
+				// one edge stood for several references of a line that spells
+				// a name the save parked or woke, so a binding carried there by
+				// position could belong to another of them.
+				if _, reread := stage.pythonReexportLines[pythonReexportSite{node.ID, now.StartLine + key.rel}]; reread {
+					continue
+				}
 				if edge.Meta[graph.JSBindingNameMeta] != nil || edge.Meta[graph.JSBindingModuleMeta] != nil {
 					// Remember the site: a bare call there must not take a
 					// same-line member call's binding instead.

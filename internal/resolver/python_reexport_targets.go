@@ -26,6 +26,18 @@ type PythonReexportChange struct {
 // (the same package at the root and under src/) is followed through the
 // changed __init__ alone.
 func (r *Resolver) PythonReexportPriorTargets(changes []PythonReexportChange) []*graph.Node {
+	return r.pythonReexportTargets(changes, false)
+}
+
+// PythonReexportAddedTargets returns the definitions the names a save
+// re-exports anew (Added) lead to now: each saved __init__'s re-exports,
+// followed through the other packages as they are now. A reference woken for
+// one of them binds to one of these.
+func (r *Resolver) PythonReexportAddedTargets(changes []PythonReexportChange) []*graph.Node {
+	return r.pythonReexportTargets(changes, true)
+}
+
+func (r *Resolver) pythonReexportTargets(changes []PythonReexportChange, added bool) []*graph.Node {
 	if r == nil || len(changes) == 0 {
 		return nil
 	}
@@ -48,16 +60,25 @@ func (r *Resolver) PythonReexportPriorTargets(changes []PythonReexportChange) []
 	seen := make(map[string]struct{})
 	var out []*graph.Node
 	for _, ch := range changes {
-		if ch.Init == nil || len(ch.Prior) == 0 {
+		init, names := ch.Init, ch.Names
+		if init == nil {
 			continue
 		}
-		prior := *ch.Init
-		prior.Meta = map[string]any{graph.PyReexportsMeta: ch.Prior}
+		if added {
+			names = ch.Added
+		} else {
+			if len(ch.Prior) == 0 {
+				continue
+			}
+			prior := *ch.Init
+			prior.Meta = map[string]any{graph.PyReexportsMeta: ch.Prior}
+			init = &prior
+		}
 		// The lookup reads the language of the edge's source for its name
 		// scope: the __init__ file stands in for the callers.
 		probe := &graph.Edge{From: ch.Init.ID, FilePath: ch.Init.FilePath, Kind: graph.EdgeCalls}
-		for _, name := range ch.Names {
-			match, _ := r.pythonReexportedNode(probe, []*graph.Node{&prior}, name, ch.Init.RepoPrefix)
+		for _, name := range names {
+			match, _ := r.pythonReexportedNode(probe, []*graph.Node{init}, name, ch.Init.RepoPrefix)
 			if match == nil {
 				continue
 			}

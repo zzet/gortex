@@ -354,6 +354,9 @@ func (idx *Indexer) applyAndRunCatchup(
 	defer observation.close()
 	if hold != nil {
 		mode.overtaken = hold.overtaken
+		if hold.landing != nil {
+			mode.bodyPath = filepath.Clean(hold.landing.path)
+		}
 	}
 	result, receipt, batch, err := idx.incrementalReindexPathsWithReceiptMode(root, paths, mode)
 	fanout := observation.close()
@@ -377,7 +380,7 @@ func (idx *Indexer) applyAndRunCatchup(
 		}
 		return result, err
 	}
-	mode.carried, mode.overtaken = nil, nil
+	mode.carried, mode.overtaken, mode.bodyPath = nil, nil, ""
 	work := &catchupWork{result: result, receipt: receipt, batch: batch, mode: mode, since: time.Now(), start: start, fanout: fanout,
 		goModChanged: touchesGoModule(paths), wholeRepo: len(paths) == 0}
 	if hold != nil && hold.landing != nil {

@@ -337,7 +337,11 @@ type reparsePendingEnrichmentBatch struct {
 	// again before its version check (incrementalPathMode.overtaken).
 	overtaken     func() bool
 	bodyOvertaken bool
-	bodyRead      fileReadVersion // of the last single-file apply
+	bodyRead      fileReadVersion // of the last single-file apply of bodyPath
+	// bodyPath is the file the point attempt saved (catchupLanding.path,
+	// cleaned). Another file the batch reads, such as the importer of an
+	// added file or the reader of a changed re-export, is not its body.
+	bodyPath string
 	// csharpDependentsResolved is set once reresolveCSharpGlobalUsingDependents
 	// ran a pass over the changed files too, before their catch-up.
 	csharpDependentsResolved bool

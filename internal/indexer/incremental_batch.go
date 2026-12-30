@@ -60,11 +60,12 @@ type incrementalBatchStage struct {
 	importsAdded           bool // read again because it imports an added file (added_importers.go)
 	reuse                  map[reuseKey]*reuseVal
 	reexportWaits          map[reuseKey]*reuseVal // takePythonReexportWaits: kept apart from reuse
-	// pythonReexportReread marks a reader of a changed re-export read again
-	// (pythonReexportRereadNamesFor): it keeps its reuse, but carries no
-	// prior binding by position (stagePriorBindings).
-	pythonReexportReread bool
-	priorPending         []*graph.Edge
+	// pythonReexportLines are, for a reader of a changed re-export read
+	// again (pythonReexportRereadDropFor), the lines that spell a name the
+	// save parked or woke: it keeps its reuse, but carries no prior binding
+	// by position on them (stagePriorBindings).
+	pythonReexportLines map[pythonReexportSite]struct{}
+	priorPending        []*graph.Edge
 	// rustMount records prior Rust #[path] mount edges observed in this
 	// stage's prior out-edges during the capture read.
 	rustMount bool
@@ -239,10 +240,13 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		}
 	}
 	// The importers of an added file join the forced files until the batch ends
-	// (added_importers.go).
+	// (added_importers.go). So do the readers of a changed Python re-export: a
+	// deletion chunk notes them before the pass that reads them, and one that
+	// fails returns before it.
 	defer func(prior map[string]struct{}) {
 		idx.forcedReparse, idx.addedFiles, idx.passMustRead = prior, nil, nil
 		idx.addedImporters, idx.addedNodes = nil, nil
+		idx.endPythonReexportRereads()
 	}(idx.forcedReparse)
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
@@ -813,7 +817,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 			readFailed = append(readFailed, filePath)
 		}
 	}
-	if markerBatch != nil && markerBatch.overtaken != nil && len(receipts) == 1 && idx.savedNotReread(receipts[0].absPath) {
+	if markerBatch != nil && markerBatch.overtaken != nil && len(receipts) == 1 && markerBatch.readsBody(receipts[0].absPath) {
 		markerBatch.bodyRead = receipts[0].readVersion
 	}
 	freshPaths, stalePaths := idx.recordFileReadVersionsBatched(receipts)
@@ -1222,10 +1226,10 @@ func (idx *Indexer) commitIncrementalStages(
 		added.dropReuseOfMoreReferences(stage.reuse, extractionEdges(stage.result))
 		added.dropLineReuse(idx.deletionImporterLines[filepath.Clean(stage.absPath)])
 		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, added.owners)
-		if names := idx.pythonReexportRereadNamesFor(stage.absPath, extractionEdges(stage.result)); len(names) > 0 {
-			stage.pythonReexportReread = true
-			dropReuseOfNames(stage.reuse, names)
-			stage.priorPending = pendingWithoutAddedNames(stage.priorPending, names)
+		if drop := idx.pythonReexportRereadDropFor(stage.absPath, extractionEdges(stage.result)); drop != nil {
+			stage.pythonReexportLines = drop.lines
+			drop.apply(stage.reuse)
+			stage.priorPending = pendingWithoutAddedNames(stage.priorPending, drop.pendingNames())
 		}
 	}
 	markerBatch.reopenFiles(reopened)
