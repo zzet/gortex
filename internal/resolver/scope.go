@@ -488,7 +488,7 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 	if rt := edgeReceiverType(e); rt != "" && rt != enclosing {
 		return nil
 	}
-	matchClass := func(cls string) *graph.Node {
+	matchClass := func(cls string, sameFileOnly bool) *graph.Node {
 		var fallback *graph.Node
 		for _, c := range candidates {
 			if c.Kind != graph.KindMethod {
@@ -500,14 +500,14 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 			if c.FilePath == caller.FilePath {
 				return c
 			}
-			if fallback == nil {
+			if !sameFileOnly && fallback == nil {
 				fallback = c
 			}
 		}
 		return fallback
 	}
-	matchHierarchy := func(start string) *graph.Node {
-		if c := matchClass(start); c != nil {
+	matchHierarchy := func(start string, sameFileStart bool) *graph.Node {
+		if c := matchClass(start, sameFileStart); c != nil {
 			return c
 		}
 		visited := map[string]struct{}{start: {}}
@@ -521,7 +521,7 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 				break
 			}
 			visited[parent] = struct{}{}
-			if c := matchClass(parent); c != nil {
+			if c := matchClass(parent, false); c != nil {
 				return c
 			}
 			current = parent
@@ -529,11 +529,15 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 		return nil
 	}
 	// Pass 1 & 2: enclosing class and its super-class chain.
-	if c := matchHierarchy(enclosing); c != nil {
+	// An enclosing class (including an anonymous class whose `T$anon@L` name
+	// is only unique within one file) lives in the caller's file, so never
+	// fall back to a same-named class in another file for `start`.
+	if c := matchHierarchy(enclosing, true); c != nil {
 		return c
 	}
 	// Pass 3: lexically enclosing outer classes (for anonymous and nested
-	// classes) and their super-class chains.
+	// classes) and their super-class chains. Lexically enclosing classes are
+	// always in the caller's file.
 	visitedOuter := map[string]struct{}{enclosing: {}}
 	current := enclosing
 	for hops := 0; hops < 8; hops++ {
@@ -545,7 +549,7 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 			break
 		}
 		visitedOuter[outer] = struct{}{}
-		if c := matchHierarchy(outer); c != nil {
+		if c := matchHierarchy(outer, true); c != nil {
 			return c
 		}
 		current = outer
@@ -644,17 +648,19 @@ func receiverEquals(candidate *graph.Node, name string) bool {
 // looking at the child class's MetaScopeParentClass stamp on its
 // graph node.
 func (r *Resolver) javaParentClass(caller *graph.Node, child string) string {
-	return r.javaTypeMeta(caller, child, MetaScopeParentClass)
+	return r.javaTypeMeta(caller, child, MetaScopeParentClass, false)
 }
 
 // javaOuterClass returns the lexically enclosing Java class name for `inner`,
-// from its MetaScopeOuterClass stamp.
+// from its MetaScopeOuterClass stamp. A lexically enclosing class is always
+// in the caller's file.
 func (r *Resolver) javaOuterClass(caller *graph.Node, inner string) string {
-	return r.javaTypeMeta(caller, inner, MetaScopeOuterClass)
+	return r.javaTypeMeta(caller, inner, MetaScopeOuterClass, true)
 }
 
-func (r *Resolver) javaTypeMeta(caller *graph.Node, typeName, key string) string {
+func (r *Resolver) javaTypeMeta(caller *graph.Node, typeName, key string, sameFileOnly bool) string {
 	var fallback string
+	var sawSameFile bool
 	for _, n := range r.graph.FindNodesByName(typeName) {
 		if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
 			continue
@@ -662,14 +668,20 @@ func (r *Resolver) javaTypeMeta(caller *graph.Node, typeName, key string) string
 		if n.Language != "java" {
 			continue
 		}
-		if val := scopeMetaString(n.Meta, key); val != "" {
-			if caller != nil && n.FilePath == caller.FilePath {
+		val := scopeMetaString(n.Meta, key)
+		if caller != nil && n.FilePath == caller.FilePath {
+			if val != "" {
 				return val
 			}
-			if fallback == "" {
-				fallback = val
-			}
+			sawSameFile = true
+			continue
 		}
+		if !sameFileOnly && fallback == "" && val != "" {
+			fallback = val
+		}
+	}
+	if sawSameFile || sameFileOnly {
+		return ""
 	}
 	return fallback
 }

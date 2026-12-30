@@ -385,11 +385,15 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		if v.defNode == nil {
 			continue
 		}
+		// First creation in document order = the outermost one; a nested
+		// `new` inside constructor arguments must not override it.
+		done := false
 		walkNodes(v.defNode, func(n *sitter.Node) {
-			if n.Type() == "object_creation_expression" {
+			if !done && n.Type() == "object_creation_expression" {
 				typeName := inferTypeFromJavaNewExpr(n, src)
 				if typeName != "" {
 					tenv[v.name] = typeName
+					done = true
 				}
 			}
 		})
@@ -572,7 +576,7 @@ func (e *JavaExtractor) emitClass(m parser.QueryResult, filePath, fileID string,
 	if parent := extractJavaParentClass(def.Node, src); parent != "" {
 		meta["scope_parent"] = parent
 	}
-	if outer := findEnclosingJavaTypeContainer(def.Node); outer != nil {
+	if outer := findEnclosingJavaTypeContainer(def.Node, src); outer != nil {
 		if outerName := javaContainerName(outer, src); outerName != "" {
 			meta["scope_outer"] = outerName
 		}
@@ -617,7 +621,7 @@ func (e *JavaExtractor) emitAnonymousClass(m parser.QueryResult, filePath, fileI
 	}
 	seen[id] = true
 	meta := map[string]any{"anonymous": true, "scope_parent": baseType, "type_flavor": "anonymous_class"}
-	if outer := findEnclosingJavaTypeContainer(def.Node); outer != nil {
+	if outer := findEnclosingJavaTypeContainer(def.Node, src); outer != nil {
 		if outerName := javaContainerName(outer, src); outerName != "" {
 			meta["scope_outer"] = outerName
 		}
@@ -886,7 +890,7 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 	}
 	seen[lineKey] = true
 
-	enclosing := findEnclosingJavaTypeContainer(def.Node)
+	enclosing := findEnclosingJavaTypeContainer(def.Node, src)
 
 	// Inside a class or anonymous class — emit as receiver-qualified method.
 	if enclosing != nil && (enclosing.Type() == "class_declaration" || enclosing.Type() == "object_creation_expression") {
@@ -1105,7 +1109,7 @@ func (e *JavaExtractor) emitConstructor(m parser.QueryResult, filePath, fileID s
 
 func (e *JavaExtractor) emitField(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	def := m.Captures["fvar.def"]
-	enclosing := findEnclosingJavaTypeContainer(def.Node)
+	enclosing := findEnclosingJavaTypeContainer(def.Node, src)
 	if enclosing == nil || enclosing.Type() == "interface_declaration" {
 		return
 	}
@@ -1311,9 +1315,11 @@ func findEnclosingJavaContainerAny(n *sitter.Node, types ...string) *sitter.Node
 }
 
 // findEnclosingJavaTypeContainer walks up from n to the nearest enclosing
-// Java type declaration or anonymous class (`object_creation_expression`
-// entered through its `class_body`).
-func findEnclosingJavaTypeContainer(n *sitter.Node) *sitter.Node {
+// Java type declaration or named anonymous class (`object_creation_expression`
+// entered through its `class_body`). If an anonymous class has no inferable
+// base type name (so emitAnonymousClass does not emit a node for it), the walk
+// continues to the next enclosing type rather than dropping its members.
+func findEnclosingJavaTypeContainer(n *sitter.Node, src []byte) *sitter.Node {
 	if n == nil {
 		return nil
 	}
@@ -1323,7 +1329,7 @@ func findEnclosingJavaTypeContainer(n *sitter.Node) *sitter.Node {
 		case "class_declaration", "interface_declaration", "enum_declaration", "record_declaration":
 			return p
 		case "object_creation_expression":
-			if prev.Type() == "class_body" {
+			if prev.Type() == "class_body" && javaAnonymousClassName(p, src) != "" {
 				return p
 			}
 		}

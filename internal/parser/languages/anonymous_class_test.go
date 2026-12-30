@@ -227,6 +227,42 @@ func TestJavaExtractor_NestedClassInClass(t *testing.T) {
 	}
 }
 
+func TestJavaExtractor_AnonymousClassUninferableBaseFallsBackToOuter(t *testing.T) {
+	const src = `class Host {
+  void make() {
+    Object a = new _helper() {
+      private int count;
+      void run() {}
+    };
+    Object b = new lowercaseBase() {
+      private int flag;
+      void execute() {}
+    };
+  }
+}
+`
+	res, err := NewJavaExtractor().Extract("Host.java", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberOf := map[string]string{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeMemberOf {
+			memberOf[e.From] = e.To
+		}
+	}
+	for _, wantMember := range []string{
+		"Host.java::Host.count",
+		"Host.java::Host.run",
+		"Host.java::Host.flag",
+		"Host.java::Host.execute",
+	} {
+		if got := memberOf[wantMember]; got != "Host.java::Host" {
+			t.Errorf("%s member_of = %q, want Host.java::Host (all=%v)", wantMember, got, memberOf)
+		}
+	}
+}
+
 func TestCSharpExtractor_AnonymousClass(t *testing.T) {
 	const src = `namespace App;
 

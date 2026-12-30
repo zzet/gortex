@@ -187,6 +187,28 @@ func TestJavaExtractor_TypeEnv_NewExpression(t *testing.T) {
 	assert.True(t, found, "expected call edge with receiver_type=UserRepository for repo.save()")
 }
 
+func TestJavaExtractor_TypeEnv_NestedNewExpressionKeepsOutermost(t *testing.T) {
+	src := []byte(`public class App {
+    public void run() {
+        var m = new HashMap<>(new TreeMap<String, String>());
+        m.put("a", "b");
+    }
+}
+`)
+	e := NewJavaExtractor()
+	result, err := e.Extract("App.java", src)
+	require.NoError(t, err)
+
+	callEdges := edgesOfKind(result.Edges, graph.EdgeCalls)
+	var gotReceiver string
+	for _, edge := range callEdges {
+		if edge.To == "unresolved::*.put" && edge.Meta != nil {
+			gotReceiver, _ = edge.Meta["receiver_type"].(string)
+		}
+	}
+	assert.Equal(t, "HashMap", gotReceiver, "nested new expression should type local var with the outermost creation")
+}
+
 func TestJavaExtractor_TypeEnv_UnknownType(t *testing.T) {
 	src := []byte(`public class App {
     public void run() {
