@@ -116,27 +116,32 @@ func (e *ErlangExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 // name and gives none. Types and specs hold `integer()` and the like, which are
 // no calls, and stand outside a function.
 func extractErlangTree(root *sitter.Node, filePath string, src []byte, res *parser.ExtractionResult, seen map[string]bool) {
-	declare := func(n *sitter.Node, kind graph.NodeKind, id, name string, meta map[string]any) {
+	declare := func(n *sitter.Node, kind graph.NodeKind, id, name string, meta map[string]any) *graph.Node {
 		if seen[id] {
-			return
+			return nil
 		}
 		seen[id] = true
 		start := int(n.StartPoint().Row) + 1
-		res.Nodes = append(res.Nodes, &graph.Node{
+		node := &graph.Node{
 			ID: id, Kind: kind, Name: name,
 			FilePath: filePath, StartLine: start, EndLine: int(n.EndPoint().Row) + 1,
 			Language: "erlang", Meta: meta,
-		})
+		}
+		res.Nodes = append(res.Nodes, node)
 		res.Edges = append(res.Edges, &graph.Edge{
 			From: filePath, To: id, Kind: graph.EdgeDefines,
 			FilePath: filePath, Line: start,
 		})
+		return node
 	}
 
+	// The function declared last. Each clause is a fun_decl of its own, so the
+	// clauses that follow extend it.
+	var last *graph.Node
 	var walk func(n *sitter.Node, caller string)
 	walk = func(n *sitter.Node, caller string) {
 		switch n.Type() {
-		case "type_alias", "opaque":
+		case "type_alias", "opaque", "nominal":
 			if head := n.ChildByFieldName("name"); head != nil {
 				if name := head.ChildByFieldName("name"); name != nil {
 					declare(n, graph.KindType, filePath+"::"+name.Content(src)+"()", name.Content(src), nil)
@@ -154,7 +159,11 @@ func extractErlangTree(root *sitter.Node, filePath string, src []byte, res *pars
 				if c.Type() == "function_clause" {
 					if name := c.ChildByFieldName("name"); name != nil {
 						caller = filePath + "::" + name.Content(src)
-						declare(n, graph.KindFunction, caller, name.Content(src), nil)
+						if last != nil && last.ID == caller {
+							last.EndLine = int(n.EndPoint().Row) + 1
+						} else {
+							last = declare(n, graph.KindFunction, caller, name.Content(src), nil)
+						}
 					}
 					break
 				}

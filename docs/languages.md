@@ -528,7 +528,7 @@ What is **not** covered:
 | Haskell | `.hs`, `.lhs` | Full (see core matrix) |
 | OCaml | `.ml`, `.mli` | Full (see core matrix) |
 | Clojure | `.clj`, `.cljs`, `.cljc`, `.edn` | `defn`, `defrecord` / `deftype`, `defprotocol`, `require` / `use` |
-| Erlang | `.erl`, `.hrl` | Functions, `-type` / `-record`, `-import` |
+| Erlang | `.erl`, `.hrl` | Functions, `-type` / `-opaque` / `-nominal` / `-record`, `-import`, calls |
 | Elixir | `.ex`, `.exs` | Full (see core matrix) |
 | Racket | `.rkt`, `.ss` | `define`, `struct`, `require` |
 | F# | `.fs`, `.fsi`, `.fsx` | `let`, `type`, `module`, `open` |

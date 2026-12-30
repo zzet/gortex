@@ -111,6 +111,7 @@ func TestErlangExtractor_TypeAndRecordNames(t *testing.T) {
     A
 ) :: A.
 -opaque handle() :: integer().
+-nominal meters() :: integer().
 -type m() :: handle().
 -record(state, {count = 0 :: integer(), name}).
 -record( spaced_rec , {a}).
@@ -136,6 +137,7 @@ handle() -> 1.
 		"m.erl::spaced()":    "",
 		"m.erl::multi()":     "",
 		"m.erl::handle()":    "",
+		"m.erl::meters()":    "",
 		"m.erl::m()":         "",
 		"m.erl::#state":      "record",
 		"m.erl::#spaced_rec": "record",
@@ -193,4 +195,8 @@ k(M, F) -> M:run(1), erlang:F(1), Fn = fun() -> z() end, Fn().
 		"k -> *.run L14",
 		"k -> z L14",
 	}, got)
+
+	// f covers both of its clauses.
+	assert.Equal(t, []int{3, 12}, []int{res.Nodes[1].StartLine, res.Nodes[1].EndLine})
+	assert.Equal(t, "f", res.Nodes[1].Name)
 }
