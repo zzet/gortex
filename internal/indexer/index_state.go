@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -289,12 +291,32 @@ func workingTreeChanged(ctx context.Context, root string) (bool, error) {
 		return false, err
 	}
 	for line := range strings.SplitSeq(status, "\n") {
-		probe, untracked := strings.CutPrefix(line, "?? "+probeMarker)
-		if line != "" && (!untracked || strings.Contains(probe, "/")) {
+		name, untracked := strings.CutPrefix(line, "?? ")
+		if line != "" && (!untracked || !untrackedWatcherProbe(root, name)) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// Git can see probes from another process, including older watchers whose
+// second field was a timestamp instead of a random tag. Only an empty regular
+// file with the exact root-level name qualifies. It may already be unlinked.
+func untrackedWatcherProbe(root, name string) bool {
+	fields, ok := strings.CutPrefix(name, probeMarker)
+	if !ok {
+		return false
+	}
+	pid, fields, _ := strings.Cut(fields, "-")
+	tag, suffix, _ := strings.Cut(fields, "-")
+	if n, ok := probeNumber(pid); !ok || n == 0 {
+		return false
+	}
+	if _, ok := probeNumber(tag); !ok || probeSequence(suffix) == 0 {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(root, name))
+	return os.IsNotExist(err) || err == nil && info.Mode().IsRegular() && info.Size() == 0
 }
 
 // repoHeadProvenance is a HEAD commit and dirty bit a caller already holds.
