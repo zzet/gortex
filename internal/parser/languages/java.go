@@ -1,8 +1,12 @@
 package languages
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -539,6 +543,12 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	pkg := javaPackageName(root, src)
 	stampScopePkg(result, pkg)
+	if imported := javaImportedTypes(root, src); len(imported) > 0 {
+		if fileNode.Meta == nil {
+			fileNode.Meta = map[string]any{}
+		}
+		fileNode.Meta["java_imports"] = imported
+	}
 	types.bindParams(result, nil, pkg)
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
@@ -651,6 +661,51 @@ func javaVisibility(decl *sitter.Node, src []byte, defaultVis string) string {
 		}
 	}
 	return defaultVis
+}
+
+// javaHasModifier reports whether a declaration carries the named modifier,
+// for example static. A static method belongs to the type but overrides
+// nothing (#3576).
+func javaHasModifier(decl *sitter.Node, name string) bool {
+	if decl == nil {
+		return false
+	}
+	for i, count := 0, int(decl.ChildCount()); i < count; i++ {
+		child := decl.Child(i)
+		if child == nil || child.Type() != "modifiers" {
+			continue
+		}
+		for j, n := 0, int(child.ChildCount()); j < n; j++ {
+			tok := child.Child(j)
+			if tok != nil && tok.Type() == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// javaParamCount counts formal and spread parameters on a Java method
+// declaration, including zero (#3576).
+func javaParamCount(methodNode *sitter.Node) (int, bool) {
+	if methodNode == nil {
+		return 0, false
+	}
+	params := javaFormalParameters(methodNode)
+	if params == nil {
+		return 0, false
+	}
+	count := 0
+	for i, n := 0, int(params.NamedChildCount()); i < n; i++ {
+		decl := params.NamedChild(i)
+		if decl == nil {
+			continue
+		}
+		if decl.Type() == "formal_parameter" || decl.Type() == "spread_parameter" {
+			count++
+		}
+	}
+	return count, true
 }
 
 func (e *JavaExtractor) emitInterface(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool) {
@@ -902,6 +957,12 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 				"visibility":  javaVisibility(def.Node, src, VisibilityPackage),
 			},
 		}
+		if javaHasModifier(def.Node, "static") {
+			node.Meta["is_static"] = true
+		}
+		if count, ok := javaParamCount(def.Node); ok {
+			node.Meta[graph.MetaParamCount] = count
+		}
 		isSpringBeanMethod := def.Node != nil && javaMethodHasAnnotation(def.Node, src, "Bean")
 		if def.Node != nil {
 			if rt := extractJavaMethodReturnType(def.Node, src); rt != "" {
@@ -1003,9 +1064,24 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		switch enclosing.Type() {
 		case "interface_declaration", "enum_declaration", "record_declaration":
 			if recv := javaIdentifierName(enclosing, src); recv != "" {
-				flatNode.Meta = map[string]any{"receiver": recv}
+				if flatNode.Meta == nil {
+					flatNode.Meta = map[string]any{}
+				}
+				flatNode.Meta["receiver"] = recv
 			}
 		}
+	}
+	if javaHasModifier(def.Node, "static") {
+		if flatNode.Meta == nil {
+			flatNode.Meta = map[string]any{}
+		}
+		flatNode.Meta["is_static"] = true
+	}
+	if count, ok := javaParamCount(def.Node); ok {
+		if flatNode.Meta == nil {
+			flatNode.Meta = map[string]any{}
+		}
+		flatNode.Meta[graph.MetaParamCount] = count
 	}
 	result.Nodes = append(result.Nodes, flatNode)
 	result.Edges = append(result.Edges, &graph.Edge{
@@ -1196,6 +1272,51 @@ func javaPackageName(root *sitter.Node, src []byte) string {
 		}
 	}
 	return ""
+}
+
+// javaImportedTypes returns the full names of the types that the file imports one by
+// one, such as org.junit.Test. The simple name then means that type in the whole file.
+// References don't keep a written package, so a name that the code also writes behind a
+// dot (`new app.other.Test()`) is left out: it can mean another type there.
+func javaImportedTypes(root *sitter.Node, src []byte) []string {
+	var imported []string
+	body := src
+	for i, _nc := 0, int(root.NamedChildCount()); i < _nc; i++ {
+		c := root.NamedChild(i)
+		if c == nil || c.Type() != "import_declaration" {
+			continue
+		}
+		body = src[c.EndByte():]
+		full, single := "", true
+		for j, _nc := 0, int(c.ChildCount()); j < _nc; j++ {
+			switch part := c.Child(j); part.Type() {
+			case "static", "asterisk":
+				single = false
+			case "scoped_identifier":
+				full = strings.Join(strings.Fields(part.Content(src)), "")
+			}
+		}
+		if single && full != "" {
+			imported = append(imported, full)
+		}
+	}
+	return slices.DeleteFunc(imported, func(full string) bool {
+		return javaNameBehindDot(body, full[strings.LastIndexByte(full, '.'):])
+	})
+}
+
+// javaNameBehindDot reports whether src contains dotted (".Test") as a whole name.
+func javaNameBehindDot(src []byte, dotted string) bool {
+	for {
+		i := bytes.Index(src, []byte(dotted))
+		if i < 0 {
+			return false
+		}
+		src = src[i+len(dotted):]
+		if r, _ := utf8.DecodeRune(src); r != '_' && r != '$' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return true
+		}
+	}
 }
 
 // stampScopePkg records the enclosing package on every type/member node so a

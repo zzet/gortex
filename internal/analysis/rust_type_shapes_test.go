@@ -282,3 +282,247 @@ func TestVerifyChanges_RustShapeUnknown(t *testing.T) {
 	require.Empty(t, rustShapeViolations(t, r))
 	require.Contains(t, r.Errors[0], "field code type")
 }
+
+// Adding variants must not turn an unchanged tuple variant's slot
+// into a removed field 0.
+func TestVerifyChanges_RustShapeEnumAddedVariantsKeepTuplePayload(t *testing.T) {
+	verify := rustShapeFixture(t, `enum ConnectionNeed { Action(Key), Other }
+struct Key(u8);
+fn act() -> ConnectionNeed { ConnectionNeed::Action(Key(1)) }
+fn route(n: ConnectionNeed) -> u8 {
+    match n { ConnectionNeed::Action(_) => 1, ConnectionNeed::Other => 0 }
+}`, "ConnectionNeed")
+	r := verify("enum ConnectionNeed { Action(Key), Other, Ping, Pong, Stop, Reset, Idle }")
+	sites := rustShapeViolations(t, r)
+	require.Len(t, sites, 1, "%+v", r)
+	require.Contains(t, sites[0], "route:")
+	require.Contains(t, sites[0], "rust_match")
+	require.Contains(t, r.Violations[0].Description, "Ping")
+	require.NotContains(t, r.Errors[0], "removed field 0")
+	require.NotContains(t, r.Errors[0], "field 0")
+}
+
+// A tuple slot whose type changes is retyped, never removed — for
+// tuple structs and tuple variants alike.
+func TestVerifyChanges_RustShapeTupleFieldRetype(t *testing.T) {
+	verify := rustShapeFixture(t, `pub struct Index(pub u8);
+fn make(i: u8) -> Index { Index(i) }
+fn exact(Index(i): Index) -> u8 { i }`, "Index")
+	r := verify("pub struct Index(pub u16);")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "field 0 type needs review: u8 -> u16")
+	require.NotContains(t, r.Errors[0], "removed field 0")
+	require.NotContains(t, r.Errors[0], "payload changed")
+
+	enumVerify := rustShapeFixture(t, `enum Event { Stop, Count(u8) }
+fn count() -> Event { Event::Count(2) }
+fn read(e: Event) -> u8 { match e { Event::Count(n) => n, Event::Stop => 0 } }`, "Event")
+	r = enumVerify("enum Event { Stop, Count(u16) }")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "field 0 type needs review: u8 -> u16")
+	require.NotContains(t, r.Errors[0], "removed field 0")
+	require.NotContains(t, r.Errors[0], "payload changed")
+}
+
+// Generic and array field types that differ only by whitespace
+// are the same types — a whitespace-only proposal is the same
+// declaration outright, and reflow beside a real change earns no retype
+// note.
+func TestVerifyChanges_RustShapeWhitespaceOnlyTypes(t *testing.T) {
+	verify := rustShapeFixture(t, `pub struct Packet { pub data: Vec<Vec<u8>>, pub arr: [u8; 3] }
+fn make() -> Packet { Packet { data: vec![], arr: [0; 3] } }`, "Packet")
+	r := verify("pub struct Packet {\n    pub data: Vec < Vec < u8 > >,\n    pub arr: [ u8 ; 3 ]\n}")
+	require.True(t, r.Clean, "%+v", r.Errors)
+	require.Empty(t, r.Violations)
+
+	tuple := rustShapeFixture(t, `pub struct Index(pub Vec<u8>);
+fn make() -> Index { Index(vec![]) }`, "Index")
+	r = tuple("pub struct Index(\n    pub Vec < u8 >\n);")
+	require.True(t, r.Clean, "%+v", r.Errors)
+	require.Empty(t, r.Violations)
+
+	r = verify("pub struct Packet { pub data: Vec < Vec < u8 > >, pub arr: [ u8 ; 3 ], pub extra: bool }")
+	sites := rustShapeViolations(t, r)
+	require.Len(t, sites, 1, "%+v", r)
+	require.Contains(t, sites[0], "make:")
+	require.Contains(t, r.Errors[0], "added required field extra")
+	require.NotContains(t, r.Errors[0], "type needs review")
+}
+
+// A tuple arity change reports the form change only, never a
+// required/removed field diff against the slots.
+func TestVerifyChanges_RustShapeTupleArityChangeOnly(t *testing.T) {
+	pair := rustShapeFixture(t, `struct Pair(u8, u8);
+fn make() -> Pair { Pair(1, 2) }`, "Pair")
+	r := pair("struct Pair( u8 , u8 , u8 );")
+	require.NotEmpty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "payload changed from tuple/2 to tuple/3")
+	require.NotContains(t, r.Errors[0], "added required field")
+	require.NotContains(t, r.Errors[0], "removed field")
+	require.NotContains(t, r.Errors[0], "type needs review")
+
+	// Across other form changes the named-field diff is real: a tuple
+	// struct restated as a named struct reports its added field, and
+	// so does a unit struct gaining named fields.
+	index := rustShapeFixture(t, `pub struct Index(pub u8);
+fn make(i: u8) -> Index { Index(i) }`, "Index")
+	r = index("pub struct Index { pub i: u8 }")
+	require.NotEmpty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "payload changed from tuple/1 to named")
+	require.Contains(t, r.Errors[0], "added required field i")
+
+	marker := rustShapeFixture(t, `pub struct Marker;
+fn make() -> Marker { Marker }`, "Marker")
+	r = marker("pub struct Marker { pub x: u8 }")
+	rustShapeViolations(t, r) // the added-field finding, however its sites classify
+	require.Contains(t, r.Errors[0], "payload changed from unit to named")
+	require.Contains(t, r.Errors[0], "added required field x")
+}
+
+// Literal contents are not whitespace: a string literal whose spaces
+// moved is a different type, while reflow around it is not.
+func TestVerifyChanges_RustShapeLiteralWhitespaceIsNotEquivalent(t *testing.T) {
+	verify := rustShapeFixture(t, `struct Buf { data: [u8; "ab".len()] }
+fn make() -> Buf { Buf { data: [0; 2] } }`, "Buf")
+	r := verify("struct Buf { data: [ u8 ; \"ab\".len() ] }")
+	require.True(t, r.Clean, "%+v", r.Errors)
+	r = verify("struct Buf { data: [u8; \"a b\".len()] }")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "field data type needs review")
+}
+
+// Doc comments on fields (and comments inside their types) are not
+// part of the declaration's shape: editing only them is a no-op.
+func TestVerifyChanges_RustShapeDocCommentOnlyChange(t *testing.T) {
+	verify := rustShapeFixture(t, `pub struct Packet {
+    /// the tag
+    pub tag: u8,
+    /** the data */
+    pub data: Vec<u8>,
+}
+fn make() -> Packet { Packet { tag: 1, data: vec![] } }`, "Packet")
+	r := verify(`pub struct Packet {
+    /// renamed tag docs
+    pub tag: u8,
+    /** completely different data docs */
+    pub data: Vec</* element type */ u8>,
+}`)
+	require.True(t, r.Clean, "%+v", r.Errors)
+	require.Empty(t, r.Violations)
+}
+
+// An item-level visibility-only change is classified by
+// direction, and is never reported clean/safe — widening included.
+// Only the item modifier moves in these cases; field modifiers stay.
+func TestVerifyChanges_RustShapeVisibilityOnlyItem(t *testing.T) {
+	cases := []struct {
+		indexed, proposal string
+		category, dir     string
+	}{
+		{"struct Packet { tag: u8 }", "pub struct Packet { tag: u8 }", "widened only", "visibility widened (private -> pub)"},
+		{"pub struct Packet { pub tag: u8 }", "struct Packet { pub tag: u8 }", "narrowed only", "visibility narrowed (pub -> private)"},
+		{"pub(crate) struct Packet { pub(crate) tag: u8 }", "pub struct Packet { pub(crate) tag: u8 }", "widened only", "visibility widened (pub(crate) -> pub)"},
+		{"pub(crate) struct Packet { pub(crate) tag: u8 }", "pub(super) struct Packet { pub(crate) tag: u8 }", "scope-undetermined", "visibility changed (pub(crate) -> pub(super))"},
+		{"pub(super) struct Packet { pub(super) tag: u8 }", "pub(crate) struct Packet { pub(super) tag: u8 }", "scope-undetermined", "visibility changed (pub(super) -> pub(crate))"},
+		{"pub(super) struct Packet { pub(super) tag: u8 }", "pub(in crate::net) struct Packet { pub(super) tag: u8 }", "scope-undetermined", "visibility changed (pub(super) -> pub(in crate::net))"},
+		{"pub(super) struct Packet { pub(super) tag: u8 }", "pub(in super::super) struct Packet { pub(super) tag: u8 }", "widened only", "visibility widened (pub(super) -> pub(in super::super))"},
+		{"pub(super) struct Packet { pub(super) tag: u8 }", "pub(in super::sub) struct Packet { pub(super) tag: u8 }", "narrowed only", "visibility narrowed (pub(super) -> pub(in super::sub))"},
+		{"pub struct Packet { pub tag: u8 }", "struct Packet { pub tag : u8 }", "narrowed only", "visibility narrowed (pub -> private)"},
+	}
+	for _, tc := range cases {
+		verify := rustShapeFixture(t, tc.indexed+`
+fn make() -> Packet { Packet { tag: 1 } }`, "Packet")
+		r := verify(tc.proposal)
+		require.Empty(t, rustShapeViolations(t, r), tc.proposal)
+		require.False(t, r.Clean, tc.proposal)
+		require.Contains(t, r.Errors[0], "visibility-only change ("+tc.category+")", tc.proposal)
+		require.Contains(t, r.Errors[0], tc.dir, tc.proposal)
+		require.NotContains(t, r.Errors[0], "removed field", tc.proposal)
+		require.NotContains(t, r.Errors[0], "added required field", tc.proposal)
+	}
+
+	// Direct child of the crate root: pub(super) reaches the root
+	// itself, so it is the same scope as pub(crate) there — the
+	// direction cannot be claimed from the spellings alone.
+	direct := rustShapeFixture(t, `mod direct {
+    pub(super) struct Packet { pub(super) tag: u8 }
+    fn make() -> Packet { Packet { tag: 1 } }
+}`, "Packet")
+	r := direct("pub(crate) struct Packet { pub(super) tag: u8 }")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "visibility-only change (scope-undetermined)")
+	require.Contains(t, r.Errors[0], "visibility changed (pub(super) -> pub(crate))")
+	require.NotContains(t, r.Errors[0], "widened")
+
+	enumVerify := rustShapeFixture(t, `pub enum Event { Stop, Data { byte: u8 } }
+fn make() -> Event { Event::Data { byte: 1 } }`, "Event")
+	r = enumVerify("enum Event { Stop, Data { byte: u8 } }")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "visibility-only change (narrowed only)")
+	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
+}
+
+// Outer attributes are hashed identically on both sides: retaining
+// #[repr(C)] keeps a visibility change visibility-only, removing it
+// beside the visibility change is mixed, and an exact restatement
+// (attributes included) is a no-op.
+func TestVerifyChanges_RustShapeVisibilityWithAttributes(t *testing.T) {
+	verify := rustShapeFixture(t, `#[repr(C)]
+pub struct Packet { pub tag: u8 }
+fn make() -> Packet { Packet { tag: 1 } }`, "Packet")
+
+	r := verify("#[repr(C)]\npub struct Packet { pub tag: u8 }")
+	require.True(t, r.Clean, "%+v", r.Errors)
+
+	r = verify("#[repr(C)]\nstruct Packet { pub tag: u8 }")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "visibility-only change (narrowed only)")
+	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
+
+	r = verify("struct Packet { pub tag: u8 }")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
+	require.Contains(t, r.Errors[0], "other declaration text changed")
+	require.NotContains(t, r.Errors[0], "visibility-only")
+
+	tuple := rustShapeFixture(t, `#[repr(C)]
+pub struct Packet(pub u8);
+fn make(v: u8) -> Packet { Packet(v) }`, "Packet")
+	r = tuple("#[repr(C)]\npub struct Packet(pub u8);")
+	require.True(t, r.Clean, "%+v", r.Errors)
+	r = tuple("struct Packet(pub u8);")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
+	require.Contains(t, r.Errors[0], "other declaration text changed")
+	require.NotContains(t, r.Errors[0], "visibility-only")
+}
+
+// An item visibility change beside any other change is mixed, not
+// visibility-only: the field findings stand on their own.
+func TestVerifyChanges_RustShapeVisibilityMixedChanges(t *testing.T) {
+	verify := rustShapeFixture(t, `pub struct Packet { pub tag: u8 }
+fn make() -> Packet { Packet { tag: 1 } }`, "Packet")
+	r := verify("struct Packet { pub tag: u8, pub extra: u16 }")
+	sites := rustShapeViolations(t, r)
+	require.Len(t, sites, 1, "%+v", r)
+	require.Contains(t, sites[0], "make:")
+	require.Contains(t, r.Errors[0], "added required field extra")
+	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
+	require.NotContains(t, r.Errors[0], "visibility-only")
+
+	r = verify("struct Packet { pub tag: u16 }")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "field tag type needs review: u8 -> u16")
+	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
+	require.NotContains(t, r.Errors[0], "visibility-only")
+
+	// A bound change beside a visibility change carries the caveat
+	// that other declaration text moved, even with no field finding.
+	bounds := rustShapeFixture(t, `pub struct Packet<T> { pub tag: u8 }
+fn make() -> Packet<u8> { Packet { tag: 1 } }`, "Packet")
+	r = bounds("struct Packet<T: Clone> { pub tag: u8 }")
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "visibility narrowed (pub -> private)")
+	require.Contains(t, r.Errors[0], "other declaration text changed")
+	require.NotContains(t, r.Errors[0], "visibility-only")
+}

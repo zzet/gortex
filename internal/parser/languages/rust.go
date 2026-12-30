@@ -266,7 +266,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			e.emitVariant(m, filePath, src, result, containers)
 
 		case m.Captures["field.def"] != nil:
-			e.emitField(m, filePath, src, result, containers)
+			e.emitField(m, filePath, src, result, containers, annotationSeen)
 
 		case m.Captures["const.def"] != nil:
 			e.emitNamed(m, "const", filePath, fileID, src, result, seen, annotationSeen, containers)
@@ -1689,7 +1689,7 @@ func (e *RustExtractor) emitVariant(m parser.QueryResult, filePath string, src [
 	})
 }
 
-func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []byte, result *parser.ExtractionResult, containers rustContainerIDs) {
+func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []byte, result *parser.ExtractionResult, containers rustContainerIDs, annotationSeen map[string]bool) {
 	def := m.Captures["field.def"]
 	// A named field can sit in a struct, a union, or a struct-shaped
 	// enum variant. Only the struct case used to be handled, so union
@@ -1724,7 +1724,7 @@ func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []b
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
-	emitRustDeclaration(result, def.Node, src, nil, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: fieldID, Kind: graph.KindField, Name: fieldName,
 		FilePath: filePath, Language: "rust",
 		Meta: meta,

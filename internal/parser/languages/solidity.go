@@ -160,7 +160,8 @@ func isSolidityKeyword(s string) bool {
 		"library", "interface", "abstract", "pragma", "import", "using",
 		"new", "delete", "emit", "payable", "view", "pure", "public",
 		"private", "internal", "external", "memory", "storage", "calldata",
-		"require", "assert", "revert", "assembly", "true", "false", "null":
+		"require", "assert", "revert", "assembly", "true", "false", "null",
+		"returns", "override", "catch", "type":
 		return true
 	}
 	return false

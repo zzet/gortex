@@ -603,8 +603,9 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 	// Compute combined scores and build candidates
 	var candidates []prefetchCandidate
 	for id, sc := range scoreMap {
-		// Exclude recently viewed symbols themselves
-		if slices.Contains(recentIDs, id) {
+		// Exclude recently viewed symbols themselves. The graph around them can
+		// lead into another workspace.
+		if slices.Contains(recentIDs, id) || !s.nodeInSessionScope(ctx, sc.node) {
 			continue
 		}
 
@@ -669,7 +670,7 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 			n := candidates[i].Node
 			if n.StartLine > 0 && n.EndLine > 0 {
 				if absPath, err := s.resolveNodePath(ctx, n); err == nil {
-					if source, _, _, err := s.readLinesForCtx(ctx, absPath, n.StartLine, n.EndLine, 0); err == nil {
+					if source, _, _, err := s.readServedNodeLines(ctx, n, absPath); err == nil {
 						candidates[i].Source = s.redactNodeForRead(n, source)
 					}
 				}
@@ -3940,7 +3941,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					node := window[wi].nodes[si]
 					if node != nil && node.StartLine > 0 && node.EndLine > 0 {
 						if absPath, err := s.resolveNodePath(ctx, node); err == nil {
-							if source, _, _, readErr := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0); readErr == nil {
+							if source, _, _, readErr := s.readServedNodeLines(ctx, node, absPath); readErr == nil {
 								window[wi].group.Symbols[si].Source = s.redactNodeForRead(node, source)
 							}
 						}

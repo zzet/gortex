@@ -2393,6 +2393,8 @@ type MemberMethodInfo struct {
 	FilePath   string
 	StartLine  int
 	RepoPrefix string
+	Language   string
+	IsStatic   bool
 }
 
 // MemberMethodsByType is an optional capability backends MAY implement

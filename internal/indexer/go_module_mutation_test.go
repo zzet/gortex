@@ -81,6 +81,106 @@ func TestGoModuleGoModSaveInvalidatesSnapshot(t *testing.T) {
 	}
 }
 
+func TestGoModuleRestoreRelinksUnchangedCaller(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			mi, g, repos := goModuleLifecycleFixture(t, backend)
+			writeFile(t, filepath.Join(repos[0].Path, "go.mod"), "module example.org/caller\nrequire example.org/library v1.0.0\n")
+			for _, entry := range []config.RepoEntry{repos[1], repos[0]} {
+				_, err := mi.TrackRepoCtx(t.Context(), entry)
+				require.NoError(t, err)
+			}
+			require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, g).To)
+
+			manifest := filepath.Join(repos[1].Path, "go.mod")
+			require.NoError(t, os.Remove(manifest))
+			_, err := mi.IncrementalReindexRepo("b", []string{manifest})
+			require.NoError(t, err)
+			require.Equal(t, "external-call::dep::example.org/library", goModuleLifecycleCall(t, g).To)
+
+			// Only the manifest returns. Neither the caller nor the library source changes.
+			writeFile(t, manifest, "module example.org/library\n")
+			_, err = mi.IncrementalReindexRepo("b", []string{manifest})
+			require.NoError(t, err)
+			require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, g).To)
+		})
+	}
+}
+
+func TestGoModuleCommentOnlySavePreservesLinks(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			mi, g, repos := goModuleLifecycleFixture(t, backend)
+			writeFile(t, filepath.Join(repos[0].Path, "go.mod"), "module example.org/caller\nrequire example.org/library v1.0.0\n")
+			for _, entry := range []config.RepoEntry{repos[1], repos[0]} {
+				_, err := mi.TrackRepoCtx(t.Context(), entry)
+				require.NoError(t, err)
+			}
+			imports := goImportTargets(g, "a/main.go")
+			require.Len(t, imports, 1)
+			require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, g).To)
+
+			manifest := filepath.Join(repos[1].Path, "go.mod")
+			writeFile(t, manifest, "module example.org/library\n// Used by the caller.\n")
+			_, err := mi.IncrementalReindexRepo("b", []string{manifest})
+			require.NoError(t, err)
+			require.Equal(t, imports, goImportTargets(g, "a/main.go"))
+			require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, g).To)
+		})
+	}
+}
+
+func TestGoModuleNewFileWithoutBindingsSkipsCrossRepo(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			mi, _, repos := goModuleLifecycleFixture(t, backend)
+			manifest := filepath.Join(repos[1].Path, "go.mod")
+			require.NoError(t, os.Remove(manifest))
+			for _, entry := range []config.RepoEntry{repos[1], repos[0]} {
+				_, err := mi.TrackRepoCtx(t.Context(), entry)
+				require.NoError(t, err)
+			}
+
+			// A new file, but no module directive or replacement to act on yet.
+			mi.GetIndexer("b").incrementalCatchupHook = func(kind string, _ []string) {
+				if kind == "cross_repo" {
+					t.Error("unchanged Go module bindings triggered a cross-repo pass")
+				}
+			}
+			writeFile(t, manifest, "// Work in progress.\n")
+			_, err := mi.IncrementalReindexRepo("b", []string{manifest})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestGoModuleReplaceSaveRelinksUnchangedCaller(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			mi, g, repos := goModuleLifecycleFixture(t, backend)
+			manifest := filepath.Join(repos[0].Path, "go.mod")
+			const original = "module example.org/caller\nrequire example.org/library v1.0.0\n"
+			writeFile(t, manifest, original)
+			for _, entry := range []config.RepoEntry{repos[1], repos[0]} {
+				_, err := mi.TrackRepoCtx(t.Context(), entry)
+				require.NoError(t, err)
+			}
+			require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, g).To)
+
+			// Point at an untracked checkout with the same module path.
+			writeFile(t, manifest, original+"replace example.org/library => "+filepath.ToSlash(repos[2].Path)+"\n")
+			_, err := mi.IncrementalReindexRepo("a", []string{manifest})
+			require.NoError(t, err)
+			require.Equal(t, "external-call::dep::example.org/library", goModuleLifecycleCall(t, g).To)
+
+			writeFile(t, manifest, original)
+			_, err = mi.IncrementalReindexRepo("a", []string{manifest})
+			require.NoError(t, err)
+			require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, g).To)
+		})
+	}
+}
+
 func TestGoModuleBatchHonorsUntrackedReplace(t *testing.T) {
 	for _, backend := range []string{"memory", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {

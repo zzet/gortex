@@ -248,8 +248,9 @@ type externalSourceResult struct {
 // externalDeclarationSource resolves an external node's recorded
 // declaration position to its read-only source. Only the start line was
 // stored at index time, so the extent comes from the AST: the declaration
-// covering source_line, including its doc comment.
-func externalDeclarationSource(ctx context.Context, node *graph.Node, contextLines int) externalSourceResult {
+// covering source_line, including its doc comment. Secrets are withheld as in
+// every other source file, unless allowSecrets is set.
+func (s *Server) externalDeclarationSource(ctx context.Context, node *graph.Node, contextLines int, allowSecrets bool) externalSourceResult {
 	sourceFile := metaString(node, "source_file")
 	sourceLine := metaInt(node, "source_line")
 	if sourceFile == "" || sourceLine <= 0 {
@@ -276,7 +277,8 @@ func externalDeclarationSource(ctx context.Context, node *graph.Node, contextLin
 		if doc := declDoc(decl); doc != nil {
 			start = fset.Position(doc.Pos()).Line
 		}
-		source, from, _, err := extractLinesFromContent(string(raw), start, end, contextLines)
+		readable, _ := s.maybeRedactConfigLeaf(node.Language, sourceFile, allowSecrets, string(raw))
+		source, from, _, err := extractLinesFromContent(readable, start, end, contextLines)
 		if err != nil {
 			return externalSourceResult{reason: "declaration not found in source file"}
 		}
@@ -311,7 +313,7 @@ func addExternalMetaFields(out map[string]any, node *graph.Node) {
 // confined and read, otherwise a successful structured answer saying why
 // there is no source — never the "no line range" error.
 func (s *Server) externalSymbolSourceResult(ctx context.Context, req mcp.CallToolRequest, node *graph.Node) (*mcp.CallToolResult, error) {
-	src := externalDeclarationSource(ctx, node, req.GetInt("context_lines", 3))
+	src := s.externalDeclarationSource(ctx, node, req.GetInt("context_lines", 3), req.GetBool("allow_secrets", false))
 	// The root lookup waits on the request context; if the deadline fired
 	// there, surface it rather than answering a dead request.
 	if err := ctx.Err(); err != nil {

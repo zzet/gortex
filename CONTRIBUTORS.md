@@ -53,16 +53,27 @@ move back up with their next pull request.
 | Johan Haleby | [@johanhaleby](https://github.com/johanhaleby) | 2026-12-23 |
 | Patrik Pavlin | [@PatrikPavlin](https://github.com/PatrikPavlin) | 2026-12-23 |
 | Abd Alrahman Qaroot | [@AbdAlrahmanAlQaroot](https://github.com/AbdAlrahmanAlQaroot) | 2026-12-24 |
+| Yufeiyang Chen | [@feiiiiii5](https://github.com/feiiiiii5) | 2026-12-24 |
 | Paulo | [@paulosouza9](https://github.com/paulosouza9) | 2026-12-24 |
 | xenogamer0 | [@xenogamer0](https://github.com/xenogamer0) | 2026-12-24 |
+| Koernia | [@adiatma85](https://github.com/adiatma85) | 2026-12-25 |
 | Ibrahem-al | [@Ibrahem-al](https://github.com/Ibrahem-al) | 2026-12-25 |
 | Iceyy | [@iceyy-y](https://github.com/iceyy-y) | 2026-12-25 |
+| Jay Chauhan | [@JayChauhan2](https://github.com/JayChauhan2) | 2026-12-25 |
+| Pham Ngoc Khoi | [@khoipn21](https://github.com/khoipn21) | 2026-12-25 |
 | Levi Dos Reis Jesus | [@LeviReisJs](https://github.com/LeviReisJs) | 2026-12-25 |
 | voida6 | [@voida6](https://github.com/voida6) | 2026-12-25 |
 | antmhernandez | [@antmhernandez](https://github.com/antmhernandez) | 2026-12-26 |
 | Eren Direk | [@erendirek](https://github.com/erendirek) | 2026-12-26 |
+| ILIA | [@iaghp](https://github.com/iaghp) | 2026-12-26 |
+| judison | [@jbacalso24](https://github.com/jbacalso24) | 2026-12-26 |
 | Omar Mohamad | [@omarmohelal](https://github.com/omarmohelal) | 2026-12-26 |
 | Ryan P | [@Rfxan](https://github.com/Rfxan) | 2026-12-26 |
+| ysfce | [@ysfce](https://github.com/ysfce) | 2026-12-26 |
+| Kashyap Dhola | [@dholakashyap](https://github.com/dholakashyap) | 2026-12-27 |
+| Kamal | [@kamalbuilds](https://github.com/kamalbuilds) | 2026-12-27 |
+| type-unknown | [@qwe75983](https://github.com/qwe75983) | 2026-12-28 |
+| Tuan Dinh | [@tuandinh0801](https://github.com/tuandinh0801) | 2026-12-28 |
 
 ## Past Contributors
 
