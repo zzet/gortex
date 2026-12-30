@@ -115,6 +115,7 @@ type jstsDecl struct {
 	isDefault bool
 	single    bool // the statement declares only this name
 	typeOnly  bool // interface or type alias
+	hoisted   bool // function declaration, usable before its statement
 	count     int  // statements that declare the name (overloads, merging)
 	start     int  // first leading comment line, or the statement's line
 	end       int  // end of the statement, or of a comment on the same line
@@ -135,6 +136,7 @@ type jstsModule struct {
 	directives    []string        // leading 'use ...' directives
 	directiveEnd  int
 	idents        map[string]int // identifier uses outside import and re-export statements
+	valueIdents   map[string]int // the subset of idents in value positions
 	qualified     map[string]bool
 	focusIdents   map[string]bool // identifiers inside the focus declaration
 	focusHasJSX   bool
@@ -235,6 +237,7 @@ func parseJSTSModule(ack *editAcknowledgement, abs string, src []byte, focus str
 		decls:         map[string]*jstsDecl{},
 		localExports:  map[string]bool{},
 		idents:        map[string]int{},
+		valueIdents:   map[string]int{},
 		qualified:     map[string]bool{},
 		focusIdents:   map[string]bool{},
 		quote:         '\'',
@@ -400,7 +403,10 @@ func (m *jstsModule) collectIdents(n *sitter.Node) {
 	src := m.src
 	jstsWalk(n, func(c *sitter.Node) bool {
 		switch c.Type() {
-		case "identifier", "type_identifier", "shorthand_property_identifier":
+		case "identifier", "shorthand_property_identifier":
+			m.idents[jstsText(src, c)]++
+			m.valueIdents[jstsText(src, c)]++
+		case "type_identifier":
 			m.idents[jstsText(src, c)]++
 		case "member_expression":
 			obj, prop := c.ChildByFieldName("object"), c.ChildByFieldName("property")
@@ -500,6 +506,7 @@ func (m *jstsModule) addDecl(i int, root, stmt, decl *sitter.Node, exported bool
 		d.exported = d.exported || exported
 		d.single = single && len(names) == 1
 		d.typeOnly = decl.Type() == "interface_declaration" || decl.Type() == "type_alias_declaration"
+		d.hoisted = decl.Type() == "function_declaration" || decl.Type() == "generator_function_declaration"
 		d.start = lineStartOf(src, first)
 		d.end = end
 		d.lineStart = lineStart
@@ -842,6 +849,34 @@ func tidyBlankLines(before, after []byte) []byte {
 	return after
 }
 
+// sourceImportsTargetBefore reports whether src imports or re-exports
+// from tgtAbs before the move.
+func sourceImportsTargetBefore(src *jstsModule, srcAbs, tgtAbs string) bool {
+	for _, r := range src.refs {
+		if res := resolveJSTSSpec(srcAbs, r.spec); res != "" && sameJSTSPath(res, tgtAbs) {
+			return true
+		}
+	}
+	return false
+}
+
+// importsOtherThan reports whether r still binds or loads something once
+// name is taken out of it.
+func importsOtherThan(r *jstsRef, name string) bool {
+	if r.defaultLocal != "" || r.nsLocal != "" || r.star {
+		return true
+	}
+	if len(r.named) == 0 {
+		return !r.hasClause // a side-effect import
+	}
+	for _, sp := range r.named {
+		if sp.name != name {
+			return true
+		}
+	}
+	return false
+}
+
 // matchLineEndings rewrites b to use CRLF when ref does, and LF otherwise.
 func matchLineEndings(ref, b []byte) []byte {
 	b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
@@ -966,7 +1001,7 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 	if err != nil {
 		return moveRefusal("%v", err), nil
 	}
-	tgt := &jstsModule{abs: tgtAbs, decls: map[string]*jstsDecl{}, localExports: map[string]bool{}, idents: map[string]int{}, qualified: map[string]bool{}, quote: src.quote, semicolons: src.semicolons, lastImportEnd: -1}
+	tgt := &jstsModule{abs: tgtAbs, decls: map[string]*jstsDecl{}, localExports: map[string]bool{}, idents: map[string]int{}, valueIdents: map[string]int{}, qualified: map[string]bool{}, quote: src.quote, semicolons: src.semicolons, lastImportEnd: -1}
 	if tgtExists {
 		tgt, err = parseJSTSModule(ack, tgtAbs, tgtContent, "")
 		if err != nil {
@@ -1001,6 +1036,8 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 	// Import bindings the moved code uses, including ones that resolve
 	// to the target; any the source stops using are dropped from it.
 	movedImports := map[string]bool{}
+	// Names the moved code uses that the target declares.
+	var fromTarget []string
 	for _, ref := range slices.Sorted(func(yield func(string) bool) {
 		for k := range src.focusIdents {
 			if !yield(k) {
@@ -1020,6 +1057,7 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 			if res := resolveJSTSSpec(srcAbs, r.spec); res != "" {
 				c.module = res
 				if sameJSTSPath(res, tgtAbs) {
+					fromTarget = append(fromTarget, ref)
 					continue // the target declares it
 				}
 			}
@@ -1044,14 +1082,19 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 	if sourceStillUses && !decl.exported {
 		return moveRefusal("%s still uses %s, which is not exported; export it first so the source can import it from %s", srcRel, name, targetFileArg), nil
 	}
-	sourceImportsTarget := sourceStillUses
-	for _, r := range src.refs {
-		if res := resolveJSTSSpec(srcAbs, r.spec); res != "" && sameJSTSPath(res, tgtAbs) {
-			sourceImportsTarget = true
-		}
-	}
+	sourceImportsTarget := sourceStillUses || sourceImportsTargetBefore(src, srcAbs, tgtAbs)
 	if len(fromSource) > 0 && sourceImportsTarget {
 		return moveRefusal("moving %s would make %s and %s import each other (it uses %s); move those as well or break the cycle first", name, srcRel, targetFileArg, strings.Join(fromSource, ", ")), nil
+	}
+	// A new import cycle changes which of the two files finishes loading
+	// first, and with it what each sees at load time.
+	if sourceStillUses && !sourceImportsTargetBefore(src, srcAbs, tgtAbs) {
+		for ri := range tgt.refs {
+			r := &tgt.refs[ri]
+			if refersToSource(tgtAbs, r.spec) && importsOtherThan(r, name) {
+				return moveRefusal("moving %s would make %s and %s import each other (%s still uses %s, and %s imports from %s); break the cycle first", name, srcRel, targetFileArg, srcRel, name, targetFileArg, srcRel), nil
+			}
+		}
 	}
 	carriedLocal := map[string]bool{}
 	for _, c := range carried {
@@ -1182,7 +1225,28 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 	snippet := string(srcContent[decl.start:decl.end])
 	var newTgtContent []byte
 	targetCreated := !tgtExists
-	if tgtExists {
+	// A target that already uses the name needs the declaration above
+	// those uses, unless it is hoisted or erased.
+	early := tgtExists && !decl.hoisted && !decl.typeOnly && tgt.idents[name] > 0
+	if early && len(fromTarget) > 0 {
+		return moveRefusal("%s already uses %s, so it has to be declared near the top of %s, but it uses %s, declared further down; reorder %s first", targetFileArg, name, targetFileArg, strings.Join(fromTarget, ", "), targetFileArg), nil
+	}
+	if early {
+		at, after := tgt.insertPoint()
+		text := ""
+		if len(header) > 0 {
+			text = strings.Join(header, "\n") + "\n\n"
+		} else if after {
+			text = "\n"
+		}
+		text += snippet + "\n\n"
+		tgtEdits = append(tgtEdits, jstsEdit{start: at, end: at, text: text})
+		edited, err := applyJSTSEdits(tgtContent, tgtEdits)
+		if err != nil {
+			return moveRefusal("%v", err), nil
+		}
+		newTgtContent = tidyBlankLines(tgtContent, edited)
+	} else if tgtExists {
 		if len(header) > 0 {
 			at, after := tgt.insertPoint()
 			text := strings.Join(header, "\n") + "\n"
@@ -1316,7 +1380,7 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 				return moveRefusal("%s loads %s with import() or require(); move_symbol does not rewrite those yet", rel, srcRel), nil
 			}
 		}
-		edits, rewritten, handled, refusal := rewriteJSTSImporter(m, rel, srcAbs, tgtAbs, srcRel, name)
+		edits, rewritten, handled, refusal := rewriteJSTSImporter(m, rel, srcAbs, tgtAbs, srcRel, name, decl.typeOnly)
 		if refusal != "" {
 			return moveRefusal("%s", refusal), nil
 		}
@@ -1429,13 +1493,41 @@ func addImport(m *jstsModule, spec, toAbs string, typeOnly bool, name string, pe
 // rewriteJSTSImporter points the imports and re-exports of name in m from
 // the source file to the target file. handled reports whether m refers to the
 // source at all; a non-empty refusal stops the move.
-func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string) (edits []jstsEdit, rewritten int, handled bool, refusal string) {
+func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string, typeDecl bool) (edits []jstsEdit, rewritten int, handled bool, refusal string) {
 	type move struct {
 		ref  *jstsRef
 		text string
 	}
 	var moves []move
 	busy := map[*jstsRef]bool{}
+
+	// A statement that carries only the moved name is pointed at the
+	// target. If it was the file's only runtime load of the source, the
+	// source would stop being evaluated for this file, so a bare import of
+	// the source stays in its place.
+	onlyName := func(r *jstsRef) bool {
+		n := 0
+		for _, sp := range r.named {
+			if sp.name == name {
+				n++
+			}
+		}
+		return n > 0 && n == r.bindings() && n == len(r.named)
+	}
+	keepLoad, otherLoad := false, false
+	for ri := range m.refs {
+		r := &m.refs[ri]
+		res := resolveJSTSSpec(m.abs, r.spec)
+		if res == "" || !sameJSTSPath(res, srcAbs) || r.typeOnly {
+			continue
+		}
+		if onlyName(r) {
+			keepLoad = keepLoad || !typeDecl
+		} else {
+			otherLoad = true
+		}
+	}
+	keepLoad = keepLoad && !otherLoad
 	for ri := range m.refs {
 		r := &m.refs[ri]
 		res := resolveJSTSSpec(m.abs, r.spec)
@@ -1465,16 +1557,45 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 		rewritten += len(drop)
 		newSpec := specFor(m.abs, tgtAbs, r.spec, srcAbs)
 		if len(drop) == r.bindings() && len(drop) == len(r.named) {
+			bare := ""
+			if keepLoad && !r.typeOnly {
+				local := ""
+				for k := range drop {
+					local = r.named[k].local()
+				}
+				if isTypeScriptPath(m.abs) && !r.isExport && m.valueIdents[local] == 0 {
+					// TypeScript drops an import used only as a type unless
+					// verbatimModuleSyntax is set, so whether this file
+					// loads the source depends on the project's settings.
+					return nil, 0, true, fmt.Sprintf("%s imports %s from %s but uses it only as a type, so whether it loads %s depends on the TypeScript settings; use `import type` or move it by hand", rel, name, srcRel, srcRel)
+				}
+				q := string(m.src[r.specStart])
+				bare = "import " + q + r.spec + q
+				if m.semicolons {
+					bare += ";"
+				}
+				keepLoad = false
+			}
 			// The statement only carries the moved name: point it at the
 			// target, unless the file already has a statement to merge into.
 			if into := mergeTarget(m, r, tgtAbs, busy); into != nil {
 				busy[into] = true
-				edits = append(edits, removeStatement(m.src, r.start, r.end))
+				if bare != "" {
+					edits = append(edits, jstsEdit{start: r.start, end: r.end, text: bare})
+				} else {
+					edits = append(edits, removeStatement(m.src, r.start, r.end))
+				}
 				for _, mv := range moves[len(moves)-len(drop):] {
 					edits = append(edits, addSpec(m.src, into, mv.text))
 				}
 			} else {
-				edits = append(edits, jstsEdit{start: r.specStart, end: r.specEnd, text: string(m.src[r.specStart]) + newSpec + string(m.src[r.specStart])})
+				q := string(m.src[r.specStart])
+				if bare != "" {
+					stmt := string(m.src[r.start:r.specStart]) + q + newSpec + q + string(m.src[r.specEnd:r.end])
+					edits = append(edits, jstsEdit{start: r.start, end: r.end, text: bare + "\n" + stmt})
+				} else {
+					edits = append(edits, jstsEdit{start: r.specStart, end: r.specEnd, text: q + newSpec + q})
+				}
 			}
 			busy[r] = true
 			continue

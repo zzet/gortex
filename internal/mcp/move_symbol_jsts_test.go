@@ -5,6 +5,7 @@ package mcp
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -133,9 +134,9 @@ func TestMoveSymbolJSTS_SingleImportKeepsSpecifierStyle(t *testing.T) {
 
 	assert.Equal(t, "export const Other = 2;\n", readRel(t, dir, "src/a.ts"))
 	assert.Equal(t, "export const B = 1;\n\nexport const Foo = 1;\n", readRel(t, dir, "src/lib/b.ts"))
-	assert.Equal(t, "import { Foo } from \"./lib/b.js\";\nexport const y = Foo;\n", readRel(t, dir, "src/js.ts"))
+	assert.Equal(t, "import \"./a.js\";\nimport { Foo } from \"./lib/b.js\";\nexport const y = Foo;\n", readRel(t, dir, "src/js.ts"))
 	assert.Equal(t, "import type { Foo as F } from './lib/b';\nexport type Y = typeof F;\n", readRel(t, dir, "src/plain.ts"))
-	assert.Equal(t, "import { Foo } from '../lib/b';\nexport const z = Foo;\n", readRel(t, dir, "src/deep/c.tsx"))
+	assert.Equal(t, "import '../a';\nimport { Foo } from '../lib/b';\nexport const z = Foo;\n", readRel(t, dir, "src/deep/c.tsx"))
 	assertMatchesFreshIndex(t, srv, dir)
 }
 
@@ -232,7 +233,7 @@ func TestMoveSymbolJSTS_MergesIntoImporterExistingTargetImport(t *testing.T) {
 
 	moveJSTS(t, srv, map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"})
 
-	assert.Equal(t, "import { B, Foo } from './b';\n\nexport const c = Foo + B;\n", readRel(t, dir, "src/c.ts"))
+	assert.Equal(t, "import { B, Foo } from './b';\nimport './a';\n\nexport const c = Foo + B;\n", readRel(t, dir, "src/c.ts"))
 	assertMatchesFreshIndex(t, srv, dir)
 }
 
@@ -246,6 +247,100 @@ func TestMoveSymbolJSTS_SnippetTakesTargetLineEndings(t *testing.T) {
 
 	assert.Equal(t, "export const A = 1;\r\n", readRel(t, dir, "src/a.ts"))
 	assert.Equal(t, "export const B = 2;\n\nexport function Foo() {\n  return 1;\n}\n", readRel(t, dir, "src/b.ts"))
+}
+
+func TestMoveSymbolJSTS_PlacesDeclarationAboveTargetUses(t *testing.T) {
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"src/x.ts": "export const x = 1;\n",
+		"src/a.ts": "export const Foo = 1;\nexport const A = 2;\n",
+		"src/b.ts": "import { x } from './x';\nimport { Foo } from './a';\n\nexport const B = Foo + x;\n",
+	})
+
+	moveJSTS(t, srv, map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"})
+
+	assert.Equal(t, "export const A = 2;\n", readRel(t, dir, "src/a.ts"))
+	assert.Equal(t, "import { x } from './x';\n\nexport const Foo = 1;\n\nexport const B = Foo + x;\n", readRel(t, dir, "src/b.ts"))
+	assertMatchesFreshIndex(t, srv, dir)
+}
+
+// runNode runs each entry script with Node.js in dir and returns what it
+// printed.
+func runNode(t *testing.T, node, dir string, entries ...string) []string {
+	t.Helper()
+	var out []string
+	for _, entry := range entries {
+		cmd := exec.Command(node, entry)
+		cmd.Dir = dir
+		b, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s: %s", entry, b)
+		out = append(out, strings.TrimSpace(string(b)))
+	}
+	return out
+}
+
+func TestMoveSymbolJSTS_ImportersKeepEvaluatingTheSource(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"package.json":    "{ \"type\": \"module\" }\n",
+		"src/log.js":      "export const log = [];\n",
+		"src/register.js": "import { log } from './log.js';\n\nlog.push('register');\n",
+		"src/a.js":        "import './register.js';\nimport { log } from './log.js';\n\nlog.push('a');\n\nexport function answer() { return 42; }\nexport const other = 1;\n",
+		"src/b.js":        "export const B = 1;\n",
+		"src/c.js":        "import { answer } from './a.js';\nimport { log } from './log.js';\n\nexport const run = () => [answer(), ...log].join(',');\n",
+		"src/index.js":    "export { answer } from './a.js';\n",
+		"src/d.js":        "import { answer } from './index.js';\nimport { log } from './log.js';\n\nexport const run = () => [answer(), ...log].join(',');\n",
+		"direct.js":       "import { run } from './src/c.js';\n\nconsole.log(run());\n",
+		"barrel.js":       "import { run } from './src/d.js';\n\nconsole.log(run());\n",
+	})
+	before := runNode(t, node, dir, "direct.js", "barrel.js")
+	require.Equal(t, []string{"42,register,a", "42,register,a"}, before)
+
+	moveJSTS(t, srv, map[string]any{"id": "src/a.js::answer", "target_file": "src/b.js"})
+
+	assert.Equal(t, before, runNode(t, node, dir, "direct.js", "barrel.js"))
+	assert.Equal(t, "import './a.js';\nimport { answer } from './b.js';\nimport { log } from './log.js';\n\nexport const run = () => [answer(), ...log].join(',');\n", readRel(t, dir, "src/c.js"))
+	assert.Equal(t, "import './a.js';\nexport { answer } from './b.js';\n", readRel(t, dir, "src/index.js"))
+	assertMatchesFreshIndex(t, srv, dir)
+}
+
+func TestMoveSymbolJSTS_AddsNoSourceImportWhenNotNeeded(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		id    string
+		want  string
+	}{
+		{
+			name: "another import still loads the source",
+			files: map[string]string{
+				"src/a.ts": "export const Foo = 1;\nexport const Bar = 2;\n",
+				"src/c.ts": "import { Foo } from './a';\nimport { Bar } from './a';\n\nexport const c = Foo + Bar;\n",
+			},
+			id:   "src/a.ts::Foo",
+			want: "import { Foo } from './b';\nimport { Bar } from './a';\n\nexport const c = Foo + Bar;\n",
+		},
+		{
+			name: "a type alias or interface is erased",
+			files: map[string]string{
+				"src/a.ts": "export interface Shape { n: number }\nexport const A = 1;\n",
+				"src/c.ts": "import { Shape } from './a';\n\nexport const s: Shape = { n: 1 };\n",
+			},
+			id:   "src/a.ts::Shape",
+			want: "import { Shape } from './b';\n\nexport const s: Shape = { n: 1 };\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.files["src/b.ts"] = "export const B = 1;\n"
+			srv, dir := setupMoveInlineRepo(t, tc.files)
+
+			moveJSTS(t, srv, map[string]any{"id": tc.id, "target_file": "src/b.ts"})
+
+			assert.Equal(t, tc.want, readRel(t, dir, "src/c.ts"))
+		})
+	}
 }
 
 func TestMoveSymbolJSTS_DryRunWritesNothing(t *testing.T) {
@@ -335,6 +430,34 @@ func TestMoveSymbolJSTS_Refusals(t *testing.T) {
 			},
 			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
 			reason: "import() or require()",
+		},
+		{
+			name: "target uses the name and the name uses the target",
+			files: map[string]string{
+				"src/a.ts": "import { B } from './b';\n\nexport const Foo = B + 1;\nexport const A = 1;\n",
+				"src/b.ts": "import { Foo } from './a';\n\nexport const C = Foo;\nexport const B = 2;\n",
+			},
+			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
+			reason: "reorder src/b.ts first",
+		},
+		{
+			name: "new import cycle",
+			files: map[string]string{
+				"src/a.ts": "export const Foo = 1;\nexport const Z = 3;\nexport const A = Foo + 1;\n",
+				"src/b.ts": "import { Z } from './a';\n\nexport const B = Z;\n",
+			},
+			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
+			reason: "still uses Foo",
+		},
+		{
+			name: "value import used only as a type",
+			files: map[string]string{
+				"src/a.ts": "export class Foo {}\nexport const A = 1;\n",
+				"src/b.ts": "export const B = 1;\n",
+				"src/c.ts": "import { Foo } from './a';\n\nexport let x: Foo | undefined;\n",
+			},
+			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
+			reason: "only as a type",
 		},
 		{
 			name: "require",
