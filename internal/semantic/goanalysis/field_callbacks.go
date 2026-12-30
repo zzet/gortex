@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strconv"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -55,9 +56,24 @@ func (fields *goFieldSelectors) record(seen map[string]int, file string, sel *as
 // Keep only callers in the graph snapshot being enriched. In particular,
 // siblings loaded for type information need no graph lookups on a save.
 func (fields goFieldSelectors) inFunctions(funcs map[string]*fileFuncIndex) goFieldSelectors {
+	// go/packages can include a file in both p and p [p.test]. Reconcile
+	// each site once, keeping the earliest value either variant found.
+	type site struct {
+		file, name string
+		line       int
+	}
+	seen := make(map[site]int)
 	out := fields[:0]
 	for _, field := range fields {
+		key := site{field.file, field.name, field.line}
+		if i, ok := seen[key]; ok {
+			if field.valueLine != 0 && (out[i].valueLine == 0 || field.valueLine < out[i].valueLine) {
+				out[i].valueLine = field.valueLine
+			}
+			continue
+		}
 		if caller := funcs[field.file].containing(field.line); caller != nil {
+			seen[key] = len(out)
 			field.from = caller.ID
 			out = append(out, field)
 		}
@@ -68,20 +84,8 @@ func (fields goFieldSelectors) inFunctions(funcs map[string]*fileFuncIndex) goFi
 // apply reconciles just the captured sites, even on a file-only check where
 // the provider does not project reference edges or load field declarations.
 func (fields goFieldSelectors) apply(ctx context.Context, g graph.Store, locks *resolveLockSlices) error {
-	// Avoid reading and rewriting every field in a persistent graph. Only
-	// a same-named callable can cause a collision. Keep stubs, missing names
-	// and mixed sites when the count cannot rule out a callback.
-	if counter, ok := g.(graph.NodeNameClassCounter); ok && len(fields) > 0 {
-		names := make([]string, len(fields))
-		for i, field := range fields {
-			names[i] = field.name
-		}
-		counts := counter.CountNodesByNameClass(names, []graph.NodeKind{graph.KindFunction, graph.KindMethod})
-		fields = slices.DeleteFunc(fields, func(field goFieldSelector) bool {
-			count, known := counts[field.name]
-			return known && count.Real == 0 && count.Stub == 0 && field.valueLine == 0
-		})
-	}
+	// Mark fields even without a same-named callable. A later pass can
+	// revisit the placeholder after another file declares one.
 	for chunk := range slices.Chunk(fields, 512) {
 		sites := make([]graph.EdgeSite, len(chunk))
 		for i, field := range chunk {
@@ -124,6 +128,22 @@ func (c *callbackChanges) apply(g graph.Store) {
 	}
 }
 
+// Stores can decode the same line offset into different numeric types.
+func callbackOffset(value any) int {
+	switch n := value.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case string:
+		offset, _ := strconv.Atoi(n)
+		return offset
+	}
+	return 0
+}
+
 func (c *callbackChanges) reconcile(field goFieldSelector, edges []*graph.Edge) {
 	var candidate, registration *graph.Edge
 	var bare bool
@@ -149,6 +169,7 @@ func (c *callbackChanges) reconcile(field goFieldSelector, edges []*graph.Edge) 
 	}
 	if field.valueLine == 0 {
 		if graph.IsFnValuePlaceholder(candidate.To) && candidate.Meta["fn_value_field"] != true {
+			delete(candidate.Meta, "fn_value_callable")
 			delete(candidate.Meta, "fn_value_offset")
 			candidate.Meta["fn_value_field"] = true
 			c.updates = append(c.updates, candidate)
@@ -163,12 +184,29 @@ func (c *callbackChanges) reconcile(field goFieldSelector, edges []*graph.Edge) 
 	// Preserve the candidate at the extractor's site. A save can move the
 	// whole function, so keep the method's position relative to that site.
 	offset := field.valueLine - field.line
-	if candidate.Meta["fn_value_offset"] != offset {
+	_, marked := candidate.Meta["fn_value_field"]
+	stored, hasOffset := candidate.Meta["fn_value_offset"]
+	if offset <= 0 {
+		// A same-line value has no offset. Until the gate runs, distinguish
+		// it from an unchecked placeholder that may still be a field.
+		markCallable := registration == nil && graph.IsFnValuePlaceholder(candidate.To) && candidate.Meta["fn_value_callable"] != true
+		if marked || hasOffset || markCallable {
+			delete(candidate.Meta, "fn_value_field")
+			delete(candidate.Meta, "fn_value_offset")
+			if markCallable {
+				candidate.Meta["fn_value_callable"] = true
+			}
+			c.updates = append(c.updates, candidate)
+		}
+		return
+	}
+	if marked || callbackOffset(stored) != offset {
+		delete(candidate.Meta, "fn_value_callable")
 		delete(candidate.Meta, "fn_value_field")
 		candidate.Meta["fn_value_offset"] = offset
 		c.updates = append(c.updates, candidate)
 	}
-	if registration != nil && offset > 0 && !bare {
+	if registration != nil && !bare {
 		move := graph.EdgeReindex{Edge: registration, OldTo: registration.To, RefreshIdentity: true,
 			OldFilePath: registration.FilePath, OldLine: registration.Line}
 		registration.Meta["fn_value_offset"] = offset

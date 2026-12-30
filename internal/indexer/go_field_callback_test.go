@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/semantic/goanalysis"
 )
@@ -44,6 +46,10 @@ func both(i Item, box *store.Box) {
 	apply(box.Weight, label)
 }
 func together(i Item, box *store.Box) { apply(i.Weight, box.Weight, i.label, label) }
+type H struct{ label func() }
+func handler(h H) { apply(h.label) }
+type W struct{ *store.Box }
+func promoted(w W) { apply(w.Weight) }
 `
 
 func shopTree() map[string]string {
@@ -102,11 +108,19 @@ func checkShopCallbacks(t *testing.T, g graph.Reader, prefix, body string, check
 	check("rank", other+"Rank", "func rank", !checked)
 	check("price", other+"Tag.Price", "func price", !checked)
 	check("private", prefix+"/store/store.go::hidden", "func private", false)
+	check("handler", shop+"label", "apply(h.label)", !checked)
+	check("promoted", store+"Weight", "apply(w.Weight)", true)
 	for _, target := range []string{shop + "label", store + "Weight"} {
 		check("real", target, "func real", true)
 		check("together", target, "func together", true)
-		if checked {
-			check("both", target, "apply(box.Weight", true)
+	}
+	if checked {
+		if strings.Contains(body, "apply(label)") {
+			check("both", store+"Weight", "", false)
+			check("both", shop+"label", "apply(label)", true)
+		} else {
+			check("both", store+"Weight", "apply(box.Weight", true)
+			check("both", shop+"label", "apply(box.Weight", true)
 		}
 	}
 	if checked && first {
@@ -122,6 +136,34 @@ func checkShopCallbacks(t *testing.T, g graph.Reader, prefix, body string, check
 			}
 			if !found {
 				t.Errorf("%s has no compiler reference to %s", from, target)
+			}
+		}
+	}
+}
+
+func saveShopFile(t *testing.T, mi *MultiIndexer, root, file, source string, paths bool) {
+	t.Helper()
+	path := filepath.Join(root, "shop", file)
+	writeFile(t, path, source)
+	var result *IndexResult
+	var err error
+	if paths {
+		result, err = mi.GetIndexer("repo").IncrementalReindexPaths(root, []string{path})
+	} else {
+		result, err = mi.IncrementalReindexRepo("repo", []string{path})
+	}
+	require.NoError(t, err)
+	require.Empty(t, result.FailedFiles)
+}
+
+// A comment-only save must preserve the prior's field suppressions even
+// before the compiler has marked the freshly extracted candidates again.
+func checkShopFieldsBeforeEnrichment(t *testing.T, g graph.Reader) {
+	t.Helper()
+	for _, from := range []string{"compare", "show", "rank", "price", "handler"} {
+		for _, e := range g.GetOutEdges("repo/shop/shop.go::" + from) {
+			if e.Kind == graph.EdgeReferences && e.Meta["via"] == "callback_registration" {
+				t.Errorf("%s -> %s at line %d, want no callback before deferred enrichment", from, e.To, e.Line)
 			}
 		}
 	}
@@ -144,7 +186,6 @@ func TestGoFieldCallbacksAcrossSaves(t *testing.T) {
 			for file, source := range shopTree() {
 				writeFileMk(t, filepath.Join(root, file), source)
 			}
-			path := filepath.Join(root, "shop", "shop.go")
 			var types []*semantic.Manager
 			if tc.name == "watch" {
 				mgr := semantic.NewManager(semantic.Config{Enabled: true, EnrichOnWatch: true}, zap.NewNop())
@@ -159,22 +200,29 @@ func TestGoFieldCallbacksAcrossSaves(t *testing.T) {
 				_, g = newSQLiteIndexer(t)
 			}
 			mi := fnValueMultiIndexer(t, root, g, types...)
+			idx := mi.GetIndexer("repo")
 			body := strings.Replace(shopSource, "store.New()", "_ = store.New()", 1)
-			for i, source := range []string{shopSource, shopSource + "\n// save\n", body, "// moved\n" + body} {
-				if i > 0 {
-					writeFile(t, path, source)
-					var result *IndexResult
-					var err error
-					if tc.paths {
-						result, err = mi.GetIndexer("repo").IncrementalReindexPaths(root, []string{path})
-					} else {
-						result, err = mi.IncrementalReindexRepo("repo", []string{path})
+			moved := "// moved\n" + body
+			spaced := strings.Replace(moved, "apply(box.Weight", "// inserted\n\tapply(box.Weight", 1)
+			for i, edit := range []struct{ name, source string }{
+				{"first", shopSource},
+				{"comment", shopSource + "\n// save\n"},
+				{"body", body},
+				{"moved", moved},
+				{"insert_line", spaced},
+				{"remove_method", strings.Replace(spaced, "apply(box.Weight, label)", "apply(label)", 1)},
+			} {
+				if i != 0 {
+					saveShopFile(t, mi, root, "shop.go", edit.source, tc.paths)
+					if idx.semanticMgr != nil && !idx.semanticMgr.EnrichesOnWatch() {
+						if edit.name == "comment" {
+							checkShopFieldsBeforeEnrichment(t, g)
+						}
+						require.NoError(t, idx.runDeferredEnrichErr(t.Context(), false))
 					}
-					require.NoError(t, err)
-					require.Empty(t, result.FailedFiles)
 				}
-				t.Run([]string{"first", "comment", "body", "moved"}[i], func(t *testing.T) {
-					checkShopCallbacks(t, g, "repo", source, tc.checked, i == 0)
+				t.Run(edit.name, func(t *testing.T) {
+					checkShopCallbacks(t, g, "repo", edit.source, tc.checked, i == 0)
 					var fallback bool
 					for _, e := range g.GetOutEdges("repo/shop/excluded.go::fallback") {
 						if e.Kind == graph.EdgeReferences && e.To == "repo/shop/other.go::Rank" && e.Origin == graph.OriginASTInferred {
@@ -184,6 +232,55 @@ func TestGoFieldCallbacksAcrossSaves(t *testing.T) {
 					require.True(t, fallback, "keep the guess outside the compiler's build")
 				})
 			}
+		})
+	}
+}
+
+func TestGoFieldCallbacksCallableAddedLater(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	for _, tc := range []struct {
+		name          string
+		sqlite, paths bool
+	}{
+		{"sqlite/repo", true, false},
+		{"sqlite/paths", true, true},
+		{"memory/repo", false, false},
+		{"memory/paths", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tree := shopTree()
+			other := tree["shop/other.go"]
+			tree["shop/other.go"] = strings.Replace(other, "func Rank() {}", "", 1)
+			for file, source := range tree {
+				writeFileMk(t, filepath.Join(root, file), source)
+			}
+			var g graph.Store = graph.New()
+			if tc.sqlite {
+				_, g = newSQLiteIndexer(t)
+			}
+			mi := fnValueMultiIndexer(t, root, g, goTypesManager(t))
+			idx := mi.GetIndexer("repo")
+			// Leave a freshly checked placeholder in shop.go before a different
+			// file introduces a callable with the field's name.
+			saveShopFile(t, mi, root, "shop.go", shopSource+"\n// save\n", tc.paths)
+			require.NoError(t, idx.runDeferredEnrichErr(t.Context(), false))
+			const from = "repo/shop/shop.go::rank"
+			const target = "repo/shop/other.go::Rank"
+			require.Nil(t, g.GetNode(target))
+			marked := slices.ContainsFunc(g.GetOutEdges(from), func(e *graph.Edge) bool {
+				return e.To == graph.FnValuePlaceholderMarker+"Rank" && e.Meta["fn_value_field"] == true
+			})
+			if !marked {
+				t.Error("Rank placeholder missing compiler field marker before adding Rank")
+			}
+			saveShopFile(t, mi, root, "other.go", other, tc.paths)
+			require.NoError(t, idx.runDeferredEnrichErr(t.Context(), false))
+			require.NotNil(t, g.GetNode(target))
+			checkShopCallbacks(t, g, "repo", shopSource, true, false)
+			// A scoped save can skip shop.go. A full pass revisits every placeholder.
+			resolver.ResolveFnValueCallbacks(g)
+			checkShopCallbacks(t, g, "repo", shopSource, true, false)
 		})
 	}
 }

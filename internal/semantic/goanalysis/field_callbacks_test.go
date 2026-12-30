@@ -9,6 +9,76 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
+func TestGoFieldCallbackOffsetUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		valueLine int
+		stored    any
+		field     bool
+		updates   int
+	}{
+		{"ordinary", 5, nil, false, 0},
+		{"int", 6, 1, false, 0},
+		{"int64", 6, int64(1), false, 0},
+		{"float64", 6, float64(1), false, 0},
+		{"string", 6, "1", false, 0},
+		{"clear_zero", 5, int64(0), false, 1},
+		{"clear_offset", 5, 1, false, 1},
+		{"clear_field", 5, nil, true, 1},
+		{"replace_field", 6, 1, true, 1},
+		{"move", 6, int64(2), false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := goFieldSelector{file: "p.go", name: "Weight", line: 5, valueLine: tc.valueLine}
+			meta := map[string]any{"via": "callback_candidate", "fn_value_name": field.name}
+			if tc.stored != nil {
+				meta["fn_value_offset"] = tc.stored
+			}
+			if tc.field {
+				meta["fn_value_field"] = true
+			}
+			var changes callbackChanges
+			changes.reconcile(field, []*graph.Edge{{FilePath: field.file, Line: field.line, Meta: meta}})
+			require.Len(t, changes.updates, tc.updates)
+			require.NotContains(t, meta, "fn_value_field")
+			if field.valueLine == field.line {
+				require.NotContains(t, meta, "fn_value_offset")
+			} else if tc.updates == 0 {
+				require.Equal(t, tc.stored, meta["fn_value_offset"])
+			} else {
+				require.Equal(t, 1, meta["fn_value_offset"])
+			}
+		})
+	}
+}
+
+func TestGoFieldCallbackDuplicatePackageSites(t *testing.T) {
+	const file = "p.go"
+	funcs := buildFileFuncIndexes(map[string][]*graph.Node{
+		file: {{ID: file + "::show", Kind: graph.KindFunction, StartLine: 4, EndLine: 8}},
+	})
+	// The ordinary package and its test variant can share a syntax file.
+	// Keep the first method value even if one variant saw only the field.
+	fields := goFieldSelectors{
+		{file: file, name: "Weight", line: 5},
+		{file: file, name: "label", line: 5},
+		{file: file, name: "Weight", line: 5, valueLine: 6},
+		{file: file, name: "Weight", line: 5, valueLine: 6},
+		{file: file, name: "label", line: 5},
+	}.inFunctions(funcs)
+	candidate := &graph.Edge{FilePath: file, Line: 5, To: graph.FnValuePlaceholderMarker + "Weight",
+		Meta: map[string]any{"via": "callback_candidate", "fn_value_name": "Weight"}}
+	registration := &graph.Edge{FilePath: file, Line: 5, To: file + "::Box.Weight", Origin: graph.OriginASTInferred,
+		Meta: map[string]any{"via": "callback_registration", "fn_value_name": "Weight"}}
+	var changes callbackChanges
+	for _, field := range fields {
+		changes.reconcile(field, []*graph.Edge{candidate, registration})
+	}
+	require.Len(t, changes.moves, 1)
+	require.Equal(t, 6, changes.moves[0].Edge.Line)
+	require.Len(t, fields, 2)
+}
+
 // A file-only type check can see a field for the first time after a body
 // edit. There need not be a prior decision or even a node for that field.
 func TestGoFieldCallbackPartialCheck(t *testing.T) {
@@ -34,14 +104,13 @@ func show(i struct{ label string }) { print(i.label) }
 	require.Empty(t, g.GetInEdges(target))
 }
 
-// An external field must not claim the placeholder of a method value
-// on the same line.
-func TestGoFieldCallbackExternalAndMethodValue(t *testing.T) {
-	root := externalDepFixture(t, "package dep\ntype Item struct{ Weight int }\n", `package use
+func externalWeightRefs(t *testing.T, dep, use string) []string {
+	t.Helper()
+	root := externalDepFixture(t, "package dep\n"+dep+"\n", `package use
 import "example.com/dep"
 type Box struct{}
 func (Box) Weight() int { return 1 }
-func Use(i dep.Item, b Box) { apply(i.Weight, b.Weight) }
+`+use+`
 func apply(...any) {}
 `)
 	const file, from, method = "use/use.go", "use/use.go::Use", "use/use.go::Box.Weight"
@@ -54,9 +123,23 @@ func apply(...any) {}
 	_, err := newTestProvider(t).Enrich(g, root)
 	require.NoError(t, err)
 	resolver.ResolveFnValueCallbacks(g)
-	refs := outEdges(g, from, graph.EdgeReferences)
+	return outEdges(g, from, graph.EdgeReferences)
+}
+
+// An external field must not claim the placeholder of a method value
+// on the same line.
+func TestGoFieldCallbackExternalAndMethodValue(t *testing.T) {
+	refs := externalWeightRefs(t, "type Item struct{ Weight int }", "func Use(i dep.Item, b Box) { apply(i.Weight, b.Weight) }")
 	require.Contains(t, refs, "ext::go:example.com/dep::Item.Weight")
-	require.Contains(t, refs, method)
+	require.Contains(t, refs, "use/use.go::Box.Weight")
+}
+
+// A qualified constant has no field marker. Its compiler reference can
+// still claim the placeholder before the callback gate guesses by name.
+func TestGoFieldCallbackExternalConstant(t *testing.T) {
+	refs := externalWeightRefs(t, "const Weight = 1", "func Use() { print(dep.Weight) }")
+	require.Contains(t, refs, "ext::go:example.com/dep::Weight")
+	require.NotContains(t, refs, "use/use.go::Box.Weight")
 }
 
 // A checkout can already contain a registration when the type checker

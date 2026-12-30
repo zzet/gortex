@@ -461,7 +461,17 @@ func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.
 			continue // the current check found a value, even if the prior saw a field
 		}
 		regs, ok := p.reusable(edge, name, changed)
-		if !ok {
+		// A checked method value can replace a field at the same site.
+		// An unchecked reparse still needs the prior's field suppression.
+		if edge.Meta["fn_value_callable"] == true && !slices.ContainsFunc(regs, isFnValueRegistration) {
+			continue
+		}
+		// A reparse keeps only the first selector. The method that followed
+		// the field may have moved or disappeared, so let the new check
+		// reconcile a fresh registration at the candidate's line.
+		if !ok || slices.ContainsFunc(regs, func(reg *graph.Edge) bool {
+			return reg.Meta["fn_value_offset"] != nil
+		}) {
 			continue
 		}
 		if isUngatedGoFnValue(edge) && p.goPackages[edge.FilePath] != goImportFoldersKey(goPackages.imported(edge.FilePath)) {
@@ -527,7 +537,9 @@ func (p *FnValuePrior) standing(g graph.Store, candidates []*graph.Edge, changed
 		if _, covered := p.Files[edge.FilePath]; covered || len(changed[name]) > 0 {
 			continue
 		}
-		outside[fmt.Sprint(fnValuePriorKey(edge.From, name, edge), edge.Line)] = i
+		// Outside the save, the candidate still carries the checked offset.
+		offset, _ := metaIntValue(edge.Meta["fn_value_offset"])
+		outside[fmt.Sprint(fnValuePriorKey(edge.From, name, edge), edge.Line+offset)] = i
 		from = append(from, edge.From)
 	}
 	standing := make(map[int]struct{})
@@ -555,23 +567,16 @@ var fnValueGroupReused atomic.Int64
 // republishFnValueRegistration is a prior registration landed again from the candidate at its
 // current place.
 func republishFnValueRegistration(prior, candidate *graph.Edge) *graph.Edge {
-	meta := make(map[string]any, len(prior.Meta))
-	for k, v := range prior.Meta {
-		meta[k] = v
-	}
-	// A compiler pass may have moved the registration off a field read
-	// to the first real method value the extractor coalesced with it.
-	delta, _ := metaIntValue(meta["fn_value_offset"])
 	return &graph.Edge{
 		From:            candidate.From,
 		To:              prior.To,
 		Kind:            graph.EdgeReferences,
 		FilePath:        candidate.FilePath,
-		Line:            candidate.Line + delta,
+		Line:            candidate.Line,
 		Confidence:      prior.Confidence,
 		ConfidenceLabel: prior.ConfidenceLabel,
 		Origin:          prior.Origin,
-		Meta:            meta,
+		Meta:            maps.Clone(prior.Meta),
 	}
 }
 

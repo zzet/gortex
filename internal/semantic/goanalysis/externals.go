@@ -56,6 +56,7 @@ const modulePathStdlib = "stdlib"
 type externalUseIdentity struct {
 	name        string
 	kind        graph.EdgeKind
+	isField     bool
 	stubTargets [3]string
 }
 
@@ -360,10 +361,7 @@ func (e *externalsAttribution) claimAndUpgradeProjectedStub(identity *externalUs
 	if edge := e.claimByExactTargets(site.from, identity.stubTargets, identity.kind, site.to, pick); edge != nil {
 		return edge
 	}
-	if edge := e.claimByLineAndNameKind(site.from, identity.name, identity.kind, site.to, site.line); edge != nil {
-		return edge
-	}
-	return nil
+	return e.claimByLineAndNameKind(site.from, identity, site.to, site.line)
 }
 
 // claimByExactStub handles the canonical resolver-shaped targets. Pulled
@@ -400,7 +398,8 @@ func (e *externalsAttribution) claimByExactTargets(callerID string, targets [3]s
 	return nil
 }
 
-func (e *externalsAttribution) claimByLineAndNameKind(callerID, name string, expected graph.EdgeKind, newTarget string, line int) *graph.Edge {
+func (e *externalsAttribution) claimByLineAndNameKind(callerID string, identity *externalUseIdentity, newTarget string, line int) *graph.Edge {
+	name, expected := identity.name, identity.kind
 	if line <= 0 || name == "" || e.edgeCandidates == nil {
 		return nil
 	}
@@ -418,6 +417,11 @@ func (e *externalsAttribution) claimByLineAndNameKind(callerID, name string, exp
 		// A bare name or a coalesced method value has its own binding
 		// even when an external field is read on the same line.
 		if edge.Meta["fn_ref_form"] == "bare" || edge.Meta["fn_value_offset"] != nil {
+			continue
+		}
+		// A same-line method has no offset. Let a field claim a callback
+		// candidate only when the compiler ruled out such a value.
+		if identity.isField && edge.Meta["via"] == "callback_candidate" && edge.Meta["fn_value_field"] != true {
 			continue
 		}
 		if !stubTargetTrailingNameMatches(edge.To, name) {
@@ -793,9 +797,11 @@ func externalUseIdentityFor(repoPrefix, importPath string, obj types.Object) *ex
 		return nil
 	}
 	name := obj.Name()
+	v, _ := obj.(*types.Var)
 	return &externalUseIdentity{
-		name: name,
-		kind: wantedEdgeKind(obj),
+		name:    name,
+		kind:    wantedEdgeKind(obj),
+		isField: v != nil && v.IsField(),
 		stubTargets: [3]string{
 			graph.StubID(repoPrefix, graph.StubKindStdlib, importPath, name),
 			"dep::" + importPath + "::" + name,
