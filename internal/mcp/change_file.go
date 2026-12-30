@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -176,17 +175,7 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 	if refusal != nil {
 		return selected, refusal
 	}
-	needsJSON := false
-	for _, id := range selected.IDs {
-		needsJSON = needsJSON || strings.Contains(id, ",")
-	}
-	// Commas can be part of a path or a signature, not just separators.
-	if needsJSON {
-		encoded, _ := json.Marshal(selected.IDs)
-		args["ids"] = string(encoded)
-	} else {
-		args["ids"] = strings.Join(selected.IDs, ",")
-	}
+	args["ids"] = encodeSymbolIDField(selected.IDs)
 	delete(args, "path")
 	return selected, nil
 }
@@ -195,9 +184,10 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 // is empty; it is one of the fileState values, or "" when the server could not
 // tell or may not say.
 type fileSymbols struct {
-	File  string
-	IDs   []string
-	State string
+	File    string
+	IDs     []string
+	State   string
+	Partial bool
 }
 
 // fileSymbolIDs resolves a file selector to the localizable definitions indexed
@@ -230,9 +220,14 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 		})
 	}
 	var ids []string
-	if reader := s.readerFor(ctx); reader != nil {
+	var partial bool
+	reader := s.readerFor(ctx)
+	if reader != nil {
 		for _, node := range reader.GetFileNodes(file) {
-			if node == nil || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
+			if node != nil && node.Kind == graph.KindFile && node.Meta["rust_verus_incomplete"] == true && s.nodeInSessionScope(ctx, node) {
+				partial = true
+			}
+			if node == nil || graph.IsRustAttribute(node) || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
 				continue
 			}
 			ids = append(ids, node.ID)
@@ -246,12 +241,21 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 			data["file_state"] = state
 			message += unindexedFileReason[state]
 		}
-		return fileSymbols{File: file, State: state}, NewStructuredErrorResult(StructuredError{
+		if reader != nil && (state == fileStateUnindexed || state == fileStateNoSymbols) && filepath.Base(file) == "Cargo.lock" {
+			manifest := strings.TrimSuffix(file, ".lock") + ".toml"
+			for _, n := range reader.GetFileNodes(manifest) {
+				if n != nil && exploreLocalizableKind(n.Kind) && s.nodeInSessionScope(ctx, n) {
+					data["suggestion"] = fmt.Sprintf("The sibling manifest %q has indexed definitions. Check resolved versions separately in the lockfile.", manifest)
+					break
+				}
+			}
+		}
+		return fileSymbols{File: file, State: state, Partial: partial}, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeFileNotIndexed, Message: message, Data: data,
 		})
 	}
 	sort.Strings(ids)
-	return fileSymbols{File: file, IDs: ids}, nil
+	return fileSymbols{File: file, IDs: ids, Partial: partial}, nil
 }
 
 // Why a file selector found no definitions.

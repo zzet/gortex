@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -144,6 +145,23 @@ func TestRepoTopologyMutationsHoldOnlyTheirRepository(t *testing.T) {
 	case <-time.After(topologyScopeWait):
 		t.Fatal("a lookup in a stayed blocked after the mutation finished")
 	}
+}
+
+func TestLookupBatchKeepsCallersDuringIndependentRepoSave(t *testing.T) {
+	store := repoTopologyStore(t)
+	awaitRepoCoupling(t, store)
+	defer BeginRepoTopologyMutation(store, "b")(false, nil)
+	// Use the lookup's own deadline, not an explicit coordination cap.
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		d1, _, _, hit, status := LookupBatchContext(t.Context(), store, []string{seedB, seedA})
+		if !hit || !status.Truncated || !status.MutationRunning || status.Pending || joinIDs(d1) != "a/a.go::CallsA" {
+			t.Fatalf("d1=%v hit=%v status=%+v, want the independent caller and a save warning", d1, hit, status)
+		}
+		if time.Since(started) >= lookupTimeout {
+			t.Fatal("the held repository consumed the whole lookup")
+		}
+	})
 }
 
 func TestRepoTopologyMutationRetiresCoupledRecords(t *testing.T) {
@@ -413,7 +431,10 @@ func TestRepoMutationsHoldTheWholeGraphUntilTheCouplingIsKnown(t *testing.T) {
 				store.hold = make(chan struct{})
 				ensureRepoCoupling(store)
 				awaitCoupling(t, store, func(c *repoCoupling) bool { return c.missed })
-				if read := Topology(store).LastRead; read == nil || read.Outcome != "timed_out" || read.TookMS < float64(couplingStoreReadBudget.Milliseconds()) {
+				// The timer that ends the read can fire a little early on
+				// Windows (49.3 ms for a 50 ms budget), so allow 5 ms.
+				minTook := float64((couplingStoreReadBudget - 5*time.Millisecond).Milliseconds())
+				if read := Topology(store).LastRead; read == nil || read.Outcome != "timed_out" || read.TookMS < minTook {
 					t.Fatalf("last coupling read = %+v, want one that timed out after its budget", read)
 				}
 			},

@@ -881,6 +881,7 @@ func (b *SparseGenerationBuilder) logWorkingTreeBuild(req DirtyLayerRequest, gen
 		zap.String("chain_fallback", req.chainFallbackReason),
 		zap.Int("batch_remaining", report.BatchRemaining),
 		zap.Bool("coalesced", report.Coalesced),
+		zap.Bool("layer_field_lookup_cap_hit", report.LayerFieldLookupCapHit),
 		zap.Float64("plan_ms", float64(report.PlanningDuration.Microseconds())/1000),
 		zap.Float64("duration_ms", float64(report.Duration.Microseconds())/1000),
 		zap.Int("changed", report.ChangedFiles+report.AddedFiles+report.DeletedFiles),

@@ -614,13 +614,15 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	if l.store != nil {
 		l.store.OnGenerationRetired(l.logRetiredGeneration)
 	}
+	l.endInterruptedRefViewBuilds()
 
 	rcfg := cfg.Reconcile
 	if rcfg.AvailabilityGrace <= 0 || rcfg.RemovalGrace <= 0 {
 		rcfg = reconcile.Default()
 	}
 	rec, err := reconcile.New(l.catalog, cleanupHooks{l: l}, rcfg,
-		reconcile.WithClock(now), reconcile.WithLogger(l.logger))
+		reconcile.WithClock(now), reconcile.WithLogger(l.logger),
+		reconcile.WithRootRefusal(func(root string) string { return WorktreeFolderRefusal(l.cfgMgr, root) }))
 	if err != nil {
 		return nil, fmt.Errorf("indexer: build checkout reconciler: %w", err)
 	}
@@ -1061,10 +1063,18 @@ func (l *CheckoutLifecycle) recordCheckout(
 	root = pathkey.CanonicalExistingRoot(root)
 	inv, err := gitstate.Inventory(ctx, root)
 	if err != nil {
-		// A directory git does not administer has no family to belong to.
-		// It is still indexed and served; it simply has no lifecycle
-		// identity, which is what the catalog says by holding no row.
-		return checkoutIdentity{}, nil
+		// A configured checkout can be offline at restart. Leave its
+		// existing identity for the lifecycle sweep to reconcile.
+		if seeding && ctx.Err() == nil {
+			if _, statErr := os.Stat(root); errors.Is(statErr, os.ErrNotExist) {
+				return checkoutIdentity{}, nil
+			}
+		}
+		// A plain directory has no checkout identity but is still indexed.
+		if gitcmd.RepositoryMissing(ctx, root, err) {
+			return checkoutIdentity{}, nil
+		}
+		return checkoutIdentity{}, err
 	}
 	record := recordForRoot(inv, root)
 	if record == nil || record.AdminName == "" {
@@ -2474,7 +2484,14 @@ func (l *CheckoutLifecycle) applyCoordinators(ctx context.Context, report reconc
 			continue
 		}
 		checkout, found, err := l.catalog.GetCheckout(ctx, entry.CheckoutID)
-		if err != nil || !found {
+		if err != nil {
+			// A read that failed says nothing about the checkout, so a running
+			// coordinator stays. The next report decides again.
+			l.logger.Warn("read checkout failed; leaving its coordinator as it is",
+				zap.String("checkout", entry.CheckoutID), zap.Error(err))
+			continue
+		}
+		if !found {
 			l.stopCoordinator(entry.CheckoutID, "", false)
 			continue
 		}
@@ -2993,6 +3010,11 @@ func (l *CheckoutLifecycle) buildCoordinator(
 	if l.store == nil || l.catalog == nil {
 		return nil, nil
 	}
+	// A stored row does not prove its folder: nothing is indexed or watched
+	// before the folder itself names the worktree entry.
+	if err := VerifyCheckoutFolder(l.cfgMgr, checkout); err != nil {
+		return nil, err
+	}
 	// The construction-time admission. It is handed to the coordinator below
 	// and released here only as the acquirer's own hold, so the repository the
 	// loop reads and writes stays un-finalizable and un-purgeable for as long
@@ -3107,6 +3129,10 @@ func (l *CheckoutLifecycle) buildCoordinator(
 	}
 	if parked != nil {
 		viewmetrics.Count(viewmetrics.CheckoutUnparkedTotal)
+	}
+	if !l.idle.used(checkout.CheckoutID).IsZero() {
+		// The question that started it came before it.
+		coordinator.used.Store(true)
 	}
 	if owners := ownerRead.Owners(); len(owners) == 1 {
 		if family, found, err := l.catalog.GetRepositoryFamily(ctx, checkout.FamilyID); err == nil && found {
@@ -3379,9 +3405,11 @@ func configSectionDigest(value any) string {
 //
 // The one source that is NOT here is a workspace sibling's HEAD or committed
 // tree moving with no lifecycle event at all. That observation belongs to the
-// git watcher, which owns the ref-transition signal, and it is not wired yet;
-// until it is, a certified revision can name a sibling tree OID that has since
-// moved. Two things bound that window: a membership change is self-observed
+// git watcher, which owns the ref-transition signal and reports it through
+// DedicatedBaseAdvanceTrigger.HeadChanged, which marks the affected cohorts
+// where a committed-base publisher is installed. Until a move is observed, a
+// certified revision can name a sibling tree OID that has since moved. Two
+// things bound that window: a membership change is self-observed
 // (the coordinator's poll and the ref-view memo both re-check the cheap
 // workspace topology token), and every BUILD path in a coordinator describes
 // the cohort afresh, so no checkout layer is ever stamped with a token-aged

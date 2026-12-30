@@ -21,6 +21,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/localizationauth"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -194,10 +195,7 @@ func boundHandler[Req, Res any](
 
 		select {
 		case got := <-done:
-			// A continuation may have finished at the same time its handler
-			// budget expired. The ready result cannot authorize a session
-			// transition after the child deadline, even with a live parent.
-			if kind == "tool" && name == "explore" && localizationContinuationChildExpired(ctx, callCtx) {
+			if kind == "tool" && finishedToolResultExpired(ctx, callCtx, name) {
 				if err := ctx.Err(); err != nil {
 					var zero Res
 					return zero, err
@@ -575,6 +573,21 @@ func abandonedToolMessage(name string, timeout time.Duration, verdict mutationCo
 	return base
 }
 
+// When both select arms are ready, localization still guards its session
+// transition. Batch hooks only observe the race: suppress a late receipt,
+// never replace the result that an unhooked caller would have received.
+func finishedToolResultExpired(parent, child context.Context, name string) bool {
+	switch name {
+	case "explore":
+		return localizationContinuationChildExpired(parent, child)
+	case "edit", "batch_edit":
+		if window, _ := parent.Value(batchReceiptKey{}).(*batchReplyWindow); window != nil {
+			window.late = receiptDeadlineExpired(child)
+		}
+	}
+	return false
+}
+
 func (s *Server) boundToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if s != nil && measuredSourceEdit(req) {
@@ -591,6 +604,20 @@ func (s *Server) boundToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.ToolHan
 }
 
 func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (result *mcp.CallToolResult, err error) {
+	// Strip the reserved hook argument before validation, logging and facade
+	// lowering. Only the accepted outer reply may publish, never a detached
+	// committer that finishes after the deadline response.
+	if req.Params.Name == "edit" || req.Params.Name == "batch_edit" {
+		if claim := localizationauth.TakeBatch(req.Params.Name, req.GetArguments()); claim != nil {
+			window := &batchReplyWindow{}
+			ctx = context.WithValue(ctx, batchReceiptKey{}, window)
+			defer func() {
+				if err == nil {
+					window.publishBatchReceipt(ctx, claim, result)
+				}
+			}()
+		}
+	}
 	if s.editAckConfigErr != nil {
 		return mcp.NewToolResultError(s.editAckConfigErr.Error()), nil
 	}

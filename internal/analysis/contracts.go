@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/declparams"
 	"github.com/zzet/gortex/internal/parser/rustparams"
 	"github.com/zzet/gortex/internal/query"
 )
@@ -41,6 +42,8 @@ type VerifyResult struct {
 	Errors              []string             `json:"errors,omitempty"`
 	CrossRepoViolations bool                 `json:"cross_repo_violations,omitempty"`
 	ReturnUsage         []ReturnUsageSummary `json:"return_usage,omitempty"`
+	CallersLowerBound   bool                 `json:"callers_lower_bound,omitempty"`
+	Items               []VerifyItemResult   `json:"items,omitempty"`
 }
 
 // ReturnUsageSummary aggregates how the call sites of one changed
@@ -57,14 +60,17 @@ type ReturnUsageSummary struct {
 }
 
 // HasCallSignature reports whether node is a function or method. Other symbols,
-// such as fields, take no arguments, so VerifyChanges cannot check them.
+// such as fields and Rust data types, don't have a call signature.
 func HasCallSignature(node *graph.Node) bool {
 	return node != nil && (node.Kind == graph.KindFunction || node.Kind == graph.KindMethod)
 }
 
 // UnsupportedSignature explains why VerifyChanges does not check node.
 func UnsupportedSignature(node *graph.Node) string {
-	return fmt.Sprintf("signature verification does not support %s symbols, only functions and methods; nothing was checked", node.Kind)
+	if node.Language == "rust" && (node.Kind == graph.KindField || node.Meta["kind"] == "enum_variant") {
+		return "Rust shape verification incomplete: propose the complete declaration on the owning struct or enum and inspect relations.references on this member"
+	}
+	return fmt.Sprintf("signature verification does not support %s symbols; nothing was checked", node.Kind)
 }
 
 // summarizeReturnUsage builds the return-usage distribution for one
@@ -83,7 +89,7 @@ func summarizeReturnUsage(g graph.Reader, node *graph.Node) *ReturnUsageSummary 
 		// and the rest) hide them by default, so counting them here would
 		// make this distribution disagree with the call sites a user
 		// actually sees.
-		if e.IsSpeculative() {
+		if query.IsSpeculativeUsageEdge(e) || node.Language == "rust" && query.IsSuppressibleUsageNameMatch(e) {
 			continue
 		}
 		summary.CallSites++
@@ -108,11 +114,12 @@ type parsedSignature struct {
 	Returns      []string
 	receiverBase string   // Go type name without type arguments
 	receiverKind string   // "value" or "pointer" when known
-	typeKeys     []string // Rust grammar tokens, independent of display spelling
+	typeKeys     []string // grammar tokens, independent of display spelling; empty for a parameter without a type
 	variadic     bool     // Rust C variadics accept additional arguments after Params
 
 	rust        *rustparams.Shape
 	declaration *graph.Node // Rust import scope; proposals share the indexed node
+	traitMove   *rustTraitMove
 }
 
 func (s *parsedSignature) sameArity(other *parsedSignature) bool {
@@ -134,7 +141,8 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 		return s.rust.SameType(i, other.rust, s.declaration.FilePath == other.declaration.FilePath)
 	}
 	if s.typeKeys != nil && other.typeKeys != nil {
-		return s.typeKeys[i] == other.typeKeys[i]
+		a, b := s.typeKeys[i], other.typeKeys[i]
+		return a == b || a == "" || b == ""
 	}
 	return s.Params[i] == other.Params[i]
 }
@@ -143,22 +151,66 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 // change. A result that reached it may be missing callers.
 const MaxVerifiedCallers = 500
 
-// VerifyChanges checks parameter changes against direct callers and interface
+// VerifyChanges checks Rust structs and enums against indexed constructions
+// and patterns. It checks parameter changes against direct callers and interface
 // implementors, and reports Go receiver changes on the method itself. It
-// summarizes return usage, not return-type compatibility.
+// summarizes return usage and checks Rust tuple and iterator consumers.
 func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChange) *VerifyResult {
-	result := &VerifyResult{}
+	result := &VerifyResult{Items: make([]VerifyItemResult, 0, len(changes))}
 	cache := rustImportCache{}
+	proposalCacheShared := newProposalCache()
+	proposalRepos := make(map[string]bool)
+	proposedSigs := make(map[string]string)
+	bases := make([]verifyItemBase, 0, len(changes))
 
 	for _, change := range changes {
+		result.Items = append(result.Items, VerifyItemResult{Index: len(result.Items), SymbolID: change.SymbolID})
+		bases = append(bases, itemBaseOf(result))
 		node := g.GetNode(change.SymbolID)
+		// Whole Rust trait declarations are handled here; struct/enum
+		// proposals only record derived-trait findings and fall through
+		// to the shape check below.
+		handled, derivesChecked := result.checkRustWholeDeclaration(g, node, change.NewSignature, cache)
+		if handled {
+			continue
+		}
 		if node == nil {
 			// Report error for missing symbol, continue checking others
-			result.Errors = append(result.Errors, fmt.Sprintf("symbol not found: %s", change.SymbolID))
+			item := result.currentItem()
+			outcome := verifyRustProposal(g, change, proposalCacheShared)
+			if !outcome.legacyNotFound {
+				normalized := strings.Join(strings.Fields(change.NewSignature), " ")
+				if prev, seen := proposedSigs[change.SymbolID]; seen && prev != normalized {
+					outcome = unverifiedProposal(
+						fmt.Sprintf("%s: this batch also proposes a different signature for the same new declaration; nothing was checked", change.SymbolID),
+						"contradictory proposals")
+				} else if !seen {
+					proposedSigs[change.SymbolID] = normalized
+				}
+			}
+			item.Status = outcome.status
+			item.Evidence = outcome.evidence
+			if outcome.legacyNotFound {
+				result.Errors = append(result.Errors, fmt.Sprintf("symbol not found: %s", change.SymbolID))
+				item.Errors = append(item.Errors, outcome.errors...)
+			} else {
+				result.Violations = append(result.Violations, outcome.violations...)
+				for _, message := range outcome.errors {
+					result.addUnknown(message)
+				}
+				result.CallersLowerBound = result.CallersLowerBound || outcome.callersLowerBound
+				if outcome.repoPrefix != "" {
+					proposalRepos[outcome.repoPrefix] = true
+				}
+			}
+			continue
+		}
+		if HasRustTypeShape(node) {
+			result.checkRustShape(g, node, change.NewSignature)
 			continue
 		}
 		if !HasCallSignature(node) {
-			result.addUnknown(fmt.Sprintf("%s: %s", node.ID, UnsupportedSignature(node)))
+			result.addUnknown(fmt.Sprintf("%s: %s", node.ID, rustUnsupportedSignatureMessage(node, derivesChecked)))
 			continue
 		}
 
@@ -166,6 +218,11 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		imports := rustContractImports(g, node, cache)
 		oldSig, oldOK := result.contractSignature(node, stored, "indexed", imports)
 		newSig, newOK := result.contractSignature(node, change.NewSignature, "proposed", imports)
+		if newSig.traitMove != nil {
+			// Later checks that read change.NewSignature see the inner
+			// method signature, not the impl wrapper.
+			change.NewSignature = newSig.traitMove.Signature
+		}
 
 		// For a function/method, summarise how its call sites consume
 		// the return value — the sites that bind / return / branch on the
@@ -177,10 +234,30 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		// not "this site is safe to change".
 		if summary := summarizeReturnUsage(g, node); summary != nil {
 			result.ReturnUsage = append(result.ReturnUsage, *summary)
+			if node.Language == "rust" && oldOK && newOK {
+				result.checkRustReturns(g, node, oldSig.rust.Return, newSig.rust.Return)
+			}
+		}
+
+		// A changed Rust borrow relationship needs review, not a definite
+		// mismatch on every caller. Report a concrete type change first.
+		if oldOK && newOK && oldSig.rust != nil && !oldSig.rust.SameLifetimeConstraints(newSig.rust) && oldSig.sameParams(&newSig) {
+			result.addUnknown(fmt.Sprintf("%s: Rust parameter lifetime constraints may have changed; caller compatibility unknown", change.SymbolID))
 		}
 
 		// Check callers for parameter mismatches
 		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: MaxVerifiedCallers})
+		if node.Language == "rust" {
+			// GetCallers also includes references (such as passing a function
+			// as a value). Neither those nor name-only matches prove a call.
+			before := len(callerSG.Edges)
+			callerSG.Edges = slices.DeleteFunc(callerSG.Edges, func(e *graph.Edge) bool {
+				return e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e)
+			})
+			if len(callerSG.Edges) != before {
+				query.SelectCallerGraph(callerSG, node.ID, "", false) // prune disconnected nodes
+			}
+		}
 		for _, callerNode := range callerSG.Nodes {
 			if callerNode.ID == change.SymbolID {
 				continue
@@ -237,9 +314,10 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			})
 		}
 
-		// Rust argument slots don't identify which bindings were removed. Report
-		// the arity change above, not a guess that the last slots disappeared.
-		if node.Language != "rust" && len(newSig.Params) < len(oldSig.Params) {
+		// Argument slots don't identify which bindings were removed. Where the
+		// grammar gave exact ones, report the arity change above, not a guess that
+		// the last slots disappeared.
+		if oldSig.typeKeys == nil && len(newSig.Params) < len(oldSig.Params) {
 			for i := len(newSig.Params); i < len(oldSig.Params); i++ {
 				// Find callers that pass the removed parameter
 				for _, callerNode := range callerSG.Nodes {
@@ -259,17 +337,73 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			}
 		}
 
-		if node.Kind == graph.KindMethod {
-			if node.Language == "rust" {
+		if newSig.traitMove != nil {
+			result.checkRustTraitMove(g, node, &newSig, newSig.traitMove, cache, callerSG.Edges)
+		}
+
+		if node.Language == "rust" {
+			violations, errors := len(result.Violations), len(result.Errors)
+			if node.Kind == graph.KindMethod {
 				result.checkRustTrait(g, node, &oldSig, &newSig, cache)
-			} else {
-				checkInterfaceViolations(g, engine, node, &newSig, result)
+			}
+			result.checkRustReturnProjections(g, node, stored, change.NewSignature, imports)
+			// Reverse edges cannot prove all Cargo targets and receiver dispatches
+			// were resolved. The seed itself is not a checked caller.
+			if !oldSig.sameArity(&newSig) {
+				result.CallersLowerBound = true
+				if len(callerSG.Nodes) <= 1 && len(result.Violations) == violations && len(result.Errors) == errors {
+					result.addUnknown(node.ID + ": Rust arity changed but no direct callers were verified; check unresolved dispatch and Cargo test targets")
+				}
+			}
+		} else if node.Kind == graph.KindMethod {
+			checkInterfaceViolations(g, engine, node, &newSig, result)
+		}
+	}
+
+	// Attribute the global counters to each item from the snapshots taken
+	// before its lookup, before deduplication shrinks the violation list.
+	// Items whose status was set explicitly (proposals) keep it; the rest
+	// are derived from what their pass actually found.
+	totals := verifyItemBase{violations: len(result.Violations), callers: result.CheckedCallers, impls: result.CheckedImpls, errors: len(result.Errors)}
+	for i := range result.Items {
+		next := totals
+		if i+1 < len(bases) {
+			next = bases[i+1]
+		}
+		item := &result.Items[i]
+		item.CheckedCallers = next.callers - bases[i].callers
+		item.CheckedImpls = next.impls - bases[i].impls
+		item.Violations = next.violations - bases[i].violations
+		if item.Status == "" {
+			switch {
+			case item.Violations > 0:
+				item.Status = VerifyStatusViolation
+			case len(item.Errors) > 0 || next.errors > bases[i].errors:
+				item.Status = VerifyStatusUnverified
+			default:
+				item.Status = VerifyStatusChecked
 			}
 		}
 	}
 
+	// JSON carries per-item rows under the same rule as compact output.
+	if !verifyItemsVisible(result.Items) {
+		result.Items = nil
+	}
+
 	// Deduplicate violations by (SymbolID, Kind, Description)
 	result.Violations = deduplicateViolations(result.Violations)
+
+	// One return-usage summary per changed symbol, however often the
+	// batch repeats it; per-item rows in Items still repeat.
+	seenUsage := make(map[string]bool, len(result.ReturnUsage))
+	result.ReturnUsage = slices.DeleteFunc(result.ReturnUsage, func(row ReturnUsageSummary) bool {
+		if seenUsage[row.SymbolID] {
+			return true
+		}
+		seenUsage[row.SymbolID] = true
+		return false
+	})
 
 	// Detect cross-repo violations: check if any violation comes from
 	// a different repo than the changed symbol.
@@ -278,6 +412,9 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		if n := g.GetNode(change.SymbolID); n != nil && n.RepoPrefix != "" {
 			changedRepos[n.RepoPrefix] = true
 		}
+	}
+	for prefix := range proposalRepos {
+		changedRepos[prefix] = true
 	}
 	for _, v := range result.Violations {
 		if v.RepoPrefix != "" && !changedRepos[v.RepoPrefix] {
@@ -303,23 +440,63 @@ func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string, imp
 			return parsed, true
 		}
 	}
+	if declparams.Supports(node.Language) {
+		// An object literal's member is stored under its owner-qualified name.
+		if i := strings.LastIndexByte(node.Name, '.'); i >= 0 {
+			sig = strings.Replace(sig, node.Name, node.Name[i+1:], 1)
+		}
+		shape, ok := declparams.Parse(node.Language, sig)
+		if !ok {
+			r.addUnknown(fmt.Sprintf("%s: %s signature arity unknown", node.ID, side))
+		}
+		return parsedSignature{Params: shape.Params, typeKeys: shape.Keys}, ok
+	}
 	if node.Language != "rust" {
 		return parseSignature(sig), true
+	}
+	var traitMove *rustTraitMove
+	if side == "proposed" && node.Kind == graph.KindMethod && node.Meta["trait_decl"] != "true" {
+		if move, reason, candidate := parseRustTraitMove(sig); candidate {
+			if reason != "" {
+				r.addUnknown(fmt.Sprintf("%s: proposed Rust trait move is malformed: %s; expected impl <Trait> for <Owner> { fn %s(...) }", node.ID, reason, node.Name))
+				return parsedSignature{}, false
+			}
+			if why := move.mismatchReason(node); why != "" {
+				r.addUnknown(fmt.Sprintf("%s: proposed Rust trait move %s", node.ID, why))
+				return parsedSignature{}, false
+			}
+			traitMove = &move
+			sig = move.Signature
+		}
 	}
 	foreign, _ := node.Meta["external"].(bool)
 	shape, ok := rustparams.ParseWithImports(sig, foreign, imports)
 	if !ok {
 		r.addUnknown(fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
 	}
-	return parsedSignature{Params: shape.Types, typeKeys: shape.Keys, rust: &shape, declaration: node, variadic: shape.Variadic}, ok
+	parsed := parsedSignature{Params: shape.Types, typeKeys: shape.Keys, rust: &shape, declaration: node, variadic: shape.Variadic, traitMove: traitMove}
+	return parsed, ok
 }
 
 // addUnknown reports a signature once: an implementor is read again for every
 // interface it shares with the changed type.
 func (r *VerifyResult) addUnknown(message string) {
+	if item := r.currentItem(); item != nil {
+		item.Errors = append(item.Errors, message)
+	}
 	if !slices.Contains(r.Errors, message) {
 		r.Errors = append(r.Errors, message)
 	}
+}
+
+// currentItem returns the item being checked, or nil outside the
+// VerifyChanges loop. Items is preallocated at full capacity, so the
+// pointer stays valid while the item is being filled.
+func (r *VerifyResult) currentItem() *VerifyItemResult {
+	if n := len(r.Items); n > 0 {
+		return &r.Items[n-1]
+	}
+	return nil
 }
 
 // Rust implements traits explicitly. For other languages follow the owning
@@ -382,8 +559,8 @@ func (r *VerifyResult) checkRustTrait(g graph.Reader, node *graph.Node, oldSig, 
 		declaration = ""
 		var unresolved string
 		for _, e := range g.GetOutEdges(node.ID) {
-			if e.Kind == graph.EdgeOverrides && graph.IsUnresolvedTarget(e.To) {
-				unresolved = e.To
+			if target := graph.RustOverrideOpenTarget(e); target != "" {
+				unresolved = target
 			} else if isRustTraitOverride(e) {
 				declaration = e.To
 				break

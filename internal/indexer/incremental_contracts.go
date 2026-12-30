@@ -3,6 +3,7 @@ package indexer
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -192,7 +193,10 @@ func (idx *Indexer) isIncrementalContractManifest(absPath string) bool {
 		return false
 	}
 	relPath = filepath.ToSlash(relPath)
-	return relPath == "go.mod" || relPath == "go.work"
+	// A nested go.mod is a module of its own. Saving, deleting or restoring it
+	// has to relink its importers, the same as the one at the root (#3467).
+	// Keep go.work at the repository root to match committed_typecheck.go.
+	return path.Base(relPath) == "go.mod" || relPath == "go.work"
 }
 
 // coChangeLinks reads the links the git history gives a file, in both
@@ -252,17 +256,23 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 				return plan, append(failed, absPath)
 			}
 		}
-		switch filepath.ToSlash(relPath) {
-		case "go.mod":
+		switch rel := filepath.ToSlash(relPath); {
+		case rel == "go.mod":
 			if idx.config.Coverage.IsEnabled("modules") {
 				dependencies := idx.storedGoModDependencies(graphPath)
 				coChange := idx.coChangeLinks(graphPath)
 				idx.graph.EvictFile(graphPath)
-				idx.extractOneModuleManifestSource("go.mod", src, modules.ParseGoMod, readGoModModulePath)
+				idx.extractOneModuleManifestSource(relPath, src, modules.ParseGoMod, readGoModModulePath)
 				idx.graph.AddBatch(nil, coChange)
 				plan.Files = append(plan.Files, idx.restoreGoModDependencies(graphPath, src, dependencies)...)
 			}
-		case "go.work":
+		case path.Base(rel) == "go.mod":
+			// A fresh index only reads the root go.mod into module/contract nodes
+			// (rootManifests in indexer.go); nested go.mod files are resolved from
+			// disk via go_module_nested.go. Still record the receipt and invalidate
+			// imports/contracts so saving, deleting or restoring one relinks its
+			// importers (#3467) without inventing edges a fresh index omits.
+		case rel == "go.work":
 			// The Go semantic loader consumes go.work from disk when an affected
 			// source frontier runs; no synthetic module-contract rows are emitted.
 		default:

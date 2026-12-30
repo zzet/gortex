@@ -175,15 +175,54 @@ func TestGoExtractor_ImportOfMajorVersion(t *testing.T) {
 	}
 }
 
-// In a body, a parameter or receiver hides an import that is only assumed to
-// have its name. In the parameter list that name still means the import.
-func TestGoExtractor_ImportOfMajorVersionHidden(t *testing.T) {
-	for _, head := range []string{"F(redis redis.Config)", "(redis *Cache) F(c redis.Config)"} {
-		t.Run(head, func(t *testing.T) {
-			src := "package p\n\nimport \"github.com/redis/go-redis/v9\"\n\nfunc " + head + " { use(redis.Load()) }\n"
-			checkGoLoad(t, src, "unresolved::*.Load", "github.com/redis/go-redis/v9")
+// In a body, a parameter or receiver hides an import of its name. In the
+// parameter list that name still means the import.
+func TestGoExtractor_ImportHidden(t *testing.T) {
+	for _, tc := range []struct{ imp, head, paramType string }{
+		{`"github.com/redis/go-redis/v9"`, "F(redis redis.Config)", "github.com/redis/go-redis/v9"},
+		{`"github.com/redis/go-redis/v9"`, "(redis *Cache) F(c redis.Config)", "github.com/redis/go-redis/v9"},
+		{`"net/url"`, "F(url url.Values)", "net/url"},
+		{`"net/url"`, "(url *Cache) F(c url.Values)", "net/url"},
+		{`"net/url"`, "F(url *Config)", ""},
+		{`redis "github.com/redis/go-redis"`, "F(redis *Cache)", ""},
+		{`"net/url"`, "F(url ...*Config)", ""},
+	} {
+		t.Run(tc.head, func(t *testing.T) {
+			name := "redis"
+			if strings.Contains(tc.imp, "url") {
+				name = "url"
+			}
+			src := "package p\n\nimport " + tc.imp + "\n\nfunc " + tc.head + " { use(" + name + ".Load()) }\n"
+			checkGoLoad(t, src, "unresolved::*.Load", tc.paramType)
 		})
 	}
+}
+
+// Only the first name takes the type of a constructor with several results.
+func TestGoExtractor_ReceiverTypeFirstResultOnly(t *testing.T) {
+	src := []byte(`package p
+
+func F() {
+	c, err := NewClient()
+	_, other := NewServer()
+	a, b := NewPool(), lookup()
+	c.Do()
+	err.Error()
+	other.Error()
+	a.Do()
+	b.Do()
+}
+`)
+	result, err := NewGoExtractor().Extract("p.go", src)
+	require.NoError(t, err)
+
+	types := map[int]any{}
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+		if rt := e.Meta["receiver_type"]; rt != nil {
+			types[e.Line] = rt
+		}
+	}
+	assert.Equal(t, map[int]any{7: "Client", 10: "Pool"}, types)
 }
 
 // checkGoLoad extracts src, which passes the result of Load to use. The call
@@ -208,7 +247,8 @@ func checkGoLoad(t *testing.T, src, load, paramType string) {
 
 	params := nodesOfKind(result.Nodes, graph.KindParam)
 	require.NotEmpty(t, params)
-	assert.Equal(t, paramType, params[len(params)-1].Meta[graph.MetaParamTypeImport])
+	got, _ := params[len(params)-1].Meta[graph.MetaParamTypeImport].(string)
+	assert.Equal(t, paramType, got)
 }
 
 func TestGoExtractor_CallSites(t *testing.T) {

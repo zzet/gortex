@@ -3,6 +3,7 @@ package indexer
 import (
 	"strings"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/testpath"
 )
 
@@ -86,13 +87,10 @@ func AnnotationTestRole(language, name string) string {
 	}
 	switch language {
 	case "rust":
-		switch {
-		case name == "bench":
+		switch graph.RustHarnessKind(name) {
+		case "rust:bench":
 			return "benchmark"
-		case name == "test" || strings.HasSuffix(name, "::test"):
-			// #[test], #[tokio::test], #[async_std::test], #[actix_rt::test], …
-			return "test"
-		case name == "rstest" || name == "test_case" || name == "googletest":
+		case "rust:test":
 			return "test"
 		}
 	case "php":

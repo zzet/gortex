@@ -30,6 +30,7 @@ type ScaffoldEdit struct {
 	FilePath      string `json:"file_path"`
 	InsertionLine int    `json:"insertion_line"`
 	Code          string `json:"code"`
+	Shown         string `json:"-"`      // Code for an answer: made from the source as the reader serves it
 	Reason        string `json:"reason"` // "new_symbol" | "registration" | "test_stub"
 }
 
@@ -77,6 +78,7 @@ func GenerateScaffold(engine *query.Engine, reader SourceReader, exampleID, newN
 		FilePath:      node.FilePath,
 		InsertionLine: endLine + 1,
 		Code:          substituted,
+		Shown:         substituteSymbolName(servedSource(reader, node, source), node.Name, newName),
 		Reason:        "new_symbol",
 	})
 
@@ -114,6 +116,18 @@ func scaffoldSource(reader SourceReader, node *graph.Node, path string) (string,
 	}
 	text, err := readSourceLines(path, node.StartLine, node.EndLine)
 	return text, node.StartLine, node.EndLine, err
+}
+
+// servedSource returns source as the reader serves it, which can withhold
+// values. That is decided before the name is replaced: under its new name a
+// config key may no longer say that its value is a credential.
+func servedSource(reader SourceReader, node *graph.Node, source string) string {
+	if serving, ok := reader.(interface {
+		ServedNodeSource(*graph.Node, string) string
+	}); ok {
+		return serving.ServedNodeSource(node, source)
+	}
+	return source
 }
 
 // readSourceLines reads lines [startLine, endLine] (1-indexed) from an
@@ -200,6 +214,7 @@ func generateRegistrationCode(g graph.Reader, reader SourceReader, callers []*gr
 		FilePath:      caller.FilePath,
 		InsertionLine: insertionLine,
 		Code:          regCode,
+		Shown:         regCode,
 		Reason:        "registration",
 	}
 }
@@ -249,6 +264,7 @@ func generateTestStub(g graph.Reader, reader SourceReader, example *graph.Node, 
 		FilePath:      testFilePath,
 		InsertionLine: end + 1,
 		Code:          substituted,
+		Shown:         substituteSymbolName(servedSource(reader, testExample, testSource), example.Name, newName),
 		Reason:        "test_stub",
 	}
 }

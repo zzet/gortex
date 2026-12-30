@@ -2119,19 +2119,28 @@ func TestBackgroundCommitBuildWaitsForTheLog(t *testing.T) {
 
 	t.Run("but not when a save cannot take the lane", func(t *testing.T) {
 		f, c, raw := start(t)
+		// Stopped right before its withdrawal, and often enough before that: the
+		// next turn finishes the withdrawal before it gives way.
+		c.builder.commitStageReached = func(ctx context.Context, stage commitBuildStage) {
+			if stage == commitStageEnriched {
+				c.builder.commitStageReached = nil
+				triggerInteractiveYield(ctx, f.gate)
+			}
+		}
+		require.Equal(t, laneYieldedToInteractive, runOneBackgroundCycle(t, c).YieldedTo)
+		c.laneYields = maxViewBuildYields
 		var got <-chan askedInWait
 		pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) { got = p.askInWait(f.askForLane) })
-		// A build that was starved keeps the lane for one unit of work.
-		c.importAdmissionBarrier = func(context.Context) {
-			f.gate.mu.Lock()
-			f.gate.activeStarved = true
-			f.gate.mu.Unlock()
-		}
 		out := runOneBackgroundCycle(t, c)
 		require.NoError(t, out.Err)
 		save := <-got
 		require.NoError(t, save.err, "the save waited for the log")
 		save.requireEndedWait(t)
+		save.log.unpin()
+		require.NoError(t, f.store.AwaitWarmupWAL(t.Context()))
+		out = runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.True(t, out.CommitBuilt, "%+v", out)
 		built := commitGenerationsForCheckout(t, f.catalog, f.checkoutID)
 		require.Len(t, built, 1)
 		require.Equal(t, store_sqlite.ViewGenerationReady, built[0].State)
@@ -2491,6 +2500,7 @@ func TestCommitBuildYieldDuringPassAbandonsSafely(t *testing.T) {
 		builderGit(t, f.worktree, "commit", "-m", "target")
 
 		c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+		c.commitPassInLane = true // a pass from outside is not stopped while it is written
 		// Cancel during pass via progress reporter seam before shadow drain completes.
 		var yielded atomic.Bool
 		var passCtx context.Context
@@ -2532,6 +2542,7 @@ func TestCommitBuildYieldDuringPassAbandonsSafely(t *testing.T) {
 		builderGit(t, f.worktree, "commit", "-m", "target")
 
 		c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+		c.commitPassInLane = true // a pass from outside is not stopped while it is written
 		var yielded atomic.Bool
 		var passCtx context.Context
 		c.cycleBarrier = func(ctx context.Context) { passCtx = ctx }

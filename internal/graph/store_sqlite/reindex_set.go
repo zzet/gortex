@@ -194,7 +194,11 @@ func (s *Store) reindexEdgesSetChunkWithWindow(chunk []graph.EdgeReindex, maxWai
 			window = maxWait
 		}
 	}
-	if gateErr := s.writeMu.lockWithin(window, maxWait <= 0); gateErr != nil {
+	lock := s.lockForRebind
+	if maxWait > 0 {
+		lock = s.writeMu.lockWithin
+	}
+	if gateErr := lock(window, maxWait <= 0); gateErr != nil {
 		// Wrap the recoverable sentinel so ReindexEdges can tell a contended
 		// gate (drop the batch, rebind later) apart from a fatal store error
 		// (panic). gateErr stays wrapped too, so callers still see the

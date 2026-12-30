@@ -47,6 +47,8 @@ func TestCompactRelationConsumerKeepsScopedPendingFiles(t *testing.T) {
 				result := callChangeTool(t, s.handleDetectChanges, tool, args)
 				require.False(t, result.IsError)
 				text = freshnessToolResultText(result)
+				require.Contains(t, text, "require_fresh:true")
+				require.Contains(t, text, "wait_deadline")
 			}
 			require.NotEmpty(t, text)
 			require.False(t, strings.HasPrefix(strings.TrimSpace(text), "{"), "JSON fallback is not compact coverage")

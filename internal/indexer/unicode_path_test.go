@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 	"go.uber.org/zap"
 	"golang.org/x/text/unicode/norm"
 

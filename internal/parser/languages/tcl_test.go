@@ -61,3 +61,35 @@ func TestTclExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestTclExtractor_StartLineAfterBlankLines(t *testing.T) {
+	src := []byte(`package require Tcl
+
+source utils.tcl
+
+proc first {} {
+}
+
+
+namespace eval app {
+
+    proc second {} {
+    }
+}
+`)
+	res, err := NewTclExtractor().Extract("m.tcl", src)
+	require.NoError(t, err)
+
+	start := map[string]int{}
+	for _, n := range res.Nodes {
+		if n.Kind != graph.KindFile {
+			start[n.Name] = n.StartLine
+		}
+	}
+	assert.Equal(t, map[string]int{"first": 5, "app": 9, "second": 11}, start)
+	for _, e := range res.Edges {
+		if e.To == "unresolved::import::utils.tcl" {
+			assert.Equal(t, 3, e.Line)
+		}
+	}
+}

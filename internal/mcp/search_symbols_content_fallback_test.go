@@ -165,6 +165,14 @@ func TestSearchSymbols_ContentFallbackFiltersRepoRelativePaths(t *testing.T) {
 	require.Equal(t, 1, out.ContentMatches.Count)
 	require.Len(t, out.ContentMatches.Matches, 1)
 	require.Equal(t, "alpha/pkg/sub/main.go", out.ContentMatches.Matches[0].Path)
+
+	// Both files contain the identifier and share the storage prefix. Only
+	// the glob can admit main.go while excluding submarine/other.go.
+	out = decodeSearchSymbolsFallback(t, callTool(t, srv, "search_symbols",
+		map[string]any{"query": "generatedhandler", "repo": "alpha", "path": "pkg/**/ma?n.go"}))
+	require.NotNil(t, out.ContentMatches)
+	require.Len(t, out.ContentMatches.Matches, 1)
+	require.Equal(t, "alpha/pkg/sub/main.go", out.ContentMatches.Matches[0].Path)
 }
 
 // TestSearchSymbols_NoContentFallbackWhenSymbolsFound keeps the fallback off

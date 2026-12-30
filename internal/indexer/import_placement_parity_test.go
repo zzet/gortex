@@ -684,7 +684,7 @@ export function boot() { return 0; }
 //
 // It is a golden table on purpose. The fixture is fixed, the extraction is the
 // production one, and the placements are deterministic, so a diff in this table
-// is a real change in what a generation carries — 49 files over 36 specifiers
+// is a real change in what a generation carries — 49 files over 37 specifiers
 // as it stands.
 func TestImportPlacementCensusIsBounded(t *testing.T) {
 	_, walk := importParityCase(t, importParityFixture)
@@ -703,6 +703,10 @@ func TestImportPlacementCensusIsBounded(t *testing.T) {
 			"repo/misc/auth/side.ts", "repo/svcdir/svc/side.ts", "repo/svcdir2/svc2/side.ts",
 			"repo/svcdir3/svc3/side.ts", "repo/wdir/W.vue/side.ts",
 		},
+		// A call through `from . import leaf` names its module by graph
+		// path. The closure places nothing for it: pypkg/leaf.py is carried
+		// by the stem of the import itself.
+		"./repo/pypkg/leaf":        nil,
 		"./side::auth":             {"repo/misc/auth/side.ts"},
 		"./side::svc":              {"repo/svcdir/svc/side.ts"},
 		"./side::svc2":             {"repo/svcdir2/svc2/side.ts"},

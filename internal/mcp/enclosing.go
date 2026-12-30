@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"sort"
+	"strings"
 
 	"github.com/zeebo/blake3"
 
@@ -137,6 +138,16 @@ func (s *Server) enrichASTMatchesContext(ctx context.Context, matches []astquery
 			m.AttributionWithheld = true
 			continue
 		}
+		if m.Line == m.EndLine && m.EndCol-m.Column == len(m.Text) {
+			if owner, found := idx.rustDeclarationAt(m.Line, m.Column, m.Text, false); found {
+				if owner == nil {
+					m.AttributionWithheld = true
+				} else {
+					m.SymbolID, m.SymbolName = owner.ID, owner.Name
+				}
+				continue
+			}
+		}
 		endLine := m.EndLine
 		if endLine < m.Line {
 			endLine = m.Line
@@ -203,6 +214,49 @@ func (i *fileSymbolIndex) finalise() {
 	})
 }
 
+// rustDeclarationAt checks the name token, not a spelling in an attribute,
+// signature or body. With only a line citation (-1), several declarations on
+// that line are ambiguous; never let the lexical order of impl IDs decide.
+func (i *fileSymbolIndex) rustDeclarationAt(line, column int, name string, omitClosures bool) (*graph.Node, bool) {
+	if i == nil || i.saturated || len(i.syms) == 0 || i.syms[0].Language != "rust" {
+		return nil, false
+	}
+	at := sort.Search(len(i.syms), func(j int) bool { return i.syms[j].StartLine >= line })
+	var found *graph.Node
+	for _, n := range i.syms[at:] {
+		if n.StartLine != line {
+			break
+		}
+		if omitClosures && n.Kind == graph.KindClosure {
+			continue
+		}
+		if n.EndColumn == 0 || n.Language != "rust" || column >= 0 && (n.StartColumn != column || n.Name != name) {
+			continue
+		}
+		if found != nil && found.ID != n.ID {
+			return nil, true
+		}
+		found = n
+	}
+	return found, found != nil
+}
+
+// A text hit describes a whole line. Only a unique literal supplies an
+// exact byte position; otherwise the usual strict line rules still apply.
+func (i *fileSymbolIndex) findText(line int, text, literal string) (string, string) {
+	if literal != "" && len(i.syms) != 0 && i.syms[0].Language == "rust" {
+		if col := strings.Index(text, literal); col >= 0 && col == strings.LastIndex(text, literal) {
+			if n, found := i.rustDeclarationAt(line, col, literal, false); found {
+				if n == nil {
+					return "", ""
+				}
+				return n.ID, n.Name
+			}
+		}
+	}
+	return i.find(line)
+}
+
 // smallestEnclosing returns the narrowest symbol whose [StartLine,
 // EndLine] range covers `line`, or nil when no symbol does. Lines are
 // 1-based; graph nodes store the same convention. syms is sorted by
@@ -215,13 +269,20 @@ func (i *fileSymbolIndex) smallestEnclosing(line int) *graph.Node {
 		owner, _ := i.smallestEnclosingRange(line, line)
 		return owner
 	}
+	return i.enclosingLine(line, false)
+}
+
+func (i *fileSymbolIndex) enclosingLine(line int, omitClosures bool) *graph.Node {
+	if n, found := i.rustDeclarationAt(line, -1, "", omitClosures); found {
+		return n
+	}
 	var best *graph.Node
 	bestSpan := int(^uint(0) >> 1)
 	for _, n := range i.syms {
 		if n.StartLine > line {
 			break
 		}
-		if n.EndLine < line {
+		if n.EndLine < line || omitClosures && n.Kind == graph.KindClosure {
 			continue
 		}
 		span := n.EndLine - n.StartLine

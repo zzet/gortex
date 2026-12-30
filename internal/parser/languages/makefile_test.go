@@ -59,6 +59,48 @@ endef
 	assert.True(t, gotImport)
 }
 
+func TestMakefileExtractor_IncludeFiles(t *testing.T) {
+	src := []byte("include manifest.mk\n" +
+		"include $(dir $(lastword $(MAKEFILE_LIST)))manifest.mk\n" +
+		"include $(wildcard $(CACHE_ROOT)/**/*.d)\n" +
+		"-include $(DEP) \\\n" +
+		"  tail.mk # note: other.mk\n" +
+		"sinclude $(ROOT)/rules.mk a.mk b.mk\n" +
+		"include = x\n" +
+		"include\tspaced.mk\t\n" +
+		"include stars\\#1.mk\n" +
+		"include inline.mk # other.mk\n" +
+		"include crlf.mk\r\n" +
+		"include one.mk \\\r\n  two.mk # x\r\n" +
+		"include $(ROOT)/conf/$(ARCH).mk\n" +
+		"include conf-$(ARCH).mk\n" +
+		"DEP = a\n" +
+		"include\n" +
+		"CFLAGS = -O2\n")
+	res, err := NewMakefileExtractor().Extract("Makefile", src)
+	require.NoError(t, err)
+	var got []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeImports {
+			got = append(got, ed.To)
+		}
+	}
+	assert.Equal(t, []string{
+		"unresolved::import::manifest.mk",
+		"unresolved::import::tail.mk",
+		"unresolved::import::$(ROOT)/rules.mk",
+		"unresolved::import::a.mk",
+		"unresolved::import::b.mk",
+		"unresolved::import::spaced.mk",
+		"unresolved::import::stars#1.mk",
+		"unresolved::import::inline.mk",
+		"unresolved::import::crlf.mk",
+		"unresolved::import::one.mk",
+		"unresolved::import::two.mk",
+		"unresolved::import::$(ROOT)/conf/$(ARCH).mk",
+	}, got)
+}
+
 func TestMakefileExtractor_EmptyInput(t *testing.T) {
 	res, err := NewMakefileExtractor().Extract("Makefile", []byte(""))
 	require.NoError(t, err)
@@ -94,6 +136,41 @@ func TestMakefileExtractor_RecipeCallEdges(t *testing.T) {
 	for _, edge := range result.Edges {
 		if edge.Kind == graph.EdgeCalls && edge.From == "Makefile::lint" {
 			t.Errorf("unexpected call from lint: %v", edge)
+		}
+	}
+}
+
+func TestMakefileExtractor_MakeCallWithOptions(t *testing.T) {
+	for cmd, linked := range map[string]bool{
+		"$(MAKE) --no-print-directory build":     true,
+		"$(MAKE) V=1 build":                      true,
+		"${MAKE} -s CC=gcc FLAGS=\"-O2\" build":  true,
+		"make -j4 build":                         true,
+		"make -j 4 build":                        true,
+		"$(MAKE) -C sub build":                   false,
+		"$(MAKE) -sC sub build":                  false,
+		"$(MAKE) --directory=sub build":          false,
+		"make -f other.mk build":                 false,
+		"make --file other.mk build":             false,
+		"$(MAKE) FLAGS=\"-O2 build\" clean":      false,
+		"$(MAKE) DEPS=$(filter-out build x) all": false,
+		"$(MAKE) -s; build -f out":               false,
+		"$(MAKE) -s| build":                      false,
+		"$(MAKE) V=1&& build":                    false,
+		"make-docs --fast build":                 false,
+	} {
+		src := "all:\n\t" + cmd + "\n\nbuild:\n\tgo build ./...\n"
+		result, err := NewMakefileExtractor().Extract("Makefile", []byte(src))
+		require.NoError(t, err)
+
+		calls := edgesOfKind(result.Edges, graph.EdgeCalls)
+		if !linked {
+			assert.Empty(t, calls, cmd)
+			continue
+		}
+		if assert.Len(t, calls, 1, cmd) {
+			assert.Equal(t, "Makefile::all", calls[0].From, cmd)
+			assert.Equal(t, "Makefile::build", calls[0].To, cmd)
 		}
 	}
 }

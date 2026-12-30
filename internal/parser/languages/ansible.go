@@ -46,7 +46,8 @@ import (
 
 // ansibleTaskDirectives is the set of task-level keys that are *not* a
 // module invocation. The single remaining key in a task mapping (after
-// these are excluded) is the module the task runs.
+// these and the `with_<lookup>` loops are excluded) is the module the
+// task runs.
 var ansibleTaskDirectives = map[string]bool{
 	"name": true, "when": true, "with_items": true, "loop": true,
 	"loop_control": true, "register": true, "vars": true, "tags": true,
@@ -58,10 +59,9 @@ var ansibleTaskDirectives = map[string]bool{
 	"delay": true, "check_mode": true, "diff": true, "listen": true,
 	"any_errors_fatal": true, "throttle": true, "timeout": true,
 	"connection": true, "remote_user": true, "vars_files": true,
-	"with_dict": true, "with_fileglob": true, "with_first_found": true,
-	"with_nested": true, "with_together": true, "with_subelements": true,
-	"with_sequence": true, "with_random_choice": true, "with_lines": true,
-	"with_flattened": true, "with_inventory_hostnames": true,
+	"async": true, "poll": true, "become_exe": true, "become_flags": true,
+	"collections": true, "debugger": true, "delegate_facts": true,
+	"ignore_unreachable": true, "module_defaults": true, "port": true,
 }
 
 // extractAnsibleYAML detects and extracts an Ansible playbook or tasks /
@@ -340,7 +340,7 @@ func ansibleModuleOf(task *yaml.Node) string {
 		if key == nil || key.Value == "" {
 			continue
 		}
-		if ansibleTaskDirectives[key.Value] {
+		if ansibleTaskDirectives[key.Value] || strings.HasPrefix(key.Value, "with_") {
 			continue
 		}
 		module = key.Value

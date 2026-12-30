@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -21,7 +22,6 @@ import (
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 func TestWatcherAgentConfigIsExcluded(t *testing.T) {
@@ -73,7 +73,8 @@ func TestWatcherAgentConfigBackendFilter(t *testing.T) {
 		path string
 		want bool
 	}{
-		{"probe_first", ".git/" + probeMarker + "check", true},
+		{"probe_first", ".git/" + nextProbeBase(0), true},
+		{"not_a_probe", ".git/" + probeMarker + "check", false},
 		{"claude_mcp", ".claude/mcp.json", true},
 		{"kiro_settings", ".kiro/settings", true},
 		{"kiro_settings_mcp", ".kiro/settings/mcp.json", true},

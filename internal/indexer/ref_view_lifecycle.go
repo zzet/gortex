@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
+
+	"go.uber.org/zap"
 )
 
 var ErrRefViewManagerClosed = errors.New("indexer: ref view manager is closed")
@@ -95,6 +98,35 @@ func (m *RefViewManager) CloseAdmission() <-chan struct{} {
 func (m *RefViewManager) Close() error {
 	<-m.CloseAdmission()
 	return nil
+}
+
+// endInterruptedRefViewBuilds ends the ref builds that an earlier process left
+// running. Without it a selection is answered with the id of a build that nobody
+// works on, until that claim is old enough to count as abandoned.
+//
+// Every open claim is such a leftover when a lifecycle is built. Only a
+// RefViewManager claims, and only a lifecycle makes one, so this process has not
+// claimed yet. No other process can: the daemon takes the exclusive lock beside
+// the store before it opens it and gives it up after closing it, and the embedded
+// server has a store of its own.
+//
+// A failure here is not fatal: the claims then end by their age.
+func (l *CheckoutLifecycle) endInterruptedRefViewBuilds() {
+	if l.catalog == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), refViewWriterBudget)
+	defer cancel()
+	builds, err := l.catalog.FailInterruptedRefViewBuilds(ctx)
+	if err != nil {
+		l.logger.Warn("checkout lifecycle: could not end the ref view builds of an earlier process", zap.Error(err))
+		return
+	}
+	for _, build := range builds {
+		l.logger.Info("checkout lifecycle: ended a ref view build that an earlier process left",
+			append(buildFields(build), zap.Time("claimed", time.Unix(build.CreatedAt, 0)),
+				zap.Time("last_progress", time.Unix(build.LastProgress, 0)))...)
+	}
 }
 
 // closeRepositoryRefViews reserves the prefix even if no manager was created.

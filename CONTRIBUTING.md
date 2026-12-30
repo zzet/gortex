@@ -34,9 +34,9 @@ as described in section 5 of the License. You retain copyright in your
 contribution; the project retains a perpetual, worldwide, royalty-free
 license to use, modify, and redistribute it as part of Gortex.
 
-Contributors are listed in [CONTRIBUTORS.md](CONTRIBUTORS.md). Add yourself
-to that file in a dedicated PR, linking your previous contributions, if you'd
-like to be credited.
+Contributors with at least three merged pull requests are listed in
+[CONTRIBUTORS.md](CONTRIBUTORS.md). The list is updated with each release, so
+you don't need to add yourself.
 
 ## Getting Started
 

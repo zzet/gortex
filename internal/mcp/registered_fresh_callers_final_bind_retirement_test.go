@@ -173,7 +173,12 @@ func TestRegisteredFreshCallersFinalBindRetirementAfterWatchedReady(t *testing.T
 			require.Equal(t, "nil", predicate["current_id"])
 			require.Equal(t, float64(receiptSequence), predicate["selected_source_seq"])
 			wait := first.Meta.AdditionalFields["freshness"].(map[string]any)
-			require.Equal(t, true, wait["fresh"], "the earlier watcher wait really finished")
+			if !checked {
+				require.Equal(t, true, wait["fresh"], "the earlier watcher wait really finished")
+			} else {
+				require.Equal(t, false, wait["fresh"], "incomplete answer (graph_freshness=unknown) must never claim fresh=true")
+				require.Equal(t, "graph_unknown", wait["fresh_reason"])
+			}
 			require.Positive(t, wait["waited_ms"].(float64))
 			stillOriginal, _ := caller.Deadline()
 			require.Equal(t, deadline, stillOriginal)

@@ -90,6 +90,65 @@ export function bump() {
 		"middleware-wrapped store action should resolve through the getState() chain")
 }
 
+// TestStoreFactory_Zustand_Curried covers the form that Zustand documents for
+// TypeScript, `create<State>()(...)`, with and without middleware, and the same
+// call in JavaScript.
+func TestStoreFactory_Zustand_Curried(t *testing.T) {
+	g := indexFixture(t, map[string]string{
+		"font.ts": `import { create } from 'zustand'
+import { devtools, persist } from 'zustand/middleware'
+
+interface FontState { fonts: string[]; addFont: (name: string) => void; clear: () => void }
+
+export const useFontStore = create<FontState>()(
+  devtools(persist((set) => ({
+    fonts: [],
+    addFont: (name) => set((s) => ({ fonts: [...s.fonts, name] })),
+    clear() { set({ fonts: [] }) },
+  }), { name: 'fonts' })),
+)
+`,
+		"zoom.ts": `import { createStore } from 'zustand/vanilla'
+
+export const zoomStore = createStore<{ zoomIn: () => void }>()((set) => ({
+  zoomIn: () => {},
+}))
+`,
+		"theme.js": `import { create } from 'zustand'
+
+export const useTheme = create()((set) => ({
+  toggle: () => {},
+}))
+`,
+		"caller.ts": `import { useFontStore } from './font'
+import { zoomStore } from './zoom'
+
+export function upload(name: string) {
+  useFontStore.getState().addFont(name)
+}
+
+export function resetFonts() {
+  const { clear } = useFontStore.getState()
+  clear()
+}
+
+export function onWheel() {
+  zoomStore.getState().zoomIn()
+}
+`,
+		"caller.js": `import { useTheme } from './theme'
+
+export function onKey() {
+  useTheme.getState().toggle()
+}
+`,
+	})
+	require.Contains(t, storeActionCallers(g, "addFont"), "upload")
+	require.Contains(t, storeActionCallers(g, "clear"), "resetFonts")
+	require.Contains(t, storeActionCallers(g, "zoomIn"), "onWheel")
+	require.Contains(t, storeActionCallers(g, "toggle"), "onKey")
+}
+
 func hasStoreAction(g *graph.Graph, member string) bool {
 	for _, n := range g.AllNodes() {
 		if n.Meta == nil {

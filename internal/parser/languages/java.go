@@ -1,8 +1,12 @@
 package languages
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -32,6 +36,15 @@ const qJavaAll = `
   (enum_declaration
     name: (identifier) @enum.name) @enum.def
 
+  (record_declaration
+    name: (identifier) @record.name) @record.def
+
+  (record_declaration
+    parameters: (formal_parameters
+      (formal_parameter
+        type: (_) @rcomp.type
+        name: (identifier) @rcomp.name) @rcomp.def))
+
   (object_creation_expression
     (class_body)) @anon.def
 
@@ -40,6 +53,9 @@ const qJavaAll = `
 
   (constructor_declaration
     name: (identifier) @ctor.name) @ctor.def
+
+  (compact_constructor_declaration
+    name: (identifier) @rctor.name) @rctor.def
 
   (enum_constant
     name: (identifier) @enum_member.name) @enum_member.def
@@ -219,6 +235,25 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["enum.def"] != nil:
 			types.record(m.Captures["enum.name"])
 			e.emitEnum(m, filePath, fileID, src, result, seen, annotationSeen)
+
+		case m.Captures["record.def"] != nil:
+			types.record(m.Captures["record.name"])
+			e.emitRecord(m, filePath, fileID, src, result, seen, annotationSeen)
+
+		case m.Captures["rcomp.def"] != nil:
+			e.emitRecordComponent(m, filePath, fileID, src, result, seen)
+			// A record component references its declared type like a
+			// `Foo bar;` field declaration does. It isn't added to varBuf:
+			// the type env holds one type per name for the whole file, so
+			// the component's type would hide the one of a field or a `var`
+			// of the same name in another class.
+			typeUses = append(typeUses, javaTypeUse{
+				typeText: m.Captures["rcomp.type"].Text,
+				line:     m.Captures["rcomp.def"].StartLine + 1,
+			})
+
+		case m.Captures["rctor.def"] != nil:
+			e.emitRecordCompactConstructor(m, filePath, fileID, src, result, seen)
 
 		case m.Captures["anon.def"] != nil:
 			e.emitAnonymousClass(m, filePath, fileID, src, result, seen)
@@ -435,6 +470,8 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, tenv, result))
+			} else if c.receiver != "" && isUpperASCII(c.receiver[0]) && !strings.Contains(c.receiver, "[") {
+				edge.Meta = map[string]any{"receiver_name": c.receiver}
 			}
 		}
 		stampReturnUsage(edge, c.returnUsage)
@@ -506,6 +543,12 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	pkg := javaPackageName(root, src)
 	stampScopePkg(result, pkg)
+	if imported := javaImportedTypes(root, src); len(imported) > 0 {
+		if fileNode.Meta == nil {
+			fileNode.Meta = map[string]any{}
+		}
+		fileNode.Meta["java_imports"] = imported
+	}
 	types.bindParams(result, nil, pkg)
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
@@ -620,6 +663,51 @@ func javaVisibility(decl *sitter.Node, src []byte, defaultVis string) string {
 	return defaultVis
 }
 
+// javaHasModifier reports whether a declaration carries the named modifier,
+// for example static. A static method belongs to the type but overrides
+// nothing (#3576).
+func javaHasModifier(decl *sitter.Node, name string) bool {
+	if decl == nil {
+		return false
+	}
+	for i, count := 0, int(decl.ChildCount()); i < count; i++ {
+		child := decl.Child(i)
+		if child == nil || child.Type() != "modifiers" {
+			continue
+		}
+		for j, n := 0, int(child.ChildCount()); j < n; j++ {
+			tok := child.Child(j)
+			if tok != nil && tok.Type() == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// javaParamCount counts formal and spread parameters on a Java method
+// declaration, including zero (#3576).
+func javaParamCount(methodNode *sitter.Node) (int, bool) {
+	if methodNode == nil {
+		return 0, false
+	}
+	params := javaFormalParameters(methodNode)
+	if params == nil {
+		return 0, false
+	}
+	count := 0
+	for i, n := 0, int(params.NamedChildCount()); i < n; i++ {
+		decl := params.NamedChild(i)
+		if decl == nil {
+			continue
+		}
+		if decl.Type() == "formal_parameter" || decl.Type() == "spread_parameter" {
+			count++
+		}
+	}
+	return count, true
+}
+
 func (e *JavaExtractor) emitInterface(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool) {
 	name := m.Captures["iface.name"].Text
 	def := m.Captures["iface.def"]
@@ -675,6 +763,136 @@ func (e *JavaExtractor) emitEnum(m parser.QueryResult, filePath, fileID string, 
 	emitJavaAnnotationEdges(javaCollectAnnotations(def.Node, src), id, filePath, result, annotationSeen)
 }
 
+// emitRecord indexes a Java record declaration (`record Point(int x, int y)`)
+// as a KindType with type_flavor "record" — the same shape a class gets. The
+// record is the parent node its components and members hang off, so it has to
+// exist before either of them can be emitted.
+func (e *JavaExtractor) emitRecord(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool) {
+	name := m.Captures["record.name"].Text
+	def := m.Captures["record.def"]
+	id := filePath + "::" + name
+	if seen[id] {
+		return
+	}
+	seen[id] = true
+	meta := map[string]any{
+		"visibility":  javaVisibility(def.Node, src, VisibilityPackage),
+		"type_flavor": "record",
+	}
+	if doc := ExtractDocAbove(src, def.StartLine, DocLangBlockStar); doc != "" {
+		meta["doc"] = doc
+	}
+	anns := javaCollectAnnotations(def.Node, src)
+	node := &graph.Node{
+		ID: id, Kind: graph.KindType, Name: name,
+		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
+		Language: "java",
+		Meta:     meta,
+	}
+	stampJavaSpringConfigAnnotations(node, anns)
+	result.Nodes = append(result.Nodes, node)
+	result.Edges = append(result.Edges, &graph.Edge{
+		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
+	})
+	emitJavaAnnotationEdges(anns, id, filePath, result, annotationSeen)
+	emitJavaGenericParamNodes(id, def.Node, src, filePath, def.StartLine+1, result)
+}
+
+// emitRecordComponent indexes one record component as a field of the record
+// (`Point.java::Point.x`). A component declares a private final field, so it
+// gets the same field node a written-out `private final int x;` would. The
+// implicit accessor (`point.x()`) is not extracted.
+func (e *JavaExtractor) emitRecordComponent(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
+	def := m.Captures["rcomp.def"]
+	recordNode := findEnclosingJavaContainer(def.Node, "record_declaration")
+	if recordNode == nil {
+		return
+	}
+	recordName := javaIdentifierName(recordNode, src)
+	if recordName == "" {
+		return
+	}
+	name := m.Captures["rcomp.name"].Text
+	id := filePath + "::" + recordName + "." + name
+	if seen[id] {
+		return
+	}
+	seen[id] = true
+	meta := map[string]any{
+		"receiver":   recordName,
+		"visibility": VisibilityPrivate,
+	}
+	if t := def.Node.ChildByFieldName("type"); t != nil {
+		meta["field_type"] = strings.TrimSpace(t.Content(src))
+	}
+	result.Nodes = append(result.Nodes, &graph.Node{
+		ID: id, Kind: graph.KindField, Name: name,
+		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
+		Language: "java",
+		Meta:     meta,
+	})
+	result.Edges = append(result.Edges, &graph.Edge{
+		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
+	})
+	recordID := filePath + "::" + recordName
+	result.Edges = append(result.Edges, &graph.Edge{
+		From: id, To: recordID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: def.StartLine + 1,
+	})
+}
+
+// emitRecordCompactConstructor indexes a record's compact constructor
+// (`Point { … }`) under the `<file>::<Record>.<init>` identity an explicit
+// canonical constructor gets, so the two spellings resolve as the same symbol.
+// The compact constructor declares no parameter list: its parameters are the
+// record's components, so the component list is fed through the same param
+// shape pass an explicit canonical constructor would get.
+func (e *JavaExtractor) emitRecordCompactConstructor(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
+	def := m.Captures["rctor.def"]
+	startLine1 := def.StartLine + 1
+	lineKey := filePath + "::_rctor_L" + fmt.Sprint(startLine1)
+	if seen[lineKey] {
+		return
+	}
+	seen[lineKey] = true
+
+	recordNode := findEnclosingJavaContainer(def.Node, "record_declaration")
+	if recordNode == nil {
+		return
+	}
+	recordName := javaIdentifierName(recordNode, src)
+	if recordName == "" {
+		return
+	}
+	id := filePath + "::" + recordName + ".<init>"
+	if seen[id] {
+		id = filePath + "::" + recordName + ".<init>_L" + fmt.Sprint(startLine1)
+	}
+	if seen[id] {
+		return
+	}
+	seen[id] = true
+	meta := map[string]any{"receiver": recordName}
+	if params := javaParamsSource(recordNode, src); params != "" {
+		meta["params_src"] = params
+	}
+	result.Nodes = append(result.Nodes, &graph.Node{
+		ID: id, Kind: graph.KindMethod, Name: recordName + ".<init>",
+		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
+		Language: "java",
+		Meta:     meta,
+	})
+	result.Edges = append(result.Edges, &graph.Edge{
+		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,
+	})
+	recordID := filePath + "::" + recordName
+	result.Edges = append(result.Edges, &graph.Edge{
+		From: id, To: recordID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: startLine1,
+	})
+	if comps := javaFormalParameters(recordNode); comps != nil {
+		emitJavaParamNodes(id, comps, src, filePath, startLine1, result)
+	}
+}
+
 func (e *JavaExtractor) emitEnumMember(m parser.QueryResult, filePath string, src []byte, result *parser.ExtractionResult) {
 	def := m.Captures["enum_member.def"]
 	enumNode := findEnclosingJavaContainer(def.Node, "enum_declaration")
@@ -712,7 +930,7 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 	}
 	seen[lineKey] = true
 
-	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "interface_declaration", "enum_declaration")
+	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "interface_declaration", "enum_declaration", "record_declaration")
 
 	// Inside a class — emit as receiver-qualified method (the only
 	// container the legacy extractor's class-method query matched).
@@ -738,6 +956,12 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 				"scope_class": className,
 				"visibility":  javaVisibility(def.Node, src, VisibilityPackage),
 			},
+		}
+		if javaHasModifier(def.Node, "static") {
+			node.Meta["is_static"] = true
+		}
+		if count, ok := javaParamCount(def.Node); ok {
+			node.Meta[graph.MetaParamCount] = count
 		}
 		isSpringBeanMethod := def.Node != nil && javaMethodHasAnnotation(def.Node, src, "Bean")
 		if def.Node != nil {
@@ -831,9 +1055,6 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
 		Language: "java",
 	}
-	if enclosing == nil {
-		enclosing = findEnclosingJavaContainer(def.Node, "record_declaration")
-	}
 	// Interface, enum and record method nodes keep the flat `<file>::<name>` ID (the
 	// bench arm and existing graphs depend on it) but carry their declaring
 	// type as Meta["receiver"] so the resolver's exact-type method-call passes
@@ -843,14 +1064,39 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		switch enclosing.Type() {
 		case "interface_declaration", "enum_declaration", "record_declaration":
 			if recv := javaIdentifierName(enclosing, src); recv != "" {
-				flatNode.Meta = map[string]any{"receiver": recv}
+				if flatNode.Meta == nil {
+					flatNode.Meta = map[string]any{}
+				}
+				flatNode.Meta["receiver"] = recv
 			}
 		}
+	}
+	if javaHasModifier(def.Node, "static") {
+		if flatNode.Meta == nil {
+			flatNode.Meta = map[string]any{}
+		}
+		flatNode.Meta["is_static"] = true
+	}
+	if count, ok := javaParamCount(def.Node); ok {
+		if flatNode.Meta == nil {
+			flatNode.Meta = map[string]any{}
+		}
+		flatNode.Meta[graph.MetaParamCount] = count
 	}
 	result.Nodes = append(result.Nodes, flatNode)
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,
 	})
+	// A method declared directly in a record body is a member of the record,
+	// which is what IMPLEMENTS inference reads. The parent check leaves out
+	// methods of anonymous classes written inside a record.
+	if body := def.Node.Parent(); body != nil && body.Parent() != nil && body.Parent().Type() == "record_declaration" {
+		if recordName := javaIdentifierName(body.Parent(), src); recordName != "" {
+			result.Edges = append(result.Edges, &graph.Edge{
+				From: id, To: filePath + "::" + recordName, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: startLine1,
+			})
+		}
+	}
 	emitJavaAnnotationEdges(javaCollectAnnotations(def.Node, src), id, filePath, result, annotationSeen)
 	emitJavaFunctionShape(id, def.Node, src, filePath, startLine1, result)
 }
@@ -864,9 +1110,9 @@ func (e *JavaExtractor) emitConstructor(m parser.QueryResult, filePath, fileID s
 	}
 	seen[lineKey] = true
 
-	enclosing := findEnclosingJavaContainer(def.Node, "class_declaration")
+	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "enum_declaration", "record_declaration")
 	if enclosing == nil {
-		// Legacy fallback path — constructor outside a class. The
+		// Legacy fallback path — constructor outside a type. The
 		// tree-sitter-java grammar makes this unreachable in valid
 		// source, but keep parity with the old extractor.
 		name := m.Captures["ctor.name"].Text
@@ -925,7 +1171,7 @@ func (e *JavaExtractor) emitConstructor(m parser.QueryResult, filePath, fileID s
 
 func (e *JavaExtractor) emitField(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	def := m.Captures["fvar.def"]
-	enclosing := findEnclosingJavaContainer(def.Node, "class_declaration")
+	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "enum_declaration", "record_declaration")
 	if enclosing == nil {
 		return
 	}
@@ -1026,6 +1272,51 @@ func javaPackageName(root *sitter.Node, src []byte) string {
 		}
 	}
 	return ""
+}
+
+// javaImportedTypes returns the full names of the types that the file imports one by
+// one, such as org.junit.Test. The simple name then means that type in the whole file.
+// References don't keep a written package, so a name that the code also writes behind a
+// dot (`new app.other.Test()`) is left out: it can mean another type there.
+func javaImportedTypes(root *sitter.Node, src []byte) []string {
+	var imported []string
+	body := src
+	for i, _nc := 0, int(root.NamedChildCount()); i < _nc; i++ {
+		c := root.NamedChild(i)
+		if c == nil || c.Type() != "import_declaration" {
+			continue
+		}
+		body = src[c.EndByte():]
+		full, single := "", true
+		for j, _nc := 0, int(c.ChildCount()); j < _nc; j++ {
+			switch part := c.Child(j); part.Type() {
+			case "static", "asterisk":
+				single = false
+			case "scoped_identifier":
+				full = strings.Join(strings.Fields(part.Content(src)), "")
+			}
+		}
+		if single && full != "" {
+			imported = append(imported, full)
+		}
+	}
+	return slices.DeleteFunc(imported, func(full string) bool {
+		return javaNameBehindDot(body, full[strings.LastIndexByte(full, '.'):])
+	})
+}
+
+// javaNameBehindDot reports whether src contains dotted (".Test") as a whole name.
+func javaNameBehindDot(src []byte, dotted string) bool {
+	for {
+		i := bytes.Index(src, []byte(dotted))
+		if i < 0 {
+			return false
+		}
+		src = src[i+len(dotted):]
+		if r, _ := utf8.DecodeRune(src); r != '_' && r != '$' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return true
+		}
+	}
 }
 
 // stampScopePkg records the enclosing package on every type/member node so a

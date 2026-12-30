@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -20,7 +21,6 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 func TestRepoHeadAndDirtyDoesNotRefreshLinkedWorktreeIndex(t *testing.T) {
@@ -112,6 +112,7 @@ func probeFileCheckout(t *testing.T) string {
 // that only looks like the probe file.
 func TestWatcherProbeFileIsNoUncommittedChange(t *testing.T) {
 	probe := nextProbeBase(0)
+	foreign := fmt.Sprintf("%s%d-1700000000000000000-1-0", probeMarker, os.Getpid()+1)
 	for _, tc := range []struct {
 		name    string
 		files   map[string]string
@@ -126,6 +127,10 @@ func TestWatcherProbeFileIsNoUncommittedChange(t *testing.T) {
 		{name: "file of that name in a subdirectory", files: map[string]string{"sub/" + probe: ""}, changed: true},
 		{name: "directory of that name", files: map[string]string{probe + "/new.go": "package fixture\n"}, changed: true},
 		{name: "longer name", files: map[string]string{"notes" + probe: ""}, changed: true},
+		{name: "source suffix", files: map[string]string{probe + ".go": "package fixture\n"}, changed: true},
+		{name: "another process", files: map[string]string{foreign: ""}},
+		{name: "nonempty lookalike", files: map[string]string{foreign: "user data"}, changed: true},
+		{name: "malformed marker", files: map[string]string{probeMarker + "123-456-789": ""}, changed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := probeFileCheckout(t)

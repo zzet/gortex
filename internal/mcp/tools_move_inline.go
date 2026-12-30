@@ -9,6 +9,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1208,9 +1209,33 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError("cannot inline: " + err.Error()), nil
 	}
 
+	packageFiles := []*ast.File{calleeFile}
+	siblings, err := filepath.Glob(filepath.Join(filepath.Dir(calleeAbs), "*.go"))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	for _, sibling := range siblings {
+		if sibling == calleeAbs || strings.HasSuffix(sibling, "_test.go") {
+			continue
+		}
+		content, rerr := s.readFileWithinRepo(ctx, sibling)
+		if rerr != nil {
+			continue
+		}
+		parsed, perr := parser.ParseFile(calleeFset, sibling, content, 0)
+		if perr == nil && parsed.Name.Name == calleeFile.Name.Name {
+			packageFiles = append(packageFiles, parsed)
+		}
+	}
+	params, err := isolateParamReferences(calleeFset, packageFiles, calleeDecl)
+	if err != nil {
+		return mcp.NewToolResultError("cannot inline: " + err.Error()), nil
+	}
+
 	// Compute the substitution recipe: the body expression (return X)
 	// or the single statement.
 	recipe, err := buildInlineRecipe(calleeDecl)
+	recipe.params = params
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1307,6 +1332,13 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 		refusals = append(refusals, callerRefusals...)
 		if count == 0 {
+			continue
+		}
+		if _, perr := parser.ParseFile(token.NewFileSet(), absPath, patched, parser.ParseComments); perr != nil {
+			refusals = append(refusals, inlineRefusal{
+				Site:   absPath,
+				Reason: "rewritten file would not parse: " + perr.Error(),
+			})
 			continue
 		}
 		patches = append(patches, callerPatch{
@@ -1555,6 +1587,11 @@ func checkGoInlinable(fd *ast.FuncDecl) error {
 		case *ast.FuncLit:
 			refusal = errors.New("function contains a closure")
 			return false
+		case *ast.ReturnStmt:
+			if n != fd.Body.List[0] {
+				refusal = errors.New("function returns from inside its statement")
+				return false
+			}
 		}
 		return true
 	})
@@ -1566,6 +1603,7 @@ func checkGoInlinable(fd *ast.FuncDecl) error {
 // to substitute.
 type inlineRecipe struct {
 	paramNames []string
+	params     inlineParams
 	// bodyExpr is the single expression returned by a `return <expr>`
 	// body. Nil when the body is a non-return statement (in which case
 	// bodyStmtSrc is set instead).
@@ -1607,6 +1645,114 @@ func buildInlineRecipe(fd *ast.FuncDecl) (inlineRecipe, error) {
 	return r, nil
 }
 
+type inlineParams struct {
+	uses   []int
+	locals map[string]bool
+}
+
+type noImports struct{}
+
+func (noImports) Import(path string) (*types.Package, error) {
+	return nil, fmt.Errorf("import %q is not resolved", path)
+}
+
+func isolateParamReferences(fset *token.FileSet, files []*ast.File, fd *ast.FuncDecl) (inlineParams, error) {
+	info := &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
+	conf := types.Config{Importer: noImports{}, Error: func(error) {}}
+	_, _ = conf.Check(files[0].Name.Name, fset, files, info)
+
+	result := inlineParams{locals: map[string]bool{}}
+	names := map[string]bool{}
+	indexes := map[types.Object]int{}
+	placeholder := func(index int) string { return fmt.Sprintf("__gortex_param_%d__", index) }
+	for _, field := range fd.Type.Params.List {
+		for _, ident := range field.Names {
+			index := len(result.uses)
+			if obj := info.Defs[ident]; obj != nil && ident.Name != "_" {
+				names[ident.Name] = true
+				indexes[obj] = index
+			}
+			ident.Name = placeholder(index)
+			result.uses = append(result.uses, 0)
+		}
+	}
+
+	paramOf := func(expr ast.Expr) (string, bool) {
+		ident, ok := ast.Unparen(expr).(*ast.Ident)
+		if !ok {
+			return "", false
+		}
+		_, isParam := indexes[info.Uses[ident]]
+		return ident.Name, isParam
+	}
+	var refusal error
+	refuseWrite := func(expr ast.Expr) {
+		if name, ok := paramOf(expr); ok && refusal == nil {
+			refusal = fmt.Errorf("the body assigns to parameter %q or takes its address", name)
+		}
+	}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range node.Lhs {
+				refuseWrite(lhs)
+			}
+		case *ast.IncDecStmt:
+			refuseWrite(node.X)
+		case *ast.RangeStmt:
+			refuseWrite(node.Key)
+			refuseWrite(node.Value)
+		case *ast.UnaryExpr:
+			if node.Op == token.AND {
+				refuseWrite(node.X)
+			}
+		}
+		return true
+	})
+	if refusal != nil {
+		return result, refusal
+	}
+
+	selectors := map[*ast.Ident]bool{}
+	var stack []ast.Node
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			selectors[sel.Sel] = true
+		}
+		ident, ok := n.(*ast.Ident)
+		if !ok || selectors[ident] {
+			return true
+		}
+		if info.Defs[ident] != nil {
+			result.locals[ident.Name] = true
+			return true
+		}
+		obj, used := info.Uses[ident]
+		index, isParam := indexes[obj]
+		if !isParam {
+			if _, defined := info.Defs[ident]; !used && !defined && names[ident.Name] && refusal == nil {
+				refusal = fmt.Errorf("cannot tell whether %q in the body refers to the parameter", ident.Name)
+			}
+			return true
+		}
+		ident.Name = placeholder(index)
+		result.uses[index]++
+		for _, parent := range stack {
+			switch parent.(type) {
+			case *ast.ForStmt, *ast.RangeStmt:
+				result.uses[index]++
+			}
+		}
+		return true
+	})
+	return result, refusal
+}
+
 type inlineApplyOpts struct {
 	calleeName       string
 	calleePackage    string
@@ -1646,6 +1792,13 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 
 	var refusals []inlineRefusal
 	rewritten := 0
+	replacements := map[string]string{}
+	splice := func(c *astutil.Cursor, call *ast.CallExpr, src string) {
+		marker := fmt.Sprintf("__INLINE_MARK_%d__", rewritten)
+		c.Replace(&ast.Ident{NamePos: call.Pos(), Name: marker})
+		replacements[marker] = src
+		rewritten++
+	}
 
 	apply := func(c *astutil.Cursor) bool {
 		call, ok := c.Node().(*ast.CallExpr)
@@ -1674,16 +1827,29 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 			return true
 		}
 
+		refuse := func(reason string) bool {
+			refusals = append(refusals, inlineRefusal{
+				Site:   fmt.Sprintf("%s:%d", absPath, fset.Position(call.Pos()).Line),
+				Reason: reason,
+			})
+			return true
+		}
+		switch c.Parent().(type) {
+		case *ast.GoStmt, *ast.DeferStmt:
+			return refuse("call is started by a go or defer statement; inlining would change when the body runs")
+		}
+
 		// Refusal: any argument that's itself a call expression — its
 		// side effects would be reordered by naive substitution.
-		for _, arg := range call.Args {
+		for i, arg := range call.Args {
+			if i < len(opts.recipe.params.uses) && allocatesArg(arg) && opts.recipe.params.uses[i] > 1 {
+				return refuse("argument may allocate a new value and the parameter is used more than once; inlining could create separate values")
+			}
 			if hasSideEffectArg(arg) {
-				pos := fset.Position(call.Pos())
-				refusals = append(refusals, inlineRefusal{
-					Site:   fmt.Sprintf("%s:%d", absPath, pos.Line),
-					Reason: "argument has side effects (call expression); inlining would change evaluation order",
-				})
-				return true
+				return refuse("argument has side effects (call or channel receive); inlining would change evaluation order")
+			}
+			if name := capturedName(arg, opts.recipe.params.locals); name != "" {
+				return refuse(fmt.Sprintf("argument uses %q, which the body declares itself", name))
 			}
 		}
 
@@ -1708,8 +1874,14 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 				})
 				return true
 			}
-			c.Replace(substituted)
-			rewritten++
+			if _, deref := substituted.(*ast.StarExpr); deref || needsParens(substituted) {
+				substituted = &ast.ParenExpr{X: substituted}
+			}
+			var rendered bytes.Buffer
+			if err := format.Node(&rendered, token.NewFileSet(), substituted); err != nil {
+				return refuse(err.Error())
+			}
+			splice(c, call, rendered.String())
 			return true
 		}
 		// No-result body: only inlineable when the call appears as an
@@ -1726,17 +1898,7 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 			})
 			return true
 		}
-		// Synthesize an Ident with the resolved source so the printer
-		// emits it verbatim. Wrap it as an *ast.BadExpr would, but a
-		// simpler trick: emit the stmt-source as a comment-anchored
-		// literal via ast.Ident with a special marker, then run a
-		// regex/string fix-up pass on the formatted output.
-		marker := fmt.Sprintf("__INLINE_MARK_%d__", rewritten)
-		c.Replace(&ast.Ident{Name: marker})
-		rewritten++
-		// Record the substitution in a side-channel — the apply func
-		// doesn't carry state easily, so attach to the file's comments.
-		file.Comments = append(file.Comments, &ast.CommentGroup{List: []*ast.Comment{{Text: "//gortex-inline-marker:" + marker + ":" + stmtSrc}}})
+		splice(c, call, stmtSrc)
 		return true
 	}
 
@@ -1758,41 +1920,17 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 		return nil, 0, false, nil, err
 	}
 	out := buf.Bytes()
-	// Extract markers from comments + their substitutions.
-	type sub struct{ marker, src string }
-	subs := []sub{}
-	keepComments := file.Comments[:0]
-	for _, cg := range file.Comments {
-		newList := cg.List[:0]
-		for _, c := range cg.List {
-			if strings.HasPrefix(c.Text, "//gortex-inline-marker:") {
-				rest := strings.TrimPrefix(c.Text, "//gortex-inline-marker:")
-				parts := strings.SplitN(rest, ":", 2)
-				if len(parts) == 2 {
-					subs = append(subs, sub{marker: parts[0], src: parts[1]})
-				}
-				continue
-			}
-			newList = append(newList, c)
-		}
-		if len(newList) > 0 {
-			cg.List = newList
-			keepComments = append(keepComments, cg)
-		}
+	for marker, src := range replacements {
+		out = bytes.ReplaceAll(out, []byte(marker), []byte(src))
 	}
-	for _, sub := range subs {
-		out = bytes.ReplaceAll(out, []byte(sub.marker), []byte(sub.src))
-	}
-	// Strip residual marker comments that survived the format pass.
-	cleaned := stripInlineMarkerComments(out)
 
 	// Drop unused imports for the callee package if we converted a
 	// qualified call into a bare expression that no longer references
 	// the alias.
-	formatted, err := format.Source(cleaned)
+	formatted, err := format.Source(out)
 	if err != nil {
 		// Fall back to unformatted bytes.
-		formatted = cleaned
+		formatted = out
 	}
 
 	// After inlining, the import may be orphaned.
@@ -1819,33 +1957,59 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 	return formatted, rewritten, removedImp, nil, nil
 }
 
-func stripInlineMarkerComments(src []byte) []byte {
-	lines := bytes.Split(src, []byte{'\n'})
-	out := lines[:0]
-	for _, ln := range lines {
-		t := bytes.TrimSpace(ln)
-		if bytes.HasPrefix(t, []byte("//gortex-inline-marker:")) {
-			continue
-		}
-		out = append(out, ln)
-	}
-	return bytes.Join(out, []byte{'\n'})
-}
-
 func hasSideEffectArg(e ast.Expr) bool {
 	found := false
 	ast.Inspect(e, func(n ast.Node) bool {
 		if found {
 			return false
 		}
-		switch n.(type) {
+		switch node := n.(type) {
 		case *ast.CallExpr:
 			found = true
 			return false
+		case *ast.UnaryExpr:
+			if node.Op == token.ARROW {
+				found = true
+				return false
+			}
 		}
 		return true
 	})
 	return found
+}
+
+func allocatesArg(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.UnaryExpr:
+			if _, ok := node.X.(*ast.CompositeLit); ok && node.Op == token.AND {
+				found = true
+			}
+		case *ast.CompositeLit:
+			array, ok := node.Type.(*ast.ArrayType)
+			found = found || !ok || array.Len == nil
+		}
+		return !found
+	})
+	return found
+}
+
+func capturedName(e ast.Expr, locals map[string]bool) string {
+	name := ""
+	ast.Inspect(e, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if inner := capturedName(sel.X, locals); inner != "" {
+				name = inner
+			}
+			return false
+		}
+		if ident, ok := n.(*ast.Ident); ok && locals[ident.Name] {
+			name = ident.Name
+		}
+		return name == ""
+	})
+	return name
 }
 
 func substituteExprForParams(body ast.Expr, params []string, args []ast.Expr) (ast.Expr, error) {
@@ -1878,6 +2042,9 @@ func substituteStmtForParams(stmtSrc string, params []string, args []ast.Expr, f
 			return "", err
 		}
 		rendered[i] = buf.String()
+		if _, deref := a.(*ast.StarExpr); deref || needsParens(a) {
+			rendered[i] = "(" + rendered[i] + ")"
+		}
 	}
 	// Do a token-aware identifier replacement by re-parsing the stmt with
 	// a placeholder package, walking idents, and rewriting.

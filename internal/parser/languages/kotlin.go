@@ -2,6 +2,7 @@ package languages
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -140,6 +141,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	var calls []kotlinDeferredCall
 	var props []kotlinDeferredProperty
 	var typeUses []kotlinTypeUse
+	imports := map[string][]string{} // the paths that each imported name stands for
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
@@ -191,6 +193,9 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, result)
+			if name, path := kotlinImportedName(m.Captures["import.def"].Node, src); name != "" && !slices.Contains(imports[name], path) {
+				imports[name] = append(imports[name], path)
+			}
 
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
@@ -270,6 +275,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		})
 	}
 
+	funcRanges := buildFuncRanges(result)
 	// Companion-object properties (`companion object { const val NAME; val x }`)
 	// are statically accessible on the enclosing TYPE (`Foo.NAME`). Emit
 	// them as members of that type so the constant / property is
@@ -279,10 +285,15 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			continue
 		}
 		owner := kotlinResolveMemberOwner(p.defNode, src)
-		if !owner.companion || owner.name == "" {
+		if owner.companion && owner.name != "" {
+			emitKotlinCompanionProperty(p, owner, filePath, src, result, seen)
+		}
+		anns := kotlinCollectAnnotations(p.defNode, src)
+		if len(anns) == 0 {
 			continue
 		}
-		emitKotlinCompanionProperty(p, owner, filePath, src, result, seen)
+		id := kotlinPropertyAnnotationOwner(p, owner, src, fileID, funcRanges, seen)
+		emitKotlinAnnotationEdges(anns, id, filePath, result, annotationSeen)
 	}
 
 	// Type-name set for static (companion-object) dispatch. A call whose
@@ -297,9 +308,6 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	lambdaScopes := collectKotlinLambdaScopes(root, src)
 	callScopes := collectKotlinCallScopes(root, src)
 	funcOwners := kotlinFuncOwners(result)
-
-	// Resolve calls against funcRanges + tenv.
-	funcRanges := buildFuncRanges(result)
 
 	// Variable / property annotations (`val x: T` / `var x: T`) reference
 	// type T. Attribute each EdgeTypedAs to the enclosing function (so a
@@ -351,10 +359,29 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				edge.Meta = map[string]any{"receiver_type": c.receiver}
 			case strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "("):
 				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, env, result))
+			case isKotlinTypeName(c.receiver) && !strings.Contains(c.receiver, "["):
+				edge.Meta = map[string]any{"receiver_name": c.receiver}
 			}
 		} else if !c.isMember {
 			if recv := scope.implicitReceiver(c.name, at, funcOwners); recv != "" {
 				edge.Meta = map[string]any{"receiver_type": recv}
+			}
+			// A function of the file or a variable can hide the import.
+			_, declared := funcOwners[c.name]
+			_, variable := scope.lookup(c.name, at)
+			if paths := imports[c.name]; len(paths) > 0 && !declared && !variable {
+				if len(paths) == 1 {
+					edge.To = "unresolved::*." + paths[0][strings.LastIndexByte(paths[0], '.')+1:]
+				}
+				if edge.Meta == nil {
+					edge.Meta = map[string]any{}
+				}
+				// Several paths, one per line, leave the call open: only the
+				// arguments would tell which of them it means.
+				edge.Meta["kotlin_import"] = strings.Join(paths, "\n")
+				if scope != nil && scope.inLambda {
+					edge.Meta["kotlin_lambda"] = true
+				}
 			}
 		}
 		result.Edges = append(result.Edges, edge)
@@ -378,7 +405,16 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		return findEnclosingFunc(funcRanges, line)
 	}, filePath, "kotlin", result)
 
-	stampScopePkg(result, kotlinPackageName(root, src))
+	pkg := kotlinPackageName(root, src)
+	stampScopePkg(result, pkg)
+	for _, n := range result.Nodes {
+		if n.Kind == graph.KindFunction && pkg != "" && n.Meta["local"] == nil {
+			if n.Meta == nil {
+				n.Meta = map[string]any{}
+			}
+			n.Meta["scope_pkg"] = pkg
+		}
+	}
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
 	return result, nil
@@ -465,6 +501,15 @@ func (e *KotlinExtractor) emitClassOrInterface(m parser.QueryResult, filePath, f
 	})
 	emitKotlinAnnotationEdges(kotlinCollectAnnotations(def.Node, src), id, filePath, result, annotationSeen)
 	emitKotlinGenericParamNodes(id, def.Node, src, filePath, startLine, result)
+
+	// A val/var constructor parameter is also a property of this class.
+	if ctor := firstChildOfType(def.Node, "primary_constructor"); ctor != nil {
+		for param := range ctor.NamedChildren() {
+			if param.Type() == "class_parameter" && firstChildOfType(param, "binding_pattern_kind") != nil {
+				emitKotlinAnnotationEdges(kotlinCollectAnnotations(param, src), id, filePath, result, annotationSeen)
+			}
+		}
+	}
 
 	// A `data class` auto-generates one `componentN()` accessor per
 	// primary-constructor property (in order) plus a `copy()` returning the
@@ -716,6 +761,7 @@ func (e *KotlinExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		// name, as a fallback after a real member lookup misses.
 		if ownerKind == "extension" {
 			meta["extension_receiver"] = owner
+			kotlinStampLocal(meta, def.Node)
 		}
 		// Companion-object members dispatch on the TYPE (`Foo.create()`),
 		// so the method is attributed to the enclosing class and flagged
@@ -802,6 +848,7 @@ func (e *KotlinExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	seen[id] = true
 	meta := map[string]any{"visibility": visibility}
 	kotlinStampModMeta(meta, isAsync, kmpRole)
+	kotlinStampLocal(meta, def.Node)
 	if doc != "" {
 		meta["doc"] = doc
 	}
@@ -819,6 +866,14 @@ func (e *KotlinExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	emitKotlinFunctionShape(id, def.Node, src, filePath, startLine1, result)
 	if body := kotlinFunctionBody(def.Node); body != nil {
 		emitKotlinAsyncSpawns(id, body, src, filePath, result)
+	}
+}
+
+// kotlinStampLocal marks a function that is declared inside another declaration,
+// such as a function body or an object expression, so that no import can name it.
+func kotlinStampLocal(meta map[string]any, def *sitter.Node) {
+	if parent := def.Parent(); parent != nil && parent.Type() != "source_file" && parent.Type() != "ERROR" {
+		meta["local"] = true
 	}
 }
 
@@ -1029,6 +1084,22 @@ func (e *KotlinExtractor) emitImport(m parser.QueryResult, filePath, fileID stri
 	})
 }
 
+// kotlinImportedName returns the name that an import puts in scope, which is its
+// alias if it has one, and the full path it stands for. Both are "" for a star
+// import.
+func kotlinImportedName(header *sitter.Node, src []byte) (name, path string) {
+	id := firstChildOfType(header, "identifier")
+	if id == nil || firstChildOfType(header, "wildcard_import") != nil {
+		return "", ""
+	}
+	path = id.Content(src)
+	name = path[strings.LastIndexByte(path, '.')+1:]
+	if alias := firstChildOfType(header, "import_alias"); alias != nil {
+		name = kotlinTypeIdentifierChild(alias, src)
+	}
+	return name, path
+}
+
 // --- Helpers --------------------------------------------------------
 
 // kotlinMemberOwner describes the container a declaration belongs to.
@@ -1147,6 +1218,31 @@ func kotlinCollectTypeNames(result *parser.ExtractionResult) map[string]bool {
 		}
 	}
 	return names
+}
+
+// Use the primary property node, never a second edge for a companion
+// alias. Ordinary members, including those in enum bodies, have no node
+// of their own. Walk out to the closest declaration that owns one.
+func kotlinPropertyAnnotationOwner(p kotlinDeferredProperty, owner kotlinMemberOwner, src []byte, fileID string, funcs []funcRange, seen map[string]bool) string {
+	if p.atSourceTop {
+		return fileID + "::" + p.name
+	}
+	if owner.companion {
+		return fileID + "::" + owner.name + "." + p.name
+	}
+	for n := p.defNode.Parent(); n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "function_declaration":
+			if id := findEnclosingFunc(funcs, p.line); id != "" {
+				return id
+			}
+		case "class_declaration", "object_declaration":
+			if id := fileID + "::" + kotlinTypeIdentifierChild(n, src); seen[id] {
+				return id
+			}
+		}
+	}
+	return fileID
 }
 
 // emitKotlinCompanionProperty emits one member node for a property
@@ -1291,8 +1387,12 @@ func kotlinReceiverIsLambdaParam(scopes []kotlinLambdaScope, receiver string, li
 }
 
 // normalizeKotlinTypeName strips generics and nullable markers from a Kotlin type name.
+// A function type names no declaration, so it normalizes to "".
 func normalizeKotlinTypeName(t string) string {
 	t = strings.TrimSpace(t)
+	if isKotlinFunctionType(t) {
+		return ""
+	}
 	// Remove nullable suffix.
 	t = strings.TrimSuffix(t, "?")
 	// Remove generics.
@@ -1309,6 +1409,27 @@ func normalizeKotlinTypeName(t string) string {
 		return ""
 	}
 	return t
+}
+
+// isKotlinFunctionType reports whether t is a function type: `(Int) -> Unit`,
+// `Builder.() -> Unit`, `((Int) -> Unit)?`. An arrow inside type arguments
+// (`Map<String, () -> Unit>`) belongs to the argument, not to t.
+func isKotlinFunctionType(t string) bool {
+	depth := 0
+	for i := 0; i < len(t); i++ {
+		switch {
+		case strings.HasPrefix(t[i:], "->"):
+			if depth == 0 {
+				return true
+			}
+			i++ // the arrow's `>` closes no type arguments
+		case t[i] == '<':
+			depth++
+		case t[i] == '>':
+			depth--
+		}
+	}
+	return false
 }
 
 // extractKotlinReturnType walks a function_declaration node to find the return type annotation.

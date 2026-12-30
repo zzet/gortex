@@ -40,9 +40,15 @@ type PostTaskInput struct {
 // guards, contract violations) and injects the findings as informational
 // additionalContext.
 //
-// Degrades silently when: the bridge is unreachable, there are no
-// changes, the session was already given the same report,
-// GORTEX_HOOK_STOP_DIAGNOSTICS=off, or stop_hook_active is true.
+// Degrades silently when: the bridge is unreachable, detect_changes gave no
+// result (not answered within its budget, or refused late by a busy daemon),
+// detect_changes answered with a transient pending state (pending or
+// files_pending; #2766), there are no changes, the session was already given
+// the same report, GORTEX_HOOK_STOP_DIAGNOSTICS=off, or stop_hook_active is
+// true. Non-pending non-ready graph states (failed, stale, superseded) still
+// report a short notice saying diagnostics could not run. A host can answer
+// additionalContext on Stop with another turn (#2766), so whatever is emitted
+// here must carry something to act on.
 func runPostTask(data []byte, port int) {
 	runPostTaskWith(data, port, claudeStopBriefing)
 }
@@ -224,13 +230,31 @@ func detectChangeSet(port int) (changes *changeSet, answered bool) {
 	return changes, true
 }
 
-// relationsLine is the label line of a change set whose relations lag, or ""
-// when the graph has published every change it reports.
-func (c *changeSet) relationsLine() string {
-	state := c.GraphFreshness
-	if state == "" && c.GraphStatus != "" && c.GraphStatus != "ready" {
-		state = c.GraphStatus
+// relationsState returns the non-ready graph state of a change set
+// (graph_freshness on a primary checkout, or a non-"ready" graph_status on a
+// worktree), or "" when the graph has published every change it reports.
+func (c *changeSet) relationsState() string {
+	if c.GraphFreshness != "" {
+		return c.GraphFreshness
 	}
+	if c.GraphStatus != "" && c.GraphStatus != "ready" {
+		return c.GraphStatus
+	}
+	return ""
+}
+
+// relationsPending reports whether the change set is in a transient pending
+// state that clears on its own (files_pending, or state "pending"), as opposed
+// to a lasting graph state (failed, stale, superseded) that will not clear by
+// waiting.
+func (c *changeSet) relationsPending() bool {
+	return c.FilesPending || c.relationsState() == "pending"
+}
+
+// relationsLine is the label line of a change set whose graph state is not
+// ready, or "" when the graph has published every change it reports.
+func (c *changeSet) relationsLine() string {
+	state := c.relationsState()
 	if state == "" {
 		return ""
 	}
@@ -242,44 +266,55 @@ func (c *changeSet) relationsLine() string {
 }
 
 // laggingChangesBriefing is the briefing for a change set the graph has not
-// caught up with: the relations line and the changed files, with the
-// symbol-level diagnostics left to a turn that can trust them. A stalled
-// detect_changes (nil changes) is reported the same way instead of as
-// silence, except to a session that recorded no writes: it has no change set
-// to warn about. lagging is false when the change set is complete.
-func laggingChangesBriefing(heading string, scope sessionScope, changes *changeSet) (briefing string, lagging bool) {
+// caught up with or could not serve: the relations line and the changed files,
+// with the symbol-level diagnostics skipped. A stalled detect_changes (nil
+// changes) is reported the same way instead of as silence, except to a session
+// that recorded no writes: it has no change set to warn about. The Stop
+// briefing stays silent for transient pending states (no detect_changes result,
+// "pending", or files_pending), since a host that answers its additionalContext
+// with another turn would begin it with nothing to act on (#2766), while still
+// emitting this short notice for non-pending non-ready states (failed, stale,
+// superseded). PostToolUse continues to emit every label here. lagging is
+// false when the change set is complete.
+func laggingChangesBriefing(heading string, scope sessionScope, changes *changeSet, includeHunks bool) (stopReport, bool) {
 	line := fmt.Sprintf("relations: pending (detect_changes did not answer within %v)", detectChangesBudget)
-	why := ""
+	detail := "symbol-level diagnostics are skipped until the graph catches up; detect_changes reports them then."
 	var files []string
 	var attr attribution
 	if changes == nil {
 		if scope.SessionID != "" && len(loadSessionState(scope.SessionID).WrittenPaths) == 0 {
-			return "", true
+			return stopReport{}, true
 		}
 	} else if changes.FilesPending {
 		line = fmt.Sprintf("relations: pending (detect_changes answered within %v before listing the changed files)", detectChangesBudget)
 		if written, ok := writesInDiffedRepo(scope, changes); ok {
 			if len(written.OwnedFiles) == 0 {
-				return "", true
+				return stopReport{}, true
 			}
 			files, attr = written.OwnedFiles, written
 		}
 	} else {
-		if line = changes.relationsLine(); line == "" {
-			return "", false
+		state := changes.relationsState()
+		if state == "" {
+			return stopReport{}, false
 		}
-		why = " the graph is still publishing edits, so"
+		line = changes.relationsLine()
+		if state == "pending" {
+			detail = "the graph is still publishing edits, so symbol-level diagnostics are skipped until the graph catches up; detect_changes reports them then."
+		} else {
+			detail = "symbol-level diagnostics could not run."
+		}
 		files = changes.ChangedFiles
 		if attr = attributeChanges(scope, changes); attr.Attributed {
 			if len(attr.OwnedFiles) == 0 {
-				return "", true
+				return stopReport{}, true
 			}
 			files = attr.OwnedFiles
 		}
 	}
 	var sb strings.Builder
 	sb.WriteString(heading + "\n\n")
-	sb.WriteString(line + " —" + why + " symbol-level diagnostics are skipped until the graph catches up; detect_changes reports them then.\n")
+	sb.WriteString(line + " — " + detail + "\n")
 	if len(files) > 0 {
 		sb.WriteString("\nChanged files:\n")
 		const show = 10
@@ -298,7 +333,13 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 			fmt.Fprintf(&sb, "- `%s`%s\n", hookLabel(f), by)
 		}
 	}
-	return sb.String(), true
+	var report stopReport
+	if includeHunks && len(attr.verified) > 0 {
+		sb.WriteString("\n")
+		report.Hunks = renderSessionHunks(changes.RepoRoot, attr)
+	}
+	report.Body = sb.String()
+	return report, true
 }
 
 // briefingScope names the working tree detect_changes actually diffed.
@@ -412,19 +453,19 @@ func renderUnattributedFiles(attr attribution) string {
 	return out + "\n"
 }
 
-// stopReport is a Stop briefing split where the repeat gate needs it: the
-// session-scoped body, the contract section (which repeats across unrelated
-// turns, so it is shown once until it changes) and the closing note.
-// All three are empty when there is nothing to report.
+// stopReport keeps the independently gated hunks and contract findings
+// separate from the body. The closing note is not part of the repeat key.
 type stopReport struct {
 	Body      string
+	Hunks     hunkReport
+	Checks    string
 	Contracts string
 	Footer    string
 }
 
 // text assembles the full briefing.
 func (r stopReport) text() string {
-	return r.Body + r.Contracts + r.Footer
+	return r.Body + r.Hunks.text + r.Checks + r.Contracts + r.Footer
 }
 
 // riskNote qualifies the risk tier: detect_changes and explain_change_impact
@@ -434,42 +475,54 @@ const riskNote = " (from caller fan-in, not a finding)"
 
 // buildPostTaskReport runs diagnostics on the changes this session made and
 // returns them as a compact markdown report. The report is empty when there's
-// nothing to report or the bridge is unreachable.
+// nothing to report, whenever detect_changes returned no change set (an
+// unreachable bridge, a daemon that did not answer within detectChangesBudget,
+// or one that refused the call once its wait_deadline had passed), and whenever
+// the returned change set is in a transient pending state (pending or
+// files_pending). Such a pending advisory carries nothing to act on, and a Stop
+// host that answers additionalContext with another turn would begin it over
+// nothing (#2766). Non-pending non-ready graph states (failed, stale,
+// superseded) do not clear by waiting, so Stop still emits a short notice via
+// laggingChangesBriefing naming the state and that symbol-level diagnostics
+// could not run. PostToolUse still emits every freshness label via
+// laggingChangesBriefing.
 //
 // detect_changes answers about the whole working tree, so on a shared checkout
 // it also carries a sibling session's in-flight edits. attributeChanges splits
 // the result using the write targets PreToolUse recorded for this session; the
-// diagnostics below run over this session's symbols only, and the remainder is
-// named rather than dropped. When the session cannot be identified at all the
+// diagnostics cover changed symbols in those files, not necessarily the
+// session's own hunks. When the session cannot be identified at all the
 // briefing falls back to the whole tree and labels itself as such.
 //
 // The wording is informational on purpose: the report lands after the agent
 // has finished its turn, and an imperative there reads as a new instruction.
 func buildPostTaskReport(port int, scope sessionScope) stopReport {
-	changes, answered := detectChangeSet(port)
-	if answered && changes == nil {
+	changes, _ := detectChangeSet(port)
+	if changes == nil || changes.relationsPending() {
 		return stopReport{}
 	}
-	if briefing, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes); lagging {
-		return stopReport{Body: briefing}
+	if briefing, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes, true); lagging {
+		return briefing
 	}
 
-	if len(changes.ChangedSymbols) == 0 {
-		// No indexed symbols touched — skip silently. The agent doesn't need
-		// a post-task briefing when nothing meaningful changed in the graph.
+	if len(changes.ChangedSymbols) == 0 && len(changes.ChangedFiles) == 0 {
 		return stopReport{}
 	}
-
 	attr := attributeChanges(scope, changes)
 	symbols := changes.ChangedSymbols
 	if attr.Attributed {
-		if len(attr.OwnedSymbols) == 0 {
-			// Every dirty file belongs to somebody else. Say nothing: Stop
-			// fires at the end of every turn, so a session reading code beside
-			// an editing sibling would otherwise get the same notice each time.
+		symbols = attr.OwnedSymbols
+	}
+	if len(symbols) == 0 {
+		// Docs and other unindexed edits still have a verifiable Git diff.
+		if len(attr.verified) == 0 {
 			return stopReport{}
 		}
-		symbols = attr.OwnedSymbols
+		return stopReport{
+			Body:   "## Gortex Post-Task Diagnostics\n\n" + renderFileWriters(attr) + renderUnattributedFiles(attr),
+			Hunks:  renderSessionHunks(changes.RepoRoot, attr),
+			Footer: "_For information only. No reply is needed._\n",
+		}
 	}
 
 	ids := changedSymbolIDs(symbols)
@@ -483,6 +536,10 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		}
 	}
 
+	if len(attr.verified) > 0 {
+		heading = "Changes in files edited this session"
+	}
+
 	// Test targets and guards are asked for first: they are what the briefing
 	// is for, so when the hook deadline runs short, the risk tier and the
 	// optional sections below are the ones skipped.
@@ -494,12 +551,14 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	}
 
 	var sb strings.Builder
+	var report stopReport
 	if attr.Attributed {
 		// Only now is "post-task" a true description of the content.
 		sb.WriteString("## Gortex Post-Task Diagnostics\n\n")
 		fmt.Fprintf(&sb, "**%s:** %d symbol(s) across %d file(s) in %s — risk `%s`%s.\n\n",
 			heading, len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk, riskNote)
 		sb.WriteString(renderFileWriters(attr))
+		report.Hunks = renderSessionHunks(changes.RepoRoot, attr)
 		sb.WriteString(renderUnattributedFiles(attr))
 	} else {
 		sb.WriteString("## Gortex Working-Tree Diagnostics\n\n")
@@ -511,6 +570,9 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 			"a parallel session on this same checkout, or an earlier turn is included below. " +
 			"Untracked (never `git add`ed) files are invisible to this check entirely.\n\n")
 	}
+
+	report.Body = sb.String()
+	sb.Reset()
 
 	// Test targets — what covers the changed symbols.
 	if tests != "" {
@@ -551,7 +613,7 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		sb.WriteString(flags)
 		sb.WriteString("\n")
 	}
-	report := stopReport{Body: sb.String()}
+	report.Checks = sb.String()
 
 	// Contract mismatches, in this session's files when they are known.
 	if contracts := renderContractMismatches(port, attr, changes.Repo); contracts != "" {
@@ -562,7 +624,9 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		report.Contracts = heading + contracts + "\n"
 	}
 
-	if attr.Attributed {
+	if len(attr.verified) > 0 {
+		report.Footer = "_Symbol checks and risk cover changes in these files, including unverified hunks. No reply is needed._\n"
+	} else if attr.Attributed {
 		report.Footer = "_For information: these are the tests and checks Gortex links to " + whose + " uncommitted edits. " +
 			"No reply is needed, and if these tests already passed there is nothing to do. This report repeats only " +
 			"when " + whose + " edits or its findings change._\n"
@@ -586,17 +650,16 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 // change set. The hook is advisory: an unavailable daemon or an edit touching
 // no indexed symbol yields no output and never changes the completed mutation.
 //
-// Threaded with the same sessionScope as the Stop briefing so the two share one
-// attribution path. Note that Codex's PreToolUse payload carries no session_id,
-// so nothing is ever recorded for it and it always resolves to the labeled
-// whole-tree fallback — this does not give Codex attribution coverage.
+// Codex supplies session_id on both hooks, so this and Stop can attribute
+// patch targets and single-file edits alongside verified batches. Hosts that
+// omit it get the explicitly labeled whole-tree fallback.
 func buildMutationBriefing(port int, scope sessionScope) string {
 	changes, answered := detectChangeSet(port)
 	if answered && changes == nil {
 		return ""
 	}
-	if briefing, lagging := laggingChangesBriefing("## Gortex mutation follow-up", scope, changes); lagging {
-		return briefing
+	if briefing, lagging := laggingChangesBriefing("## Gortex mutation follow-up", scope, changes, false); lagging {
+		return briefing.Body
 	}
 	if len(changes.ChangedSymbols) == 0 {
 		return ""
@@ -622,7 +685,12 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 
 	var out strings.Builder
 	out.WriteString("## Gortex mutation follow-up\n\n")
-	if attr.Attributed {
+	if len(attr.verified) > 0 {
+		fmt.Fprintf(&out, "After this mutation, %d changed symbol(s) across %d file(s) edited this session in %s; "+
+			"risk `%s`. These file-level checks can include changes by others.\n\n",
+			len(ids), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk)
+		out.WriteString(renderUnattributedFiles(attr))
+	} else if attr.Attributed {
 		fmt.Fprintf(&out, "After this mutation, your session's uncommitted work is %d symbol(s) across %d file(s) "+
 			"in %s; risk `%s`. The set spans everything you have edited this session, not only the patch just "+
 			"applied.\n\n",

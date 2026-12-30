@@ -266,7 +266,7 @@ func prepareCloneFollowup(
 	wanted := make(map[string]*graph.Node)
 	bodyless := make(map[string]int)
 	owners := make(map[string]int)
-	for _, n := range dw.GetRepoNodes(repo) {
+	for _, n := range graph.RepoNodesContext(ctx, dw.View(), repo) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -422,7 +422,7 @@ func prepareCloneFollowup(
 			return nil, err
 		}
 	}
-	_, baseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, scratch, repo, threshold, nil)
+	_, baseline := detectClonesAndEmitEdgesWithBaselineCtx(graph.WithCancellableScans(ctx), scratch, repo, threshold, nil)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

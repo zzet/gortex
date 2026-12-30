@@ -223,7 +223,6 @@ func TestMacOSPathAndContentRules(t *testing.T) {
 		"internal/citest/policy.json":                   "CI planner and runner",
 		"go.sum":                                        "Go module or checksum file",
 		"bench/load/metrics_darwin_test.go":             "darwin file suffix",
-		"internal/thirdparty/fswatcher/watcher.go":      "file watcher backend",
 		"internal/indexer/watcher.go":                   "file watcher",
 		"internal/indexer/poller.go":                    "file watcher",
 		"internal/pathkey/pathkey.go":                   "path keys and case folding",

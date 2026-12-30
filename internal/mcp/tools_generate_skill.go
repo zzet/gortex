@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/zzet/gortex/internal/elide"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -209,15 +211,7 @@ func (s *Server) handleGenerateSkill(ctx context.Context, req mcp.CallToolReques
 		}
 		compressedHere := false
 		if compress && shouldCompressByExt(base) {
-			// Lightweight body elision — language-aware compression
-			// lives in internal/elide, but it requires a parser
-			// pipeline we don't want to spin up here. The body-line
-			// elision below removes the inner content of every
-			// brace-balanced block while keeping signatures and
-			// comments. Conservative and language-agnostic enough
-			// for a skill reference dump.
-			body = []byte(elideBraceBodies(string(body)))
-			compressedHere = true
+			body, compressedHere = compressSkillReference(base, body)
 		}
 		refs = append(refs, generateSkillRef{
 			RelPath:      rel,
@@ -557,7 +551,7 @@ func isAlwaysSkipped(base string) bool {
 	return false
 }
 
-// shouldCompressByExt reports whether elideBraceBodies is meaningful
+// shouldCompressByExt reports whether body elision is meaningful
 // for this extension — purely brace-bound languages benefit; YAML /
 // JSON / markdown should be passed through unchanged.
 func shouldCompressByExt(name string) bool {
@@ -568,52 +562,19 @@ func shouldCompressByExt(name string) bool {
 	return false
 }
 
-// elideBraceBodies replaces the body of every brace-balanced block
-// at the top level with `{ /* N lines elided */ }`. Conservative:
-// only collapses blocks deeper than one line, never touches strings
-// or comments. Good enough for skill reference dumps where the goal
-// is to give the agent a skeleton.
-func elideBraceBodies(src string) string {
-	var out strings.Builder
-	depth := 0
-	bodyStart := -1
-	bodyStartLine := 0
-	lineNo := 1
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		switch c {
-		case '\n':
-			lineNo++
-			if depth == 0 {
-				out.WriteByte(c)
-			}
-		case '{':
-			if depth == 0 {
-				out.WriteByte(c)
-				bodyStart = i
-				bodyStartLine = lineNo
-			}
-			depth++
-		case '}':
-			depth--
-			if depth == 0 && bodyStart >= 0 {
-				lines := lineNo - bodyStartLine
-				if lines > 1 {
-					fmt.Fprintf(&out, " /* %d lines elided */ ", lines)
-				} else {
-					// Single-line body — keep verbatim.
-					out.WriteString(src[bodyStart+1 : i])
-				}
-				out.WriteByte(c)
-				bodyStart = -1
-			}
-		default:
-			if depth == 0 {
-				out.WriteByte(c)
-			}
-		}
+// compressSkillReference elides function bodies with internal/elide. It parses
+// the source, so a brace inside a string or a comment is not taken for a block.
+// The second result is false when the body is returned unchanged.
+func compressSkillReference(name string, body []byte) ([]byte, bool) {
+	lang := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+	if lang == "h" || lang == "hpp" {
+		lang = "cpp"
 	}
-	return out.String()
+	out, err := elide.Compress(body, lang)
+	if err != nil || bytes.Equal(out, body) {
+		return body, false
+	}
+	return out, true
 }
 
 // matchAny returns true when patterns is empty (no filter) or any

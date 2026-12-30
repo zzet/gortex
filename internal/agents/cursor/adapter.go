@@ -163,9 +163,9 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		// the legacy `--index .` shape that fails the entry-point
 		// handshake on home. See gortexhq/gortex#19.
 		if env.Mode == agents.ModeGlobal {
-			return agents.UpsertMCPServerWithMigration(root, "gortex", agents.GlobalGortexMCPEntry(), opts), nil
+			return agents.UpsertMCPServerWithMigrationChecked(root, "gortex", agents.GlobalGortexMCPEntry(), opts)
 		}
-		return agents.UpsertMCPServer(root, "gortex", agents.DefaultGortexMCPEntry(), opts), nil
+		return agents.UpsertMCPServerChecked(root, "gortex", agents.DefaultGortexMCPEntry(), opts)
 	}, opts)
 	if err != nil {
 		return res, err

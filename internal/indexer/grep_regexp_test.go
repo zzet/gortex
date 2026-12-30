@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"path/filepath"
 	"sort"
 	"testing"
 
@@ -27,6 +28,9 @@ func TestExtractRegexLiterals(t *testing.T) {
 		{"plus keeps literal", "(abc)+", []string{"abc"}},
 		{"invalid regex yields none", "[unclosed", nil},
 		{"anchored literal", "^validateToken$", []string{"validateToken"}},
+		{"case-insensitive literal", "(?i)hello", nil},
+		{"case spelled out in classes", "[Hh][Ee][Ll]", nil},
+		{"only a part is case-insensitive", "(?i:get)Token", []string{"Token"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -36,6 +40,17 @@ func TestExtractRegexLiterals(t *testing.T) {
 			sort.Strings(want)
 			assert.Equal(t, want, got)
 		})
+	}
+}
+
+func TestGrepRegexpIgnoresCaseOnAWarmIndex(t *testing.T) {
+	root, idx := toolWriteTestIndexer(t, 3)
+	writeTestFile(t, filepath.Join(root, "main.go"), "say hello there\n")
+	require.NotNil(t, idx.warmTrigramSearcher())
+	for _, pattern := range []string{"(?i)HeLLo", "(?i:SAY) hello"} {
+		hits, err := idx.GrepRegexp(t.Context(), pattern, "", 0)
+		require.NoError(t, err)
+		assert.Len(t, hits, 1, pattern)
 	}
 }
 

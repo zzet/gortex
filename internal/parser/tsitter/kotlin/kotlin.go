@@ -6,7 +6,7 @@
 package kotlin
 
 import (
-	tree_sitter_kotlin "github.com/fwcd/tree-sitter-kotlin/bindings/go"
+	tree_sitter_kotlin "github.com/gortexhq/sitter-repairs/kotlin/bindings/go"
 	"github.com/zzet/gortex/internal/parser/tsitter"
 )
 

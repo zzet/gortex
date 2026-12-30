@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -50,6 +52,10 @@ type RuntimeState struct {
 	MigrationDetail  string `json:"migration_detail,omitempty"`
 	MigrationPercent int    `json:"migration_percent,omitempty"`
 	StartupError     string `json:"startup_error,omitempty"`
+	// StoreAdmitted says the store passed the checks that can refuse it: it is
+	// open, or its schema upgrade (with the backup before it) has begun. The
+	// socket answers before that, so a parent waits for this as well.
+	StoreAdmitted bool `json:"store_admitted,omitempty"`
 }
 
 // StartupProgressFresh reports whether st is a live pre-socket progress record
@@ -134,15 +140,25 @@ func RemoveRuntimeState() {
 // child exited during startup; the PID binding keeps it from reporting a
 // record some other daemon left behind.
 func ReadRuntimeStateOf(pid int) (RuntimeState, bool) {
-	var st RuntimeState
+	st, ok, _ := LoadRuntimeStateOf(pid)
+	return st, ok
+}
+
+// LoadRuntimeStateOf is ReadRuntimeStateOf for a caller to whom it matters
+// that pid has no record. The error is set when the file is there but could
+// not be read, so that it may still hold one.
+func LoadRuntimeStateOf(pid int) (st RuntimeState, ok bool, err error) {
 	blob, err := os.ReadFile(RuntimeStatePath())
-	if err != nil || pid <= 0 {
-		return RuntimeState{}, false
+	if errors.Is(err, fs.ErrNotExist) {
+		return RuntimeState{}, false, nil
 	}
-	if err := json.Unmarshal(blob, &st); err != nil || st.PID != pid {
-		return RuntimeState{}, false
+	if err != nil {
+		return RuntimeState{}, false, err
 	}
-	return st, true
+	if json.Unmarshal(blob, &st) != nil || pid <= 0 || st.PID != pid {
+		return RuntimeState{}, false, nil
+	}
+	return st, true, nil
 }
 
 // ReadRuntimeState returns the running daemon's recorded state. It reports

@@ -115,6 +115,39 @@ script = ExtResource( 1 )
 		"a bare integer ExtResource( 1 ) must attribute to the node")
 }
 
+// A header may carry an array, as in `groups=["enemies"]` or
+// `binds=[1]`. Such a header used to be read as a property line, so the
+// node was missing and its script was attributed to the node before it.
+func TestGodotSceneExtractor_HeadersWithArrays(t *testing.T) {
+	const scene = `[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/Enemy.gd" id="1"]
+
+[node name="Level" type="Node2D"]
+
+[node name="Enemy" type="Area2D" parent="." groups=["enemies", "hittable"]]
+script = ExtResource("1")
+
+[connection signal="area_entered" from="Enemy" to="." method="_on_hit" binds= [1]]
+`
+	res, err := NewGodotSceneExtractor().Extract("Level.tscn", []byte(scene))
+	require.NoError(t, err)
+
+	byID := map[string]*graph.Node{}
+	for _, n := range res.Nodes {
+		byID[n.ID] = n
+	}
+	require.Contains(t, byID, "Level.tscn::Level/Enemy")
+
+	const script = "unresolved::import::res://src/Enemy.gd"
+	assert.True(t, godotRefTargets(res.Edges, "Level.tscn::Level/Enemy")[script],
+		"the script belongs to the node that assigns it")
+	assert.False(t, godotRefTargets(res.Edges, "Level.tscn::Level")[script],
+		"the node before must not take the script")
+	assert.True(t, godotRefTargets(res.Edges, "Level.tscn::Level")["unresolved::*._on_hit"],
+		"a connection with binds must keep its method reference")
+}
+
 // The manifest belongs to GodotProjectExtractor, which claims it by
 // exact basename and owns `[autoload]`. Registering both is only safe
 // because this extractor never claims `.godot` — assert the boundary so

@@ -45,10 +45,11 @@ func (g *ViewBuildGate) waitsForKeptLocked(build *buildAttempt) bool {
 	return g.keptFor != nil && g.keptFor != build && !build.servesEdit()
 }
 
-// servesEdit reports a build that an edit waits for, or a question about the newest
-// state: their own one, or one that was queued before and that their ticket pushed.
+// servesEdit reports a build that an edit waits for, a save on disk, or a question
+// about the newest state: their own one, or one that was queued before and that
+// their ticket pushed.
 func (a *buildAttempt) servesEdit() bool {
-	return a != nil && (a.request.Kind == "checkout_mutation" || a.request.Kind == "refresh_ticket" ||
+	return a != nil && (a.request.Kind == "checkout_mutation" || a.request.Kind == "save" || a.request.Kind == "refresh_ticket" ||
 		a.request.PromotedBy == "refresh_ticket")
 }
 

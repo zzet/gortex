@@ -2,6 +2,7 @@ package query
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -31,6 +32,11 @@ import (
 // rows themselves are returned only under an explicit
 // `min_tier:"text_matched"` — they are name-matched evidence and must
 // never dilute a default answer.
+//
+// A value read or written stays open the same way: `c.res` on a receiver of
+// unknown type parks a read or a write on `unresolved::*.res`. A question for
+// usages counts those places too (NameOnlyOptions.ValueUses); a question for
+// callers doesn't.
 
 // NameOnlyCandidateCap bounds how many candidate rows one query
 // materialises. A common method name (`Get`, `run`, `handle`) can own
@@ -48,7 +54,7 @@ const NameOnlyCandidateCap = 200
 const nameOnlyRepoNarrowMax = 4
 
 // NameOnlyCandidates is the result of a name-only lookup: the total
-// number of scoped unbound call sites naming the symbol, the count of rows
+// number of scoped unbound places naming the symbol, the count of rows
 // eligible for explicit expansion after row predicates (Matched), and up to
 // NameOnlyCandidateCap projected edges/nodes. Both counts stay exact past the
 // row cap.
@@ -66,10 +72,13 @@ type NameOnlyCandidates struct {
 // NameOnlyOptions controls a name-only candidate lookup. IncludeRows=false is
 // the count-only fast path: it skips sorting, projection, metadata copies and
 // node materialization unless scope/test filtering needs source lookups.
+// ValueUses also accepts the places that read or write the name, each once:
+// a place that is already a usage or an unbound call isn't counted again.
 // Match, when set, filters emitted rows by requested usage predicates without
 // changing Total (which stays independent of usage row filters).
 type NameOnlyOptions struct {
 	IncludeRows bool
+	ValueUses   bool
 	Match       func(e *graph.Edge, from *graph.Node) bool
 }
 
@@ -110,23 +119,49 @@ func (e *Engine) FindNameOnlyCandidatesWithOptions(node *graph.Node, bound []*gr
 	// find_usages / get_callers hot path.
 	placeholders := graph.UnresolvedNameCandidateIDs(node)
 	byPlaceholder := e.placeholderInEdges(placeholders, opts)
+	accept := func(edge *graph.Edge, key callSiteKey) {
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		if !needSource {
+			out.Total++
+			out.Matched++
+			return
+		}
+		candidates = append(candidates, edge)
+		fromIDs = append(fromIDs, edge.From)
+	}
 	for _, placeholder := range placeholders {
 		for _, edge := range byPlaceholder[placeholder] {
-			if edge == nil || !isCallLikeUsageKind(edge.Kind) {
-				continue
+			if edge != nil && isCallLikeUsageKind(edge.Kind) {
+				accept(edge, callSiteKeyOf(edge))
 			}
-			key := callSiteKeyOf(edge)
-			if _, dup := seen[key]; dup {
-				continue
-			}
+		}
+	}
+	if no.ValueUses {
+		// From here on a place counts once whatever it does with the name, so
+		// the kind leaves the key. Writes go first: `x.n += 1` is a write.
+		for key := range seen {
+			key.kind = ""
 			seen[key] = struct{}{}
-			if !needSource {
-				out.Total++
-				out.Matched++
-				continue
+		}
+		// A field or method is used on an object, `x.name`. A bare name is a
+		// local variable or a parameter.
+		member := node.Kind == graph.KindField || node.Kind == graph.KindMethod
+		for _, kind := range []graph.EdgeKind{graph.EdgeWrites, graph.EdgeReads} {
+			for _, placeholder := range placeholders {
+				if member && !strings.HasPrefix(graph.UnresolvedName(placeholder), "*.") {
+					continue
+				}
+				for _, edge := range byPlaceholder[placeholder] {
+					if edge != nil && edge.Kind == kind {
+						key := callSiteKeyOf(edge)
+						key.kind = ""
+						accept(edge, key)
+					}
+				}
 			}
-			candidates = append(candidates, edge)
-			fromIDs = append(fromIDs, edge.From)
 		}
 	}
 	if !needSource {
@@ -194,9 +229,9 @@ func (e *Engine) FindNameOnlyCandidatesWithOptions(node *graph.Node, bound []*gr
 	return out
 }
 
-// placeholderInEdges reads the call sites parked on placeholders. The bare
-// placeholders are shared by every repository that calls the name, so a
-// query narrowed to a few repositories reads only the sites they own when the
+// placeholderInEdges reads the places parked on placeholders. The bare
+// placeholders are shared by every repository that uses the name, so a
+// query narrowed to a few repositories reads only the places they own when the
 // reader can narrow the read. The scope check on each source still applies:
 // the narrow drops only sources that check would drop.
 func (e *Engine) placeholderInEdges(placeholders []string, opts QueryOptions) map[string][]*graph.Edge {

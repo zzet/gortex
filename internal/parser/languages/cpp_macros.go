@@ -546,8 +546,10 @@ func skipCppDirective(src []byte, i int) int {
 			i++
 		case '\n':
 			return i
+		case '"', '\'':
+			i = skipCppQuoted(src, i, src[i])
 		case '/':
-			if i+1 < len(src) && src[i+1] == '*' {
+			if i+1 < len(src) && (src[i+1] == '/' || src[i+1] == '*') {
 				i = skipCppComment(src, i)
 				continue
 			}
@@ -581,6 +583,9 @@ func skipCppQuoted(src []byte, i int, quote byte) int {
 		switch src[i] {
 		case '\\':
 			i++
+			if i+1 < len(src) && src[i] == '\r' && src[i+1] == '\n' {
+				i++
+			}
 		case quote:
 			return i + 1
 		case '\n':

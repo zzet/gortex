@@ -276,10 +276,7 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 		return promptError("ids argument is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
-	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
-	}
+	ids := splitSymbolIDField(idsStr)
 
 	sessWS, _, _ := s.sessionScope(ctx)
 

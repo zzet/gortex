@@ -30,7 +30,7 @@ func (e *Extractor) extractByWalker(
 			return
 		}
 		if kind := classifyKind(e.language, n.Type()); kind != "" {
-			if name := nodeName(n, src); name != "" {
+			if name := walkerName(e.language, n, src); name != "" {
 				e.emitWalkerNode(filePath, fileNode, kind, name, n, seen, result)
 			}
 		}
@@ -260,6 +260,128 @@ func hasAnySuffix(s string, suffixes ...string) bool {
 		if s == suf || strings.HasSuffix(s, suf) {
 			return true
 		}
+	}
+	return false
+}
+
+// walkerName is nodeName for the declarations that do not lead with their name.
+func walkerName(language string, n *sitter.Node, src []byte) string {
+	// Groovy puts a method's name in the field `function`, after the return
+	// type, so `List<String> names()` is not a function called List. A method
+	// without a body, or with a `throws` clause, is a function_declaration.
+	if language == "groovy" && (n.Type() == "function_definition" || n.Type() == "function_declaration") {
+		if name := n.ChildByFieldName("function"); name != nil {
+			return strings.TrimSpace(name.Content(src))
+		}
+	}
+	// Haskell uses the node type `function` for the arrow of a type as well as
+	// for a binding. An arrow has a result and no name: `a -> b` is no function
+	// called a.
+	if language == "haskell" && n.Type() == "function" && n.ChildByFieldName("result") != nil {
+		return ""
+	}
+	// Haskell reads `(1 :: Int)` in an expression as a signature too. It has an
+	// expression and no name: `go env (1 :: Int)` declares no function called Int.
+	if language == "haskell" && n.Type() == "signature" && n.ChildByFieldName("expression") != nil {
+		return ""
+	}
+	if language == "fsharp" && (n.Type() == "type_definition" || n.Type() == "record_type_defn") {
+		return fsharpTypeName(n, src)
+	}
+	if language == "haskell" && (n.Type() == "function" || n.Type() == "signature") {
+		if name := haskellDeclName(n, src); name != "" {
+			return name
+		}
+	}
+	return nodeName(n, src)
+}
+
+// haskellDeclName returns the name of a Haskell function definition or type
+// signature, including infix operator definitions (`a ~~> b = ...`,
+// “x `op` y = ...“), parenthesized infix heads (`(a <<< b) c = ...`), and
+// parenthesized prefix operator forms (`(<+>) a b = ...`, `(~~>) :: ...`).
+func haskellDeclName(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	if op := n.ChildByFieldName("operator"); op != nil {
+		return unwrapHaskellNameNode(op, src)
+	}
+	if name := n.ChildByFieldName("name"); name != nil {
+		return unwrapHaskellNameNode(name, src)
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		c := n.NamedChild(i)
+		if c != nil && (c.Type() == "function_head_parens" || c.Type() == "infix") {
+			if name := haskellDeclName(c, src); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func unwrapHaskellNameNode(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	switch n.Type() {
+	case "prefix_id", "infix_id":
+		if n.NamedChildCount() > 0 {
+			return strings.TrimSpace(n.NamedChild(0).Content(src))
+		}
+	}
+	return strings.TrimSpace(n.Content(src))
+}
+
+// fsharpTypeName returns the name of an F# type definition. Attributes stand
+// before the name, on the line of `type` or above it, so the first identifier
+// below the node is often one of them: `[<Struct>] type Shape` is not a type
+// called Struct. The name is the first type_name outside attributes and
+// comments, or the first identifier where error recovery left no usable one.
+func fsharpTypeName(n *sitter.Node, src []byte) string {
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		child := n.NamedChild(i)
+		if child == nil || fsharpBeforeName(child.Type()) {
+			continue
+		}
+		var name *sitter.Node
+		switch child.Type() {
+		case "identifier":
+			name = child
+		case "type_name":
+			name = child.ChildByFieldName("type_name")
+		}
+		if name != nil {
+			if s := strings.TrimSpace(name.Content(src)); !fsharpStartsDeclaration(s) {
+				return s
+			}
+		}
+		if s := fsharpTypeName(child, src); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// fsharpBeforeName reports whether a node of an F# type definition stands
+// before the name without being part of it.
+func fsharpBeforeName(nodeType string) bool {
+	switch nodeType {
+	case "attributes", "line_comment", "block_comment", "xml_doc", "access_modifier",
+		"type_argument", "type_arguments", "preproc_if", "preproc_else", "preproc_line":
+		return true
+	}
+	return false
+}
+
+// fsharpStartsDeclaration reports whether s is a keyword that opens a
+// declaration. Error recovery can read the next declaration's keyword as a
+// name, which it cannot be.
+func fsharpStartsDeclaration(s string) bool {
+	switch s {
+	case "type", "and", "member", "let", "module", "namespace", "open":
+		return true
 	}
 	return false
 }

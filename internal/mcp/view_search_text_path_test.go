@@ -43,7 +43,7 @@ func TestSearchTextInWorktreeAppliesPathBeforeLimit(t *testing.T) {
 
 	ctx := WithSessionCWD(WithSessionID(context.Background(), wtSearchSession), stack.worktree)
 	for _, query := range []textQuery{{text: "zephyr-marker"}, {text: "zephyr-[a-z]+", regexp: true}} {
-		for _, path := range []string{"z", "./z/", "repo/z"} {
+		for _, path := range []string{"z", "./z/", "repo/z", "*/on?.go", "repo/**/one.go"} {
 			t.Run(query.text+" in "+path, func(t *testing.T) {
 				req := newSearchTextRequest(query.text)
 				req.Params.Arguments = map[string]any{

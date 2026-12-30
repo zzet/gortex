@@ -91,6 +91,18 @@ func TestDaemonStartupFailureSaysWhatAFailedConversionLeaves(t *testing.T) {
 	}
 }
 
+func TestDaemonStartupFailureNamesTheVersionsOfANewerStore(t *testing.T) {
+	text := boundedStartupError(fmt.Errorf("open /private/store: %w", &store_sqlite.SchemaTooNewError{Stored: 44, Supported: 43}))
+	for _, want := range []string{"v44", "v43", "newer"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("%q does not name %q", text, want)
+		}
+	}
+	if strings.Contains(text, "private") {
+		t.Fatalf("the refusal must be rendered from its typed fields only: %q", text)
+	}
+}
+
 func TestDaemonStartupFailureNamesTheRecordedRefusal(t *testing.T) {
 	refusal := daemon.RuntimeState{PID: 42, StartupPhase: daemon.StartupFailed, StartupError: "not enough free disk space ..."}
 	if reason, ok := daemonStartupFailure(refusal, true, 42); !ok || reason != refusal.StartupError {

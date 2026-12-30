@@ -33,10 +33,10 @@ func requestTextSearchErr(ctx context.Context, backend search.Backend, query str
 	return results, nil
 }
 
-// requestRawTextSearchErr runs only the text channel of backend. A hybrid
-// backend's plain Search fuses the vector channel in, which a composed view
-// must not rank from, so the hybrid is unwrapped to its text backend.
-func requestRawTextSearchErr(ctx context.Context, backend search.Backend, query string, limit int) ([]search.SearchResult, error) {
+// requestRawTextSearchErr unwraps a hybrid to its text backend and reports
+// whether a symbol searcher answered directly. An opaque or nested hybrid
+// backend may still return fused scores.
+func requestRawTextSearchErr(ctx context.Context, backend search.Backend, query string, limit int) ([]search.SearchResult, bool, error) {
 	if swap, ok := backend.(*search.Swappable); ok {
 		inner, release := swap.AcquireBackend()
 		defer release()
@@ -45,7 +45,9 @@ func requestRawTextSearchErr(ctx context.Context, backend search.Backend, query 
 	if hybrid, ok := backend.(*search.HybridBackend); ok {
 		backend = hybrid.TextBackend()
 	}
-	return requestTextSearchErr(ctx, backend, query, limit)
+	_, storeText := backend.(*search.SymbolSearcherBackend)
+	results, err := requestTextSearchErr(ctx, backend, query, limit)
+	return results, storeText, err
 }
 
 type requestBundleAnswer struct {

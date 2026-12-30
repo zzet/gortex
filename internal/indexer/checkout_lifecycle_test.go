@@ -893,6 +893,24 @@ func TestCoordinatorLivenessFollowsTheLoopNotTheRegistry(t *testing.T) {
 	assert.Zero(t, f.lc.liveCoordinators(""))
 }
 
+// TestCoordinatorNeedsTheWorktreesOwnFolder stores a checkout and then takes
+// away the .git file of its folder: nothing is indexed or watched there.
+func TestCoordinatorNeedsTheWorktreesOwnFolder(t *testing.T) {
+	f := newFamilyFixture(t, "folder")
+	defer f.close()
+	ctx := context.Background()
+
+	checkout, found, err := f.catalog.GetCheckout(ctx, f.automatic.CheckoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	f.lc.dropCoordinator(checkout.CheckoutID)
+	require.NoError(t, os.Remove(filepath.Join(checkout.RootPath, ".git")))
+
+	coordinator, err := f.lc.buildCoordinator(ctx, f.primaryGraph, checkout)
+	require.ErrorIs(t, err, gitstate.ErrWorktreeNotLinked)
+	require.Nil(t, coordinator)
+}
+
 // TestCheckoutLifecycleAdminNameIdentity states the identity rule the whole
 // lifecycle rests on: a checkout is keyed by (family, administrative name),
 // so the main worktree and a linked one of the same repository are two

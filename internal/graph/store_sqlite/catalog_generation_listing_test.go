@@ -131,6 +131,35 @@ func TestListViewGenerationsBeforeCursorIsExclusiveWithMissingGraph(t *testing.T
 	}
 }
 
+func TestListViewGenerationsByKindAndTree(t *testing.T) {
+	store, _ := payloadLifecycleRaceStore(t, "catalog-tree")
+	ctx := context.Background()
+	catalog := store.Catalog()
+	create := func(kind, tree string) int64 {
+		t.Helper()
+		id, err := catalog.CreateViewGeneration(ctx, ViewGeneration{
+			OwnerKind: "dedicated_graph", GraphID: "graph-tree", LayerID: "layer-" + kind + tree,
+			GenerationKind: kind, TreeOID: tree, State: ViewGenerationBuilding,
+		})
+		require.NoError(t, err)
+		return id
+	}
+	oldest := create("commit", "tree-a")
+	create("commit", "tree-b")
+	newest := create("commit", "tree-a")
+	create("dirty", "tree-a")
+
+	rows, err := catalog.ListViewGenerations(ctx, ViewGenerationFilter{
+		GraphID: "graph-tree", GenerationKind: "commit", TreeOID: "tree-a", Limit: 2,
+	})
+	require.NoError(t, err)
+	var got []int64
+	for _, row := range rows {
+		got = append(got, row.GenerationID)
+	}
+	require.Equal(t, []int64{newest, oldest}, got)
+}
+
 func TestRetirementDiscoveryListingUsesExplicitReaderPool(t *testing.T) {
 	store, request := payloadLifecycleRaceStore(t, "retirement-pool")
 	stopStoreBackgroundReaders(store)

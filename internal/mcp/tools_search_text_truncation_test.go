@@ -315,7 +315,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		warnRes, warnErr := srv.respondSearchText(ctx, warnReq, warnResp, nil, ResolvedScope{
 			Applied:   "repo:alpha",
 			RepoAllow: map[string]bool{"alpha": true},
-		})
+		}, nil)
 		require.NoError(t, warnErr)
 		warnText, _ := singleTextContent(warnRes)
 		require.Contains(t, warnText, "scope_note: 0 results within the active scope (repo:alpha)")
@@ -392,7 +392,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		reqTiny := mcplib.CallToolRequest{}
 		reqTiny.Params.Name = "search_text"
 		reqTiny.Params.Arguments = map[string]any{"query": "needle", "max_bytes": float64(180)}
-		resTiny, err := srv.respondSearchText(ctx, reqTiny, resp, giant, ResolvedScope{})
+		resTiny, err := srv.respondSearchText(ctx, reqTiny, resp, giant, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		tinyText, ok := singleTextContent(resTiny)
 		require.True(t, ok)
@@ -404,7 +404,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		reqTight := mcplib.CallToolRequest{}
 		reqTight.Params.Name = "search_text"
 		reqTight.Params.Arguments = map[string]any{"query": "needle", "max_bytes": float64(340)}
-		resTight, err := srv.respondSearchText(ctx, reqTight, resp, giant, ResolvedScope{})
+		resTight, err := srv.respondSearchText(ctx, reqTight, resp, giant, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		tightText, ok := singleTextContent(resTight)
 		require.True(t, ok)
@@ -574,7 +574,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		req500 := mcplib.CallToolRequest{}
 		req500.Params.Name = "search_text"
 		req500.Params.Arguments = map[string]any{"query": "single_row_needle", "max_bytes": float64(500)}
-		res500, err := srv.respondSearchText(facadeCtx, req500, twoResp, twoMatches, ResolvedScope{})
+		res500, err := srv.respondSearchText(facadeCtx, req500, twoResp, twoMatches, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		text500, ok := singleTextContent(res500)
 		require.True(t, ok)
@@ -588,7 +588,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		reqFull := mcplib.CallToolRequest{}
 		reqFull.Params.Name = "search_text"
 		reqFull.Params.Arguments = map[string]any{"query": "single_row_needle", "max_bytes": float64(0)}
-		resFull, err := srv.respondSearchText(facadeCtx, reqFull, twoResp, twoMatches, ResolvedScope{})
+		resFull, err := srv.respondSearchText(facadeCtx, reqFull, twoResp, twoMatches, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		fullText, _ := singleTextContent(resFull)
 		lateTrimmed, ok := srv.trimRenderedSearchText(facadeCtx, req500, resFull, fullText, 500, 500)
@@ -618,7 +618,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		req600 := mcplib.CallToolRequest{}
 		req600.Params.Name = "search_text"
 		req600.Params.Arguments = map[string]any{"query": "single_row_needle", "max_bytes": float64(600)}
-		res600, err := srv.respondSearchText(facadeCtx, req600, oneResp, oneMatch, ResolvedScope{})
+		res600, err := srv.respondSearchText(facadeCtx, req600, oneResp, oneMatch, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		text600, _ := singleTextContent(res600)
 		require.Contains(t, text600, expectedInspect)
@@ -666,7 +666,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		req.Params.Name = "search_text"
 		// Budget chosen so exactly 5 of the 10 ~142 B rows fit alongside the header.
 		req.Params.Arguments = map[string]any{"query": "post_filter_needle", "max_bytes": float64(1050)}
-		res, err := srv.respondSearchText(ctx, req, resp, matches, ResolvedScope{})
+		res, err := srv.respondSearchText(ctx, req, resp, matches, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		text, ok := singleTextContent(res)
 		require.True(t, ok)
@@ -762,7 +762,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		req500 := mcplib.CallToolRequest{}
 		req500.Params.Name = "search_text"
 		req500.Params.Arguments = map[string]any{"query": "hijack_needle", "max_bytes": float64(500)}
-		res, err := srv.respondSearchText(facadeCtx, req500, resp, hijackMatch, ResolvedScope{})
+		res, err := srv.respondSearchText(facadeCtx, req500, resp, hijackMatch, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		text, ok := singleTextContent(res)
 		require.True(t, ok)
@@ -776,7 +776,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		reqFull := mcplib.CallToolRequest{}
 		reqFull.Params.Name = "search_text"
 		reqFull.Params.Arguments = map[string]any{"query": "hijack_needle", "max_bytes": float64(0)}
-		resFull, err := srv.respondSearchText(facadeCtx, reqFull, resp, hijackMatch, ResolvedScope{})
+		resFull, err := srv.respondSearchText(facadeCtx, reqFull, resp, hijackMatch, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		fullText, _ := singleTextContent(resFull)
 		trimmed, ok := srv.trimRenderedSearchText(facadeCtx, req500, resFull, fullText, 500, 500)
@@ -813,7 +813,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		req.Params.Name = "search_text"
 		req.Params.Arguments = map[string]any{"query": "row_cap_needle"}
 
-		res, err := srv.respondSearchText(facadeCtx, req, resp, matches, ResolvedScope{})
+		res, err := srv.respondSearchText(facadeCtx, req, resp, matches, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		text, ok := singleTextContent(res)
 		require.True(t, ok)
@@ -831,7 +831,7 @@ func TestSearchTextTextMode_ByteBudgetVsLimitTruncation(t *testing.T) {
 		reqUnlimited := mcplib.CallToolRequest{}
 		reqUnlimited.Params.Name = "search_text"
 		reqUnlimited.Params.Arguments = map[string]any{"query": "row_cap_needle", "max_bytes": float64(0)}
-		resUnlimited, err := srv.respondSearchText(facadeCtx, reqUnlimited, resp, matches, ResolvedScope{})
+		resUnlimited, err := srv.respondSearchText(facadeCtx, reqUnlimited, resp, matches, ResolvedScope{}, nil)
 		require.NoError(t, err)
 		fullText, _ := singleTextContent(resUnlimited)
 		require.Greater(t, len(fullText), 12000)

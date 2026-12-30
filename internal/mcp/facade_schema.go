@@ -255,6 +255,12 @@ func facadePublicCapabilitySchema(
 		putPath(path, facadePublicValueSchema(facadeSchemaPlaceholder(field, legacyProperties[field]), legacyProperties[field]))
 		addLegacyPath(field, path)
 	}
+	// Top-level explore path gets the shared anchor guidance; options.path inherits it from the legacy field.
+	if spec.Facade == "explore" && (spec.Operation == "task" || spec.Operation == "localize") {
+		if _, ok := properties["path"]; ok {
+			putPath(facadePublicPath{field: "path"}, map[string]any{"type": "string", "description": explorePathParamDescription})
+		}
+	}
 	if (spec.Facade == "read" && spec.Operation == "file") || (spec.Facade == "search" && spec.Operation == "text") {
 		putPath(facadePublicPath{container: "output", field: "format"}, map[string]any{
 			"type":        "string",
@@ -325,11 +331,6 @@ func facadePublicCapabilitySchema(
 		}
 	}
 
-	// View selection is universal request context, so it is absent from legacy
-	// handler schemas and operation examples. Publish it explicitly here just
-	// as facadeToolDefinition does for the static tools/list contract.
-	properties[viewArgName] = viewSelectorSchemaFor(spec)
-
 	schema := map[string]any{
 		"type":                 "object",
 		"properties":           properties,
@@ -340,6 +341,9 @@ func facadePublicCapabilitySchema(
 	}
 	if spec.Facade == "session" && spec.Operation == "change" {
 		ensureContainer("arguments")["anyOf"] = changeArgumentSchemas()
+	}
+	if spec.Legacy == "detect_changes" {
+		ensureContainer("options")["not"] = map[string]any{"required": []string{"after_receipt", "after_transaction"}}
 	}
 	if spec.Facade == "edit" && spec.Operation == "batch" {
 		// Execution and preview need changes. Read-only status needs an ID.

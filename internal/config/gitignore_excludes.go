@@ -307,7 +307,8 @@ func gitConfigCoreKeys(file string) (value string, set bool, includes []string) 
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
-			section = strings.TrimSpace(strings.Trim(strings.TrimPrefix(line, "["), "]"))
+			// Git matches section names regardless of case, as in `[includeIf`.
+			section = strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimPrefix(line, "["), "]")))
 			continue
 		}
 		key, raw, ok := strings.Cut(line, "=")

@@ -1,6 +1,10 @@
 package resolver
 
-import "github.com/zzet/gortex/internal/graph"
+import (
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
 
 // Function-as-value callback gate.
 //
@@ -129,8 +133,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 
 	var landed []*graph.Edge
 	if prior != nil {
-		changed := prior.changedNames(g)
-		reusable := prior.reusableRegistrations(g, candidates, changed, goPackages)
+		reusable := prior.reusableRegistrations(g, candidates, goPackages)
 		resolve := candidates[:0:0]
 		for i, edge := range candidates {
 			regs, ok := reusable[i]
@@ -160,6 +163,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	// pass-wide FindNodesByNames prefetch decodes and retains a much larger node
 	// set than the gate uses. The memo still collapses repeated positive and
 	// negative lookups to one bounded store query per distinct global name.
+	var examples rustExampleCache
 	nameMemo := make(map[string][]*graph.Node)
 	prefetchCertainFnValueNames(g, candidates, nameMemo)
 	for _, edge := range candidates {
@@ -194,7 +198,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 			if targets = resolveMembersByTypeMemo(g, recvHint, name, nameMemo); len(targets) > 0 {
 				conf, origin = 0.85, graph.OriginASTResolved
 			} else if ungated {
-				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, edge, name, nameMemo, &examples))
 				conf = 0.45
 			}
 		default:
@@ -203,7 +207,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				if isGoFnValue(edge) {
 					targets = appendTarget(nil, goPackages.resolve(edge, name, nameMemo))
 				} else {
-					targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+					targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, edge, name, nameMemo, &examples))
 				}
 				conf = 0.45
 			}
@@ -404,8 +408,35 @@ func resolveUniqueFnValueMemo(g graph.Store, name string, memo map[string][]*gra
 // the name look ambiguous. The same-file path is preferred by the caller; this
 // is the cross-module fallback. A shared per-pass FindNodesByName memo collapses
 // repeated lookups of the same name (nil disables memoization).
-func resolveFnValueCrossModuleMemo(g graph.Store, name string, memo map[string][]*graph.Node) string {
-	return uniqueFnValueMatchMemo(g, name, isFileLocalLinkage, memo)
+func resolveFnValueCrossModuleMemo(g graph.Store, edge *graph.Edge, name string, memo map[string][]*graph.Node, examples *rustExampleCache) string {
+	// The callback capture keeps only the last segment of a Rust path.
+	// Uniqueness in the store cannot prove a dependency on another crate
+	// or make a private integration target visible to other test binaries.
+	rust := strings.HasSuffix(edge.FilePath, ".rs")
+	var root string
+	evidence := rustExampleEvidence{get: g.GetNode, out: g.GetOutEdges}
+	if rust {
+		root = rustCrateRootDir(edge.FilePath)
+	}
+	return uniqueFnValueMatchMemo(g, name, func(n *graph.Node) bool {
+		if isFileLocalLinkage(n) {
+			return true
+		}
+		if !rust {
+			return n.Language == "rust"
+		}
+		if n.Language != "rust" || rustCrateRootDir(n.FilePath) != root {
+			return true
+		}
+		_, test := rustIntegrationTestRoot(n.FilePath)
+		if test || rustNamedTypeInBinary(rustCrateOf(n.FilePath), n.FilePath) {
+			return true
+		}
+		// An example-area candidate binds only from its own target or a
+		// file that mounts it (demo.rs `mod common;` passing
+		// common::helper_cb is the mount case a stem comparison loses).
+		return rustExampleMismatch(examples, evidence, n.RepoPrefix, edge.FilePath, n.FilePath)
+	}, memo)
 }
 
 // findNodesByNameMemo wraps g.FindNodesByName with an optional per-pass cache.
@@ -518,15 +549,10 @@ func isFileLocalLinkage(n *graph.Node) bool {
 	return v
 }
 
-// resolveMemberByType binds member to a uniquely-named method of typeName
+// resolveMemberByTypeMemo binds member to a uniquely-named method of typeName
 // (matched via Meta["receiver"]), or "" when none or more than one matches.
 // Shared scope rule for `Foo::bar`-style references and self-member resolution.
-func resolveMemberByType(g graph.Store, typeName, member string) string {
-	return resolveMemberByTypeMemo(g, typeName, member, nil)
-}
-
-// resolveMemberByTypeMemo is resolveMemberByType with a shared per-pass
-// FindNodesByName memo (nil disables memoization).
+// memo is a shared per-pass FindNodesByName memo (nil disables memoization).
 func resolveMemberByTypeMemo(g graph.Store, typeName, member string, memo map[string][]*graph.Node) string {
 	if typeName == "" || member == "" {
 		return ""

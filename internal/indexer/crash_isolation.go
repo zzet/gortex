@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/crashpool"
@@ -366,7 +367,7 @@ func (idx *Indexer) extractFileCtxWithRawLease(
 	// Clean parse: if the file was quarantined under an older revision
 	// and has since been fixed, drop the stale entry.
 	q.Forget(relPath)
-	result = &parser.ExtractionResult{Nodes: res.Nodes, Edges: res.Edges}
+	result = &parser.ExtractionResult{Nodes: res.Nodes, Edges: res.Edges, ConstValues: res.ConstValues}
 	if res.ParseChecked && res.ParseErrors >= 0 {
 		result.ParseChecked, result.ParseErrors = true, res.ParseErrors
 	}
@@ -374,6 +375,17 @@ func (idx *Indexer) extractFileCtxWithRawLease(
 		stampParseErrorCount(result.Nodes, res.ParseErrors)
 	}
 	normalizeExtractionMetadata(result, src)
+	// Contracts and error locations read the tree of a Go file, and a tree
+	// can't leave the worker. The worker has just parsed these bytes without a
+	// crash, so parsing them here is safe.
+	if lang == "go" {
+		nativeLease, admissionErr := nativeAdmission.acquire(ctx, lang, int64(len(src)))
+		if admissionErr != nil {
+			return nil, false, fmt.Errorf("native parse admission: %w", admissionErr)
+		}
+		result.Tree = contracts.ParseTreeForLang(lang, src)
+		nativeLease.Release()
+	}
 	return result, false, nil
 }
 

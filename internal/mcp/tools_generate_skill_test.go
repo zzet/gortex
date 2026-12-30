@@ -200,13 +200,25 @@ func TestSluggify(t *testing.T) {
 	}
 }
 
-func TestElideBraceBodies_KeepsSignatures(t *testing.T) {
-	src := "func A() {\n\tfor i := 0; i < 10; i++ {\n\t\tdoWork(i)\n\t}\n}\n\nfunc B() int { return 1 }\n"
-	out := elideBraceBodies(src)
-	assert.Contains(t, out, "func A()")
-	assert.Contains(t, out, "lines elided")
-	// One-line body should stay verbatim.
-	assert.Contains(t, out, "{ return 1 }")
+func TestCompressSkillReferenceIgnoresBracesInLiteralsAndComments(t *testing.T) {
+	cases := map[string]string{
+		"a.go": "package a\n\nvar open = \"{\"\n\n// a lone { in a comment\nvar r = '{'\n\n" +
+			"func Later() {\n\tdoWork()\n\tdoWork()\n}\n\nconst Last = 1\n",
+		"a.ts": "const open = '{';\n\nfunction Later() {\n  doWork();\n  doWork();\n}\n\nconst Last = 1;\n",
+		"a.rs": "fn f<'a>(x: &'a str) {\n    doWork();\n}\n\nconst OPEN: char = '{';\n\n" +
+			"fn Later() {\n    doWork();\n}\n\nconst Last: i32 = 1;\n",
+		"a.h": "const char *open = \"{\";\n\nvoid Later() {\n  doWork();\n  doWork();\n}\n\nint Last = 1;\n",
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, compressed := compressSkillReference(name, []byte(src))
+			require.True(t, compressed)
+			assert.Contains(t, string(out), "lines elided")
+			assert.Contains(t, string(out), "Later()")
+			assert.Contains(t, string(out), "Last")
+			assert.NotContains(t, string(out), "doWork")
+		})
+	}
 }
 
 func TestMatchPathPattern(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // A function passed straight to a call is referenced by a promoted read, and
@@ -100,7 +101,63 @@ func TestSaveReusesFnValueStillPassedDirectly(t *testing.T) {
 	require.Equal(t, 1, usages())
 }
 
-func fnValueSQLiteMultiIndexer(t *testing.T, root string) (*MultiIndexer, graph.Store) {
+// The type check links `res.StatusCode` to the field of net/http. A save brings
+// the placeholder back, and must not link it to the repository's only method of
+// that name. A function used as a value is still found again.
+func TestSaveLinksNoFieldUseToAMethodOfTheSameName(t *testing.T) {
+	const (
+		serve = "package p\n\nimport (\n\t\"net/http\"\n\n\t\"example.com/p/sub\"\n)\n\n" +
+			"func Good(res *http.Response) bool {\n\treturn res.StatusCode < 300\n}\n\n" +
+			"func Keep() {\n\tfn := sub.Shared\n\tfn()\n}\n"
+		field  = "ext::go:net/http::Response.StatusCode"
+		method = "repo/limit.go::Limit.StatusCode"
+		shared = "repo/sub/sub.go::Shared"
+	)
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0") // check the types of a project this small too
+	for door, save := range map[string]func(mi *MultiIndexer, path string) error{
+		"reindex_repo": func(mi *MultiIndexer, path string) error {
+			_, err := mi.IncrementalReindexRepo("repo", []string{path})
+			return err
+		},
+		"reindex_paths": func(mi *MultiIndexer, path string) error {
+			_, err := mi.GetIndexer("repo").IncrementalReindexPaths(filepath.Dir(path), []string{path})
+			return err
+		},
+	} {
+		t.Run(door, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "serve.go")
+			writeFile(t, filepath.Join(root, "go.mod"), "module example.com/p\n\ngo 1.22\n")
+			writeFile(t, filepath.Join(root, "limit.go"), "package p\n\ntype Limit struct{}\n\nfunc (Limit) StatusCode() int { return 413 }\n")
+			writeFileMk(t, filepath.Join(root, "sub", "sub.go"), "package sub\n\nfunc Shared() {}\n")
+			writeFile(t, path, serve)
+			mi, store := fnValueSQLiteMultiIndexer(t, root, goTypesManager(t))
+			references := func(from string) []string {
+				var out []string
+				for _, edge := range store.GetOutEdges(from) {
+					if edge.Kind == graph.EdgeReferences {
+						out = append(out, edge.To)
+					}
+				}
+				return out
+			}
+			require.Contains(t, references("repo/serve.go::Good"), field)
+			require.NotContains(t, references("repo/serve.go::Good"), method)
+			require.Contains(t, references("repo/serve.go::Keep"), shared)
+
+			for _, body := range []string{serve + "\n// saved\n", "// saved again\n" + serve} {
+				writeFile(t, path, body)
+				require.NoError(t, save(mi, path))
+				require.NotContains(t, references("repo/serve.go::Good"), method, "after a save")
+				require.Contains(t, references("repo/serve.go::Keep"), shared)
+			}
+		})
+	}
+}
+
+// fnValueSQLiteMultiIndexer indexes root, with the type check if a manager is
+// given.
+func fnValueSQLiteMultiIndexer(t *testing.T, root string, types ...*semantic.Manager) (*MultiIndexer, graph.Store) {
 	t.Helper()
 	cfg := &config.GlobalConfig{Repos: []config.RepoEntry{{Name: "repo", Path: root}}}
 	cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
@@ -110,6 +167,9 @@ func fnValueSQLiteMultiIndexer(t *testing.T, root string) (*MultiIndexer, graph.
 	_, store := newSQLiteIndexer(t)
 	mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), manager, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	for _, m := range types {
+		mi.SetSemanticManager(m)
+	}
 	results, err := mi.IndexAll()
 	require.NoError(t, err)
 	require.Empty(t, results["repo"].FailedFiles)

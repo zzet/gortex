@@ -88,6 +88,10 @@ func (s *Server) unindexedRenameRecovery(ctx context.Context, id, newName string
 	if !ok {
 		return nil
 	}
+	redaction := s.computeFileRedaction(s.detectLanguageForContent(relPath, nil), relPath, content)
+	if _, withheld := redaction.withheld(declarationLine); withheld {
+		return nil
+	}
 
 	return map[string]any{
 		"status":                   "refused",

@@ -16,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -76,14 +77,15 @@ func (s *Server) fileGrants(ctx context.Context, req mcp.CallToolRequest, scope 
 				return
 			}
 		}
-		var scopePaths []string
+		var scopePaths graphpath.Filters
 		if name := strings.TrimSpace(req.GetString("scope", "")); name != "" {
 			saved, ok := s.lookupScope(name)
 			if !ok {
 				return
 			}
-			scopePaths = saved.Paths
+			scopePaths = graphpath.CompileFilters(saved.Paths)
 		}
+		filters := graphpath.CompileFilters(pathFilter)
 		allowed, bound := s.sessionWorkspaceRepoSet(ctx)
 		if s.multiIndexer != nil && !bound {
 			return
@@ -120,14 +122,14 @@ func (s *Server) fileGrants(ctx context.Context, req mcp.CallToolRequest, scope 
 				if exact != "" && exact != grant.Path {
 					continue
 				}
-				if len(scopePaths) > 0 && !pathMatchesAnyPrefix(filepath.ToSlash(grant.Path), scopePaths) {
+				if !scopePaths.Match(filepath.ToSlash(grant.Path)) {
 					continue
 				}
 				if seen[grant.Path] {
 					continue
 				}
 				node.FilePath = filepath.ToSlash(grant.Path)
-				if len(pathFilter) > 0 && !pathMatchesAnyPrefix(node.FilePath, pathFilter) {
+				if !filters.Match(node.FilePath) {
 					continue
 				}
 				valid, err := grant.Current()

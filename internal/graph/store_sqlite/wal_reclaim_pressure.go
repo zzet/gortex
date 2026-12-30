@@ -157,12 +157,12 @@ func (s *Store) reclaimWALPressureResetWithDrain(ctx context.Context, ckptDB *sq
 			if block := s.reclaimCompletionCause(ctx, res); block == nil {
 				res.reason = ""
 				err = s.reclaimWALPressureResetOnce(operationCtx, ckptDB, res, budget, false)
-			} else if res.leaseOverride || !s.editBurstActive() {
+			} else if !s.editBurstActive() {
 				return block
 			}
 		}
 	}
-	if err != nil && !res.leaseOverride && s.editBurstActive() {
+	if err != nil && s.editBurstActive() {
 		if err = s.retryWALPressureReset(operationCtx, ckptDB, res, err); err != nil && s.walReclaim.starvation.turnDue(time.Now()) {
 			err = s.reclaimWALWriterTurn(ctx, ckptDB, res)
 		}
@@ -207,9 +207,10 @@ func (s *Store) retryWALPressureReset(ctx context.Context, ckptDB *sql.DB, res *
 
 func (s *Store) reclaimWALPressureResetOnce(ctx context.Context, ckptDB *sql.DB, res *walReclaimResult, budget time.Duration, preemptible bool) error {
 	res.pressureResetBusy = false
-	// Never the adaptive slice, the hold behind a closed read gate, nor an
-	// override of a bulk window's lease.
-	res.pressureShortHold = res.pressure && !res.leaseOverride && !preemptible && budget <= walReclaimResetHold
+	// Never the adaptive slice nor the hold behind a closed read gate. Inside a
+	// bulk window too: some edit is announced for most of a long window, and
+	// yielding to that left a fully copied log without a reset.
+	res.pressureShortHold = res.pressure && !preemptible && budget <= walReclaimResetHold
 	defer func() { res.pressureShortHold = false }()
 	if budget > walReclaimResetHold {
 		if err := s.reclaimCompletionCause(ctx, res); err != nil {
@@ -323,6 +324,9 @@ func (s *Store) reclaimWALPressureResetOnce(ctx context.Context, ckptDB *sql.DB,
 	res.pressureResetBusy = result.Busy > 0 && errors.Is(err, errSQLiteCheckpointIncomplete)
 	if err != nil {
 		res.reason = fmt.Sprintf("pressure_reset busy=%d wal_frames=%d checkpointed=%d error=%v", result.Busy, result.WALFrames, result.CheckpointedFrames, err)
+		if res.pressureResetBusy {
+			s.nameOldestReader(res)
+		}
 		s.walCopy.pressureGiveUps.Add(1)
 		return fmt.Errorf("%w: %w", errWALPressureHold, err)
 	}
@@ -363,6 +367,9 @@ func (s *Store) reclaimWALPressureResetAfterReaderDrain(ctx context.Context, ckp
 			err = errWALReclaimWriterWaiting
 		}
 		res.reason = fmt.Sprintf("pressure_reader_drain readers=%d error=%v", inFlight, err)
+		if inFlight > 0 {
+			s.nameOldestReader(res)
+		}
 		return err
 	}
 	// A slow uninterruptible checkpoint must not extend closed admission.

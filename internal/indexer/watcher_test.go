@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -171,7 +174,7 @@ func TestWatcher_OverflowDuringReconcileSchedulesOneFollowUp(t *testing.T) {
 	close(releaseFirst)
 	select {
 	case <-secondStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(reconcilePauseMin + 10*time.Second): // the follow-up waits for its pause
 		t.Fatal("overflow during the active walk did not schedule a follow-up")
 	}
 	w.asyncWork.Wait()
@@ -314,6 +317,71 @@ func TestWatcher_SymbolChangeCallback_Delete(t *testing.T) {
 	// Old symbols should have entries, new should be nil (deleted).
 	assert.NotEmpty(t, call.oldSymbols, "callback=%+v", call)
 	assert.Nil(t, call.newSymbols)
+}
+
+func TestWatcher_RenameOnlyEvictsMissingFile(t *testing.T) {
+	for _, phase := range []string{"live", "startup"} {
+		t.Run(phase, func(t *testing.T) {
+			root := canonicalTempRoot(t)
+			path := filepath.Join(root, "old.go")
+			writeTestFile(t, path, "package example\nfunc BeforeRename() {}\n")
+			w := newBarrierTestWatcher(t, root, config.WatchConfig{DebounceMs: 1})
+			w.degradedNoFsnotify = true
+			t.Cleanup(func() { require.NoError(t, w.Stop()); w.indexer.Close() })
+			require.NotEmpty(t, w.indexer.graph.FindNodesByName("BeforeRename"))
+
+			require.NoError(t, os.Remove(path))
+			event := fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{fswatcher.EventRename}}
+			if phase == "startup" {
+				require.NoError(t, w.reconcileInitialReplayEvents(map[string]fswatcher.WatchEvent{path: event}))
+			} else {
+				w.handleEvent(event)
+				w.asyncWork.Wait()
+			}
+			require.Empty(t, w.indexer.graph.FindNodesByName("BeforeRename"))
+		})
+	}
+}
+
+func TestWatcher_DirScanRegistrationGap(t *testing.T) {
+	for _, phase := range []string{"live", "startup"} {
+		for _, tc := range []struct {
+			name                 string
+			types                []fswatcher.EventType
+			failedWalk, discover bool
+		}{
+			{"moved-in", []fswatcher.EventType{fswatcher.EventRename, fswatcher.EventCreate}, false, true},
+			{"rename-only", []fswatcher.EventType{fswatcher.EventRename}, false, true},
+			{"access-restored", []fswatcher.EventType{fswatcher.EventChmod}, true, runtime.GOOS == "linux"},
+			{"metadata-only", []fswatcher.EventType{fswatcher.EventChmod}, false, false},
+			{"mtime-only", []fswatcher.EventType{fswatcher.EventMod}, false, false},
+		} {
+			t.Run(phase+"/"+tc.name, func(t *testing.T) {
+				root := canonicalTempRoot(t)
+				w := newBarrierTestWatcher(t, root, config.WatchConfig{})
+				w.degradedNoFsnotify = true
+				t.Cleanup(func() { require.NoError(t, w.Stop()); w.indexer.Close() })
+				child := filepath.Join(root, "child")
+				require.NoError(t, os.Mkdir(child, 0755))
+				if tc.failedWalk {
+					w.indexer.noteIndexFailure(child, os.ErrPermission, true)
+				}
+				// No event was delivered for the file inside the directory.
+				writeTestFile(t, filepath.Join(child, "added.go"), "package child\nfunc Added() {}\n")
+				event := fswatcher.WatchEvent{Path: child, Types: tc.types}
+				if phase == "startup" {
+					require.NoError(t, w.reconcileInitialReplayEvents(map[string]fswatcher.WatchEvent{child: event}))
+				} else {
+					w.handleEvent(event)
+					w.asyncWork.Wait()
+				}
+				require.Equal(t, tc.discover, len(w.indexer.graph.FindNodesByName("Added")) > 0)
+				if tc.failedWalk && tc.discover {
+					require.False(t, w.indexer.hasFileIndexFailure(child), "a recovered directory should not be rescanned at every chmod")
+				}
+			})
+		}
+	}
 }
 
 func TestWatcher_DirScanDeleteOverlapPublishesPrimaryOnce(t *testing.T) {
@@ -614,4 +682,98 @@ func TestWatcherExcludeFilterDropsIgnoredTrees(t *testing.T) {
 
 	// A nil-matcher watcher is inert rather than filtering everything out.
 	require.True(t, (&watcherExcludeFilter{}).ShouldInclude("/anything"))
+}
+
+func TestWatcherGoModLinksMatchFreshIndex(t *testing.T) {
+	const original = "module example.com/app\n\ngo 1.22\n\nrequire example.org/lib v1.0.0\n"
+	const updated = original + "require golang.org/x/sync v0.7.0\n"
+	for _, tc := range []struct {
+		name string
+		dir  string
+	}{
+		{"root", ""},
+		{"nested", "nested"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, tc.dir, "go.mod")
+			writeFileMk(t, path, original)
+			writeFileMk(t, filepath.Join(root, tc.dir, "main.go"), goModImporter("app", "sub", "example.org/lib/core/sub"))
+
+			fresh := func() *Indexer {
+				t.Helper()
+				idx := New(graph.New(), newTestRegistry(), config.Default().Index, zap.NewNop())
+				_, err := idx.Index(root)
+				require.NoError(t, err)
+				idx.ResolveAll()
+				return idx
+			}
+			idx := fresh()
+			const dep = "module::go:example.org/lib@v1.0.0"
+			if tc.dir == "" {
+				require.Len(t, idx.graph.GetInEdges(dep), 2, "both manifest and import depend on the module")
+			} else {
+				require.Empty(t, idx.graph.GetInEdges(dep), "a fresh index only reads root go.mod into module nodes")
+			}
+			w, err := NewWatcher(idx, config.WatchConfig{DebounceMs: 1}, zap.NewNop())
+			require.NoError(t, err)
+			// Inject backend events directly so no second notification can hide a dropped save.
+			t.Cleanup(func() { w.signalStopped(); require.NoError(t, w.Stop()) })
+
+			for _, step := range []struct {
+				name  string
+				event fswatcher.EventType
+				body  string
+			}{
+				{"add requirement", fswatcher.EventMod, updated},
+				{"delete", fswatcher.EventRemove, ""},
+				{"restore", fswatcher.EventCreate, updated},
+				// The import now belongs to the module itself, not the parent dependency.
+				{"change module path", fswatcher.EventMod, strings.Replace(updated, "example.com/app", "example.org/lib/core", 1)},
+			} {
+				if step.event == fswatcher.EventRemove {
+					require.NoError(t, os.Remove(path))
+				} else {
+					writeFileMk(t, path, step.body)
+				}
+				w.handleEvent(fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{step.event}})
+				ev := waitForEvent(t, w, 3*time.Second)
+				// The change can be announced while relation resolution is parked.
+				// A successful ticket retires from TierState, a failed one stays visible.
+				require.Eventually(t, func() bool {
+					return w.TierState(ev.FilePath).Generation == 0
+				}, 3*time.Second, 5*time.Millisecond, "%s: waiting for go.mod relations", step.name)
+				require.Equal(t, goModLinks(fresh().graph), goModLinks(idx.graph), step.name)
+			}
+			if tc.dir == "" {
+				require.Len(t, idx.graph.GetInEdges(dep), 1, "only the manifest still depends on the module")
+			} else {
+				require.Empty(t, idx.graph.GetInEdges(dep), "saving a nested go.mod must not add module edges a fresh index omits")
+			}
+		})
+	}
+}
+
+func TestWatcherManifestAdmission(t *testing.T) {
+	root := t.TempDir()
+	idx := New(graph.New(), newTestRegistry(), config.Default().Index, zap.NewNop())
+	idx.SetRootPath(root)
+	w, err := NewWatcher(idx, config.WatchConfig{}, zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { w.signalStopped(); require.NoError(t, w.Stop()) })
+	events := make(map[string]fswatcher.WatchEvent)
+	for _, name := range []string{"go.mod", "go.work", "nested/go.mod", "nested/go.work", "unknown.blob"} {
+		path := filepath.Join(root, name)
+		writeFileMk(t, path, "go 1.22\n")
+		events[path] = fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{fswatcher.EventCreate}}
+		got, err := w.mutationAdmissionPath(t.Context(), path)
+		require.NoError(t, err)
+		assert.Equal(t, name == "go.mod" || name == "go.work" || name == "nested/go.mod", got != "", name)
+	}
+	require.NoError(t, w.reconcileInitialReplayEvents(events))
+	assert.True(t, idx.IsTracked("go.mod"))
+	assert.True(t, idx.IsTracked("go.work"))
+	assert.True(t, idx.IsTracked("nested/go.mod"))
+	assert.False(t, idx.IsTracked("nested/go.work"))
+	assert.False(t, idx.IsTracked("unknown.blob"))
 }

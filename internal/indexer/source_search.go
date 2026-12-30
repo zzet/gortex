@@ -91,7 +91,12 @@ func (idx *Indexer) CurrentSourceSearchFileEntries(ctx context.Context, root str
 			}
 			return nil
 		}
-		if (pathExclusionRules{flat: matcher, perFolder: ignores, parentsOpen: true}).match(path, root, false) || (allow != nil && !allow(filepath.ToSlash(rel))) {
+		// The scope is far cheaper than the exclusion rules, so a search of
+		// one file does not run the rules on the rest of its folder.
+		if allow != nil && !allow(filepath.ToSlash(rel)) {
+			return nil
+		}
+		if (pathExclusionRules{flat: matcher, perFolder: ignores, parentsOpen: true}).match(path, root, false) {
 			return nil
 		}
 		if pathguard.SymlinkEscapes(path, root) {
@@ -293,15 +298,27 @@ func (idx *Indexer) sourceSearchMatcher(patterns []string) *excludes.Matcher {
 		return idx.excludeMatcher()
 	}
 	idx.excludeMu.Lock()
-	defer idx.excludeMu.Unlock()
-	if idx.sourceSearchCompiled == nil ||
-		!sameImmutableExcludeSnapshot(idx.sourceSearchPatterns, patterns) ||
-		!sameImmutableExcludeSnapshot(idx.sourceSearchIncludes, idx.config.Include) {
-		idx.sourceSearchPatterns = patterns
-		idx.sourceSearchIncludes = idx.config.Include
-		idx.sourceSearchCompiled = idx.newExcludeMatcher(patterns)
+	includes, cached := idx.config.Include, idx.sourceSearchCompiled
+	current := cached != nil &&
+		sameImmutableExcludeSnapshot(idx.sourceSearchPatterns, patterns) &&
+		sameImmutableExcludeSnapshot(idx.sourceSearchIncludes, includes)
+	idx.excludeMu.Unlock()
+	if current {
+		return cached
 	}
-	return idx.sourceSearchCompiled
+	// Compiled outside excludeMu so other searches do not wait. The matcher is
+	// stored with the lists it came from, so a later change is still noticed.
+	compiled := idx.compileExcludeMatcher(patterns, includes)
+	idx.excludeMu.Lock()
+	defer idx.excludeMu.Unlock()
+	if !sameImmutableExcludeSnapshot(idx.config.Include, includes) {
+		// The include list changed while compiling: keep any newer entry.
+		return compiled
+	}
+	idx.sourceSearchPatterns = patterns
+	idx.sourceSearchIncludes = includes
+	idx.sourceSearchCompiled = compiled
+	return compiled
 }
 
 // SourceSearchPolicyExcludes tests a spelling, not the existence of a file.

@@ -420,8 +420,9 @@ func parseYarnHeaderNames(header string) []string {
 }
 
 // ParsePnpmLock walks a pnpm v6+ lockfile (real YAML, top-level
-// `packages` map keyed by `/<name>@<version>` paths). Each entry
-// resolves to one Spec with the canonical name+version.
+// `packages` map keyed by `/<name>@<version>` paths, without the
+// slash since v9). Each registry entry resolves to one Spec with the
+// canonical name+version. Local, git and tarball sources are skipped.
 func ParsePnpmLock(source []byte) []Spec {
 	if len(source) == 0 {
 		return nil
@@ -460,21 +461,21 @@ func ParsePnpmLock(source []byte) []Spec {
 		if !inPackages {
 			continue
 		}
-		// Per-pkg block headers look like `  /<name>@<version>:`
-		// at exactly two-space indent. Sub-keys are deeper.
-		if !strings.HasPrefix(raw, "  /") {
+		// Per-pkg block headers look like `  /<name>@<version>:` (v6) or
+		// `  <name>@<version>:` (v9, which quotes scoped names) at exactly
+		// two-space indent. Sub-keys are deeper.
+		if !strings.HasPrefix(raw, "  ") || strings.HasPrefix(raw, "   ") {
 			continue
 		}
-		key := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(raw), "/"), ":")
-		key = strings.TrimSuffix(key, "(") // strip peer-suffix start when present
-		// The version is the last `@` segment, accounting for
-		// scoped packages (which start with `@scope/`).
-		var atIdx int
-		if strings.HasPrefix(key, "@") {
-			atIdx = strings.LastIndex(key, "@")
-		} else {
-			atIdx = strings.Index(key, "@")
+		key := strings.Trim(strings.TrimSuffix(trimmed, ":"), `'"`)
+		key = strings.TrimPrefix(key, "/")
+		key, _, _ = strings.Cut(key, "(") // peer suffix, `(react@18.2.0)`
+		if key == "" {
+			continue
 		}
+		// The version follows the first `@` that isn't the start of a
+		// scope. A later one belongs to a peer or a source URL.
+		atIdx := strings.Index(key[1:], "@") + 1
 		if atIdx <= 0 {
 			continue
 		}
@@ -484,7 +485,16 @@ func ParsePnpmLock(source []byte) []Spec {
 		if i := strings.Index(version, "_"); i >= 0 {
 			version = version[:i]
 		}
-		if name == "" || version == "" {
+		// A colon means a file, git or tarball source (`file:../lib`).
+		if name == "" || version == "" || strings.Contains(version, ":") {
+			continue
+		}
+		// In v6 the key can be the source itself, with an `@` in its path.
+		bare := name
+		if strings.HasPrefix(name, "@") {
+			_, bare, _ = strings.Cut(name, "/")
+		}
+		if strings.ContainsAny(bare, ":/") {
 			continue
 		}
 		dedupKey := name + "@" + version
@@ -744,32 +754,65 @@ func ParseCargoToml(source []byte) []Spec {
 	return specs
 }
 
-// CargoLibraryName returns the name a Rust integration test uses to import
-// the package's library: an explicit [lib] name, otherwise the [package] name
-// with dashes turned into underscores. It returns "" when the manifest names
-// no package or the result is not a plain Rust identifier.
-func CargoLibraryName(source []byte) string {
+// ApplyCargoTargets records the importable library and non-default integration
+// test roots. Keep paths manifest-relative: repo prefixes are applied later.
+func ApplyCargoTargets(node *graph.Node, source []byte) {
 	var manifest struct {
 		Package struct {
-			Name string `toml:"name"`
+			Name      string `toml:"name"`
+			Edition   any    `toml:"edition"`
+			Autotests *bool  `toml:"autotests"`
 		} `toml:"package"`
 		Lib struct {
 			Name string `toml:"name"`
+			Path string `toml:"path"`
 		} `toml:"lib"`
+		Tests []struct {
+			Name string `toml:"name"`
+			Path string `toml:"path"`
+		} `toml:"test"`
 	}
 	if err := toml.Unmarshal(source, &manifest); err != nil {
-		return ""
+		return
 	}
 	name := manifest.Lib.Name
 	if name == "" {
 		name = strings.ReplaceAll(manifest.Package.Name, "-", "_")
 	}
+	if name == "" {
+		return
+	}
 	for _, c := range name {
 		if c != '_' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
-			return ""
+			return
 		}
 	}
-	return name
+	if node.Meta == nil {
+		node.Meta = make(map[string]any)
+	}
+	node.Meta["cargo_library_name"] = name
+	if manifest.Lib.Path != "" {
+		node.Meta["cargo_library_path"] = manifest.Lib.Path
+	}
+	// Cargo 2015 disables automatic discovery when explicit tests exist.
+	auto := len(manifest.Tests) == 0 || (manifest.Package.Edition != nil && manifest.Package.Edition != "2015")
+	if manifest.Package.Autotests != nil {
+		auto = *manifest.Package.Autotests
+	}
+	if !auto {
+		node.Meta["cargo_autotests"] = false
+	}
+	var paths []string
+	for _, test := range manifest.Tests {
+		if test.Path != "" {
+			paths = append(paths, test.Path)
+		} else if test.Name != "" {
+			paths = append(paths, "tests/"+test.Name+".rs", "tests/"+test.Name+"/main.rs")
+		}
+	}
+	if len(paths) > 0 {
+		node.Meta["cargo_test_paths"] = strings.Join(paths, "\x00")
+	}
 }
 
 func cargoBlock(deps map[string]any, kind string) []Spec {
@@ -919,11 +962,8 @@ func ModuleNodeID(ecosystem, path, version string) string {
 // preserved verbatim — the edge endpoint must match the synthetic
 // manifest file node the indexer mints from the same spelling
 // (OS-native separators on Windows) or the edge dangles.
-// applyRepoPrefix downstream handles multi-repo namespacing for
-// the file→module edge, but module IDs themselves do not get
-// prefixed — the synthetic `module::` prefix matches the existing
-// `external::` / `annotation::` convention the exporter already
-// recognises.
+// In multi-repo mode the indexer prefixes both the module nodes and
+// the manifest edges. LinkImportsIn must use those same prefixed IDs.
 func BuildGraphArtifacts(filePath string, specs []Spec) ([]*graph.Node, []*graph.Edge) {
 	if len(specs) == 0 {
 		return nil, nil
@@ -1009,6 +1049,10 @@ func LinkImportsIn(g graph.Store, importNodes []*graph.Node, specs []Spec, ownMo
 			continue
 		}
 		moduleID := ModuleNodeID(spec.Ecosystem, spec.Path, spec.Version)
+		// Manifest nodes already carry the same repository prefix as the import.
+		if n.RepoPrefix != "" {
+			moduleID = n.RepoPrefix + "/" + moduleID
+		}
 		edges = append(edges, &graph.Edge{
 			From:     n.ID,
 			To:       moduleID,

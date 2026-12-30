@@ -415,6 +415,12 @@ type ViewGenerationFilter struct {
 	// OwnerKind restricts the scan to one owner vocabulary. Empty accepts all
 	// of them.
 	OwnerKind string
+	// GenerationKind restricts the scan to one kind of generation. Empty
+	// accepts all of them.
+	GenerationKind string
+	// TreeOID restricts the scan to the generations of one Git tree, so a limit
+	// counts only those. Empty accepts all of them.
+	TreeOID string
 	// BeforeGenerationID restricts the scan to generations older than this
 	// exclusive cursor. Zero starts at the newest generation.
 	BeforeGenerationID int64

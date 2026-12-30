@@ -335,7 +335,7 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 			}
 			// Every target gives the CLI and bench packages a separate budget.
 			splitJob := row.Partition == "rest-cli-bench"
-			for _, owned := range []string{"rest example.org/fixture/cmd/gortex TestCLIFixture", "rest example.org/fixture/bench/load TestBenchFixture"} {
+			for _, owned := range []string{"gortex:1/1 TestCLIFixture", "load:1/1 TestBenchFixture"} {
 				if _, ran := report.Durations[owned]; ran != splitJob {
 					t.Fatalf("%s %s: %s has the wrong owner: %v", manifest.Mode, row.Partition, owned, report.Durations)
 				}
@@ -426,7 +426,7 @@ func TestAdapterCount(t *testing.T) {
 		Windows: runtime.GOOS == "windows", Race: runtime.GOOS == "linux", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
 	})
 	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
-		return strings.Contains(e.Title, "cmd/gortex TestAdapterCount") && strings.Contains(e.Output, "incorrect adapter count")
+		return strings.Contains(e.Title, "gortex:1/1 TestAdapterCount") && strings.Contains(e.Output, "incorrect adapter count")
 	}) {
 		t.Fatalf("lost the CLI documentation failure: %v, evidence: %+v", err, report.Failures)
 	}
@@ -580,7 +580,7 @@ func TestRunnerWorkflowRowsSupportDynamicAndLegacyLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, text := range []string{"matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}", "    os: [ubuntu-24.04, macos-latest, windows-latest]\n    partition: [\"indexer:1/2\", \"indexer:2/2\", \"mcp+store\", \"rest\"]\n    include: [{os: ubuntu-24.04, partition: rest-cli-bench}, {os: macos-latest, partition: rest-cli-bench}, {os: windows-latest, partition: rest-cli-bench}, {os: macos-latest, partition: indexer-race}]\n"} {
+	for _, text := range []string{"matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}", "    os: [ubuntu-24.04, macos-latest, windows-latest]\n    partition: [\"indexer:1/2\", \"indexer:2/2\", \"mcp+store\", \"rest\"]\n    include: [{os: ubuntu-24.04, partition: tstypes}, {os: windows-latest, partition: tstypes}, {os: ubuntu-24.04, partition: rest-cli-bench}, {os: macos-latest, partition: rest-cli-bench}, {os: windows-latest, partition: rest-cli-bench}, {os: macos-latest, partition: indexer-race}]\n"} {
 		rows, err := WorkflowRows(text, p)
 		if err != nil {
 			t.Fatal(err)
@@ -848,7 +848,7 @@ func TestReadFileShardsFindsTheShardsAndTheUntaggedTests(t *testing.T) {
 		}
 	}
 	j, _ := fakeJob(t, nil)
-	if err := j.runPackage("mcp", "example.org/gortex/internal/mcp", Partition{Group: "mcp", Shard: 0, Count: 3}, dir, false, nil); err == nil || !strings.Contains(err.Error(), "split into 2 shards, not for the 3-way partition") || len(j.failures) != 1 {
+	if err := j.runPackage("mcp", "example.org/gortex/internal/mcp", Partition{Group: "mcp", Shard: 0, Count: 3}, dir, false, nil); err == nil || !strings.Contains(err.Error(), "split into 2 shards, which a 3-way partition cannot share evenly") || len(j.failures) != 1 {
 		t.Fatalf("two file shards under a 3-way partition: %v %+v", err, j.failures)
 	}
 }
@@ -922,14 +922,135 @@ func TestRunnerFileShardsRunEachCompiledTestOnce(t *testing.T) {
 
 func TestSplitBatchedRunsSlowRestPackagesAsBatches(t *testing.T) {
 	const module = "example.com/m"
-	rest, batched := splitBatched([]string{module + "/a", module + "/internal/semantic/tstypes", module + "/internal/semantic/tstypes/sub", module + "/z"}, module)
+	rest, batched := splitBatched([]string{module + "/a", module + "/internal/semantic/tstypes", module + "/internal/semantic/tstypes/sub", module + "/z"}, restBatched, module)
 	if !slices.Equal(rest, []string{module + "/a", module + "/internal/semantic/tstypes/sub", module + "/z"}) {
 		t.Fatalf("rest = %v", rest)
 	}
 	if !slices.Equal(batched, []string{module + "/internal/semantic/tstypes"}) {
 		t.Fatalf("batched = %v", batched)
 	}
-	if rest, batched := splitBatched([]string{module + "/a"}, module); len(batched) != 0 || len(rest) != 1 {
+	if rest, batched := splitBatched([]string{module + "/a"}, restBatched, module); len(batched) != 0 || len(rest) != 1 {
 		t.Fatalf("no batched package expected: rest=%v batched=%v", rest, batched)
+	}
+}
+
+// The CLI and the load client each held one of the job's CPUs for nearly all of
+// its time. They run in batches, each in its own process and worker home.
+func TestCLIBenchJobSplitsItsTwoSlowPackagesAcrossTheWorkers(t *testing.T) {
+	const module = "example.com/m"
+	small, batched := splitBatched([]string{module + "/bench/load", module + "/bench/perf", module + "/cmd/gortex", module + "/cmd/gortex/sub"}, cliBenchBatched, module)
+	if !slices.Equal(small, []string{module + "/bench/perf", module + "/cmd/gortex/sub"}) {
+		t.Fatalf("small = %v", small)
+	}
+	if !slices.Equal(batched, []string{module + "/bench/load", module + "/cmd/gortex"}) {
+		t.Fatalf("batched = %v", batched)
+	}
+}
+
+// The retry tests of the CLI package fail beside other test processes, so they
+// run once, in the last batch, after every other batch has finished.
+func TestRunnerRunsTheCLIRetryTestsAlone(t *testing.T) {
+	census := []string{"TestA", "TestB", "TestC", "TestD", "TestFailedRepoRetryOne", "TestFailedRepoRetryTwo"}
+	j, _ := fakeJob(t, nil)
+	var mu sync.Mutex
+	running, seen := 0, map[string]int{}
+	j.runOverride = func(args []string, _ int, _, _ string) (processResult, error) {
+		if slices.Contains(args, "-c") {
+			return processResult{0, ""}, nil
+		}
+		if slices.Contains(args, "-test.list") {
+			return processResult{0, strings.Join(census, "\n") + "\n"}, nil
+		}
+		re := regexp.MustCompile(args[slices.Index(args, "-test.run")+1])
+		mu.Lock()
+		running++
+		var out strings.Builder
+		for _, name := range census {
+			if !re.MatchString(name) {
+				continue
+			}
+			seen[name]++
+			if strings.HasPrefix(name, "TestFailedRepoRetry") && (running != 1 || seen["TestA"]+seen["TestB"]+seen["TestC"]+seen["TestD"] != 4) {
+				t.Errorf("%s ran beside or before other tests: %d running, %v", name, running, seen)
+			}
+			fmt.Fprintf(&out, "--- PASS: %s (0.01s)\n", name)
+		}
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return processResult{0, out.String()}, nil
+	}
+	if err := j.runPackage("gortex", "example.org/gortex/cmd/gortex", Partition{Group: "gortex", Count: 1}, t.TempDir(), false, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range census {
+		if seen[name] != 1 {
+			t.Errorf("%s ran %d times", name, seen[name])
+		}
+	}
+	if len(j.failures) != 0 {
+		t.Fatal(j.failures)
+	}
+}
+
+// More jobs than file shards: each job builds one file shard, and the jobs that
+// build the same one divide its tests. Every test still runs exactly once, and
+// an untagged file's tests only in jobs of the first file shard.
+func TestRunnerJobsShareAFileShardAndRunEachTestOnce(t *testing.T) {
+	dir := writeTestFiles(t, map[string]string{
+		"helpers_shared_test.go": "package mcp\n\nfunc TestUntagged(t *testing.T) {}\n",
+		"one_test.go":            shardFile(1, "func TestOne(t *testing.T) {}\n\nfunc TestOneMore(t *testing.T) {}\n"),
+		"two_test.go":            shardFile(2, "func TestTwo(t *testing.T) {}\n\nfunc TestTwoMore(t *testing.T) {}\n"),
+	})
+	compiled := map[string][]string{"gortex_mcp_shard1": {"TestOne", "TestOneMore", "TestUntagged"}, "gortex_mcp_shard2": {"TestTwo", "TestTwoMore", "TestUntagged"}}
+	seen, builds := map[string][]int{}, map[string]int{}
+	var mu sync.Mutex
+	for shard := range 4 {
+		j, _ := fakeJob(t, nil)
+		var census []string
+		j.runOverride = func(args []string, _ int, _, _ string) (processResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if slices.Contains(args, "-c") {
+				for tag, names := range compiled {
+					if slices.Contains(args, "-tags=gortex_mcp_sharded,"+tag) {
+						census = names
+						builds[tag]++
+					}
+				}
+				return processResult{0, ""}, nil
+			}
+			if slices.Contains(args, "-test.list") {
+				return processResult{0, strings.Join(census, "\n") + "\n"}, nil
+			}
+			re := regexp.MustCompile(args[slices.Index(args, "-test.run")+1])
+			var out strings.Builder
+			for _, name := range census {
+				if re.MatchString(name) {
+					seen[name] = append(seen[name], shard)
+					fmt.Fprintf(&out, "--- PASS: %s (0.01s)\n", name)
+				}
+			}
+			return processResult{0, out.String()}, nil
+		}
+		if err := j.runPackage("mcp", "example.org/gortex/internal/mcp", Partition{Group: "mcp", Shard: shard, Count: 4}, dir, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(j.failures) != 0 {
+			t.Fatalf("job %d failed: %+v", shard, j.failures)
+		}
+	}
+	if !maps.Equal(builds, map[string]int{"gortex_mcp_shard1": 2, "gortex_mcp_shard2": 2}) {
+		t.Fatalf("file shard builds: %v", builds)
+	}
+	for _, name := range []string{"TestOne", "TestOneMore", "TestTwo", "TestTwoMore", "TestUntagged"} {
+		if len(seen[name]) != 1 {
+			t.Fatalf("%s ran in jobs %v, want one", name, seen[name])
+		}
+	}
+	if seen["TestUntagged"][0]%2 != 0 {
+		t.Fatalf("an untagged test ran outside the first file shard: %v", seen)
 	}
 }

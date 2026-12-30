@@ -90,7 +90,11 @@ func TestMutationResolveMutexObserverLegacyNilAndEmptyCompatibility(t *testing.T
 	}
 	calls := 0
 	empty := New(graph.New()).ResolveFilesAndIncomingObserved(nil, func(time.Time, time.Time) { calls++ })
-	if calls != 0 || !reflect.DeepEqual(empty, &ResolveStats{}) {
+	// pageIncoming only says how a refused incoming leg would be read; an
+	// empty execution reads none, so it is not part of what was observed.
+	got := *empty
+	got.pageIncoming = false
+	if calls != 0 || !reflect.DeepEqual(&got, &ResolveStats{}) {
 		t.Fatal("empty execution fabricated an observed zero acquisition")
 	}
 }

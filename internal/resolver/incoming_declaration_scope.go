@@ -3,6 +3,7 @@ package resolver
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -119,6 +120,7 @@ var surfacePositionalMetaKeys = map[string]struct{}{
 	"alloc_in_loop":       {},
 	"recursion_in_loop":   {},
 	// body-derived texts and signatures
+	"clone_body":  {},
 	"clone_sig":   {},
 	"body":        {},
 	"body_hash":   {},
@@ -129,10 +131,20 @@ var surfacePositionalMetaKeys = map[string]struct{}{
 	"source_text": {},
 }
 
+// This evidence key is not an unresolved edge target. When a glob changes,
+// the incoming leg expands the names of types in its crate.
+const rustGlobSurfaceKey = "\x00rust-root-globs"
+
 // DeclarationSurfaceOf derives the declaration surface of one file's nodes.
 func DeclarationSurfaceOf(nodes []*graph.Node) DeclarationSurface {
 	perKey := make(map[string][]string)
 	for _, node := range nodes {
+		for key, digest := range rustReexportStubs(node) {
+			perKey[key] = append(perKey[key], digest)
+		}
+		if signature := RustGlobReexportSignature(node); signature != "" {
+			perKey[rustGlobSurfaceKey] = append(perKey[rustGlobSurfaceKey], node.RepoPrefix+"\x1f"+signature)
+		}
 		if node == nil || node.Name == "" || !graph.IsReferenceableSymbol(node.Kind) {
 			continue
 		}
@@ -147,6 +159,11 @@ func DeclarationSurfaceOf(nodes []*graph.Node) DeclarationSurface {
 		surface[key] = strings.Join(digests, "\x1e")
 	}
 	return surface
+}
+
+// declares reports whether a declaration with this ID owns key.
+func (s DeclarationSurface) declares(key, id string) bool {
+	return slices.ContainsFunc(strings.Split(s[key], "\x1e"), func(digest string) bool { return strings.HasPrefix(digest, id+"\x1f") })
 }
 
 // declarationDigest renders every field of a declaration that candidate
@@ -214,10 +231,12 @@ func (r *Resolver) InheritIncrementalEvidence(from *Resolver) {
 	if from == nil {
 		r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = nil, nil, nil
 		r.priorParentBindings = nil
+		r.priorCSharpPartials = nil
 		return
 	}
 	r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = from.priorDeclarations, from.incrementalSkip, from.incrementalTerminals
 	r.priorParentBindings = from.priorParentBindings
+	r.priorCSharpPartials = from.priorCSharpPartials
 	r.evidenceScopingOff = from.evidenceScopingOff
 }
 
@@ -251,7 +270,8 @@ func (c *incomingCarry) admits(key string, edge *graph.Edge) bool {
 // only when EVERY frontier file that declares it — before or after the edit —
 // has prior evidence and its declarations for that key are identical; one
 // file without evidence, or with a changed declaration, admits the key's
-// whole bucket.
+// whole bucket. So does a file with evidence outside the frontier: it is
+// deleted, and what it declared has gone.
 func (r *Resolver) incomingCarryFor(paths []string, nodesByFile map[string][]*graph.Node) *incomingCarry {
 	if len(r.priorDeclarations) == 0 || len(paths) == 0 || !r.EvidenceScoping() {
 		return nil
@@ -261,6 +281,9 @@ func (r *Resolver) incomingCarryFor(paths []string, nodesByFile map[string][]*gr
 	for _, path := range paths {
 		current := DeclarationSurfaceOf(nodesByFile[path])
 		prior, ok := r.priorDeclarations[path]
+		if prior[rustGlobSurfaceKey] != current[rustGlobSurfaceKey] {
+			return nil // a changed glob can affect otherwise carried names
+		}
 		if !ok {
 			for key := range current {
 				refused[key] = struct{}{}
@@ -269,6 +292,9 @@ func (r *Resolver) incomingCarryFor(paths []string, nodesByFile map[string][]*gr
 		}
 		carry.evidenceFiles++
 		for key, digest := range current {
+			if key == rustGlobSurfaceKey {
+				continue
+			}
 			if before, had := prior[key]; had && before == digest &&
 				!strings.Contains(digest, unrenderableDeclaration) {
 				carry.keys[key] = struct{}{}
@@ -279,6 +305,22 @@ func (r *Resolver) incomingCarryFor(paths []string, nodesByFile map[string][]*gr
 		for key := range prior {
 			if _, still := current[key]; !still {
 				refused[key] = struct{}{}
+			}
+		}
+	}
+	if carry.evidenceFiles < len(r.priorDeclarations) {
+		read := make(map[string]struct{}, len(paths))
+		for _, path := range paths {
+			read[path] = struct{}{}
+		}
+		for path, prior := range r.priorDeclarations {
+			if _, ok := read[path]; !ok {
+				if prior[rustGlobSurfaceKey] != "" {
+					return nil
+				}
+				for key := range prior {
+					refused[key] = struct{}{}
+				}
 			}
 		}
 	}
@@ -349,19 +391,56 @@ func (r *Resolver) vanishedDeclarationKeys(paths []string, nodesByFile map[strin
 		return nil
 	}
 	current := make(map[string]struct{})
+	seenFiles := make(map[string]bool, len(paths))
+	changedGlobs := make(map[string]string)
+	trackGlob := func(path, before, after string) {
+		if before == after {
+			return
+		}
+		if after == "" {
+			after = before
+		}
+		repo, _, _ := strings.Cut(after, "\x1f")
+		changedGlobs[path] = repo
+	}
 	for _, path := range paths {
-		for key := range DeclarationSurfaceOf(nodesByFile[path]) {
-			current[key] = struct{}{}
+		seenFiles[path] = true
+		surface := DeclarationSurfaceOf(nodesByFile[path])
+		trackGlob(path, r.priorDeclarations[path][rustGlobSurfaceKey], surface[rustGlobSurfaceKey])
+		for key := range surface {
+			if key != rustGlobSurfaceKey {
+				current[key] = struct{}{}
+			}
+		}
+	}
+	for path, prior := range r.priorDeclarations {
+		if !seenFiles[path] {
+			trackGlob(path, prior[rustGlobSurfaceKey], "")
 		}
 	}
 	var out []string
+	for _, names := range RustGlobOwnerNames(r.graph, changedGlobs) {
+		for _, name := range names {
+			out = append(out, graph.UnresolvedMarker+name)
+		}
+	}
 	for _, path := range paths {
 		for key := range r.priorDeclarations[path] {
-			if _, still := current[key]; !still {
+			if _, still := current[key]; !still && key != rustGlobSurfaceKey {
 				out = append(out, key)
+			}
+		}
+		// The keys of a file's nodes don't include the names it re-exports.
+		if before, known := r.priorDeclarations[path]; known {
+			for _, node := range nodesByFile[path] {
+				for key, digest := range rustReexportStubs(node) {
+					if !slices.Contains(strings.Split(before[key], "\x1e"), digest) {
+						out = append(out, key)
+					}
+				}
 			}
 		}
 	}
 	sort.Strings(out)
-	return out
+	return slices.Compact(out)
 }

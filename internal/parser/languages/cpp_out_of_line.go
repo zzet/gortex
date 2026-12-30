@@ -1,7 +1,9 @@
 package languages
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -27,7 +29,7 @@ func (e *CppExtractor) emitOutOfLineMember(fnNode *sitter.Node, startLine, endLi
 	if decl == nil {
 		return false
 	}
-	scopes, name := cppQualifiedParts(decl, src)
+	scopes, name, _ := cppQualifiedParts(decl, src)
 	if name == "" || len(scopes) == 0 {
 		return false
 	}
@@ -53,9 +55,7 @@ func (e *CppExtractor) emitOutOfLineMember(fnNode *sitter.Node, startLine, endLi
 	seen[id] = true
 
 	meta := map[string]any{}
-	if ns := cppJoinNamespace(enclosingCppNamespace(fnNode, src), nsParts); ns != "" {
-		meta["scope_ns"] = ns
-	}
+	e.stampCppNamespace(meta, fnNode, nsParts, src)
 	if rt := cppReturnType(fnNode, src); rt != "" {
 		meta["return_type"] = rt
 	}
@@ -111,7 +111,8 @@ func cppQualifiedDeclarator(fnNode *sitter.Node) *sitter.Node {
 }
 
 // cppQualifiedParts splits a qualified_identifier into its scope segments and
-// its trailing name: `ns::Cls::run` → ["ns", "Cls"], "run". tree-sitter-cpp
+// its trailing name: `ns::Cls::run` → ["ns", "Cls"], "run". It also reports
+// whether a :: stands in front of the first segment. tree-sitter-cpp
 // nests another qualified_identifier in the name field for every extra ::
 // segment, so the walk is structural rather than depth-fixed; a templated tail
 // (`Cls::run<int>`) adds one template_function wrapper, and a templated scope
@@ -121,8 +122,9 @@ func cppQualifiedDeclarator(fnNode *sitter.Node) *sitter.Node {
 // Both sides of a :: name need this walk — the callee of `a::b::c()` and the
 // declarator of `void a::b::c() {}` are the same shape — so it is the one
 // place either is decoded. Callers that only want the name discard the scopes.
-func cppQualifiedParts(node *sitter.Node, src []byte) ([]string, string) {
-	var scopes []string
+func cppQualifiedParts(node *sitter.Node, src []byte) (scopes []string, name string, global bool) {
+	broken := node.HasError()
+	global = node.ChildByFieldName("scope") == nil
 	for depth := 0; node != nil && depth < 64; depth++ {
 		switch node.Type() {
 		case "qualified_identifier":
@@ -135,19 +137,57 @@ func cppQualifiedParts(node *sitter.Node, src []byte) ([]string, string) {
 		case "template_function", "template_method":
 			node = node.ChildByFieldName("name")
 		case "identifier", "field_identifier", "destructor_name", "operator_name":
-			return scopes, node.Content(src)
+			if broken || len(scopes) > 0 && scopes[0] == "throw" {
+				scopes, global = cppScopesBefore(src, int(node.StartByte()))
+			}
+			return scopes, node.Content(src), global
 		default:
-			return scopes, ""
+			return scopes, "", global
 		}
 	}
-	return scopes, ""
+	return scopes, "", global
+}
+
+// cppScopesBefore reads the qualifier off the text in front of the name at pos.
+// With a syntax error the tree may take other words for a scope: `throw` in
+// `throw fmt::error()`, or std and string in `EXPORT std::string to_str() {}`.
+// It also reports whether the qualifier starts with ::, as in `throw ::a::name()`.
+func cppScopesBefore(src []byte, pos int) (scopes []string, global bool) {
+	for {
+		rest, ok := bytes.CutSuffix(bytes.TrimRight(src[:pos], " \t\r\n"), []byte("::"))
+		if !ok {
+			break
+		}
+		end := len(bytes.TrimRight(rest, " \t\r\n"))
+		if global = end < len(rest) && end > 0 && isCppIdentByte(src[end-1]); global {
+			break
+		}
+		for depth := 0; end > 0 && (depth > 0 || src[end-1] == '>'); end-- { // Holder<T>
+			switch src[end-1] {
+			case '>':
+				depth++
+			case '<':
+				depth--
+			}
+		}
+		pos = end
+		for pos > 0 && isCppIdentByte(src[pos-1]) {
+			pos--
+		}
+		if global = !isCppIdent(string(src[pos:end])); global {
+			break
+		}
+		scopes = append(scopes, string(src[pos:end]))
+	}
+	slices.Reverse(scopes)
+	return scopes, global
 }
 
 // cppScopeSegment renders one :: segment of a qualifier, dropping the template
 // arguments a generic owner carries (`Holder<T>` → `Holder`) so the segment
 // matches the type node's name.
 func cppScopeSegment(node *sitter.Node, src []byte) string {
-	if node.Type() == "template_type" {
+	if node.Type() == "template_type" || node.Type() == "template_function" {
 		if inner := node.ChildByFieldName("name"); inner != nil {
 			return strings.TrimSpace(inner.Content(src))
 		}

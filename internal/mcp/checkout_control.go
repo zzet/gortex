@@ -11,6 +11,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -112,13 +113,51 @@ func viewlessCatalogTool(name string) bool {
 
 // Catalog lookup must not depend on a ready corpus listing its repository:
 // that is precisely the missing state a recovery request is meant to repair.
+//
+// The folder of the returned checkout is what the request may read, so a
+// linked worktree is returned only after verifyCheckoutFolder.
 func (s *Server) registeredCheckoutForPath(ctx context.Context, path string) (store_sqlite.Checkout, bool, error) {
 	// SetMaterializer is optional: a backend without a catalog leaves the
 	// server none, and every request stays on the base corpus.
 	if s.materializer == nil {
 		return store_sqlite.Checkout{}, false, nil
 	}
-	return graphview.RegisteredCheckoutForPath(ctx, s.materializer.Catalog, path)
+	checkout, found, err := graphview.RegisteredCheckoutForPath(ctx, s.materializer.Catalog, path)
+	if err != nil || !found {
+		return checkout, found, err
+	}
+	if err := s.verifyCheckoutFolder(checkout); err != nil {
+		return store_sqlite.Checkout{}, false, err
+	}
+	return checkout, true, nil
+}
+
+// verifyCheckoutFolder refuses a stored checkout whose folder does not name
+// its worktree entry, or is too broad (indexer.VerifyCheckoutFolder). It runs
+// where a request selects a checkout, because the selected folder joins the
+// roots the request may read, and a row can be older than the check.
+func (s *Server) verifyCheckoutFolder(checkout store_sqlite.Checkout) error {
+	if err := indexer.VerifyCheckoutFolder(s.configManager, checkout); err != nil {
+		return graphview.WrapViewError(graphview.CodeCheckoutInaccessible,
+			fmt.Sprintf("checkout %q is not served from %s", checkout.CheckoutID, checkout.RootPath), err)
+	}
+	return nil
+}
+
+// checkoutForAbsoluteFilter finds the registered checkout an absolute path
+// filter names. The indexed seeks run first. The alias-aware pass lists every
+// family's checkouts, so it runs only for a path inside the searched view
+// (inView) or a tracked repository, where a checkout registered under a
+// symlinked root can own it: a repository-relative "/pkg/sub" never reaches it.
+func (s *Server) checkoutForAbsoluteFilter(ctx context.Context, path string, inView bool) (store_sqlite.Checkout, bool, error) {
+	if s.materializer == nil {
+		return store_sqlite.Checkout{}, false, nil
+	}
+	checkout, found, err := graphview.LexicalCheckoutForPath(ctx, s.materializer.Catalog, path)
+	if err != nil || found || (!inView && (s.multiIndexer == nil || s.multiIndexer.RepoForFile(path) == "")) {
+		return checkout, found, err
+	}
+	return graphview.AliasedCheckoutForPath(ctx, s.materializer.Catalog, path)
 }
 
 // routedCheckoutForPath reports whether path resolves inside a *routed* linked
@@ -169,7 +208,11 @@ func (s *Server) registeredWorktreeSelector(ctx context.Context, selector graphv
 		return checkout, graphview.WrapViewError(graphview.CodeCheckoutInaccessible, fmt.Sprintf("read checkout %q", subject), err)
 	}
 	if found {
-		return checkout, nil
+		// A path selector was checked by its lookup.
+		if selector.Path == "" {
+			err = s.verifyCheckoutFolder(checkout)
+		}
+		return checkout, err
 	}
 	if selector.Path == "" && filepath.IsAbs(selector.CheckoutID) {
 		return checkout, graphview.NewViewError(graphview.CodeInvalidViewSelector,

@@ -277,7 +277,7 @@ func scanIfaceImplementsRows(rows *sql.Rows) ([]graph.IfaceImplementsRow, error)
 // in-memory reference. Per-type lists are deduplicated by MethodID; the
 // scan is ordered by the edge PK so the first-seen winner is stable. An
 // empty graph (no qualifying rows) returns nil.
-const memberMethodsByTypeSQL = `SELECT ` + qualifiedToText + `, n.id, n.name, n.file_path, n.start_line, n.repo_prefix
+const memberMethodsByTypeSQL = `SELECT ` + qualifiedToText + `, n.id, n.name, n.file_path, n.start_line, n.repo_prefix, n.language, n.is_static
 FROM edges e` + edgesByKindHint + `
 CROSS JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND e.view_gen = ?
@@ -295,9 +295,10 @@ func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 	out := make(map[string][]graph.MemberMethodInfo)
 	seen := make(map[string]map[string]struct{})
 	for rows.Next() {
-		var typeID, methodID, name, filePath, repoPrefix string
+		var typeID, methodID, name, filePath, repoPrefix, language string
 		var startLine int
-		if err := rows.Scan(&typeID, &methodID, &name, &filePath, &startLine, &repoPrefix); err != nil {
+		var isStatic sql.NullInt64
+		if err := rows.Scan(&typeID, &methodID, &name, &filePath, &startLine, &repoPrefix, &language, &isStatic); err != nil {
 			continue
 		}
 		if seen[typeID] == nil {
@@ -313,6 +314,8 @@ func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 			FilePath:   filePath,
 			StartLine:  startLine,
 			RepoPrefix: repoPrefix,
+			Language:   language,
+			IsStatic:   isStatic.Valid && isStatic.Int64 != 0,
 		})
 	}
 	if rows.Err() != nil {
@@ -329,11 +332,11 @@ func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 
 // StructuralParentEdges returns every Extends / Implements / Composes
 // edge whose endpoints are both Type / Interface, projected as (FromID,
-// ToID, FromKind, ToKind, Origin). Endpoints that aren't both type /
+// ToID, FromKind, ToKind, FromLanguage, Origin). Endpoints that aren't both type /
 // interface are filtered server-side. Empty graph or no matching edges
 // returns nil.
 func (s *Store) StructuralParentEdges() []graph.StructuralParentEdgeRow {
-	q := `SELECT nf.id, nt.id, nf.kind, nt.kind, e.origin
+	q := `SELECT nf.id, nt.id, nf.kind, nt.kind, nf.language, e.origin
 FROM edges e` + edgesByKindHint + `
 CROSS JOIN nodes nf ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
 CROSS JOIN nodes nt ON nt.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND nt.view_gen = e.view_gen
@@ -356,16 +359,17 @@ ORDER BY e.id`
 
 	var out []graph.StructuralParentEdgeRow
 	for rows.Next() {
-		var fromID, toID, fromKind, toKind, origin string
-		if err := rows.Scan(&fromID, &toID, &fromKind, &toKind, &origin); err != nil {
+		var fromID, toID, fromKind, toKind, fromLanguage, origin string
+		if err := rows.Scan(&fromID, &toID, &fromKind, &toKind, &fromLanguage, &origin); err != nil {
 			continue
 		}
 		out = append(out, graph.StructuralParentEdgeRow{
-			FromID:   fromID,
-			ToID:     toID,
-			FromKind: graph.NodeKind(fromKind),
-			ToKind:   graph.NodeKind(toKind),
-			Origin:   origin,
+			FromID:       fromID,
+			ToID:         toID,
+			FromKind:     graph.NodeKind(fromKind),
+			ToKind:       graph.NodeKind(toKind),
+			FromLanguage: fromLanguage,
+			Origin:       origin,
 		})
 	}
 	if rows.Err() != nil {

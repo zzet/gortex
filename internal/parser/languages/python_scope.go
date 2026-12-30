@@ -3,6 +3,7 @@ package languages
 import (
 	"strings"
 
+	"github.com/zzet/gortex/internal/graph"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
@@ -17,6 +18,10 @@ type pyScope struct {
 	names  map[string]*pyName
 	// outer sends a name declared `global` or `nonlocal` to its scope.
 	outer map[string]*pyScope
+	// modules holds the dotted modules the file imports, with or without an alias,
+	// parent packages included: `import a.b.c` adds `a.b` and `a.b.c`. All
+	// scopes of a file share it.
+	modules map[string]bool
 }
 
 type pyScopeKind int
@@ -32,19 +37,29 @@ const (
 // (`try: import x` / `except ImportError: x = None`).
 type pyName struct {
 	importPath string // dotted path an absolute import binds
-	relative   bool   // a relative import binds it
+	relative   *pyRelativeBinding
 	values     []pyValue
 	builtin    *string // cached builtinType
+	// classAfterImport is set while a class statement that always runs, below the
+	// imports of the name in its scope, is what the name means.
+	classAfterImport bool
+}
+
+// A relative import keeps the module (including leading dots) separate
+// from the original name, even when the local binding is an alias.
+type pyRelativeBinding struct {
+	module, name string
 }
 
 // pyValue is one binding that isn't an import. With neither a type nor a
 // value that says more, the name can hold any object.
 type pyValue struct {
-	scope   *pyScope
-	typ     *sitter.Node // written annotation
-	value   *sitter.Node // assigned expression
-	builtin string       // type the syntax fixes: *args, **kwargs
-	class   bool         // a class definition
+	scope    *pyScope
+	typ      *sitter.Node // written annotation
+	value    *sitter.Node // assigned expression
+	builtin  string       // type the syntax fixes: *args, **kwargs
+	class    bool         // a class definition
+	function bool         // a function definition
 }
 
 // pyScopes tells the scope each call and decorator of a file runs in.
@@ -54,10 +69,10 @@ type pyScopes struct {
 	classes map[string]int       // class definitions per name, nested ones too
 }
 
-func buildPyScopes(root *sitter.Node, src []byte) *pyScopes {
+func buildPyScopes(root *sitter.Node, src []byte, parents map[uintptr][]*graph.Edge) *pyScopes {
 	scopes := &pyScopes{module: newPyScope(nil, pyFunctionScope), calls: map[uintptr]*pyScope{}, classes: map[string]int{}}
 	if root != nil {
-		(&pyScopeWalk{src: src, calls: scopes.calls, classes: scopes.classes}).children(root, scopes.module)
+		(&pyScopeWalk{src: src, calls: scopes.calls, classes: scopes.classes, parents: parents}).children(root, scopes.module)
 	}
 	return scopes
 }
@@ -76,12 +91,18 @@ func (p *pyScopes) of(call *sitter.Node) *pyScope {
 // second class of that name anywhere in the file makes the answer no.
 func (p *pyScopes) isModuleClass(s *pyScope, name string) bool {
 	n := s.lookup(name)
-	return n != nil && n == p.module.names[name] && n.importPath == "" && !n.relative &&
+	return n != nil && n == p.module.names[name] && n.importPath == "" && n.relative == nil &&
 		len(n.values) == 1 && n.values[0].class && p.classes[name] == 1
 }
 
 func newPyScope(parent *pyScope, kind pyScopeKind) *pyScope {
-	return &pyScope{parent: parent, kind: kind, names: map[string]*pyName{}}
+	s := &pyScope{parent: parent, kind: kind, names: map[string]*pyName{}}
+	if parent != nil {
+		s.modules = parent.modules
+	} else {
+		s.modules = map[string]bool{}
+	}
+	return s
 }
 
 // lookup returns what name is bound to where scope s runs, nil for a built-in
@@ -102,20 +123,62 @@ func (s *pyScope) lookup(name string) *pyName {
 }
 
 // lookupImport returns the module path behind a call's receiver or name. Only
-// the first part of a dotted receiver (`os.path`) is a name.
+// the first part of a dotted receiver (`os.path`) is a name; the parts after
+// it count as far as the file imports them as a module.
 func (s *pyScope) lookupImport(receiver string) (string, bool) {
 	head, _, _ := strings.Cut(receiver, ".")
-	if n := s.lookup(head); n != nil && n.importPath != "" {
-		return n.importPath, true
+	n := s.lookup(head)
+	if n == nil || n.importPath == "" {
+		return "", false
 	}
-	return "", false
+	if n.importPath == head {
+		for m := receiver; len(m) > len(head); m = m[:strings.LastIndexByte(m, '.')] {
+			if s.modules[m] {
+				return m, true
+			}
+		}
+	}
+	return n.importPath, true
 }
 
 // isRelativeImport reports whether a relative import binds the receiver.
 func (s *pyScope) isRelativeImport(receiver string) bool {
 	head, _, _ := strings.Cut(receiver, ".")
 	n := s.lookup(head)
-	return n != nil && n.relative
+	return n != nil && n.relative != nil
+}
+
+// relativeCall maps a call through a relative import to a module stem and
+// symbol. In `from . import m; m.f()` the imported name is itself a module.
+func (s *pyScope) relativeCall(filePath string, c *pyDeferredCall) (stem, name string) {
+	local := c.name
+	if c.isAttr {
+		local = c.receiver
+	}
+	n := s.lookup(local)
+	if n == nil || n.relative == nil {
+		return "", ""
+	}
+	b := n.relative
+	module := strings.TrimLeft(b.module, ".")
+	// Only `from . import m` names a module here. A name imported
+	// from a module may be a class or object (`User.create()`), so
+	// keep those calls on the ordinary member path.
+	if c.isAttr && module != "" {
+		return "", ""
+	}
+	// An optional extension can have a local Python fallback under
+	// except ImportError. Leave the call available to that definition.
+	for _, v := range n.values {
+		if v.function {
+			return "", ""
+		}
+	}
+	stem = pyResolveRelativeStem(filePath, len(b.module)-len(module), module)
+	if c.isAttr && stem != "" {
+		return stem + "/" + b.name, c.name
+	}
+	return stem, b.name
 }
 
 func (s *pyScope) name(name string) *pyName {
@@ -143,6 +206,7 @@ type pyScopeWalk struct {
 	src     []byte
 	calls   map[uintptr]*pyScope
 	classes map[string]int
+	parents map[uintptr][]*graph.Edge
 }
 
 func (w *pyScopeWalk) children(n *sitter.Node, s *pyScope) {
@@ -159,7 +223,7 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 	case "call", "decorator":
 		w.calls[n.Id()] = s
 	case "function_definition":
-		w.targets(n.ChildByFieldName("name"), s, pyValue{})
+		w.targets(n.ChildByFieldName("name"), s, pyValue{function: true})
 		s = w.typeParams(n, s)
 		inner := newPyScope(s, pyFunctionScope)
 		w.params(n.ChildByFieldName("parameters"), s, inner)
@@ -172,9 +236,11 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		w.visit(n.ChildByFieldName("body"), inner)
 		return
 	case "class_definition":
+		stampPythonParentImports(w.parents[n.Id()], s)
 		if name := n.ChildByFieldName("name"); name != nil {
 			w.classes[name.Content(w.src)]++
 			w.targets(name, s, pyValue{class: true})
+			s.name(name.Content(w.src)).classAfterImport = pyAlwaysRuns(n)
 		}
 		s = w.typeParams(n, s)
 		w.visit(n.ChildByFieldName("superclasses"), s)
@@ -219,6 +285,33 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		return
 	}
 	w.children(n, s)
+}
+
+// isClassOfFile reports that the name means a class statement of the file where the walk is.
+func (n *pyName) isClassOfFile() bool {
+	return len(n.values) > 0 && n.values[len(n.values)-1].class &&
+		(n.classAfterImport || n.importPath == "" && n.relative == nil)
+}
+
+// pyAlwaysRuns reports a class statement directly in the body of a module, a
+// function or a class. One below `if`, `try` or `except` may be what stands in
+// for an import that failed.
+func pyAlwaysRuns(class *sitter.Node) bool {
+	parent := class.Parent()
+	if parent != nil && parent.Type() == "decorated_definition" {
+		parent = parent.Parent()
+	}
+	if parent != nil && parent.Type() == "block" {
+		parent = parent.Parent()
+	}
+	if parent == nil {
+		return false
+	}
+	switch parent.Type() {
+	case "module", "function_definition", "class_definition":
+		return true
+	}
+	return false
 }
 
 // typeParams returns the scope that holds the type parameters of a function or
@@ -354,7 +447,10 @@ func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
 	prefix, relative := "", false
 	if module != nil {
 		relative = module.Type() == "relative_import"
-		prefix = module.Content(w.src) + "."
+		prefix = module.Content(w.src)
+		if !relative {
+			prefix += "."
+		}
 	}
 	for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
 		c := n.NamedChild(i)
@@ -365,19 +461,32 @@ func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
 		switch c.Type() {
 		case "dotted_name":
 			path = c.Content(w.src)
-			name, _, _ = strings.Cut(path, ".") // `import os.path` binds `os`
+			name, _, _ = strings.Cut(path, ".")
+			// `import os.path` binds `os`, the package.
+			for m := path; len(m) > len(name); m = m[:strings.LastIndexByte(m, '.')] {
+				s.modules[m] = true
+			}
+			path = name
 		case "aliased_import":
 			if p, a := c.ChildByFieldName("name"), c.ChildByFieldName("alias"); p != nil && a != nil {
 				path, name = p.Content(w.src), a.Content(w.src)
+				// `import a.b as c` loads a.b too, though it binds only c.
+				head, _, _ := strings.Cut(path, ".")
+				for m := path; len(m) > len(head); m = m[:strings.LastIndexByte(m, '.')] {
+					s.modules[m] = true
+				}
 			}
 		}
 		if name == "" {
 			continue
 		}
 		b := s.name(name)
-		if b.relative = relative; relative {
+		b.classAfterImport = false
+		if relative {
 			b.importPath = ""
+			b.relative = &pyRelativeBinding{module: prefix, name: path}
 		} else {
+			b.relative = nil
 			b.importPath = prefix + path
 		}
 	}
@@ -408,7 +517,7 @@ func (s *pyScope) receiverBuiltin(receiver *sitter.Node, src []byte) string {
 		return s.valueBuiltin(receiver, src)
 	}
 	n := s.lookup(receiver.Content(src))
-	if n == nil || n.importPath != "" || n.relative {
+	if n == nil || n.importPath != "" || n.relative != nil {
 		return ""
 	}
 	if n.builtin == nil {

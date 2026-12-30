@@ -32,10 +32,7 @@ For an automated license-aware report, run a tool such as
 - `git.sr.ht/~sbinet/gg` @ v0.6.0
 - `github.com/ajstarks/svgo` @ v0.0.0-20211024235047-1546f124cd8b
 - `github.com/alexaandru/go-sitter-forest/ada` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/agda` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/aiken` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/al` @ v1.9.14
-- `github.com/alexaandru/go-sitter-forest/apex` @ v1.9.8
 - `github.com/alexaandru/go-sitter-forest/asciidoc` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/astro` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/awk` @ v1.9.2
@@ -43,7 +40,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/bibtex` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/bicep` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/bitbake` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/blade` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/c3` @ v1.9.25
 - `github.com/alexaandru/go-sitter-forest/caddy` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/capnp` @ v1.9.0
@@ -51,15 +47,11 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/cel` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/circom` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/clarity` @ v1.9.5
-- `github.com/alexaandru/go-sitter-forest/clojure` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/cmake` @ v1.9.5
-- `github.com/alexaandru/go-sitter-forest/cobol` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/commonlisp` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/cooklang` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/crystal` @ v1.9.29
 - `github.com/alexaandru/go-sitter-forest/cuda` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/cue` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/d` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/dataweave` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/dbml` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/desktop` @ v1.9.4
@@ -73,23 +65,16 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/editorconfig` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/effekt` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/eiffel` @ v1.9.4
-- `github.com/alexaandru/go-sitter-forest/elisp` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/elm` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/elvish` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/erlang` @ v1.9.7
 - `github.com/alexaandru/go-sitter-forest/fennel` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/firrtl` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/fish` @ v1.9.2
-- `github.com/alexaandru/go-sitter-forest/fortran` @ v1.9.13
-- `github.com/alexaandru/go-sitter-forest/fsharp` @ v1.9.3
-- `github.com/alexaandru/go-sitter-forest/gdscript` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/gdshader` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/gherkin` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/git_config` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/gitattributes` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/gitcommit` @ v1.9.4
 - `github.com/alexaandru/go-sitter-forest/gitignore` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/gleam` @ v1.9.9
 - `github.com/alexaandru/go-sitter-forest/glimmer` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/glsl` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/gn` @ v1.9.0
@@ -101,13 +86,11 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/gowork` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/gpg` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/graphql` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/gren` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/gritql` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/groovy` @ v1.9.4
 - `github.com/alexaandru/go-sitter-forest/hack` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/haml` @ v1.9.9
 - `github.com/alexaandru/go-sitter-forest/hare` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/haskell` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/haxe` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/heex` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/hjson` @ v1.9.0
@@ -116,18 +99,14 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/htmldjango` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/hurl` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/hyprlang` @ v1.9.4
-- `github.com/alexaandru/go-sitter-forest/idris` @ v1.9.5
 - `github.com/alexaandru/go-sitter-forest/ini` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/ispc` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/janet` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/jasmin` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/jinja` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/jq` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/json5` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/jsonc` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/jsonnet` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/jule` @ v1.9.4
-- `github.com/alexaandru/go-sitter-forest/julia` @ v1.9.10
 - `github.com/alexaandru/go-sitter-forest/just` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/kcl` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/kconfig` @ v1.9.2
@@ -137,7 +116,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/latex` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/ledger` @ v1.9.5
 - `github.com/alexaandru/go-sitter-forest/linkerscript` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/liquid` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/llvm` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/luau` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/matlab` @ v1.9.4
@@ -146,22 +124,16 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/mlir` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/moonbit` @ v1.9.26
 - `github.com/alexaandru/go-sitter-forest/motoko` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/move` @ v1.9.3
-- `github.com/alexaandru/go-sitter-forest/mustache` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/nftables` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/nickel` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/nim` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/ninja` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/nix` @ v1.9.4
 - `github.com/alexaandru/go-sitter-forest/norg` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/nu` @ v1.9.34
-- `github.com/alexaandru/go-sitter-forest/objc` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/ocamllex` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/odin` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/pascal` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/passwd` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/pem` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/perl` @ v1.9.9
 - `github.com/alexaandru/go-sitter-forest/pgn` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/pioasm` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/pkl` @ v1.9.6
@@ -169,26 +141,20 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/po` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/poe_filter` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/pony` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/powershell` @ v1.9.5
 - `github.com/alexaandru/go-sitter-forest/prisma` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/promql` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/properties` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/prql` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/psv` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/pug` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/puppet` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/purescript` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/qbe` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/ql` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/quint` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/r` @ v1.9.6
-- `github.com/alexaandru/go-sitter-forest/racket` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/ralph` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/razor` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/rbs` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/rego` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/requirements` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/rescript` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/robot` @ v1.9.4
 - `github.com/alexaandru/go-sitter-forest/roc` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/ron` @ v1.9.0
@@ -199,10 +165,8 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/smithy` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/sml` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/snakemake` @ v1.9.2
-- `github.com/alexaandru/go-sitter-forest/solidity` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/soql` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/sosl` @ v1.9.4
-- `github.com/alexaandru/go-sitter-forest/sourcepawn` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/sparql` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/ssh_config` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/starlark` @ v1.9.2
@@ -213,10 +177,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/svelte` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/sxhkdrc` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/systemverilog` @ v1.9.6
-- `github.com/alexaandru/go-sitter-forest/tact` @ v1.9.5
-- `github.com/alexaandru/go-sitter-forest/tcl` @ v1.9.4
 - `github.com/alexaandru/go-sitter-forest/templ` @ v1.9.6
-- `github.com/alexaandru/go-sitter-forest/tera` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/textproto` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/thrift` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/tlaplus` @ v1.9.3
@@ -224,14 +185,11 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/todotxt` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/tsv` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/turtle` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/twig` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/typespec` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/typst` @ v1.9.7
 - `github.com/alexaandru/go-sitter-forest/usd` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/vala` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/vento` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/vhdl` @ v1.9.5
-- `github.com/alexaandru/go-sitter-forest/vim` @ v1.9.4
 - `github.com/alexaandru/go-sitter-forest/vrl` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/vue` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/wgsl` @ v1.9.1
@@ -259,11 +217,9 @@ For an automated license-aware report, run a tool such as
 - `github.com/charmbracelet/x/cellbuf` @ v0.0.15
 - `github.com/charmbracelet/x/exp/golden` @ v0.0.0-20241011142426-46044092ad91
 - `github.com/charmbracelet/x/term` @ v0.2.2
-- `github.com/chewxy/math32` @ v1.11.2
 - `github.com/clipperhouse/displaywidth` @ v0.11.0
 - `github.com/clipperhouse/stringish` @ v0.1.1
 - `github.com/clipperhouse/uax29/v2` @ v2.7.0
-- `github.com/coder/hnsw` @ v0.6.1
 - `github.com/cpuguy83/go-md2man/v2` @ v2.0.6
 - `github.com/daulet/tokenizers` @ v1.27.0
 - `github.com/davalillo/tree-sitter-mql5` @ v0.2.0
@@ -273,12 +229,14 @@ For an automated license-aware report, run a tool such as
 - `github.com/dustin/go-humanize` @ v1.0.1
 - `github.com/edsrzf/mmap-go` @ v1.2.0
 - `github.com/eliben/go-sentencepiece` @ v0.7.0
+- `github.com/elixir-lang/tree-sitter-elixir` @ v0.3.6-0.20260702090814-c4f9f5a15dda (the upstream commit after v0.3.5 that gives the module its own path; same generated parser)
 - `github.com/erikgeiser/coninput` @ v0.0.0-20211004153227-1c3628e74d0f
 - `github.com/erkkah/margaid` @ v0.3.0
 - `github.com/felixge/fgprof` @ v0.9.5
 - `github.com/frankban/quicktest` @ v1.14.6
 - `github.com/fsnotify/fsnotify` @ v1.10.1
-- `github.com/fwcd/tree-sitter-kotlin` @ v0.0.0-20260411204054-55622a49bd59
+- `github.com/gdamore/tree-sitter-d` @ v0.9.1
+- `github.com/gleam-lang/tree-sitter-gleam` @ v1.1.1-0.20260918091344-fa6d0d94804f
 - `github.com/go-errors/errors` @ v1.5.1
 - `github.com/go-logr/logr` @ v1.4.4
 - `github.com/go-viper/mapstructure/v2` @ v2.5.0
@@ -299,16 +257,37 @@ For an automated license-aware report, run a tool such as
 - `github.com/google/go-querystring` @ v1.2.0
 - `github.com/google/jsonschema-go` @ v0.4.3
 - `github.com/google/pprof` @ v0.0.0-20260802141513-ef3492d7dac3
-- `github.com/google/renameio` @ v1.0.1
 - `github.com/google/uuid` @ v1.6.0
+- `github.com/gortexhq/fsnotify` @ v1.10.2 (fork of `github.com/fsnotify/fsnotify` v1.10.1)
+- `github.com/gortexhq/fswatcher/v2` @ v2.1.1 (fork of `github.com/sgtdi/fswatcher/v2` v2.1.0)
 - `github.com/gortexhq/gcx-go` @ v0.1.0
+- `github.com/gortexhq/go-tree-sitter` @ v0.25.2 (fork of `github.com/tree-sitter/go-tree-sitter` v0.25.0)
+- `github.com/gortexhq/sitter-repairs/agda` @ v0.1.0 (grammar from `tree-sitter/tree-sitter-agda`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/elm` @ v0.1.0 (grammar from `elm-tooling/tree-sitter-elm`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/gren` @ v0.1.0 (grammar from `MaeBrooks/tree-sitter-gren`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/idris` @ v0.1.0 (grammar from `kayhide/tree-sitter-idris`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/jsonnet` @ v0.1.0 (grammar from `sourcegraph/tree-sitter-jsonnet`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/kotlin` @ v0.1.0 (`fwcd/tree-sitter-kotlin` with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/mustache` @ v0.1.0 (grammar from `TheLeoP/tree-sitter-mustache`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/ocamllex` @ v0.1.0 (grammar from `314eter/tree-sitter-ocamllex`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/properties` @ v0.1.0 (grammar from `tree-sitter-grammars/tree-sitter-properties`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/sourcepawn` @ v0.1.0 (grammar from `nilshelmig/tree-sitter-sourcepawn`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/tera` @ v0.1.0 (grammar from `uncenter/tree-sitter-tera`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
+- `github.com/gortexhq/sitter-repairs/vhdl` @ v0.1.0 (grammar from `jpt13653903/tree-sitter-vhdl`, in the Go packaging of `alexaandru/go-sitter-forest`, with changes to its external scanner)
 - `github.com/gortexhq/tree-sitter-dart` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-dockerfile` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-erlang` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-fsharp` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-haskell` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-jinja` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-julia` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-markdown` @ v0.1.0
-- `github.com/gortexhq/tree-sitter-org-mode` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-org-mode` @ v0.1.1
 - `github.com/gortexhq/tree-sitter-protobuf` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-r` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-rescript` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-sql` @ v0.1.0
-- `github.com/gortexhq/tree-sitter-swift` @ v0.1.1-0.20260424235305-8dde3a3327dd
+- `github.com/gortexhq/tree-sitter-swift` @ v0.1.1-0.20261227224825-d70100e1adf9
 - `github.com/hashicorp/golang-lru/v2` @ v2.0.7
 - `github.com/inconshreveable/mousetrap` @ v1.1.0
 - `github.com/jackc/pgpassfile` @ v1.0.0
@@ -360,7 +339,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/sahilm/fuzzy` @ v0.1.3
 - `github.com/santhosh-tekuri/jsonschema/v6` @ v6.0.2
 - `github.com/schollz/progressbar/v3` @ v3.19.0
-- `github.com/sgtdi/fswatcher` @ v1.3.0
 - `github.com/sourcegraph/conc` @ v0.3.1-0.20240121214520-5f936abd7ae8
 - `github.com/spf13/afero` @ v1.15.0
 - `github.com/spf13/cast` @ v1.10.0
@@ -382,17 +360,16 @@ For an automated license-aware report, run a tool such as
 - `github.com/tree-sitter/tree-sitter-c-sharp` @ v0.23.5
 - `github.com/tree-sitter/tree-sitter-cpp` @ v0.23.4
 - `github.com/tree-sitter/tree-sitter-css` @ v0.25.0
-- `github.com/tree-sitter/tree-sitter-elixir` @ v0.3.5
 - `github.com/tree-sitter/tree-sitter-embedded-template` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-go` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-html` @ v0.23.2
 - `github.com/tree-sitter/tree-sitter-java` @ v0.23.5
 - `github.com/tree-sitter/tree-sitter-javascript` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-json` @ v0.24.8
-- `github.com/tree-sitter/tree-sitter-ocaml` @ v0.25.0
-- `github.com/tree-sitter/tree-sitter-php` @ v0.24.2
+- `github.com/tree-sitter/tree-sitter-ocaml` @ v0.26.1-0.20260919125042-3b2e14e0697d
+- `github.com/tree-sitter/tree-sitter-php` @ v0.26.0
 - `github.com/tree-sitter/tree-sitter-python` @ v0.25.0
-- `github.com/tree-sitter/tree-sitter-ruby` @ v0.23.1
+- `github.com/tree-sitter/tree-sitter-ruby` @ v0.23.2-0.20260310062741-ad907a69da0c
 - `github.com/tree-sitter/tree-sitter-rust` @ v0.24.2
 - `github.com/tree-sitter/tree-sitter-scala` @ v0.26.0
 - `github.com/tree-sitter/tree-sitter-typescript` @ v0.23.2
@@ -401,8 +378,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/viant/toolbox` @ v0.34.6-0.20221112031702-3e7cdde7f888
 - `github.com/viant/xreflect` @ v0.0.0-20230303201326-f50afb0feb0d
 - `github.com/viant/xunsafe` @ v0.9.2
-- `github.com/viterin/partial` @ v1.1.0
-- `github.com/viterin/vek` @ v0.4.3
 - `github.com/xo/terminfo` @ v0.0.0-20220910002029-abceb7e1c41e
 - `github.com/yalue/onnxruntime_go` @ v1.32.0
 - `github.com/yosida95/uritemplate/v3` @ v3.0.2

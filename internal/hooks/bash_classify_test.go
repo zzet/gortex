@@ -16,6 +16,13 @@ func TestClassifyBashCommand(t *testing.T) {
 		{"grep -e", `grep -e handleFoo -rn .`, BashActionGrepLike, "handleFoo"},
 		{"rg bare", `rg handleFoo`, BashActionGrepLike, "handleFoo"},
 		{"rg with path", `rg -n handleFoo src/`, BashActionGrepLike, "handleFoo"},
+		{"rg option value is not the pattern", `rg -j 8 handleFoo internal/`, BashActionGrepLike, "handleFoo"},
+		{"rg long option value", `rg --max-depth 2 handleFoo`, BashActionGrepLike, "handleFoo"},
+		{"grep clustered -e", `grep -rne handleFoo internal/`, BashActionGrepLike, "handleFoo"},
+		{"rg clustered -e", `rg -ie handleFoo src`, BashActionGrepLike, "handleFoo"},
+		{"grep attached -e", `grep -ehandleFoo -rn internal/`, BashActionGrepLike, "handleFoo"},
+		{"grep --regexp=", `grep --regexp=handleFoo -rn internal/`, BashActionGrepLike, "handleFoo"},
+		{"grep -E is a switch", `grep -E handleFoo src/x.go`, BashActionGrepLike, "handleFoo"},
 		{"egrep", `egrep -rn "Handler" .`, BashActionGrepLike, "Handler"},
 		{"sudo grep", `sudo grep foo /etc/x`, BashActionGrepLike, "foo"},
 

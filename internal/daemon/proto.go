@@ -93,6 +93,14 @@ type HandshakeAck struct {
 	DefaultRepo   string `json:"default_repo,omitempty"`
 	ActiveProject string `json:"active_project,omitempty"`
 
+	// HookBatchEvidence advertises the batch proof format to installed hooks.
+	// Older daemons omit it; a hook must not infer support from a build string.
+	HookBatchEvidence string `json:"hook_batch_evidence,omitempty"`
+	// Separate from the proof format: older servers return _meta only.
+	HookBatchReceipt bool `json:"hook_batch_receipt,omitempty"`
+	// Both processes must see the same private directory to pair the call.
+	HookBatchReceiptRootSHA256 string `json:"hook_batch_receipt_root_sha256,omitempty"`
+
 	// For clients that want to compare before trusting the connection.
 	DaemonVersion  string `json:"daemon_version,omitempty"`
 	DaemonInstance string `json:"daemon_instance,omitempty"` // changes on every daemon process start
@@ -228,6 +236,12 @@ const (
 	// any sample small enough for a hook's budget is decided by what it
 	// happened to pick.
 	ControlDirCoverage = "dir_coverage"
+	// ControlSymbolCallers answers which files call the named functions of one
+	// file. The PostToolUse hook asks it after an edit changed how many
+	// arguments a function takes, then counts the arguments at each call
+	// itself. It lives here for the reasons ControlFileCoverage does, and it
+	// reads only the graph, never the caller files.
+	ControlSymbolCallers = "symbol_callers"
 )
 
 // DefaultControlTimeout bounds the control kinds that are supposed to answer
@@ -408,6 +422,13 @@ type StatusResponse struct {
 	UptimeSeconds int64               `json:"uptime_seconds"`
 	SocketPath    string              `json:"socket_path"`
 	TrackedRepos  []TrackedRepoStatus `json:"tracked_repos"`
+	// HTTPAddr is the TCP listen address of /mcp and /v1, empty when HTTP is
+	// off. HTTPTokenFile is where a client finds the bearer token, empty when
+	// the operator set one by flag or environment. HTTPTokenError says why the
+	// token file was refused; both routes then answer 401 to every request.
+	HTTPAddr       string `json:"http_addr,omitempty"`
+	HTTPTokenFile  string `json:"http_token_file,omitempty"`
+	HTTPTokenError string `json:"http_token_error,omitempty"`
 	// File indexing health is independent of query readiness. A health read
 	// error means completeness is unknown, not that indexing succeeded.
 	IndexHealthError string `json:"index_health_error,omitempty"`
@@ -1391,6 +1412,38 @@ type DirCoverageResult struct {
 	RepoState    string `json:"repo_state,omitempty"`
 	Repo         string `json:"repo,omitempty"`
 	RetryStopped bool   `json:"retry_stopped,omitempty"`
+}
+
+// SymbolCallersParams is the payload for ControlSymbolCallers. Path is the
+// absolute path of the file that declares Symbols.
+type SymbolCallersParams struct {
+	Path    string         `json:"path"`
+	Symbols []CalledSymbol `json:"symbols"`
+}
+
+// CalledSymbol names a function, or a method by its bare receiver type.
+type CalledSymbol struct {
+	Receiver string `json:"receiver,omitempty"`
+	Name     string `json:"name"`
+}
+
+// SymbolCallersResult is the payload returned under Result for a successful
+// ControlSymbolCallers call.
+type SymbolCallersResult struct {
+	// Answered reports that the graph describing Path's own working copy was
+	// read. False means Files is unknown, not empty.
+	Answered bool `json:"answered,omitempty"`
+	// Files holds one row per symbol and calling file, ordered by symbol and
+	// then by path. Only files of Path's own repository are listed.
+	Files []CallingFile `json:"files,omitempty"`
+}
+
+// CallingFile is one file that calls Symbol. Verified lists the call lines a
+// language server resolved, as last indexed, so they lag a file edited since.
+type CallingFile struct {
+	Symbol   CalledSymbol `json:"symbol"`
+	Path     string       `json:"path"`
+	Verified []int        `json:"verified,omitempty"`
 }
 
 // EnrichChurnParams is the payload for ControlEnrichChurn.

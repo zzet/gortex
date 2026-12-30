@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
@@ -58,7 +60,7 @@ func newCatchupCarryFixtureFor(t *testing.T, registry *parser.Registry, files ma
 	t.Cleanup(func() { _ = store.Close() })
 	f.store = store
 	for name, content := range files {
-		writeFile(t, filepath.Join(f.root, name), content)
+		writeFileMk(t, filepath.Join(f.root, name), content)
 	}
 	f.entry = config.RepoEntry{Path: f.root, Name: "repo"}
 	f.cm.Global().ReplaceRepos([]config.RepoEntry{f.entry})
@@ -92,7 +94,7 @@ func (f *catchupCarryFixture) save(t *testing.T, name, content string) *Mutation
 
 // park lands content and leaves its whole catch-up behind, as a hold with a
 // newer edit waiting does.
-func (f *catchupCarryFixture) park(t *testing.T, name, content string) *catchupHold {
+func (f *catchupCarryFixture) park(t *testing.T, name, content string, saved ...string) *catchupHold {
 	t.Helper()
 	path := filepath.Join(f.root, name)
 	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
@@ -100,7 +102,11 @@ func (f *catchupCarryFixture) park(t *testing.T, name, content string) *catchupH
 		landing: &catchupLanding{watcher: f.watcher, path: path}}
 	mode := f.watcher.pointRelationsMode(path, 0, nil)
 	mode.hold = hold
-	result, err := f.mi.incrementalReindexRepoRawMode("repo", []string{path}, mode)
+	paths := []string{path}
+	for _, other := range saved {
+		paths = append(paths, filepath.Join(f.root, other))
+	}
+	result, err := f.mi.incrementalReindexRepoRawMode("repo", paths, mode)
 	require.NoError(t, err)
 	require.True(t, result.catchupParked)
 	return hold
@@ -383,6 +389,120 @@ func TestBodyAfterASecondReadKeepsItsRelations(t *testing.T) {
 	whole := newCatchupCarryFixture(t, files).store
 	require.Equal(t, catchupEdges(whole), catchupEdges(f.store))
 	require.Equal(t, accessAndFlowEdges(whole), accessAndFlowEdges(f.store))
+}
+
+// parkFrom parks content like park. With secondRead, a save lands while the file
+// is parsed, so that the body is read again and applied on its own.
+func (f *catchupCarryFixture) parkFrom(t *testing.T, extractor parser.Extractor, name, content string, secondRead bool) {
+	t.Helper()
+	if secondRead {
+		saver := &savingExtractor{Extractor: extractor, trigger: name, path: filepath.Join(f.root, name), line: "\n"}
+		saver.armed.Store(true)
+		f.idx.registry.Register(saver)
+		defer f.idx.registry.Register(extractor)
+	}
+	f.logs.TakeAll()
+	f.park(t, name, content)
+	require.Equal(t, secondRead, f.logs.FilterField(zap.String("phase", "chunk_fallback_parse_apply")).Len() > 0)
+}
+
+// A body that joins a waiting catch-up can make calls of its file worth another
+// look: it declares a name they use, or its usings bring one into view. What the
+// first body found open then says nothing about them.
+func TestJoinedBodyLooksUpWhatItReopens(t *testing.T) {
+	const (
+		python = "import os\n\n\ndef use(s, key):\n    s.get(key)\n    return os.environ.get(key)\n"
+		csharp = "using W;\nnamespace App {\n    public class R {\n        public void M() {\n            Crate c = new Crate();\n            c.Foo();\n        }\n    }\n}\n"
+	)
+	stripped := strings.Replace(python, "    s.get", "    key = key.strip()\n    s.get", 1)
+	counted := strings.Replace(csharp, "            c.Foo", "            c.Count();\n            c.Foo", 1)
+	for _, tc := range []struct {
+		name, file, body, first, second string
+		extractor                       parser.Extractor
+		files                           map[string]string
+		want                            []string
+	}{
+		{
+			name: "python name declared", file: "use.py", body: python, extractor: languages.NewPythonExtractor(),
+			first:  stripped,
+			second: stripped + "\n\nclass Fake:\n    def get(self, key):\n        return key\n",
+			files:  map[string]string{"sessions.py": "class Session:\n    def get(self, key):\n        return key\n\n\nclass Adapter:\n    def get(self, key):\n        return key\n"},
+			want:   []string{"stdlib::os::get @7", "unresolved::*.get @6"},
+		},
+		{
+			name: "csharp using added", file: "Caller.cs", body: csharp, extractor: languages.NewCSharpExtractor(),
+			first:  counted,
+			second: "using LibA;\n" + counted,
+			files:  map[string]string{"W.cs": csVisCrate, "E1.cs": csVisExtA, "E2.cs": csVisExtB},
+			want:   []string{"E1.Foo @8"},
+		},
+	} {
+		for _, secondRead := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, applied from a second read %t", tc.name, secondRead), func(t *testing.T) {
+				registry := newTestRegistry()
+				registry.Register(tc.extractor)
+				files := maps.Clone(tc.files)
+				files[tc.file] = tc.body
+				f := newCatchupCarryFixtureFor(t, registry, files)
+				f.park(t, tc.file, tc.first)
+				f.parkFrom(t, tc.extractor, tc.file, tc.second, secondRead)
+				require.True(t, f.idx.finishParkedCatchup())
+
+				files[tc.file] = tc.second
+				whole := catchupEdges(newCatchupCarryFixtureFor(t, registry, files).store)
+				for _, call := range tc.want {
+					require.Contains(t, strings.Join(whole, "\n"), call)
+				}
+				require.Equal(t, whole, catchupEdges(f.store))
+			})
+		}
+	}
+}
+
+// An ordinary body that joins a waiting catch-up keeps what is known about its
+// file: the links that a compiler check confirmed, and what was open before.
+func TestJoinedBodyKeepsConfirmedLinks(t *testing.T) {
+	const caller = "package sample\n\nfunc Beta(s Elsewhere) {\n\tAlpha()\n\ts.Stop()\n}\n"
+	registry := newTestRegistry()
+	extractor := languages.NewGoExtractor()
+	registry.Register(extractor)
+	for _, secondRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("applied from a second read %t", secondRead), func(t *testing.T) {
+			f := newCatchupCarryFixtureFor(t, registry, map[string]string{"alpha.go": "package sample\n\nfunc Alpha() {}\n", "caller.go": caller})
+			call := func() *graph.Edge {
+				for _, e := range f.store.GetOutEdges("repo/caller.go::Beta") {
+					if e.Kind == graph.EdgeCalls && e.To == "repo/alpha.go::Alpha" {
+						return e
+					}
+				}
+				t.Fatal("the call of Alpha has no link")
+				return nil
+			}
+			open := func() (n int) {
+				work, _ := f.idx.catchup.state()
+				require.NotNil(t, work)
+				for _, e := range work.batch.deferredPriorPending {
+					if e != nil && e.FilePath == "repo/caller.go" {
+						n++
+					}
+				}
+				return n
+			}
+			confirmed := call()
+			require.NotEqual(t, graph.OriginLSPResolved, confirmed.Origin)
+			confirmed.Origin, confirmed.Confidence = graph.OriginLSPResolved, 1
+			f.store.PersistEdgeAttributesBatch([]*graph.Edge{confirmed})
+
+			f.park(t, "caller.go", strings.Replace(caller, "\tAlpha()", "\ts.Start()\n\tAlpha()", 1))
+			before := open()
+			require.NotZero(t, before)
+			f.parkFrom(t, extractor, "caller.go", strings.Replace(caller, "\tAlpha()", "\ts.Start()\n\ts.Pause()\n\tAlpha()", 1), secondRead)
+			require.Equal(t, before, open())
+			require.True(t, f.idx.finishParkedCatchup())
+			require.Equal(t, graph.OriginLSPResolved, call().Origin)
+			require.Equal(t, 6, call().Line)
+		})
+	}
 }
 
 // An edit's ticket names the file it was issued for, also once a newer save

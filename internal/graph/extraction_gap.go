@@ -13,6 +13,9 @@ const (
 	// the query was not empty and no caveat is warranted.
 	ZeroEdgeNone ZeroEdgeClass = "none"
 
+	// ZeroEdgeTestEntryPoint means the harness supplies the caller.
+	ZeroEdgeTestEntryPoint ZeroEdgeClass = "test_entry_point"
+
 	// ZeroEdgeLikelyUnused means the symbol has no incoming
 	// call/reference edges but DOES carry other graph edges — the
 	// structural edge from its file (`defines`), a method's
@@ -63,6 +66,8 @@ type ZeroEdgeCaveat struct {
 // disagree on a zero-row answer.
 func ZeroEdgeClassConservatism(c ZeroEdgeClass) int {
 	switch c {
+	case ZeroEdgeTestEntryPoint:
+		return 4 // direct evidence of runtime use outranks possible use
 	case ZeroEdgeCoverageIncomplete:
 		return 3
 	case ZeroEdgePossibleExtractionGap:
@@ -197,6 +202,7 @@ func IsWeakUsageEvidence(e *Edge) bool {
 //
 //   - ZeroEdgeNone — the symbol has at least one incoming usage edge
 //     that is more than a name match.
+//   - ZeroEdgeTestEntryPoint — a test or benchmark harness invokes it.
 //   - ZeroEdgeCoverageIncomplete — the only incoming evidence is weak:
 //     import-level consumer edges, unresolved same-name call candidates,
 //     or usage edges resolved by name alone. Unverified, not proof.
@@ -229,11 +235,17 @@ func ClassifyZeroEdge(g ZeroEdgeReader, symbolID string) ZeroEdgeClass {
 	}
 
 	in := g.GetInEdges(symbolID)
-	if len(in) == 0 && len(g.GetOutEdges(symbolID)) == 0 {
-		return ZeroEdgePossibleExtractionGap
-	}
-	if class := incomingUsageClass(in); class != ZeroEdgeLikelyUnused {
+	if class := incomingUsageClass(n, in); class != ZeroEdgeLikelyUnused {
 		return class
+	}
+	if len(in) == 0 || rustHarnessCandidate(n) {
+		out := g.GetOutEdges(symbolID)
+		if len(in) == 0 && len(out) == 0 {
+			return ZeroEdgePossibleExtractionGap
+		}
+		if rustHarnessCandidate(n) && HasRustHarnessAttribute(out) {
+			return ZeroEdgeTestEntryPoint
+		}
 	}
 	if file := importConsumerFile(n); file != "" && hasImportEdge(g.GetInEdges(file)) {
 		return ZeroEdgeCoverageIncomplete
@@ -247,7 +259,7 @@ func ClassifyZeroEdge(g ZeroEdgeReader, symbolID string) ZeroEdgeClass {
 // A direct import or a name-only usage rules out likely_unused, but only
 // strong usage evidence can dismiss the caveat altogether. A likely_unused
 // candidate still needs the file, unresolved-name and indexing checks.
-func incomingUsageClass(in []*Edge) ZeroEdgeClass {
+func incomingUsageClass(n *Node, in []*Edge) ZeroEdgeClass {
 	class := ZeroEdgeLikelyUnused
 	for _, e := range in {
 		if usageEdgeKinds[e.Kind] {
@@ -257,6 +269,12 @@ func incomingUsageClass(in []*Edge) ZeroEdgeClass {
 			class = ZeroEdgeCoverageIncomplete
 		} else if e.Kind == EdgeImports || e.Kind == EdgeReExports {
 			class = ZeroEdgeCoverageIncomplete
+		}
+	}
+	if class == ZeroEdgeLikelyUnused && rustHarnessCandidate(n) && n.Meta["entry_point"] == true {
+		switch n.Meta["entry_point_kind"] {
+		case "rust:test", "rust:bench":
+			return ZeroEdgeTestEntryPoint
 		}
 	}
 	return class
@@ -329,6 +347,8 @@ func hasImportEdge(edges []*Edge) bool {
 // zeroEdgeMessages maps each classification to its human-readable
 // caveat text.
 var zeroEdgeMessages = map[ZeroEdgeClass]string{
+	ZeroEdgeTestEntryPoint: "the Rust test or benchmark harness invokes this entry point directly. " +
+		"No source-level caller is required; the empty result is not evidence of dead code.",
 	ZeroEdgeLikelyUnused: "no incoming call or reference edges, but the symbol is " +
 		"indexed (it has structural or outgoing edges) — consistent with genuine " +
 		"unused code. It is also what an import specifier the resolver could not " +

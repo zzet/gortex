@@ -37,6 +37,18 @@ type symbolProjectionAmbiguity struct {
 
 func (e *symbolProjectionAmbiguity) Unwrap() error { return e.error }
 
+// Rust locations start at the name, not at a preceding attribute or the
+// beginning of a multiline header. Use the complete source for reads and
+// edits, from the node verified against these bytes (not the caller's copy).
+func symbolSourceLine(n *graph.Node) int {
+	if n.Language == "rust" {
+		if line := metaInt(n, "rust_source_line"); line > 0 && line < n.StartLine {
+			return line
+		}
+	}
+	return n.StartLine
+}
+
 // nodeLinesIn returns node's 1-based line range within content, the bytes
 // the caller read for node's file. The stored range is used only while the
 // index records exactly these bytes and still holds that range; otherwise the
@@ -53,7 +65,7 @@ func (s *Server) nodeLinesIn(ctx context.Context, node *graph.Node, content []by
 		// before that reindex committed.
 		if live := owner.Graph().GetNode(node.ID); live != nil &&
 			live.StartLine == node.StartLine && live.EndLine == node.EndLine {
-			return node.StartLine, node.EndLine, nil
+			return symbolSourceLine(live), live.EndLine, nil
 		}
 	}
 	if requestViewFromContext(ctx).routed() {
@@ -63,7 +75,7 @@ func (s *Server) nodeLinesIn(ctx context.Context, node *graph.Node, content []by
 				return 0, 0, err
 			}
 			if live, matched := s.readIndexedSymbolSource(ctx, abs, node.FilePath, content, node.ID, node); matched {
-				return live.StartLine, live.EndLine, nil
+				return symbolSourceLine(live), live.EndLine, nil
 			}
 		}
 	}
@@ -98,7 +110,7 @@ func (s *Server) declarationLinesIn(ctx context.Context, node *graph.Node, nodes
 	if at < 0 || len(stored) != len(current) {
 		return 0, 0, fmt.Errorf("%w: %s", errSymbolAmbiguous, node.ID)
 	}
-	return current[at].StartLine, current[at].EndLine, nil
+	return symbolSourceLine(current[at]), current[at].EndLine, nil
 }
 
 // declarationBase strips the position an extractor appends to a file-local
@@ -128,7 +140,7 @@ func declarationsSharing(nodes []*graph.Node, base string) []*graph.Node {
 		}
 	}
 	slices.SortFunc(out, func(a, b *graph.Node) int {
-		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), strings.Compare(a.ID, b.ID))
+		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(a.StartColumn, b.StartColumn), strings.Compare(a.ID, b.ID))
 	})
 	return slices.CompactFunc(out, func(a, b *graph.Node) bool { return a.ID == b.ID })
 }
@@ -151,7 +163,7 @@ func (s *Server) readNodeSource(ctx context.Context, node *graph.Node, absPath s
 		defer cancel()
 	}
 	if content, ok := s.overlayContentFor(ctx, absPath); ok {
-		return nodeSource{content: content, startLine: node.StartLine, endLine: node.EndLine}, nil
+		return nodeSource{content: content, startLine: symbolSourceLine(node), endLine: node.EndLine}, nil
 	}
 	owner, _ := s.indexerForRel(node.FilePath)
 	if owner == nil {
@@ -200,7 +212,7 @@ func (s *Server) readNodeSource(ctx context.Context, node *graph.Node, absPath s
 		if current == nil {
 			return nodeSource{}, errSymbolRemoved
 		}
-		return nodeSource{content: string(indexer.DecodeUTF16Source(raw)), startLine: current.StartLine, endLine: current.EndLine}, nil
+		return nodeSource{content: string(indexer.DecodeUTF16Source(raw)), startLine: symbolSourceLine(current), endLine: current.EndLine}, nil
 	}
 	start, end, err := s.nodeLinesIn(ctx, node, raw)
 	if err != nil {
@@ -227,7 +239,7 @@ func (s *Server) symbolLinesUnderLock(ctx context.Context, node *graph.Node, abs
 			// these bytes declares it, names that declaration. This is the
 			// answer the graph gives once the pending edit publishes.
 			if projected := entry.layer.NodeByID(node.ID); projected != nil && s.readerFor(ctx).GetNode(node.ID) == nil {
-				start, end, err = projected.StartLine, projected.EndLine, nil
+				start, end, err = symbolSourceLine(projected), projected.EndLine, nil
 			}
 		}
 		if pendingFileProjections.snap.Load().entries[key] == entry {

@@ -2,7 +2,7 @@ package languages
 
 import (
 	"maps"
-	"strings"
+	"strconv"
 
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 
@@ -90,7 +90,7 @@ func detectGoSQLCall(callExpr *sitter.Node, method string, src []byte) ([]sql.Ta
 		if t != "interpreted_string_literal" && t != "raw_string_literal" {
 			continue
 		}
-		query := strings.Trim(c.Content(src), "\"`")
+		query := goSQLLiteral(c.Content(src))
 		refs := sql.ExtractTables(query)
 		if len(refs) == 0 {
 			return nil, nil, "", false
@@ -99,6 +99,19 @@ func detectGoSQLCall(callExpr *sitter.Node, method string, src []byte) ([]sql.Ta
 		return refs, cols, query, true
 	}
 	return nil, nil, "", false
+}
+
+// goSQLLiteral returns the query a Go string literal holds. Only the
+// literal's own quotes go: a query may end in a quoted name. Escapes are
+// resolved, so `\"users\"` and a `\n` between clauses read as SQL.
+func goSQLLiteral(lit string) string {
+	if s, err := strconv.Unquote(lit); err == nil {
+		return s
+	}
+	if len(lit) >= 2 {
+		return lit[1 : len(lit)-1]
+	}
+	return ""
 }
 
 // goSQLDriverDialects maps Go SQL driver import paths to the

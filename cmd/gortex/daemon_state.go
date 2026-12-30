@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/killpoint"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/progress"
 	"github.com/zzet/gortex/internal/semantic/lsp"
@@ -154,12 +155,12 @@ func buildDaemonStateWithUpgradeCheckpoint(logger *zap.Logger, checkpoint func(s
 			FlagModel:   daemonEmbeddingsModel,
 		},
 		// Workspace-global side-store layout: notes/memories partition
-		// under the "daemon" key in the shared DataDir sidecar; the
+		// under the daemon's own key in the shared DataDir sidecar; the
 		// notebook lives in a cache dir (no single repo git tree to
 		// anchor to); feedback/combo/frecency stay ephemeral.
 		SideStores: serverstack.SideStores{
 			NotesDir:     platform.DataDir(),
-			NotesRepo:    "daemon",
+			NotesRepo:    persistence.DaemonScope,
 			NotebookPath: filepath.Join(platform.DataDir(), "notebook-cache"),
 		},
 	}
@@ -269,12 +270,17 @@ func (r *daemonStartupReporter) heartbeat() {
 }
 
 func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.MigrationProgress) {
+	if progress.Phase == store_sqlite.MigrationStoreOpened {
+		r.StoreOpened()
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	switch progress.Phase {
 	case store_sqlite.MigrationStarted:
 		r.state.StartupPhase = daemon.StartupMigrating
+		r.state.StoreAdmitted = true
 		r.state.MigrationVersion = progress.Version
 		r.state.MigrationName = progress.Name
 		r.state.MigrationDetail, r.state.MigrationPercent = "", 0
@@ -297,7 +303,7 @@ func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.Migration
 			zap.Duration("elapsed", progress.Elapsed))
 		// A step finishes before its transaction commits and before Open
 		// recreates indexes and stamps the schema. Keep the upgrade refusal
-		// phase until the successful builder return records StoreOpened.
+		// phase until the opened store records StoreOpened.
 	case store_sqlite.MigrationFailed:
 		if errors.Is(progress.Error, context.Canceled) {
 			return // stopped on request; the start itself says so
@@ -307,6 +313,10 @@ func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.Migration
 			zap.Duration("elapsed", progress.Elapsed), zap.Error(progress.Error))
 		r.state.StartupPhase = daemon.StartupFailed
 		r.state.StartupError = boundedStartupError(progress.Error)
+	case store_sqlite.MigrationBackupStarted:
+		r.state.StoreAdmitted = true
+		r.logger.Info("daemon: backing up the store before its schema upgrade",
+			zap.Int("from_version", progress.Version), zap.String("backup", progress.Detail))
 	case store_sqlite.MigrationBackupCreated:
 		r.logger.Info("daemon: backed up the store before its schema upgrade",
 			zap.Int("from_version", progress.Version), zap.String("backup", progress.Detail),
@@ -321,13 +331,14 @@ func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.Migration
 	r.publishLocked()
 }
 
-// StoreOpened records successful completion of the actual daemon store builder,
-// after commit, index recreation and schema stamping. Remaining runtime wiring
-// retains the ordinary opening_store phase until Serving.
+// StoreOpened records that the store is open, after commit, index recreation
+// and schema stamping. Remaining runtime wiring retains the ordinary
+// opening_store phase until Serving.
 func (r *daemonStartupReporter) StoreOpened() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.state.StartupPhase = daemon.StartupOpeningStore
+	r.state.StoreAdmitted = true
 	r.state.MigrationVersion = 0
 	r.state.MigrationName = ""
 	r.state.MigrationDetail, r.state.MigrationPercent = "", 0
@@ -366,6 +377,7 @@ func (r *daemonStartupReporter) Serving(backendPath string) {
 	defer r.mu.Unlock()
 	r.state.BackendPath = backendPath
 	r.state.StartupPhase = daemon.StartupServing
+	r.state.StoreAdmitted = true
 	r.state.MigrationVersion = 0
 	r.state.MigrationName = ""
 	r.state.MigrationDetail, r.state.MigrationPercent = "", 0
@@ -407,14 +419,18 @@ func boundedStartupError(err error) string {
 	if err == nil {
 		return ""
 	}
-	// A refused store upgrade is the one failure the user has to act on
-	// before a restart can succeed, so it is recorded with its numbers. It is
-	// rendered from the typed fields only, never from the wrapped chain; the
-	// path is this daemon's own resolved store, the same value BackendPath
-	// records once it serves.
+	// A refused store is the one failure the user has to act on before a
+	// restart can succeed, so it is recorded with its numbers. It is rendered
+	// from the typed fields only, never from the wrapped chain; the path is
+	// this daemon's own resolved store, the same value BackendPath records once
+	// it serves.
 	var short *store_sqlite.InsufficientUpgradeSpaceError
 	if errors.As(err, &short) {
 		return short.Error() + " (--backend-path starts the daemon on another volume)"
+	}
+	var newer *store_sqlite.SchemaTooNewError
+	if errors.As(err, &newer) {
+		return newer.Error()
 	}
 	var conversion *store_sqlite.GraphConversionError
 	if errors.As(err, &conversion) {
@@ -439,6 +455,8 @@ type warmupTimings struct {
 	resolveErr        error // failed startup resolve: still queryable, but warmup_incomplete until a catch-up succeeds
 	masterFailed      bool  // the pre-enrichment (master) resolve failed: only a master + cross-repo rerun clears it
 	enrichErr         error // failed or partial semantic enrichment: reported as detail on enrichment_complete
+	derivedErr        error // links derived at startup were lost to a refused write: a later catch-up derives them again
+	derivedOnly       bool  // nothing but derivedErr failed: the catch-up need not resolve references again
 	prelude           time.Duration
 	prepareResolve    time.Duration
 	contractRehydrate time.Duration
@@ -808,9 +826,15 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				finishPurge := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
 				purge := purger.PurgeRepo
 				if scoped, ok := state.graph.(interface {
+					DrainRepoContractRowsContext(context.Context, string) error
 					PurgeRepoContext(context.Context, string) error
 				}); ok {
-					purge = func(prefix string) error { return scoped.PurgeRepoContext(ctx, prefix) }
+					purge = func(prefix string) error {
+						if err := scoped.DrainRepoContractRowsContext(ctx, prefix); err != nil {
+							return err
+						}
+						return scoped.PurgeRepoContext(ctx, prefix)
+					}
 				}
 				if err := purge(prefix); err != nil {
 					purgeFailures++
@@ -1570,10 +1594,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		// Clear the outer batch flags first, then execute only the exact
 		// invalidation families carried by the reconciled files.
 		state.multiIndexer.ResetBatch()
-		report := state.multiIndexer.RunIncrementalDerivedPasses(ctx, deltaPlans)
+		report, err := state.multiIndexer.RunStartupDerivedPasses(ctx, deltaPlans)
+		timings.derivedErr = err
 		logger.Info("daemon: exact warm derived passes complete", zap.Any("report", report))
 	default:
-		state.multiIndexer.EndBatchContext(ctx)
+		timings.derivedErr = state.multiIndexer.EndBatchContext(ctx)
 	}
 	if ctx.Err() != nil {
 		return nil, timings
@@ -1611,6 +1636,12 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			resolveOK = timings.crossCatchupSucceeded(logger)
 		}
 		logger.Info("daemon: post-batch workspace eligibility change forced full cross-repo catch-up")
+	}
+	if timings.derivedErr != nil && ctx.Err() == nil {
+		timings.derivedOnly = timings.resolveErr == nil
+		timings.resolveErr = errors.Join(timings.resolveErr, timings.derivedErr)
+		resolveOK = false
+		logger.Warn("daemon: derived links of the startup are incomplete", zap.Error(timings.derivedErr))
 	}
 	timings.endBatch = time.Since(phaseStart)
 	logger.Info("daemon: warmup phase done",
@@ -1721,6 +1752,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		_ = mw.Stop()
 		return nil, timings
 	}
+	// The repositories were compared with the disk before the derived passes
+	// and the first base copies, and a file saved since then reached no watcher
+	// (#2933). Compare once more now that every later save reaches one.
+	mw.CatchUpStartedWatchers("startup")
 	// Attach the live watcher before publishing watcher_started. This makes
 	// readiness truthful: once clients observe the phase, mutation handlers
 	// can already enqueue path-scoped work instead of falling back to a costly

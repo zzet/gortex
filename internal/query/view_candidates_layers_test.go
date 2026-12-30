@@ -226,17 +226,16 @@ func TestLayeredViewSearchMatchesAFreshIndex(t *testing.T) {
 	view := newLayeredViewEngine(t, base, layeredCommits)
 	fresh := newFreshEngine(t, layeredFinalTree(base, layeredCommits))
 
-	// The exact-name query stops at limits where the substring fill takes
-	// every match: below that, the composed reader fills from the layers
-	// before the base, which is a separate lane from the full-text merge and
-	// is left to a follow-up. The scores of both stores are bm25 over tables
+	// The exact-name query at small limits is filled by the substring lane,
+	// whose composed reader must take the same smallest IDs across layers as
+	// one index of the tree. The scores of both stores are bm25 over tables
 	// of different sizes, so equality also rests on this fixture's statistics
 	// agreeing on every comparison.
 	cases := []struct {
 		name, query string
 		limits      []int
 	}{
-		{"exact name", "Config", []int{5, 20}},
+		{"exact name", "Config", []int{1, 2, 3, 4, 5, 20}},
 		{"fuzzy name", "config loader", []int{3, 5, 20}},
 	}
 	for _, tc := range cases {
@@ -273,9 +272,8 @@ func candidateLanes(e *Engine, query string, limit int, opts QueryOptions) []str
 }
 
 // A request narrowed to one repository must not lose that repository's
-// full-text hits to an exact-name hit of another repository's layer: the
-// layers are searched unscoped, and the store's own exact-name step never lets
-// an out-of-scope exact hit stand in for the scoped answer.
+// full-text hits to an exact-name hit of another repository's layer: an
+// out-of-scope exact hit never stands in for the scoped answer.
 func TestLayeredViewSearchKeepsScopedHitsBesideAnotherRepositorysExactName(t *testing.T) {
 	base := []layeredSymbol{
 		{"beta/b1.go", "BetaWidget", "beta widget", 3},
@@ -293,6 +291,238 @@ func TestLayeredViewSearchKeepsScopedHitsBesideAnotherRepositorysExactName(t *te
 	}
 	if got := candidateLanes(view, "Widget", 10, opts); !slices.Equal(got, want) {
 		t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
+	}
+}
+
+// scopeRecordingBackend counts the hits a layer's batch search returns that
+// belong to another repository than the one asked for.
+type scopeRecordingBackend struct {
+	*search.SymbolSearcherBackend
+	repo    string
+	limits  []int
+	foreign int
+}
+
+func (b *scopeRecordingBackend) SearchViewBatchContextErr(ctx context.Context, query string, repoAllow []string, peers []search.Backend, limit int) ([][]search.SearchResult, bool, error) {
+	inner := make([]search.Backend, len(peers))
+	for i, peer := range peers {
+		inner[i] = peer.(*scopeRecordingBackend).SymbolSearcherBackend
+	}
+	out, handled, err := b.SymbolSearcherBackend.SearchViewBatchContextErr(ctx, query, repoAllow, inner, limit)
+	b.limits = append(b.limits, limit)
+	for _, hits := range out {
+		for _, hit := range hits {
+			if !strings.HasPrefix(hit.ID, b.repo+"/") {
+				b.foreign++
+			}
+		}
+	}
+	return out, handled, err
+}
+
+// The layers are searched under the request's repositories. A layer full of
+// another repository's stronger hits must not fill the page, or the search
+// stops or reads deeper for hits it then throws away.
+func TestLayeredViewSearchesTheLayersInTheRequestsRepositories(t *testing.T) {
+	base := []layeredSymbol{{"beta/b1.go", "BetaWidget", "beta widget", 3}}
+	commit := layeredCommit{symbols: []layeredSymbol{
+		{"beta/b2.go", "WidgetPool", "widget pool of the beta repository", 3},
+	}}
+	for i := range 60 {
+		commit.symbols = append(commit.symbols, layeredSymbol{fmt.Sprintf("alpha/a%02d.go", i), fmt.Sprintf("WidgetAlpha%02d", i), "widget widget", 3})
+	}
+	view := newLayeredViewEngine(t, base, []layeredCommit{commit})
+	layer := view.viewLayers[0]
+	recorder := &scopeRecordingBackend{SymbolSearcherBackend: layer.Search.(*search.SymbolSearcherBackend), repo: "beta"}
+	view.viewLayers = []ViewLayerSource{{Search: recorder, Layer: layer.Layer}}
+	fresh := newFreshEngine(t, layeredFinalTree(base, []layeredCommit{commit}))
+	opts := QueryOptions{RepoAllow: map[string]bool{"beta": true}}
+
+	want := candidateLanes(fresh, "widget", 5, opts)
+	if got := candidateLanes(view, "widget", 5, opts); !slices.Equal(got, want) {
+		t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
+	}
+	if recorder.foreign != 0 || len(recorder.limits) != 1 {
+		t.Fatalf("the layer returned %d hits of another repository in %d reads, want none in one", recorder.foreign, len(recorder.limits))
+	}
+}
+
+// An exact name in one of the request's repositories answers alone, as it does
+// in a fresh index of the same tree.
+func TestLayeredViewSearchAppliesTheExactRuleInTheRequestsRepositories(t *testing.T) {
+	base := []layeredSymbol{
+		{"beta/b1.go", "BetaWidget", "beta widget", 3},
+		{"alpha/a0.go", "WidgetOther", "widget other", 3},
+	}
+	commits := []layeredCommit{{symbols: []layeredSymbol{{"beta/b2.go", "Widget", "widget", 3}}}}
+	view := newLayeredViewEngine(t, base, commits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, commits))
+	opts := QueryOptions{RepoAllow: map[string]bool{"beta": true}}
+
+	want := candidateLanes(fresh, "Widget", 10, opts)
+	if got := candidateLanes(view, "Widget", 10, opts); !slices.Equal(got, want) {
+		t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
+	}
+}
+
+// If a base corpus was searched unscoped while generations were narrowed to
+// repoAllow, an out-of-scope exact hit from the base must not wipe out in-scope
+// full-text hits from the layers.
+func TestLayeredViewSearchBaseUnscopedProtectsLayerHitsFromOutOfScopeExactHit(t *testing.T) {
+	base := []layeredSymbol{
+		{"alpha/a1.go", "Widget", "widget", 3},
+	}
+	commits := []layeredCommit{{symbols: []layeredSymbol{
+		{"beta/b1.go", "BetaWidget", "beta widget", 3},
+	}}}
+	view := newLayeredViewEngine(t, base, commits)
+
+	unscopedBase := []search.SearchResult{{ID: "alpha/a1.go::Widget", Score: graph.SymbolExactNameScore}}
+	got, err := view.viewTextCandidatesContextErr(
+		context.Background(),
+		"Widget",
+		10,
+		unscopedBase,
+		nil,
+		viewTextScope{repoAllow: []string{"beta"}, baseUnscoped: true},
+	)
+	if err != nil {
+		t.Fatalf("viewTextCandidatesContextErr: %v", err)
+	}
+	var ids []string
+	for _, h := range got {
+		ids = append(ids, h.ID)
+	}
+	if !slices.Contains(ids, "beta/b1.go::BetaWidget") {
+		t.Fatalf("layer hit dropped when base was unscoped: %v", ids)
+	}
+}
+
+// A commit that deletes or renames away every symbol whose name is the query
+// leaves no exact answer in the composed tree. The base (or an earlier layer)
+// still short circuits on the masked exact symbol, so the view must fall
+// through to the full-text tier and answer as a fresh index does. When at
+// least one exact hit survives, the exact-name tier stays.
+func TestLayeredViewSearchFallsThroughToFullTextWhenADeletedExactNameIsMasked(t *testing.T) {
+	cases := []struct {
+		name      string
+		base      []layeredSymbol
+		commits   []layeredCommit
+		query     string
+		limit     int
+		wantExact bool
+	}{
+		{
+			name:    "deleted exact name",
+			base:    append(slices.Clone(layeredBase), layeredSymbol{"repo/k2.go", "config_loader", "config loader", 3}),
+			commits: []layeredCommit{{deleted: []string{"repo/k.go", "repo/k2.go"}}},
+			query:   "config_loader",
+			limit:   20,
+		},
+		{
+			name: "renamed sole exact name merges base and layer full-text hits",
+			base: slices.Clone(layeredBase),
+			commits: []layeredCommit{{
+				symbols: []layeredSymbol{
+					{"repo/k_renamed.go", "ConfigSettings", "config settings", 3},
+				},
+				deleted: []string{"repo/k.go"},
+			}},
+			query: "Config",
+			limit: 20,
+		},
+		{
+			name: "partial masking keeps exact-name tier",
+			base: append(slices.Clone(layeredBase), layeredSymbol{"repo/k2.go", "Config", "config", 3}),
+			commits: []layeredCommit{{
+				deleted: []string{"repo/k.go"},
+			}},
+			query:     "Config",
+			limit:     20,
+			wantExact: true,
+		},
+		{
+			name: "exact name added then deleted switches layer to full-text and refills",
+			base: []layeredSymbol{
+				{"repo/a.go", "WidgetAlpha", "widget alpha", 3},
+				{"repo/b.go", "WidgetBeta", "widget beta", 3},
+			},
+			commits: []layeredCommit{
+				{symbols: []layeredSymbol{
+					{"repo/w.go", "Widget", "widget", 3},
+					{"repo/w1.go", "WidgetOne", "widget one", 3},
+					{"repo/w2.go", "WidgetTwo", "widget two", 3},
+				}},
+				{deleted: []string{"repo/w.go", "repo/w1.go"}},
+			},
+			query: "Widget",
+			limit: 2,
+		},
+		{
+			name: "base whose first full-text page is masked refills after fallthrough",
+			base: []layeredSymbol{
+				{"repo/k.go", "Config", "config", 3},
+				{"repo/m1.go", "ConfigOne", "config", 3},
+				{"repo/m2.go", "ConfigTwo", "config", 3},
+				{"repo/v1.go", "ConfigVisibleOne", "config visible", 3},
+				{"repo/v2.go", "ConfigVisibleTwo", "config visible", 3},
+			},
+			commits: []layeredCommit{{
+				deleted: []string{"repo/k.go", "repo/m1.go", "repo/m2.go"},
+			}},
+			query: "Config",
+			limit: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := append(slices.Clone(tc.base), layeredFiller()...)
+			view := newLayeredViewEngine(t, base, tc.commits)
+			fresh := newFreshEngine(t, layeredFinalTree(base, tc.commits))
+
+			want := searchNodeIDs(fresh, tc.query, tc.limit)
+			if len(want) == 0 {
+				t.Fatalf("the fresh index answered nothing for %q", tc.query)
+			}
+			if got := searchNodeIDs(view, tc.query, tc.limit); !slices.Equal(got, want) {
+				t.Fatalf("view symbol hits = %v, want the fresh index's %v", got, want)
+			}
+			wantCands := candidateLanes(fresh, tc.query, tc.limit, QueryOptions{})
+			gotCands := candidateLanes(view, tc.query, tc.limit, QueryOptions{})
+			if !slices.Equal(gotCands, wantCands) {
+				t.Fatalf("view candidates = %v, want the fresh index's %v", gotCands, wantCands)
+			}
+			if tc.wantExact && (len(gotCands) == 0 || !strings.HasSuffix(gotCands[0], "@text") || len(gotCands) != len(wantCands)) {
+				t.Fatalf("expected surviving exact hit only, got %v", gotCands)
+			}
+		})
+	}
+}
+
+func TestFullTextTierRespectsRepoAllow(t *testing.T) {
+	store := openLayeredStore(t, "scoped_ft.sqlite")
+	layeredIndex(t, store, []layeredSymbol{
+		{"alpha/a1.go", "Widget", "widget", 3},
+		{"alpha/a2.go", "WidgetAlpha", "widget alpha", 3},
+		{"beta/b1.go", "WidgetBeta", "widget beta", 3},
+		{"beta/b2.go", "BetaWidget", "beta widget", 3},
+	})
+	backend := search.NewSwappable(search.NewHybrid(search.NewSymbolSearcherBackend(store), search.NewVector(8), nil))
+	results, handled, err := backend.SearchFullTextContextErr(context.Background(), "Widget", []string{"beta"}, 10)
+	if err != nil {
+		t.Fatalf("SearchFullTextContextErr: %v", err)
+	}
+	if !handled {
+		t.Fatalf("expected full-text tier to be handled")
+	}
+	if len(results) == 0 {
+		t.Fatalf("expected scoped full-text hits for beta")
+	}
+	for _, r := range results {
+		if !strings.HasPrefix(r.ID, "beta/") {
+			t.Fatalf("out-of-scope hit leaked into repo-scoped full-text tier: %s", r.ID)
+		}
 	}
 }
 
@@ -318,10 +548,11 @@ func TestLayeredViewSearchExactRuleSeesOnlyMasksTheStackCarries(t *testing.T) {
 	t.Fatalf("the layer's symbol is missing from the candidates")
 }
 
-// A stack holding a corpus that scores on its own scale, a pending edit's name
-// corpus, keeps the rank-position merge: its scores say nothing next to the
+// A stack holding a corpus that scores on its own scale, such as a pending
+// edit's name corpus, merges the store-backed corpora by score and rank-merges
+// the pending corpus against that list: its scores say nothing next to the
 // table's.
-func TestLayeredViewSearchWithAPendingNameCorpusKeepsTheRankMerge(t *testing.T) {
+func TestLayeredViewSearchRankMergesAPendingNameCorpusAgainstStoreLayers(t *testing.T) {
 	base := append(slices.Clone(layeredBase), layeredFiller()...)
 	view := newLayeredViewEngine(t, base, layeredCommits)
 	pending := &contextPlainBackend{results: []search.SearchResult{{ID: "repo/p.go::Pending", Score: 3}}}
@@ -338,6 +569,142 @@ func TestLayeredViewSearchWithAPendingNameCorpusKeepsTheRankMerge(t *testing.T) 
 	}
 	if got := view.viewTextCandidatesContext(context.Background(), "config loader", 20, first, nil); len(got) < 2 || got[1].ID != "repo/zz2.go::Second" {
 		t.Fatalf("without the pending corpus the stack should merge by score: %v", got)
+	}
+}
+
+// An unpublished edit's name corpus scores on its own scale, but it must not
+// turn the score merge off for the store-backed generations beside it: the
+// store part of a view with two commit layers and a pending projection still
+// answers in the fresh index's order, with only the pending hits interleaved by
+// rank.
+func TestLayeredViewSearchMergesStoreLayersByScoreBesideAPendingProjection(t *testing.T) {
+	base := append(slices.Clone(layeredBase), layeredFiller()...)
+	view := newLayeredViewEngine(t, base, layeredCommits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, layeredCommits))
+	const pendingID = "repo/pending.go::PendingEdit"
+	pending := &contextPlainBackend{results: []search.SearchResult{{ID: pendingID, Score: 500}}}
+	mixed := view.WithViewLayers(view.g, append(slices.Clone(view.viewLayers), ViewLayerSource{Search: pending}))
+
+	const query = "config loader"
+	for _, limit := range []int{3, 5, 20} {
+		wantHits := fresh.viewTextCandidatesContext(context.Background(), query, limit, fresh.getSearch().Search(query, limit), nil)
+		want := make([]string, 0, len(wantHits))
+		for _, hit := range wantHits {
+			want = append(want, hit.ID)
+		}
+		if len(want) < 2 {
+			t.Fatalf("the fresh index answered %q with too few hits: %v", query, want)
+		}
+
+		gotHits := mixed.viewTextCandidatesContext(context.Background(), query, limit, view.getSearch().Search(query, limit), nil)
+		gotStore := make([]string, 0, len(gotHits))
+		pendingSeen := false
+		for _, hit := range gotHits {
+			if hit.ID == pendingID {
+				pendingSeen = true
+				continue
+			}
+			gotStore = append(gotStore, hit.ID)
+		}
+		if !pendingSeen {
+			t.Fatalf("limit %d: the pending projection is missing from %v", limit, gotHits)
+		}
+		wantStore := want[:min(len(want), limit-1)]
+		if len(gotStore) > len(wantStore) {
+			gotStore = gotStore[:len(wantStore)]
+		}
+		if !slices.Equal(gotStore, wantStore) {
+			t.Fatalf("limit %d: store part of the view = %v, want the fresh index's order %v", limit, gotStore, wantStore)
+		}
+	}
+}
+
+// When the base's hits come from an unscored lane (baseUnscored), the
+// store-backed commit layers still merge by score while the base is
+// rank-merged against them.
+func TestLayeredViewSearchWithUnscoredBaseScoreMergesLayersAndRankMergesBase(t *testing.T) {
+	base := append(slices.Clone(layeredBase), layeredFiller()...)
+	view := newLayeredViewEngine(t, base, layeredCommits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, layeredCommits))
+
+	const query = "config loader"
+	unscoredBase := []search.SearchResult{
+		{ID: "repo/unscored1.go::UnscoredFirst", Score: 0.01},
+		{ID: "repo/unscored2.go::UnscoredSecond", Score: 0.005},
+	}
+	got, err := view.viewTextCandidatesContextErr(context.Background(), query, 10, unscoredBase, nil, viewTextScope{baseUnscored: true})
+	if err != nil {
+		t.Fatalf("viewTextCandidatesContextErr: %v", err)
+	}
+	if len(got) < 3 {
+		t.Fatalf("expected unscored base and score-merged layer hits, got %v", got)
+	}
+	pos := make(map[string]int, len(got))
+	for i, h := range got {
+		pos[h.ID] = i
+	}
+	firstPos, ok := pos["repo/unscored1.go::UnscoredFirst"]
+	if !ok || firstPos > 1 {
+		t.Fatalf("expected unscored base rank-0 hit in top rank pair (tie-broken by ID), got %v", got)
+	}
+	if secondPos, ok := pos["repo/unscored2.go::UnscoredSecond"]; !ok || secondPos <= firstPos {
+		t.Fatalf("expected unscored base rank-1 hit after rank-0 hit, got %v", got)
+	}
+	var layerIDs []string
+	for _, h := range got {
+		if h.ID == "repo/unscored1.go::UnscoredFirst" || h.ID == "repo/unscored2.go::UnscoredSecond" {
+			continue
+		}
+		layerIDs = append(layerIDs, h.ID)
+	}
+	if len(layerIDs) < 2 {
+		t.Fatalf("expected score-merged layer hits beside unscored base, got %v", got)
+	}
+	// Verify layer hits are in the same relative order as the score-only view.
+	wantAll := fresh.viewTextCandidatesContext(context.Background(), query, 20, fresh.getSearch().Search(query, 20), nil)
+	wantPos := make(map[string]int, len(wantAll))
+	for i, h := range wantAll {
+		wantPos[h.ID] = i
+	}
+	for i := 1; i < len(layerIDs); i++ {
+		if p0, ok0 := wantPos[layerIDs[i-1]]; ok0 {
+			if p1, ok1 := wantPos[layerIDs[i]]; ok1 && p0 > p1 {
+				t.Fatalf("layer hits out of score order (%s before %s): %v", layerIDs[i-1], layerIDs[i], layerIDs)
+			}
+		}
+	}
+}
+
+// With a pending corpus present, the completeness floor still comes from the
+// score-merged store corpora, so a mostly masked base page must still refill.
+func TestLayeredViewSearchReadsPastAMaskedBasePageWithAPendingCorpus(t *testing.T) {
+	stack := newViewStack(t)
+	e := stack.viewEngine()
+	pending := &contextPlainBackend{results: []search.SearchResult{{ID: "repo/p.go::Pending", Score: 999}}}
+	mixed := e.WithViewLayers(e.g, append(slices.Clone(e.viewLayers), ViewLayerSource{Search: pending}))
+
+	base := []search.SearchResult{
+		{ID: viewOldID, Score: 9},
+		{ID: viewDoomedID, Score: 8},
+		{ID: viewStayerID, Score: 7},
+		{ID: "repo/other.go::Other", Score: 6},
+	}
+	var widths []int
+	refill := func(limit int) []search.SearchResult {
+		widths = append(widths, limit)
+		return base[:min(limit, len(base))]
+	}
+
+	got := mixed.viewTextCandidatesContext(context.Background(), viewProseQuery, 2, base[:2], refill)
+	ids := make([]string, 0, len(got))
+	for _, hit := range got {
+		ids = append(ids, hit.ID)
+	}
+	if !slices.Contains(ids, viewStayerID) {
+		t.Fatalf("candidates = %v, want the base's stronger visible hit %s after refill", ids, viewStayerID)
+	}
+	if !slices.Equal(widths, []int{4}) {
+		t.Fatalf("base refill widths = %v, want [4]", widths)
 	}
 }
 
@@ -371,5 +738,37 @@ func TestLayeredViewSearchReadsPastAMaskedBasePage(t *testing.T) {
 	}
 	if !slices.Equal(widths, []int{4}) {
 		t.Fatalf("base refill widths = %v, want [4]", widths)
+	}
+}
+
+// A request narrowed to one repository falls through to the full-text tier in
+// that repository only. The commit deletes the only exact name, so the view
+// re-reads the full-text tier; another repository's stronger hits must not take
+// the page's slots and leave it short of a fresh scoped index's answer.
+func TestLayeredViewSearchFallsThroughToFullTextInTheRequestsRepositories(t *testing.T) {
+	base := []layeredSymbol{
+		{"alpha/k.go", "Config", "config", 3},
+		{"alpha/c1.go", "ConfigOne", "config one of the alpha repository", 3},
+		{"alpha/c2.go", "ConfigTwo", "config two of the alpha repository", 3},
+		{"alpha/c3.go", "ConfigThree", "config three of the alpha repository", 3},
+	}
+	for i := range 40 {
+		base = append(base, layeredSymbol{fmt.Sprintf("beta/b%02d.go", i), fmt.Sprintf("ConfigBeta%02d", i), "config", 3})
+	}
+	commits := []layeredCommit{{deleted: []string{"alpha/k.go"}}}
+	view := newLayeredViewEngine(t, base, commits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, commits))
+	opts := QueryOptions{RepoAllow: map[string]bool{"alpha": true}}
+
+	for _, limit := range []int{2, 3} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			want := candidateLanes(fresh, "Config", limit, opts)
+			if len(want) < limit {
+				t.Fatalf("the fresh scoped index answered %v, want at least %d hits", want, limit)
+			}
+			if got := candidateLanes(view, "Config", limit, opts); !slices.Equal(got, want) {
+				t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
+			}
+		})
 	}
 }

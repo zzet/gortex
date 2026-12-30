@@ -15,18 +15,18 @@ import (
 
 func TestScopeStore_PersistsRoundTrip(t *testing.T) {
 	path := filepath.Join(tempSidecarDir(t), "scopes.json")
-	st := newScopeStore(path)
+	st := newScopeStore(path, nil)
 	require.NoError(t, st.put(SavedScope{Name: "backend", Description: "be", Repos: []string{"api", "core"}}))
 
 	// A fresh store over the same file sees the persisted scope.
-	got, ok := newScopeStore(path).get("backend")
+	got, ok := newScopeStore(path, nil).get("backend")
 	require.True(t, ok, "a saved scope must survive a store reload")
 	require.Equal(t, []string{"api", "core"}, got.Repos)
 
 	removed, err := st.remove("backend")
 	require.NoError(t, err)
 	require.True(t, removed)
-	_, stillThere := newScopeStore(path).get("backend")
+	_, stillThere := newScopeStore(path, nil).get("backend")
 	require.False(t, stillThere, "a removed scope must not survive a reload")
 }
 

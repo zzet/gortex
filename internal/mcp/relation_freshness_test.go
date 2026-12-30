@@ -73,6 +73,38 @@ func TestChangeToolsUnresolvedIDDoesNotWidenBarrier(t *testing.T) {
 	require.Less(t, payload["barrier_wait_ms"], float64(100))
 }
 
+func TestImpactWaitNamesWorkspaceRelationsWithoutPendingFiles(t *testing.T) {
+	s := newViewStack(t).srv
+	impact := func(strict bool) *mcpgo.CallToolResult {
+		return callChangeTool(t, s.handleEnhancedChangeImpact, "explain_change_impact", map[string]any{
+			"ids": "repo/edit.go::Old", "format": "json", "require_fresh": strict,
+			"freshness_scope": "relations", "wait_deadline": time.Now().Add(50 * time.Millisecond).Format(time.RFC3339Nano),
+		})
+	}
+	checkPending := func() {
+		t.Helper()
+		partial := lifecycleResultPayload(t, impact(false))
+		require.Equal(t, false, partial["complete"])
+		require.Equal(t, "pending", partial["graph_freshness"])
+		require.Equal(t, float64(0), partial["pending_file_count"])
+		require.Equal(t, "workspace_relations_pending", partial["reason"])
+
+		res := impact(true)
+		require.True(t, res.IsError)
+		text := freshnessToolResultText(res)
+		require.Contains(t, text, "relations: pending (0 files)")
+		require.Contains(t, text, "waiting for workspace relations from startup or recovery")
+	}
+	checkPending()
+	s.multiIndexer.CompleteStartupRelations()
+	finish := s.multiIndexer.BeginRecoveryRelations()
+	checkPending()
+	finish()
+	published := lifecycleResultPayload(t, impact(true))
+	require.NotEqual(t, "pending", published["graph_freshness"])
+	require.NotEqual(t, "workspace_relations_pending", published["reason"])
+}
+
 func TestChangeToolsRequireFreshWaitsUntilWaitDeadline(t *testing.T) {
 	s, root := newRelationFixture(t)
 	target := pendingFreshnessReceipt(s, "receipt-target", "", filepath.Join(root, "target.go"), 1)

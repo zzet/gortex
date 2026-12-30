@@ -25,9 +25,16 @@ var (
 	// {{- define "NAME" -}}  /  {{ define "NAME" }} — tolerant of the
 	// {{- / -}} whitespace-trim markers and of single/double quotes.
 	helmDefineRe = regexp.MustCompile(`\{\{-?\s*define\s+["']([^"']+)["']\s*-?\}\}`)
-	// {{ end }} — closes a define (and other block actions). We pair
-	// define/end with a depth counter so include calls land on the
-	// innermost enclosing define.
+	// {{ if }} / {{ range }} / {{ with }} / {{ block }} — the other actions
+	// that an {{ end }} closes. {{ else if }} continues an open block, so it
+	// is not one of them.
+	helmBlockRe = regexp.MustCompile(`\{\{-?\s*(?:if|range|with|block)\b`)
+	// {{/* … */}} — a comment. Its text often quotes template actions as a
+	// usage example, which are neither calls nor block boundaries.
+	helmCommentRe = regexp.MustCompile(`(?s)\{\{-?\s*/\*.*?\*/\s*-?\}\}`)
+	// {{ end }} — closes a define or one of the block actions above. We
+	// pair openers and ends on a stack so include calls land on the
+	// enclosing define.
 	helmEndRe = regexp.MustCompile(`\{\{-?\s*end\s*-?\}\}`)
 	// {{ include "NAME" . }} and {{ template "NAME" . }} — the two ways
 	// a template invokes another named template. The trailing context
@@ -183,20 +190,26 @@ func (e *HelmExtractor) extractTemplate(filePath string, src []byte) (*parser.Ex
 
 // helmScanCalls walks the template directives in document order and
 // emits an EdgeCalls for every include/template invocation. The caller
-// is the innermost enclosing `define` block (resolved by pairing
-// define/end with a depth counter); when a call sits outside any define
+// is the innermost enclosing `define` block (resolved by pairing every
+// block opener with its end); when a call sits outside any define
 // the file node is the caller.
 func helmScanCalls(filePath, fileID string, src []byte, result *parser.ExtractionResult) {
-	// Collect the boundary directives (define-open / end) and the call
-	// sites, all keyed by byte offset, then merge them in offset order.
+	src = helmCommentRe.ReplaceAllFunc(src, blankPreservingNewlines)
+
+	// Collect the boundary directives (define-open / block-open / end) and
+	// the call sites, all keyed by byte offset, then merge them in offset
+	// order.
 	type marker struct {
 		pos  int
-		kind int    // 0 = define-open, 1 = end, 2 = call
+		kind int    // 0 = define-open, 1 = end, 2 = call, 3 = block-open
 		name string // template name for define-open and call
 	}
 	var markers []marker
 	for _, m := range helmDefineRe.FindAllSubmatchIndex(src, -1) {
 		markers = append(markers, marker{pos: m[0], kind: 0, name: string(src[m[2]:m[3]])})
+	}
+	for _, m := range helmBlockRe.FindAllIndex(src, -1) {
+		markers = append(markers, marker{pos: m[0], kind: 3})
 	}
 	for _, m := range helmEndRe.FindAllIndex(src, -1) {
 		markers = append(markers, marker{pos: m[0], kind: 1})
@@ -212,27 +225,30 @@ func helmScanCalls(filePath, fileID string, src []byte, result *parser.Extractio
 		}
 	}
 
-	// defineStack holds the IDs of the open define blocks. Note: `end`
-	// also closes if/range/with blocks, so the stack can underflow
-	// relative to defines; we only push for define and pop on any end,
-	// which keeps the innermost-define attribution correct for the
-	// common, well-formed helper layouts Helm charts use.
-	var defineStack []string
+	// blockStack holds the open blocks: the template ID for a define, ""
+	// for if/range/with/block. An `end` closes the innermost block of either
+	// kind, so an inner `{{ end }}` leaves the define around it open.
+	var blockStack []string
 	for _, mk := range markers {
 		switch mk.kind {
 		case 0: // define-open
-			defineStack = append(defineStack, "helm::template::"+mk.name)
+			blockStack = append(blockStack, "helm::template::"+mk.name)
 		case 1: // end
-			if n := len(defineStack); n > 0 {
-				defineStack = defineStack[:n-1]
+			if n := len(blockStack); n > 0 {
+				blockStack = blockStack[:n-1]
 			}
+		case 3: // if/range/with/block
+			blockStack = append(blockStack, "")
 		case 2: // include/template call
 			if mk.name == "" {
 				continue
 			}
 			from := fileID
-			if n := len(defineStack); n > 0 {
-				from = defineStack[n-1]
+			for i := len(blockStack) - 1; i >= 0; i-- {
+				if blockStack[i] != "" {
+					from = blockStack[i]
+					break
+				}
 			}
 			result.Edges = append(result.Edges, &graph.Edge{
 				From: from, To: "helm::template::" + mk.name,

@@ -787,6 +787,8 @@ func TestVerifyChanges_RustTraitImportEvidence(t *testing.T) {
 		{"re-export", "use crate::model::CaseRef;", "use crate::prelude::CaseRef;", "CaseRef", "CaseRef", true},
 		{"mixed roots", "use ::policy::CaseRef;", "use crate::prelude::CaseRef;", "CaseRef", "CaseRef", true},
 		{"absolute conflict", "use ::a::CaseRef;", "use ::b::CaseRef;", "CaseRef", "CaseRef", false},
+		{"borrowed alias", "use ::a::Files as View;", "", "&'_ View", "&::a::Files", true},
+		{"borrowed conflict", "use ::a::Files;", "use ::b::Files;", "&'_ Files", "&Files", false},
 		{"nested absolute conflict", "use a::CaseRef; use ::a::Error;", "use b::CaseRef; use ::b::Error;", "Result<CaseRef, Error>", "Result<CaseRef,Error>", false},
 		{"absolute alias", "use ::policy::CaseRef as Case;", "", "Case", "::policy::CaseRef", true},
 		{"self", "use self::types::Id;", "", "Id", "self::types::Id", false},
@@ -838,6 +840,32 @@ func TestVerifyChanges_RustUnresolvedOverride(t *testing.T) {
 	require.Contains(t, r.Errors[0], "unresolved Rust trait override Handler.handle")
 }
 
+func TestVerifyChanges_RustFallbackOverride(t *testing.T) {
+	const handler = "trait Handler { fn handle(&self); }"
+	g := rustTraitGraph(t, map[string]string{
+		"one.rs": handler, "two.rs": handler,
+		"impls.rs": "struct X; impl Handler for X { fn handle(&self) {} }",
+	})
+	const id = "impls.rs::X.handle"
+	for _, e := range g.GetOutEdges(id) {
+		if e.Kind != graph.EdgeOverrides {
+			continue
+		}
+		old := e.To
+		e.To = "one.rs::Handler.handle"
+		e.Origin = graph.OriginASTInferred
+		e.Meta = map[string]any{"rust_override_fallback": old}
+		g.ReindexEdges([]graph.EdgeReindex{{Edge: e, OldTo: old}})
+	}
+	r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: "fn handle(&self, n: u8)"}})
+	require.False(t, r.Clean)
+	require.Zero(t, r.CheckedImpls)
+	require.Empty(t, r.Violations)
+	require.Len(t, r.Errors, 1)
+	require.Contains(t, r.Errors[0], id)
+	require.Contains(t, r.Errors[0], "unresolved Rust trait override Handler.handle")
+}
+
 func TestVerifyChanges_RustInherentAndTraitSameOwner(t *testing.T) {
 	g := rustTraitGraph(t, map[string]string{"lib.rs": `trait Handler { fn handle(&self, n: u8); }
 struct X;
@@ -847,7 +875,7 @@ impl Handler for X { fn handle(&self, n: u8) {} }`})
 		return VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: "lib.rs::" + id, NewSignature: proposal}})
 	}
 	r := verify("X.handle", "fn handle(&self, x: bool)")
-	require.True(t, r.Clean, "%+v", r)
+	require.Empty(t, r.Violations, "the unrelated trait must not create a conflict")
 	require.Zero(t, r.CheckedImpls)
 	for _, proposal := range []string{"fn handle(&self)", "fn handle(&self, n: u16)"} {
 		r = verify("X.handle_L4", proposal)
@@ -905,6 +933,67 @@ impl Handler for Y { fn handle(&self, c: CaseRef) {} }`,
 	require.Equal(t, 2, r.CheckedImpls)
 	require.Equal(t, 1, reads.edges)
 	require.Equal(t, 1, reads.nodes)
+}
+
+func TestVerifyChanges_RustBorrowLifetimes(t *testing.T) {
+	for _, tc := range []struct {
+		name, stored, proposed string
+		mismatch               string
+	}{
+		{"explicit", "fn f(x: &Files)", "fn f<'a>(x: &'a Files)", ""},
+		{"elided", "fn f<'a>(x: &'a Files)", "fn f(x: &Files)", ""},
+		{"placeholder", "fn f(x: &mut Files)", "fn f(x: &'_ mut Files)", ""},
+		{"nested import", "fn f(x: Option<&mut Files>)", "fn f<'a>(x: Option<&'a /*borrow*/ mut model::Files>)", ""},
+		{"renamed shared", "fn f<'a>(x: &'a Files, y: View<'a, u8>)", "fn f<'b>(x: &'b Files, y: View<'b, u8>)", ""},
+		{"trait object bound", "fn f<'a>(x: Box<dyn Read + 'a>)", "fn f<'b>(x: Box<dyn Read + 'b>)", ""},
+		{"impl trait bound", "fn f<'a>(x: &'a Files, y: impl Read + Send + 'a)", "fn f<'b>(x: &'b Files, y: impl Read + Send + 'b)", ""},
+		{"associated type bound", "fn f<'a>(x: impl Iterator<Item: 'a>)", "fn f<'b>(x: impl Iterator<Item: 'b>)", ""},
+		{"static object bound", "fn f<'a>(x: Box<dyn Read + 'a>)", "fn f(x: Box<dyn Read + 'static>)", "parameter 1 type changed"},
+		{"static", "fn f(x: &Files)", "fn f(x: &'static Files)", "parameter 1 type changed from &Files to &'static Files"},
+		{"mutable", "fn f(x: &Files)", "fn f<'a>(x: &'a mut Files)", "parameter 1 type changed from &Files to &'a mut Files"},
+		{"type argument", "fn f(x: &Vec<u8>)", "fn f<'a>(x: &'a Vec<u16>)", "parameter 1 type changed"},
+		{"import shadowed", "fn f(x: &Files)", "fn f<'a, Files>(x: &'a Files)", "parameter 1 type changed"},
+		{"later mismatch", "fn f(x: &Files, y: &u8)", "fn f<'a>(x: &'a Files, y: &'a u16)", "parameter 2 type changed from &u8 to &'a u16"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, id := indexedRustCallee(t, "use model::Files;\n"+tc.stored+" {}", "f")
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: tc.proposed}})
+			require.Equal(t, 1, r.CheckedCallers)
+			require.Empty(t, r.Errors)
+			if tc.mismatch == "" {
+				require.True(t, r.Clean, "%+v", r.Violations)
+				require.Equal(t, SignatureParameters, CompareSignature(g, g.GetNode(id), tc.proposed))
+				return
+			}
+			require.Len(t, r.Violations, 1)
+			require.Equal(t, "caller_mismatch", r.Violations[0].Kind)
+			require.Contains(t, r.Violations[0].Description, tc.mismatch)
+		})
+	}
+}
+
+func TestVerifyChanges_RustBorrowConstraints(t *testing.T) {
+	for _, tc := range []struct{ name, stored, proposed string }{
+		{"shared", "fn f(x: &Files, y: &Files)", "fn f<'a>(x: &'a Files, y: &'a Files)"},
+		{"object bound shifted", "fn f<'a, 'b>(x: &'a Files, y: &'b Files, z: Box<dyn Read + 'a>)", "fn f<'a, 'b>(x: &'a Files, y: &'b Files, z: Box<dyn Read + 'b>)"},
+		{"receiver bound", "fn f<'a>(&'a self, x: impl Read + 'a)", "fn f<'a, 'b>(&'a self, x: impl Read + 'b)"},
+		{"higher ranked bound", "fn f<'a>(x: &'a Files, y: impl for<'b> Fn(&'b Files, Box<dyn Read + 'b>))", "fn f<'a>(x: &'a Files, y: impl for<'b> Fn(&'b Files, Box<dyn Read + 'a>))"},
+		{"receiver", "fn f(&self, x: &Files)", "fn f<'a>(&'a self, x: &'a Files)"},
+		{"where bound", "fn f<T>(x: &T)", "fn f<'a, T>(x: &'a T) where T: 'a"},
+		{"shifted", "fn f<'a>(x: &'a Files, y: &Files, z: &'a Files)", "fn f<'a>(x: &Files, y: &'a Files, z: &'a Files)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, id := indexedRustCallee(t, "struct Index; impl Index { "+tc.stored+" {} }", "Index.f")
+			g.AddNode(&graph.Node{ID: "second", Kind: graph.KindFunction})
+			g.AddEdge(&graph.Edge{From: "second", To: id, Kind: graph.EdgeCalls})
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: tc.proposed}})
+			require.Equal(t, 2, r.CheckedCallers)
+			require.False(t, r.Clean)
+			require.Empty(t, r.Violations)
+			require.Len(t, r.Errors, 1)
+			require.Contains(t, r.Errors[0], "lifetime constraints")
+		})
+	}
 }
 
 func TestVerifyChanges_RustImportedParameter(t *testing.T) {
@@ -1070,8 +1159,8 @@ func TestVerifyChanges_NoParameters(t *testing.T) {
 	}
 }
 
-// Only functions and methods have parameters to compare. Anything else is
-// reported as unsupported, not as an unreadable signature or as clean.
+// A mixed batch distinguishes individual members from complete Rust type
+// proposals and keeps checking the supported function changes.
 func TestVerifyChanges_UnsupportedSymbols(t *testing.T) {
 	const caseField, bookField, fn = "lib.rs::Case.commercial_revision", "lib.rs::Origin.Book.revision", "lib.rs::load"
 	g, _ := indexedRustCallee(t, `struct Case { commercial_revision: i64 }
@@ -1089,11 +1178,14 @@ fn load(a: u8) {}`, "load")
 		{SymbolID: "lib.rs::Case", NewSignature: "struct Case { commercial_revision: Revision }"},
 		{SymbolID: fn, NewSignature: "fn load(a: u8, b: u8)"},
 	})
-	const field = ": signature verification does not support field symbols, only functions and methods; nothing was checked"
-	require.Equal(t, []string{
-		caseField + field, bookField + field, "A.java::A.size" + field,
-		"lib.rs::Case: signature verification does not support type symbols, only functions and methods; nothing was checked",
-	}, r.Errors)
+	require.Len(t, r.Errors, 4)
+	for i, id := range []string{caseField, bookField} {
+		require.Contains(t, r.Errors[i], id)
+		require.Contains(t, r.Errors[i], "owning struct or enum")
+		require.Contains(t, r.Errors[i], "relations.references")
+	}
+	require.Contains(t, r.Errors[2], "A.java::A.size: signature verification does not support field symbols")
+	require.Contains(t, r.Errors[3], "lib.rs::Case field commercial_revision type needs review")
 	require.False(t, r.Clean)
 	require.Equal(t, 1, r.CheckedCallers, "only the function's caller is checked")
 	require.Len(t, r.Violations, 1)

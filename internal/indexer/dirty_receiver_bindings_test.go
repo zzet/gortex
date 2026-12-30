@@ -218,3 +218,40 @@ func TestPriorBindingsRefuseSameLineReceiverCollision(t *testing.T) {
 	stage.result.Edges = []*graph.Edge{&second, first}
 	require.Empty(t, stagePriorBindings(store, stages, view, nil), "carry must not depend on extraction order")
 }
+
+// A type checker's link does not record the receiver type of its call. The call keeps
+// the link if the method belongs to that type, and is resolved again if it doesn't.
+func TestReuseKeepsCheckedMethodCalls(t *testing.T) {
+	method := func(file string) *graph.Node {
+		return &graph.Node{ID: file + "::Server.Halt", Name: "Halt", Kind: graph.KindMethod, FilePath: file,
+			Language: "go", Meta: map[string]any{"receiver": "Server"}}
+	}
+	halt, other := method("repo/server.go"), method("repo/fake/server.go")
+	const path = "repo/run/run.go"
+	for _, tc := range []struct {
+		name, origin, receiver string
+		targets                []*graph.Node
+		want                   string
+	}{
+		{"checked", graph.OriginLSPResolved, "Server", []*graph.Node{halt}, halt.ID},
+		{"checked, for another type", graph.OriginLSPResolved, "Client", []*graph.Node{halt}, ""},
+		{"checked, two methods", graph.OriginLSPResolved, "Server", []*graph.Node{halt, other}, ""},
+		{"by name", graph.OriginASTInferred, "Server", []*graph.Node{halt}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reuse := make(map[reuseKey]*reuseVal)
+			for i, target := range tc.targets {
+				recordReuseEdge(reuse, &graph.Edge{From: path + "::Run", To: target.ID, Kind: graph.EdgeCalls, FilePath: path, Line: 12 + i, Origin: tc.origin, Confidence: 1}, target, false)
+			}
+			got := lookupReuseVal(reuse, &graph.Edge{From: path + "::Run", To: "unresolved::*.Halt", Kind: graph.EdgeCalls, FilePath: path, Line: 14,
+				Meta: map[string]any{"receiver_type": tc.receiver}})
+			if tc.want == "" {
+				require.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, tc.want, got.to)
+			require.Equal(t, graph.OriginLSPResolved, got.origin)
+		})
+	}
+}

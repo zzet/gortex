@@ -1510,7 +1510,9 @@ func (c *realController) buildRepoTable(in repoTableInput) statusRepoTable {
 		// under it, and rendered the near-empty row of #261/#270. Two
 		// separate reconstructions existed to undo that: whole-store
 		// attribution for a sole repo, and an "unaccounted pool" heuristic
-		// for a multi-repo workspace holding one empty-bucket repo.
+		// for a multi-repo workspace holding one empty-bucket repo. The
+		// heuristic is gone. A sole repo still reports whole-store totals
+		// (see the switch below), so status agrees with `gortex query stats`.
 		allMeta := c.multiIndexer.AllMetadata()
 		soleRepo := len(allMeta) == 1
 		// wholeStoreNodes / wholeStoreEdges were computed above, before the

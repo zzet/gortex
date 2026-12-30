@@ -177,3 +177,18 @@ func TestAnalyzeStaleFlags_UnscoredCounted(t *testing.T) {
 		t.Errorf("unscored = %v, want 1", got)
 	}
 }
+
+func TestAnalyzeStaleFlags_OlderThanZeroIsHonored(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	addFlagWithCallers(srv.graph, "flag::launchdarkly::recent", "launchdarkly", "recent",
+		map[string]int{"f.go::A": 1})
+
+	out := callAnalyzeStaleFlags(t, srv, map[string]any{"older_than": 0.0})
+	if got, _ := out["older_than_day"].(float64); got != 0 {
+		t.Fatalf("older_than_day = %v, want 0", got)
+	}
+	flags, _ := out["flags"].([]any)
+	if len(flags) != 1 {
+		t.Errorf("expected 1 flag with older_than=0, got %d", len(flags))
+	}
+}

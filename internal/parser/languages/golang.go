@@ -495,7 +495,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			})
 
 		case m.Captures["typedef.def"] != nil:
-			e.emitTypeDecl(m, filePath, fileID, src, result, seenTypeName)
+			e.emitTypeDecl(imports, m, filePath, fileID, src, result, seenTypeName)
 
 		case m.Captures["alias.def"] != nil:
 			e.emitTypeAlias(m, filePath, fileID, src, result, seenTypeName)
@@ -1108,10 +1108,8 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			continue
 		}
 		importPath, isImport := imports[c.receiver]
-		if isImport && (paramNamesByFunc[callerID][c.receiver] || recvNameByID[callerID] == c.receiver) {
-			// A parameter or receiver hides a name that is only assumed for the import.
-			isImport = goNameBeforeMajorVersion(importPath) != c.receiver
-		}
+		// In a body, a parameter or receiver hides an import of the same name.
+		isImport = isImport && !paramNamesByFunc[callerID][c.receiver] && recvNameByID[callerID] != c.receiver
 		if isImport {
 			target = "unresolved::extern::" + importPath + "::" + c.method
 			edge := &graph.Edge{
@@ -1784,7 +1782,7 @@ func goTypeDoc(src []byte, decl, def *parser.CapturedNode) string {
 // emitTypeDecl handles the generic `type X <body>` form. The body node
 // discriminates struct vs interface vs named primitive — interfaces
 // carry their method-signature set in Meta for structural inference.
-func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *GoExtractor) emitTypeDecl(imports map[string]string, m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	name := m.Captures["typedef.name"].Text
 	if seen[name] {
 		return
@@ -1831,7 +1829,7 @@ func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
 	})
 	if isStruct {
-		emitGoStructFields(body.Node, src, id, name, filePath, fileID, result)
+		emitGoStructFields(imports, body.Node, src, id, name, filePath, fileID, result)
 		// ORM model attribution: emit EdgeModelsTable when the struct
 		// carries gorm tags or embeds gorm.Model. Runs after field
 		// emission so the field metadata is in place for downstream
@@ -1890,7 +1888,7 @@ func isExtendsNewtypeBody(t string) bool {
 // MemberOf edge to its owner type and a Defines edge from the file.
 // Embedded fields (anonymous struct/interface inclusion) emit a single
 // field node named after the embedded type.
-func emitGoStructFields(structNode *sitter.Node, src []byte, ownerID, ownerName, filePath, fileID string, result *parser.ExtractionResult) {
+func emitGoStructFields(imports map[string]string, structNode *sitter.Node, src []byte, ownerID, ownerName, filePath, fileID string, result *parser.ExtractionResult) {
 	if structNode == nil {
 		return
 	}
@@ -1959,14 +1957,18 @@ func emitGoStructFields(structNode *sitter.Node, src []byte, ownerID, ownerName,
 				// the field's MemberOf — gives blast-radius walks
 				// "what types are composed into X" in one hop.
 				if target := canonicalizeGoTypeRef(fieldType); target != "" {
-					result.Edges = append(result.Edges, &graph.Edge{
+					edge := &graph.Edge{
 						From:     ownerID,
 						To:       "unresolved::" + target,
 						Kind:     graph.EdgeComposes,
 						FilePath: filePath,
 						Line:     int(typeNode.StartPoint().Row) + 1,
 						Origin:   graph.OriginASTInferred,
-					})
+					}
+					if path, _ := goParamTypeImport(typeNode, src, target, imports); path != "" {
+						edge.Meta = map[string]any{graph.ParentImportMeta: path}
+					}
+					result.Edges = append(result.Edges, edge)
 				}
 			}
 		}
@@ -2539,20 +2541,17 @@ func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv 
 	if valueCap == nil || valueCap.Node == nil {
 		return
 	}
-	// The query pairs every name with every value. In `a, b := NewA(), NewB()`
-	// only those at the same position belong together, and in `x, err := NewFoo()`
-	// only the first name gets the constructed value.
-	paired := namedPosition(m.Captures["svar.name"].Node) == namedPosition(valueCap.Node)
-	if !paired && valueCap.Node.Parent().NamedChildCount() > 1 {
+	// The query pairs every name with every value. Only those at the same
+	// position belong together: in `a, b := NewA(), NewB()` b is not an A, and
+	// in `x, err := NewFoo()` only x gets the constructed value.
+	if namedPosition(m.Captures["svar.name"].Node) != namedPosition(valueCap.Node) {
 		return
 	}
 	if inferred := inferTypeFromGoExpr(valueCap.Node, src); inferred != "" {
 		tenv[name] = inferred
 		delete(ctorByVar, name)
-		if paired {
-			if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
-				ctorByVar[name] = ctor
-			}
+		if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
+			ctorByVar[name] = ctor
 		}
 	}
 }
@@ -2789,6 +2788,17 @@ type funcRange struct {
 	endLine   int
 }
 
+// metaDeclarationLine and metaDeclarationEndLine hold the 1-based lines of the
+// declaration of a method whose reported range is its implementation in the
+// same file (Pascal). A default value is written only in the declaration.
+// metaOverloadRanges holds the lines of the method's other implementations:
+// overloads share one node, whose reported range is the first one.
+const (
+	metaDeclarationLine    = "declaration_line"
+	metaDeclarationEndLine = "declaration_end_line"
+	metaOverloadRanges     = "overload_ranges"
+)
+
 func buildFuncRanges(result *parser.ExtractionResult) []funcRange {
 	var ranges []funcRange
 	for _, n := range result.Nodes {
@@ -2796,6 +2806,16 @@ func buildFuncRanges(result *parser.ExtractionResult) []funcRange {
 			ranges = append(ranges, funcRange{
 				id: n.ID, startLine: n.StartLine, endLine: n.EndLine,
 			})
+			if start, ok := n.Meta[metaDeclarationLine].(int); ok {
+				end, _ := n.Meta[metaDeclarationEndLine].(int)
+				ranges = append(ranges, funcRange{id: n.ID, startLine: start, endLine: end})
+			}
+			overloads, _ := n.Meta[metaOverloadRanges].([]map[string]any)
+			for _, o := range overloads {
+				start, _ := o["line"].(int)
+				end, _ := o["end_line"].(int)
+				ranges = append(ranges, funcRange{id: n.ID, startLine: start, endLine: end})
+			}
 		}
 	}
 	return ranges

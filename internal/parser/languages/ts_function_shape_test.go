@@ -149,6 +149,19 @@ func TestTSFunctionShape_ArrayAndPromiseReturnUnwrapped(t *testing.T) {
 	}
 }
 
+func TestTSFunctionShape_ParenthesizedUnionReturn(t *testing.T) {
+	src := `export function load(): (Loaded & Meta) | (Failed & Meta) {
+  return read();
+}
+`
+	_, edges := runTSExtract(t, "src/load.ts", src)
+	targets := edgeTargets(edgesByKind(edges, graph.EdgeReturns))
+	want := []string{"unresolved::Loaded", "unresolved::Meta", "unresolved::Failed"}
+	if !sliceEq(targets, want) {
+		t.Errorf("return type links = %v, want %v", targets, want)
+	}
+}
+
 func TestTSFunctionShape_ArrowFieldNestJsControllerStyle(t *testing.T) {
 	// NestJS controllers and route registries set arrow-shaped fields
 	// inside an object — the params/returns should still get

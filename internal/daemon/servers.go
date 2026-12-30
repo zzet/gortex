@@ -273,7 +273,7 @@ func (c *ServersConfig) Validate() error {
 }
 
 // isSupportedServerURL allows http(s) for TCP and unix:// for socket
-// transports — the same shape gortex server's --bind flag accepts.
+// transports.
 func isSupportedServerURL(u string) bool {
 	switch {
 	case strings.HasPrefix(u, "http://"),

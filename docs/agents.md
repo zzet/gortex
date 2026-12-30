@@ -50,7 +50,7 @@ Checkout removal and primary changes are destructive administration. Preview pri
 | `pi`            | `.pi/settings.json` (`packages`) + `.pi/gortex.json` sidecar, or `~/.pi/agent/settings.json` + `~/.pi/agent/extensions/gortex.json`; `AGENTS.md` communities block only when `--skills` | both | https://github.com/gortexhq/pi#readme |
 | `vscode`        | `.vscode/mcp.json` (`servers` key, 1.102+), `.github/copilot-instructions.md` communities block | project    | https://code.visualstudio.com/docs/copilot/chat/mcp-servers         |
 | `windsurf`      | `~/.codeium/mcp_config.json`, `.windsurfrules` communities block                                | both       | https://docs.windsurf.com/plugins/cascade/mcp                       |
-| `zed`           | OS-specific `settings.json` (`context_servers`), `.rules` communities block                     | both       | https://zed.dev/docs/ai/mcp                                         |
+| `zed`           | `~/.config/zed/settings.json` (`context_servers`), `.rules` communities block                   | both       | https://zed.dev/docs/ai/mcp                                         |
 
 Mode legend: **project** writes inside the repo (`gortex init` only);
 **user** writes under `$HOME` (`gortex install` only); **both** means
@@ -134,6 +134,14 @@ Adapters also install that workflow where their host exposes a persistent
 rules, skill, or extension surface; the wording names only the 21 public tools
 and the exact `gortex call` fallback. Codebase-derived community routing still
 lives in per-repo instruction files because it is workspace-specific.
+
+### Verifying batch writes
+
+Claude Code, OpenCode and Antigravity can omit MCP result metadata. With
+matching local Gortex hooks and server support, a one-use receipt lets the
+hook verify the original batch without relying on the text the model sees.
+A failed batch, preview or replay cannot claim a file just because it was
+already dirty. The hook does not stage changes or retry the write.
 
 ## Compact MCP surface
 
@@ -333,6 +341,20 @@ the one older releases wrote (PreCompact hooks of your own are kept). The
 `gortex hook` handler still accepts the event from an install that has not
 been refreshed; it records telemetry and deliberately emits nothing.
 
+PostToolUse also runs after a native `Edit`, `Write` or `MultiEdit`, in every
+hook mode. When the edit changed how many arguments a Go function or method
+takes, it names the calls in the same repository that no longer match, for
+example `Greet now takes 2 arguments; 2 calls don't match: main.go:5 (passes 1),
+main.go:8 (passes 1)`. It re-reads the calling files, so calls already updated
+are not listed. A method call is named only when the calling file shows the
+receiver's type or a language server resolved it. A call in a file that is never
+built together with the edited one, such as a Windows file after an edit to a
+Unix one, is left out. The hook says nothing about a call it cannot judge from
+syntax, such as `Greet(f())`, or when the answer takes longer than 300 ms, so
+silence does not mean every call still compiles.
+An installation from before this check needs `gortex install` again: the
+matcher that starts the hook after an edit lives in the installed settings.
+
 Stop carries the post-turn diagnostics briefing (test targets, guards, dead
 code, coverage and contract findings for the session's uncommitted edits).
 It is informational: it asks for no reply, and a session gets it only when
@@ -408,8 +430,8 @@ PostToolUse and Stop, each running `gortex hook --agent=antigravity
 --event=<event>`; `--hook-mode` is honoured), the rule block in
 `~/.gemini/config/plugins/gortex/rules/AGENTS.md`, and the curated
 skills under `~/.gemini/config/skills/`. PreToolUse matches every tool;
-PostToolUse matches MCP calls only, since it just watches Gortex
-localization results. A `"enabled": false` you set on the `gortex` hook
+PostToolUse matches MCP calls only, to check Gortex localization results
+and verify committed batch edits. An `"enabled": false` on the `gortex` hook
 entry is kept across re-installs.
 
 Antigravity's MCP config has no working-directory field, so `gortex
@@ -511,9 +533,13 @@ Current Codex hook coverage:
 | Bash `PreToolUse` | Advises by default; `deny` hard-blocks graph-detectable fallback reads/searches; `rewrite` converts only an unambiguous indexed `cat <source>` into the exact public `gortex call read` mirror. Compound or ambiguous commands remain advisory. A shell command that would *rewrite* indexed source — `sed -i` / `perl -pi`, a `>` / `>>` redirect, `tee`, or an inline interpreter script opening the path for writing (or reading it and writing it back) — gets the same redirect Edit and Write get, escalating to a hard block under `GORTEX_HOOK_BLOCK_EDIT`. Writing a path the daemon does not know is a new file and passes through. Inline Python (`python3 -c`, a `python3 - <<EOF` heredoc, also behind `uv run` / `env` / `timeout` and, for inline scripts and nested shells only, `exec` / `nohup` / `setsid` / `nice` / `command` / `nvm exec` / `direnv exec` — not `chroot` or other roots/hosts) is parsed with the tree-sitter Python grammar: a script that opens an indexed source file — by literal path, or through a variable holding one — gets the verdict Read gets, and a script that reads a file and writes it back is an edit and gets the shell-write answer above; `os.open` with literal read-only `os.O_*` flags is a read, and with write flags gets the shell-write answer unless the rest of the command is denied. A command run as text — the `-c` string of `bash` / `sh` / `dash` / `zsh`, or a literal command line passed to `os.system`, `os.popen` or `subprocess` — gets the whole Bash answer, one level deep, where its working directory is known. A script that walks a literal directory and reads the files it finds gets the deny Grep with that `path:` gets when the daemon reports source under it. Only the loops agents write for this are matched, whole: `for root, dirs, files in os.walk(…)` with one `for f in files`, `for f in os.listdir(…)`, or `for p in glob.glob(…)` / `Path(…).rglob(…)`, with optional `'.git' in root` prunes and an optional `endswith` filter (or one `and` a test on the file's contents), where the file's name and path are only built into the path, read, printed or filtered. As with Grep's `glob`, a walk filtered to docs or data passes; so does any other loop shape, a script that writes a path it builds (a codemod is an edit), and one that only lists names. A standalone syntax check (`ast.parse(open(p).read())` whose result is discarded), data files, paths outside the tracked repos, scripts that do not parse, and other interpreters pass through; so does a relative path after a `cd`, a `chdir`, or a launcher option (`env -C`, `uv run --directory`) the hook cannot follow. |
 | Gortex MCP `read` `PreToolUse` | Advises broad file/editing-context reads by default; `deny` blocks them; `rewrite` preserves the request and adds `options.compress_bodies=true`. Selector-driven reads with no explicit operation are covered. |
 | Bash `PostToolUse` | Adds graph context for grep/search, source reads, and conservative file-list shapes: `find -name`, `fd`, `ls`, `tree -fi`, and `git ls-files`; bounded `sed`/`awk` reads get file graph context. Execution-capable or ambiguous forms are no-ops. |
-| `apply_patch` `PostToolUse` | Runs `detect_changes`, extracts affected symbol IDs, then reports tests, guards, and contracts. The completed mutation is never rolled back by the hook. Codex payloads carry no `session_id`, so this path reports the whole working tree with an explicit label instead of attributing the diff to the session. |
+| Gortex `edit.batch` and `batch_edit` | The default advisory install does not request evidence automatically. Explicit `commit_evidence` requests keep their chosen version. In `rewrite` mode, Gortex can add `v2` for a trusted local server advertising support. When evidence is requested, Gortex checks the file on disk and reconstructs the original in memory before crediting the session. Otherwise it records the intended paths, not verified changes. Previews and status lookups record neither. |
+| `apply_patch` and single-file Gortex edits | Records the targets at `PreToolUse` so they remain in scope alongside verified batches. These path records do not verify individual changes. |
+| `apply_patch` `PostToolUse` | Runs `detect_changes`, extracts affected symbol IDs, then reports tests, guards, and contracts. The completed mutation is never rolled back by the hook. If the host omits `session_id`, the report covers the whole working tree and says so. |
 | `UserPromptSubmit` | Re-surfaces prompt-relevant indexed symbols on every turn so long sessions do not rely on the initial reminder alone. |
 | `gortex init --hooks-only` | Refreshes Codex hooks without rewriting the MCP server config, `AGENTS.md`, or other adapter surfaces. |
+
+**Batch rewrite permissions:** Codex requires an explicit `allow` with rewritten input. Gortex only adds evidence in `acceptEdits`, `auto` or `bypassPermissions` mode. This gives the hook's approval, not just a hint. Codex can still require separate MCP tool approval. To leave approval entirely to Codex, keep the advisory default and request `commit_evidence` explicitly.
 
 Postures:
 
@@ -672,21 +698,48 @@ Lifecycle hooks and read-only graph subagents live in the external
 omp plugin install github:gortexhq/ohmypi
 ```
 
+In OMP's `bash` tool, run `mcp-gortex <command> --help` for arguments,
+for example `mcp-gortex explore --help`. To send the full argument object:
+
+```bash
+mcp-gortex explore -j '{"operation":"task","task":"Trace the configuration loader"}'
+```
+
+In JavaScript `eval`, the equivalent is
+`await gortex.explore({operation:"task",task:"Trace the configuration loader"})`
+(see `help://eval/gortex`). If your version lists individual MCP tools instead,
+use those names directly. MCP tool identifiers are not shell commands.
+
 ### opencode
 
 The MCP config is written to a root `opencode.json` (or merged into an
 existing `opencode.json` / `opencode.jsonc`) — the files OpenCode
 actually reads. It does **not** read `.opencode/config.json`, which
-Gortex wrote historically. OpenCode's schema also differs from the
-canonical form: top-level `mcp.<name>` (not `mcpServers`), `command` is
-an array, env key is `environment`, plus a `$schema` pointer at
-`https://opencode.ai/config.json`.
+Gortex wrote historically. Project files always use `mcp.gortex` so
+teammates on OpenCode 1 and 2 can share them.
+
+In the user config, `gortex install` uses `mcp.gortex` on OpenCode 1.
+On OpenCode 2 it registers `mcp.servers.gortex` with `codemode: false`
+for direct calls, retaining custom commands, environment variables and
+disabled status when migrating an existing server. An `enabled` override
+without a server `type` stays in place. Global uninstall recognizes both
+layouts.
+
+**OpenCode 2:** use the same executable for the server and hook. Keep just
+one registration; the hook cannot verify which server ran an ambiguous call.
+OpenCode 2 loads plugins from both `plugin/` and `plugins/`, so the
+installed `~/.config/opencode/plugin/gortex.js` works as it is. For a plugin
+file you add yourself, OpenCode prefers `plugins/`; you can also put it in a
+local plugin directory as `index.js` and list the directory in `plugins`. See [MCP servers](https://opencode.ai/docs/mcp-servers/) and
+[plugin loading](https://opencode.ai/docs/plugins/).
 
 ### openclaw
 
 Config lives at `~/.openclaw/openclaw.json`. OpenClaw advertises
 JSON5 but accepts strict JSON, which is what we emit. Servers go
-under `mcp.servers.<name>`.
+under `mcp.servers.<name>`. A file with JSON5 beyond comments and
+trailing commas, such as unquoted keys, is left as it is; setup then
+names the entry to add by hand.
 
 ### pi
 
@@ -714,17 +767,23 @@ presence, so stdio servers don't need a type field.
 
 **Path changed in 2026.** Current canonical path is
 `~/.codeium/mcp_config.json`. The legacy
-`~/.codeium/windsurf/mcp_config.json` is left in place unless
-`--force` is passed, which removes it as part of the migration.
+`~/.codeium/windsurf/mcp_config.json` is left in place. `--force`
+removes only the `gortex` entry from it and keeps your other servers.
+If nothing else is left, the file is moved to a `.bak-<time>` backup.
 
 ### zed
 
 Zed calls its MCP registry `context_servers`, not `mcpServers`.
 Settings file is platform-specific:
 
-- macOS: `~/Library/Application Support/Zed/settings.json`
-- Linux: `~/.config/zed/settings.json`
+- macOS: `~/.config/zed/settings.json`
+- Linux: `$XDG_CONFIG_HOME/zed/settings.json` (defaulting to `~/.config/zed/settings.json`)
 - Windows: `%APPDATA%\Zed\settings.json`
+
+On macOS, an older Gortex release wrote to
+`~/Library/Application Support/Zed/settings.json`. Setup removes the
+`gortex` entry from that legacy file and deletes the file when nothing
+else is left in it.
 
 Each entry takes `source: "custom"` alongside the usual
 `command/args/env`.
@@ -734,6 +793,9 @@ Each entry takes `source: "custom"` alongside the usual
 - **Config file malformed**: If an adapter finds invalid JSON/TOML
   it writes a `.bak` sibling before replacing the file with the
   merged result. Check alongside the original.
+- **Comments are gone**: Setup writes plain JSON. If it merged into a
+  settings file with comments (Zed, VS Code, OpenClaw, Gemini CLI,
+  `.jsonc`), the original is next to it as `.bak-<time>`.
 - **Hook command points at `/tmp/…`**: `gortex init` heals stale
   ephemeral paths automatically on re-run.
 - **"Already configured" but tools missing**: re-run with

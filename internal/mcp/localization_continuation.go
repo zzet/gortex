@@ -56,6 +56,10 @@ func localizationContinuationChildExpired(parent, child context.Context) bool {
 	if _, ok := parent.Value(localizationContinuationAcceptanceKey{}).(*localizationContinuationAcceptance); !ok {
 		return false
 	}
+	return receiptDeadlineExpired(child)
+}
+
+func receiptDeadlineExpired(child context.Context) bool {
 	deadline, ok := child.Deadline()
 	return child.Err() != nil || (ok && !time.Now().Before(deadline))
 }

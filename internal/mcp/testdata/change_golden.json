@@ -511,6 +511,11 @@
         "path": "internal/beta/c.go"
       }
     ],
+    "impact_seed_ids": [
+      "internal/alpha/a.go::Alpha",
+      "internal/alpha/b.go::Beta",
+      "internal/beta/c.go::Gamma"
+    ],
     "inferred_count": 0,
     "lower_bound": false,
     "reach_mode": "index",
@@ -537,6 +542,7 @@
       "seed_symbols": 0
     },
     "file_changes": [],
+    "impact_seed_ids": [],
     "note": "ignored files are not observed; staged and compare scopes read tracked git diff entries only",
     "repo": "",
     "repo_root": "$ROOT",
@@ -886,6 +892,27 @@
     "clean": false,
     "errors": [
       "symbol not found: internal/alpha/a.go::Missing"
+    ],
+    "items": [
+      {
+        "checked_callers": 2,
+        "checked_impls": 0,
+        "index": 0,
+        "status": "violation",
+        "symbol_id": "internal/alpha/a.go::Alpha",
+        "violations": 2
+      },
+      {
+        "checked_callers": 0,
+        "checked_impls": 0,
+        "errors": [
+          "symbol not found: internal/alpha/a.go::Missing"
+        ],
+        "index": 1,
+        "status": "not_found",
+        "symbol_id": "internal/alpha/a.go::Missing",
+        "violations": 0
+      }
     ],
     "return_usage": [
       {

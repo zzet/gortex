@@ -11,7 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/parser/tsitter/typescript"
 )
 
-// tsQAll is one tree-sitter query with 13 alternation patterns covering
+// tsQAll is one tree-sitter query with alternation patterns covering
 // everything the TypeScript extractor needs at the root of a file. One
 // query = one tree walk per Extract call, down from 14 walks in the
 // per-query-per-call design. Each pattern uses a disjoint set of
@@ -23,6 +23,9 @@ import (
 const tsQAll = `
 [
   (function_declaration
+    name: (identifier) @func.name) @func.def
+
+  (generator_function_declaration
     name: (identifier) @func.name) @func.def
 
   (ambient_declaration
@@ -43,7 +46,7 @@ const tsQAll = `
         (as_expression (as_expression (parenthesized_expression (arrow_function) @arrow.body)))
         (satisfies_expression (arrow_function) @arrow.body)
         (satisfies_expression (parenthesized_expression (arrow_function) @arrow.body))
-      ])) @arrow.def
+      ]) @arrow.binding) @arrow.def
 
   (pair
     key: (property_identifier) @objfn.name
@@ -255,9 +258,9 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	// post-pass can disambiguate generic pub/sub method names and infer
 	// the broker transport.
 	var importPaths []string
-	// namedImports maps local named-import bindings to their module path
+	// namedImports maps local named-import bindings to their module and export
 	// so bare static receivers (`Buffer.from`) can carry import evidence.
-	namedImports := map[string]string{}
+	namedImports := map[string]jsNamedImport{}
 	// classCarries accumulates (class_declaration node, classID) pairs
 	// as they're matched, so the post-pass can run a single
 	// walkClassMembers per class — covering @Inject consumer edges,
@@ -784,6 +787,7 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	captureExpressInlineHandlers(result, root, filePath, src)
 	captureReactContextRefs(result, root, filePath, src)
 	captureVueSFCImportRefs(result, root, filePath, fileID, src)
+	stampJSParentImports(result.Edges, namedImports)
 	return result, nil
 }
 
@@ -814,7 +818,7 @@ func (e *TypeScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNod
 	if !ok {
 		return
 	}
-	meta := map[string]any{"signature": fmt.Sprintf("function %s()", name)}
+	meta := headerMeta("typescript", jsFunctionHeader(def.Node, src), def.Node, src)
 	docRow, exported := tsDocStartRow(def)
 	if doc := ExtractDocAbove(src, docRow, DocLangBlockStar); doc != "" {
 		meta["doc"] = doc
@@ -874,7 +878,8 @@ func (e *TypeScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID s
 	if !ok {
 		return ""
 	}
-	meta := map[string]any{"signature": fmt.Sprintf("const %s = () =>", name)}
+	arrow := m.Captures["arrow.body"].Node
+	meta := headerMeta("typescript", jsArrowBindingHeader(def.Node, m.Captures["arrow.binding"].Node, arrow, src), arrow, src)
 	docRow, exported := tsDocStartRow(def)
 	if doc := ExtractDocAbove(src, docRow, DocLangBlockStar); doc != "" {
 		meta["doc"] = doc
@@ -935,7 +940,8 @@ func (e *TypeScriptExtractor) emitArrowField(m parser.QueryResult, filePath, fil
 	// file by suffixing the start line. Cheap, deterministic, keeps
 	// the human-readable name visible as Node.Name.
 	id := fmt.Sprintf("%s::%s@%d", filePath, name, def.StartLine+1)
-	meta := map[string]any{"signature": fmt.Sprintf("%s: () =>", name)}
+	value := def.Node.ChildByFieldName("value")
+	meta := headerMeta("typescript", name+": "+jsArrowHeader(value, src), value, src)
 	if storeFactory != "" {
 		meta["store_factory"] = storeFactory
 		meta["store_member"] = prop
@@ -1170,16 +1176,15 @@ func emitTSInterfaceMethodNodes(ifaceNode *sitter.Node, src []byte, ifaceName, i
 			ID: methodID, Kind: graph.KindMethod, Name: name,
 			FilePath: filePath, StartLine: startLine + 1, EndLine: int(member.EndPoint().Row) + 1,
 			Language: "typescript",
-			Meta: map[string]any{
-				"receiver":     ifaceName,
-				"iface_member": true,
-				// A signature only: the dead-code report must not call it
-				// dead for having no caller of its own.
-				"bodyless": true,
-				// Interface members carry no accessibility modifier; they are public.
-				"visibility": VisibilityPublic,
-			},
+			Meta:     headerMeta("typescript", jsFunctionHeader(member, src), member, src),
 		}
+		node.Meta["receiver"] = ifaceName
+		node.Meta["iface_member"] = true
+		// A signature only: the dead-code report must not call it dead for
+		// having no caller of its own.
+		node.Meta["bodyless"] = true
+		// Interface members carry no accessibility modifier; they are public.
+		node.Meta["visibility"] = VisibilityPublic
 		if rt := extractTSMethodReturnType(member, src); rt != "" {
 			node.Meta["return_type"] = rt
 		}
@@ -1542,8 +1547,9 @@ func (e *TypeScriptExtractor) emitMethod(m parser.QueryResult, filePath string, 
 		ID: methodID, Kind: graph.KindMethod, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
 		Language: "typescript",
-		Meta:     map[string]any{"receiver": className},
+		Meta:     headerMeta("typescript", jsFunctionHeader(def.Node, src), def.Node, src),
 	}
+	node.Meta["receiver"] = className
 	if rt := extractTSMethodReturnType(def.Node, src); rt != "" {
 		node.Meta["return_type"] = rt
 	}
@@ -1618,7 +1624,7 @@ func (e *TypeScriptExtractor) emitObjectLiteralMethod(m parser.QueryResult, file
 		name = owner + "." + member
 	}
 	id = fmt.Sprintf("%s::%s@%d", filePath, name, def.StartLine+1)
-	meta := map[string]any{"signature": fmt.Sprintf("%s()", name)}
+	meta := headerMeta("typescript", jsObjectMethodHeader(def.Node, m.Captures["method.name"].Node, name, src), def.Node, src)
 	if storeFactory != "" {
 		meta["store_factory"] = storeFactory
 		meta["store_member"] = member

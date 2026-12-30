@@ -89,3 +89,10 @@ func TestKiroMigratesLegacyOwnedInstructions(t *testing.T) {
 		t.Fatalf("legacy steering was not migrated:\n%s", got)
 	}
 }
+
+// TestKiroRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestKiroRejectsWrongTypedMCPServers(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, mcpConfigPath(env), agents.ApplyOpts{})
+}

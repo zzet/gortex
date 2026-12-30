@@ -33,6 +33,9 @@ func detectDiffError(err error, repoRoot string) *mcp.CallToolResult {
 	return mcp.NewToolResultError(err.Error())
 }
 
+const detectWaitOptions = `require_fresh:true, freshness_scope:"relations" and a future RFC3339 wait_deadline`
+const detectWaitHint = "For current symbols, repeat this call with " + detectWaitOptions + "."
+
 func (s *Server) registerAnalysisTools() {
 	s.addTool(
 		mcp.NewTool("get_communities",
@@ -64,14 +67,16 @@ func (s *Server) registerAnalysisTools() {
 
 	s.addTool(
 		mcp.NewTool("detect_changes",
-			mcp.WithDescription("Map Git changes to symbols and analyze impact. Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
+			mcp.WithDescription("Map Git changes to symbols and impact; wait using after_receipt or after_transaction. Check changed_files even without symbols. Only unstaged/all include untracked; ignored files are excluded."),
 			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
 			mcp.WithString("path", mcp.Description("One literal file in the selected working tree (either path of a rename).")),
 			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main). Omit scope or set it to compare.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix or path (multi-repo mode); defaults to the lone tracked repo or the session's cwd-bound repo")),
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
-			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
+			mcp.WithNumber("offset", mcp.Description("Skip affected rows in depth order; page by_depth with limit.")),
 			mcp.WithNumber("limit", mcp.Description("Max affected rows to return in by_depth (default 100). by_depth_counts always reports the full per-depth totals.")),
+			mcp.WithString("after_receipt", mcp.Description("Wait for mutation_receipt or reindex_receipt (5s or wait_deadline).")),
+			mcp.WithString("after_transaction", mcp.Description("Wait for a batch transaction_id instead.")),
 			mcp.WithString("answer_deadline", mcp.Description("Opt-in RFC3339 deadline: past it, return a partial (complete:false, files_pending:true) and cancel. Set after wait_deadline.")),
 			withCompactParam(),
 		),
@@ -93,7 +98,7 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithString("query", mcp.Description("Literal substring (case-sensitive) to search for — or a regular expression when regexp=true.")),
 			mcp.WithBoolean("regexp", mcp.Description("Treat query as a regular expression instead of a literal substring. An invalid pattern is returned as a tool error. Default false.")),
 			mcp.WithNumber("limit", mcp.Description("Max matching lines to return (default 100, capped at 1000). A bound result sets _truncated_by_limit.")),
-			mcp.WithString("path", mcp.Description("Restrict matches to one or more sub-paths (comma-separated) -- a monorepo-service slice. Anchored, slash-segment-boundary prefixes relative to the repo root.")),
+			mcp.WithString("path", mcp.Description(searchPathDescription)),
 			mcp.WithString("repo", mcp.Description("Restrict matches to a single repository prefix.")),
 			mcp.WithString("project", mcp.Description("Restrict matches to repositories in a specific project.")),
 			mcp.WithString("workspace", mcp.Description("Restrict matches to the active workspace slug; daemon sessions may only name their own workspace.")),
@@ -391,6 +396,25 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	if err != nil {
 		return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: err.Error()}), nil
 	}
+	if detectPublicationRequested(req) {
+		publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication)
+		if publication == nil {
+			// Embedded handlers can run without request middleware. Never wait
+			// through an already selected reader on that path.
+			if requestViewFromContext(ctx) != nil {
+				return invalidDetectPublication("publication must be awaited before view selection"), nil
+			}
+			var refusal *mcp.CallToolResult
+			publication, refusal = s.prepareDetectPublication(ctx, req, takeRequestFreshness(&req))
+			if refusal != nil {
+				return refusal, nil
+			}
+			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
+		}
+		if target != publication.target || !s.detectPublicationScopeCurrent(ctx) {
+			return invalidDetectPublication("selected repository or checkout changed during the publication wait"), nil
+		}
+	}
 	if result, answered := s.detectChangesByDeadline(ctx, req, target); answered {
 		return result, nil
 	}
@@ -451,8 +475,12 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	budget := newDetectBudget(ctx)
 	control := checkoutControlFromContext(ctx)
 	checkoutScoped := control != nil && control.CheckoutScoped
+	publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication)
 	var freshness requestFreshness
-	if !checkoutScoped {
+	if publication != nil {
+		freshness = publication.freshness
+		budget.add(detectPhaseFreshness, publication.waited)
+	} else if !checkoutScoped {
 		// Capture the admitted deadline before Git discovery or diffing can outlast it.
 		freshness = takeRequestFreshness(&req)
 	}
@@ -467,7 +495,13 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	var relationsBy time.Time
 	var diff *analysis.DiffResult
 	var err error
-	if checkoutScoped {
+	if publication != nil && publication.status != mutationGraphFresh {
+		// The requested write did not publish. Only Git can answer.
+		pending = publication.status == mutationGraphPending
+		if !pending {
+			freshnessErr = fmt.Errorf("requested publication %s", publication.status)
+		}
+	} else if checkoutScoped {
 		started := time.Now()
 		pending, freshnessErr = s.mutationFreshnessSummaryForRepos(ctx, repoPrefix)
 		budget.record(detectPhaseFreshness, started)
@@ -490,6 +524,15 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 				return label.requireFreshError(), nil
 			}
 		}
+		if freshness.requireFresh {
+			// The witnesses taken before the handler predate this wait: an edit
+			// published during it would void them, although the read below
+			// starts from the graph that holds it.
+			var release func()
+			if ctx, release = s.captureExplicitFreshness(ctx, req); release != nil {
+				defer release()
+			}
+		}
 	}
 	if diff == nil {
 		diff, err = s.detectGitDiff(ctx, budget, target, scope, baseRef)
@@ -497,8 +540,13 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			return detectDiffError(err, repoRoot), nil
 		}
 	}
-	var unjoined []string
+	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
+	var unjoined, symbolIDs []string
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
+		result["impact_seed_ids"] = symbolIDs
+		if len(diff.PartialFiles) != 0 {
+			markPartialVerusImpact(result, diff.PartialFiles)
+		}
 		if target.file != "" {
 			result["target_file"] = target.file
 		}
@@ -516,8 +564,12 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			result["barrier_wait_ms"] = label.waited.Milliseconds()
 			label.apply(result)
 			budget.add(detectPhaseFreshness, label.waited)
+			if label.state == "pending" {
+				result["detail"] = detectWaitHint
+			}
 		}
 		result["timings_ms"] = budget.timingsMS()
+		publication.apply(result, graphStatus == "pending" || label.state == "pending")
 		var res *mcp.CallToolResult
 		var err error
 		if isCompact(req) {
@@ -528,11 +580,13 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			res, err = s.respondJSONOrTOON(ctx, req, result)
 		}
 		res = label.decorate(res)
+		if err == nil && !checkoutScoped && freshness.requireFresh && !isCompact(req) && label.state == "" && result["complete"] == true {
+			res = s.proveConsumerFreshness(ctx, req, freshness, symbolIDs, keys, label.waited, res)
+		}
 		s.logDetect(repoPrefix, scope, result, budget)
 		return res, err
 	}
 	reader := s.readerFor(ctx)
-	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
 	if graphStatus != "ready" {
 		// Git can still report file changes, but stale/base symbols must not
 		// impersonate the selected checkout's changed symbols or impact.
@@ -578,10 +632,13 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	if fileChanges == nil {
 		fileChanges = []analysis.FileChange{}
 	}
-	// Run impact analysis strictly on tracked changed symbols: untracked files
-	// are reported in changed_files/file_changes/changed_symbols but never
-	// seed impact traversal or relation-freshness waits.
-	symbolIDs := diffPrediction(repoPrefix, diff).impactIDs
+	// Without a graph reader the Git diff is file-only, so there are no seeds.
+	// Untracked files and symbols stay in the inventory but never seed the
+	// impact walk or relation-freshness waits.
+	symbolIDs = comp.impactIDs
+	if symbolIDs == nil {
+		symbolIDs = []string{}
+	}
 	counts := func(affected int) map[string]int {
 		return map[string]int{
 			"repos":        1,
@@ -592,6 +649,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		}
 	}
 	if graphStatus != "ready" {
+		if graphStatus == "pending" && !requestBoolArg(&req, requireFreshArgName) {
+			graphDetail += ". " + detectWaitHint
+		}
 		return respond(map[string]any{
 			"changed_symbols": []any{}, "changed_files": changedFiles, "file_changes": fileChanges,
 			"risk": "UNKNOWN", "complete": false, "graph_status": graphStatus,
@@ -823,19 +883,29 @@ func (s *Server) tryImpactAnalysisSnapshots() (*analysis.CommunityResult, *analy
 
 type impactTargetFileKey struct{}
 
-func withImpactTargetFile(ctx context.Context, path string) context.Context {
-	if path == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, impactTargetFileKey{}, path)
+func withImpactTargetFile(ctx context.Context, selected fileSymbols) context.Context {
+	return context.WithValue(ctx, impactTargetFileKey{}, selected)
 }
 
-func impactTargetFileFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
+func impactTargetFileFromContext(ctx context.Context) fileSymbols {
+	selected, _ := ctx.Value(impactTargetFileKey{}).(fileSymbols)
+	return selected
+}
+
+// Keep known dependents and any observed elevated risk. A file-only
+// result is not proof that unsupported Verus declarations have no users.
+func markPartialVerusImpact(result map[string]any, files []string) {
+	result["partial_files"] = capStrings(files, detectMaxUnjoinedFiles)
+	result["complete"] = false
+	result["lower_bound"] = true
+	const note = "Verus declaration coverage is incomplete; inspect the changed source and check references with the language server."
+	switch fmt.Sprint(result["risk"]) {
+	case "NONE", "LOW":
+		result["risk"] = riskUnknown
+		result["summary"] = note
+	default:
+		result["summary"] = fmt.Sprint(result["summary"]) + " " + note
 	}
-	path, _ := ctx.Value(impactTargetFileKey{}).(string)
-	return path
 }
 
 const maxProjectedUntrackedDetectFiles = 8
@@ -967,13 +1037,14 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 		walkCtx = reach.WithCoordinationDeadline(walkCtx, deadline)
 	}
-	if impactTargetFileFromContext(ctx) == "" {
+	target := impactTargetFileFromContext(ctx)
+	if target.File == "" {
 		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {
 			return refusal, nil
 		}
 	}
 	impact := analysis.AnalyzeImpactContext(walkCtx, impactReader, ids, communities, processes)
-	if targetFile := impactTargetFileFromContext(ctx); targetFile != "" && strings.HasSuffix(strings.ToLower(targetFile), ".vue") {
+	if targetFile := target.File; targetFile != "" && strings.HasSuffix(strings.ToLower(targetFile), ".vue") {
 		analysis.IncludeFileImporterTestsContext(walkCtx, impactReader, impact, targetFile)
 	}
 	if waits.cutShort() && ctx.Err() == nil {
@@ -1067,6 +1138,9 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 	result["risk"] = impact.Risk
 	result["summary"] = impact.Summary
+	if target.Partial {
+		markPartialVerusImpact(result, []string{target.File})
+	}
 
 	// Only diagnose an exact zero, after any contract upgrade. Optional
 	// evidence can strengthen the warning but cannot change completeness.

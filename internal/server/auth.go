@@ -53,9 +53,28 @@ func WithAuthFunc(h http.Handler, tokenFn func() string) http.Handler {
 			h.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Set("WWW-Authenticate", `Bearer realm="gortex"`)
-		WriteJSONError(w, http.StatusUnauthorized, "missing or invalid bearer token")
+		writeAuthError(w)
 	})
+}
+
+// RequireAuthFunc authenticates every request before invoking h. An absent
+// token source or a temporarily empty token denies access to protected routes.
+// Public health and CORS preflight responses belong outside this wrapper.
+func RequireAuthFunc(h http.Handler, tokenFn func() string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tokenFn != nil {
+			if token := tokenFn(); token != "" && authMatches([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) {
+				h.ServeHTTP(w, r)
+				return
+			}
+		}
+		writeAuthError(w)
+	})
+}
+
+func writeAuthError(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="gortex"`)
+	WriteJSONError(w, http.StatusUnauthorized, "missing or invalid bearer token (for the Gortex daemon, see `gortex daemon status`)")
 }
 
 // authMatches does a constant-time comparison to defeat timing attacks

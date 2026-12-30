@@ -432,6 +432,9 @@ func (s *Server) handleCompareBranches(ctx context.Context, req mcp.CallToolRequ
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	if err := validateCompareQueryKind(kind); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	symID, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil

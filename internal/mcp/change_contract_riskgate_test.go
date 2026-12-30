@@ -37,7 +37,7 @@ func TestRiskGateAckLifecycle(t *testing.T) {
 	t.Setenv("GORTEX_RISK_ACK_TTL", "1h")
 	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "1") // Foo has 1 caller (Bar) -> gated
 	srv, g := setupAPIServer(t)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 
 	var fooID string
 	for _, n := range g.AllNodes() {
@@ -75,6 +75,29 @@ func addRiskGateRows(store graph.Store, id string, kind graph.EdgeKind, rows, so
 	store.AddBatch(nodes, edges)
 }
 
+func TestChangeContractDistinguishesResultCapFromCutLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows int
+		want string
+	}{
+		{"display only", 51, "capped at 50 per depth"},
+		{"read and display", 5001, "lookup was incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := gateServer(t, graph.New())
+			addRiskGateRows(srv.graph, "Target", graph.EdgeCalls, tc.rows, 51)
+			env := contractEnvelope(t, srv, map[string]any{"source": "symbols", "symbols": "Target"})
+			require.Equal(t, verdictWarn, env.Verdict)
+			require.Equal(t, true, env.Blast["lower_bound"])
+			require.Equal(t, float64(50), env.Blast["total_affected"])
+			require.True(t, slices.ContainsFunc(env.Reasons, func(r changeReason) bool {
+				return r.Family == "impact_incomplete" && strings.Contains(r.Message, tc.want)
+			}), "expected %q in %+v", tc.want, env.Reasons)
+		})
+	}
+}
+
 func TestRiskGateAckLifecycleScanLimits(t *testing.T) {
 	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "2")
 	t.Setenv("GORTEX_RISK_ACK_TTL", "1h")
@@ -87,7 +110,7 @@ func TestRiskGateAckLifecycleScanLimits(t *testing.T) {
 			} else {
 				srv = gateServer(t, graph.New())
 			}
-			srv.memories = newMemoryManager("", "")
+			srv.memories = newMemoryManager("", "", nil)
 			for _, tc := range []struct {
 				id                      string
 				kind                    graph.EdgeKind
@@ -132,7 +155,7 @@ func TestRiskGateAckLifecycleSharedBudget(t *testing.T) {
 	addRiskGateRows(g, "First", graph.EdgeCalls, analysis.ImpactNeighborLimit, 2)
 	addRiskGateRows(g, "Second", graph.EdgeCalls, 1, 1)
 	srv := gateServer(t, g)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 	// A stale review of Second and a fresh review merely mentioning Gone
 	// must not clear either target when the first target exhausts the scan.
 	srv.memories.store.Entries = []persistence.MemoryEntry{
@@ -219,7 +242,7 @@ func riskGateMetricsServer(t *testing.T) (*Server, *riskGateMetricsStore, string
 	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "2")
 	t.Setenv("GORTEX_RISK_ACK_TTL", "1h")
 	srv, store := newEmptySQLiteBackedServer(t)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 	addRiskGateRows(store, "Hub", graph.EdgeCalls, 2, 2)
 	addRiskGateRows(store, "Low", graph.EdgeCalls, 1, 1)
 	srv.analysisMu.Lock()
@@ -383,7 +406,7 @@ func TestRiskGateReadFailuresRefuseFreshAck(t *testing.T) {
 	g := graph.New()
 	addRiskGateRows(g, "Hub", graph.EdgeCalls, 1, 1)
 	srv := gateServer(t, g)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 	ackRiskSymbols(t, srv, "Hub")
 	p := &prediction{impactIDs: []string{"Hub"}, nodes: []*graph.Node{g.GetNode("Hub")}}
 	requireRiskGateReason(t, srv.riskGateReasons(t.Context(), p, changeRisk{}), "Hub", "info")
@@ -424,7 +447,7 @@ func TestRiskGateOffByDefault(t *testing.T) {
 	t.Setenv("GORTEX_RISK_GATE", "")
 	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "1")
 	srv, g := setupAPIServer(t)
-	srv.memories = newMemoryManager("", "")
+	srv.memories = newMemoryManager("", "", nil)
 
 	var fooID string
 	for _, n := range g.AllNodes() {

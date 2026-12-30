@@ -45,7 +45,7 @@ func TestTrackRepository_WorktreeAutoInstance(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(wt, "feature.go"),
 		[]byte("package lib\n\nfunc Feature() {}\n"), 0o644))
 
-	prefix, status := trackRepoPrefix(t, srv, map[string]any{"path": wt})
+	prefix, status := trackRepoPrefix(t, srv, map[string]any{"path": wt, "as_worktree": true})
 	assert.Equal(t, "tracked", status)
 	assert.Equal(t, "oas-orm@task-ws", prefix, "worktree must get a derived instance prefix")
 

@@ -136,40 +136,6 @@ type UnresolvedEdgePager interface {
 	ReadUnresolvedEdgePage(ctx context.Context, scan UnresolvedEdgeScan, afterID int64, maxRows, maxBytes int) (UnresolvedEdgePage, error)
 }
 
-// Store is the persistence-and-query backend the rest of gortex sees
-// behind the *Graph type. The only implementation today is the
-// in-memory *Graph; future implementations will include an on-disk
-// embedded-DB backend (local single-binary) and a remote network
-// client. The interface is the seam that lets the rest of the
-// codebase be backend-agnostic.
-//
-// The method set deliberately mirrors *Graph's current public API so
-// the codebase compiles unchanged the day this interface lands. A few
-// notes on shape:
-//
-//   - Slice-shaped reads (AllNodes / AllEdges / FindNodesByName / …)
-//     materialise their result in memory — fine for the in-memory
-//     store, but disk / remote backends will want iterator-shaped
-//     variants added alongside as those implementations come online.
-//
-//   - Memory-estimate methods (RepoMemoryEstimate /
-//     AllRepoMemoryEstimates) are inherently in-memory specific; disk
-//     and remote backends return whatever they can compute and callers
-//     treat the result as advisory.
-//
-//   - ResolveMutex() returns a backend-owned mutex that resolver
-//     instances (cross-repo, temporal, external) share to serialise
-//     their edge-mutation passes against each other and against the
-//     indexer's incremental rewrites. A resolve rewrites To / Kind /
-//     Origin on the store's live *Edge values before handing them to
-//     ReindexEdges, so a whole-graph pass that only SCANS edges has to
-//     hold this lock too — the pointers it walks are the same memory.
-//     Every backend needs equivalent
-//     coordination; the in-memory store uses its existing
-//     graph-wide resolveMu, disk backends keep a dedicated mutex
-//     alongside their own write serialisation. The returned pointer
-//     is owned by the store and must not be Unlocked when not held.
-//
 // CurrentGenerationRepoEvicter makes replacement scope explicit for stores
 // that multiplex multiple immutable graph generations in one backend.
 type CurrentGenerationRepoEvicter interface {
@@ -197,6 +163,36 @@ type CheckedEdgeCandidateLookup interface {
 	GetEdgeCandidatesErr(ctx context.Context, endpoints []EdgeEndpoint, sites []EdgeSite) (EdgeCandidateSet, error)
 }
 
+// Store is the persistence-and-query backend the rest of gortex sees
+// behind the *Graph type. It is implemented by the in-memory *Graph and
+// by the SQLite store in store_sqlite. The interface is the seam that
+// lets the rest of the codebase be backend-agnostic.
+//
+// The method set deliberately mirrors *Graph's public API. A few notes
+// on shape:
+//
+//   - Slice-shaped reads (AllNodes / AllEdges / FindNodesByName / …)
+//     materialise their result in memory — fine for the in-memory
+//     store, but disk / remote backends will want iterator-shaped
+//     variants added alongside as those implementations come online.
+//
+//   - Memory-estimate methods (RepoMemoryEstimate /
+//     AllRepoMemoryEstimates) are inherently in-memory specific; disk
+//     and remote backends return whatever they can compute and callers
+//     treat the result as advisory.
+//
+//   - ResolveMutex() returns a backend-owned mutex that resolver
+//     instances (cross-repo, temporal, external) share to serialise
+//     their edge-mutation passes against each other and against the
+//     indexer's incremental rewrites. A resolve rewrites To / Kind /
+//     Origin on the store's live *Edge values before handing them to
+//     ReindexEdges, so a whole-graph pass that only SCANS edges has to
+//     hold this lock too — the pointers it walks are the same memory.
+//     Every backend needs equivalent
+//     coordination; the in-memory store uses its existing
+//     graph-wide resolveMu, disk backends keep a dedicated mutex
+//     alongside their own write serialisation. The returned pointer
+//     is owned by the store and must not be Unlocked when not held.
 type Store interface {
 	// --- Writes -----------------------------------------------------
 
@@ -558,11 +554,10 @@ type BackendResolver interface {
 //     programmer error; backends are free to panic.
 //
 // The in-memory *Graph deliberately does NOT implement BulkLoader —
-// it's already optimal at the per-call path. bbolt and SQLite likewise
-// skip it: their per-call overhead is already amortised by their own
-// internal batching (chunked transactions, prepared statements). The
-// interface is intentionally opt-in so the indexer can probe with a
-// type assertion and fall through to today's per-batch path uniformly.
+// it's already optimal at the per-call path. The SQLite store does
+// implement it (see store_sqlite/bulk_load.go). The interface is
+// intentionally opt-in so the indexer can probe with a type assertion
+// and fall through to the per-batch path uniformly.
 type BulkLoader interface {
 	BeginBulkLoad()
 	FlushBulk() error
@@ -911,7 +906,7 @@ type VectorItem struct {
 	Vec    []float32
 }
 
-// VectorHit is a single ANN search result: the matched node ID
+// VectorHit is a single vector search result: the matched node ID
 // plus its distance to the query vector under the backend's
 // metric (cosine by default). LOWER distance = more
 // similar. Callers that need a similarity score in [0,1] should
@@ -923,20 +918,20 @@ type VectorHit struct {
 }
 
 // VectorSearcher is an optional interface backends MAY implement to
-// expose engine-native HNSW vector indexing over per-symbol
+// expose engine-native vector search over per-symbol
 // embedding vectors. When the backing store implements it, the
-// daemon's semantic-search path routes through the backend's
-// native ANN index instead of holding a parallel in-process
-// HNSW — saving roughly `dim × 4 × N` bytes of heap (≈ 1 GB for
+// daemon's semantic-search path routes through the backend
+// instead of holding a parallel in-process copy of the
+// vectors — saving roughly `dim × 4 × N` bytes of heap (≈ 1 GB for
 // 384-dim × 663k symbols on a Vscode-scale repo).
 //
 // The bigger win is that vector neighbours and graph traversal can
-// be combined in a single server-side round-trip: an ANN seed
+// be combined in a single server-side round-trip: a vector seed
 // lookup feeding straight into an adjacency match (e.g. "callers
 // of the nearest symbols, scoped to one repo and excluding tests").
 //
-// Today this is three round-trips on the in-process HNSW
-// path (ANN → IDs → graph fetch → Go-side filter); with
+// Today this is three round-trips on the in-process
+// path (vector search → IDs → graph fetch → Go-side filter); with
 // VectorSearcher it's one engine-side pipeline.
 //
 // Contract:
@@ -950,13 +945,13 @@ type VectorHit struct {
 //     doesn't pay per-row query parse cost. Idempotent on NodeID
 //     — re-running with an overlapping set replaces in place.
 //
-//   - BuildVectorIndex finalises the HNSW index after the bulk
+//   - BuildVectorIndex finalises the vector index after the bulk
 //     populate. The dim parameter declares the embedding
 //     width; backends with fixed-width columns lazily create
 //     the storage schema on the first BuildVectorIndex call.
 //     Idempotent — safe to call multiple times with the same dim.
 //
-//   - SimilarTo runs an ANN query: given a vector, return the k
+//   - SimilarTo runs a nearest-neighbour query: given a vector, return the k
 //     closest stored vectors ordered by ascending distance.
 //
 //   - GetEmbeddings reads back the stored vectors for an explicit
@@ -1823,10 +1818,13 @@ type CloneCorpusInitialization interface {
 // rows is keyed on the const node id; the value is the literal text.
 // Empty input is a no-op. DeleteConstantValuesByFiles drops the rows
 // for a set of re-indexed / evicted files so the snapshot stays in step
-// with the live graph.
+// with the live graph. ReplaceConstantValuesByFiles does both in one step for
+// re-indexed files: rows becomes all that is stored for files, no rows clears
+// them, and a failure leaves the prior rows in place. No files is a no-op.
 type ConstantValueWriter interface {
 	BulkSetConstantValues(repoPrefix string, rows []ConstantValueRow) error
 	DeleteConstantValuesByFiles(repoPrefix string, files []string) error
+	ReplaceConstantValuesByFiles(repoPrefix string, files []string, rows []ConstantValueRow) error
 }
 
 // ConstantValueRepoReplacer atomically replaces the authoritative compact
@@ -2395,6 +2393,8 @@ type MemberMethodInfo struct {
 	FilePath   string
 	StartLine  int
 	RepoPrefix string
+	Language   string
+	IsStatic   bool
 }
 
 // MemberMethodsByType is an optional capability backends MAY implement
@@ -2423,20 +2423,22 @@ type MemberMethodsByType interface {
 // StructuralParentEdgeRow is one tuple returned by StructuralParentEdges.
 // FromID / ToID are the child / parent node IDs verbatim. FromKind /
 // ToKind let the consumer apply the (Type | Interface) gate without a
-// follow-up GetNode. Origin is the edge's resolution-tier label, which
-// drives override-edge origin selection in InferOverrides.
+// follow-up GetNode. FromLanguage identifies the child's language.
+// Origin is the edge's resolution-tier label, which drives override-edge
+// origin selection in InferOverrides.
 type StructuralParentEdgeRow struct {
-	FromID   string
-	ToID     string
-	FromKind NodeKind
-	ToKind   NodeKind
-	Origin   string
+	FromID       string
+	ToID         string
+	FromKind     NodeKind
+	ToKind       NodeKind
+	FromLanguage string
+	Origin       string
 }
 
 // StructuralParentEdges is an optional capability backends MAY
 // implement to return every EdgeExtends / EdgeImplements / EdgeComposes
 // edge whose endpoints are both KindType / KindInterface, projected as
-// (FromID, ToID, FromKind, ToKind, Origin) in one backend round-trip.
+// (FromID, ToID, FromKind, ToKind, FromLanguage, Origin) in one backend round-trip.
 // Replaces the InferOverrides Pass 2 pattern of g.AllEdges() followed
 // by per-edge GetNode(e.From) + GetNode(e.To) to apply the kind gate.
 // On a disk backend the AllEdges scan materialises every edge (~286k

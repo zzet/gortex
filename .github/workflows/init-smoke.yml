@@ -110,7 +110,10 @@ jobs:
           set -euxo pipefail
           cd "$RUNNER_TEMP/repo"
           git init -q
-          HOME="$RUNNER_TEMP/home" /tmp/gortex init --yes --dry-run --json > "$RUNNER_TEMP/report.json"
+          # Some editors, such as Zed, read their settings below XDG_CONFIG_HOME
+          # if it is set. The runner sets it to its own home, so both must move.
+          HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/.config" \
+            /tmp/gortex init --yes --dry-run --json > "$RUNNER_TEMP/report.json"
           cat "$RUNNER_TEMP/report.json"
 
       - name: Assert every expected adapter reported detected=true

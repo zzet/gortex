@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,7 +35,7 @@ const copyFixtureRepo = "gortex"
 // the managed-generation seam, so its destination must be a generation the
 // catalog is actually holding open — an ad-hoc view_gen integer is refused,
 // which is the point.
-func reservedGeneration(t *testing.T, store *Store, layer string) int64 {
+func reservedGeneration(t testing.TB, store *Store, layer string) int64 {
 	t.Helper()
 	generationID, _, err := store.BeginPayloadGeneration(context.Background(), PayloadGenerationRequest{
 		OwnerKind: "ref_view", GraphID: "graph-copy", LayerID: layer,
@@ -399,6 +400,91 @@ func TestCopyPayloadGenerationScopesToOneRepository(t *testing.T) {
 	}
 }
 
+func TestCopyPayloadGenerationTakesTheLinksWhoseSourceHasNoSymbol(t *testing.T) {
+	prefixes := []string{"app", "app/sub", "app-web"}
+	links := func(prefix string) []*graph.Edge {
+		file := prefix + "/ext.swift"
+		return []*graph.Edge{
+			{From: file, To: file + "::P", Kind: graph.EdgeDefines, FilePath: file, Line: 1},
+			{From: file + "::Int", To: "unresolved::P", Kind: graph.EdgeReferences, FilePath: file, Line: 2},
+			{From: file + "::Int", To: file + "::P", Kind: graph.EdgeReferences, FilePath: file, Line: 3},
+			{From: prefix + "/unresolved::Gone", To: file + "::P", Kind: graph.EdgeCalls, FilePath: file, Line: 4},
+		}
+	}
+	render := func(edges []*graph.Edge) []string {
+		out := make([]string, 0, len(edges))
+		for _, edge := range edges {
+			out = append(out, fmt.Sprintf("%s|%s|%s|%s|%d", edge.From, edge.To, edge.Kind, edge.FilePath, edge.Line))
+		}
+		sort.Strings(out)
+		return out
+	}
+	store := openCatalogStore(t)
+	base := store.AtGeneration(baseViewGeneration)
+	for _, prefix := range prefixes {
+		file := prefix + "/ext.swift"
+		stale := &graph.Edge{From: prefix + "/gone.swift::Int", To: "unresolved::P", Kind: graph.EdgeReferences, FilePath: prefix + "/gone.swift", Line: 1}
+		if err := base.AddBatchChecked([]*graph.Node{
+			{ID: file, Kind: graph.KindFile, Name: "ext.swift", FilePath: file, RepoPrefix: prefix},
+			{ID: file + "::P", Kind: graph.KindInterface, Name: "P", FilePath: file, RepoPrefix: prefix},
+		}, append(links(prefix), stale)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, prefix := range prefixes {
+		destination := reservedGeneration(t, store, "sourceless-"+prefix)
+		if _, err := store.CopyPayloadGeneration(context.Background(), baseViewGeneration, destination, prefix); err != nil {
+			t.Fatalf("copy %q: %v", prefix, err)
+		}
+		handle := store.AtGeneration(destination)
+		want := render(links(prefix))
+		if got := render(handle.AllEdges()); !slices.Equal(got, want) {
+			t.Fatalf("copy of %q holds other links:\ngot=%q\nwant=%q", prefix, got, want)
+		}
+		if rows := rawGenerationRowCount(t, store, "edges", destination); rows != int64(len(want)) {
+			t.Fatalf("copy of %q holds %d link rows, want %d", prefix, rows, len(want))
+		}
+	}
+}
+
+func BenchmarkCopyPayloadGenerationOfOneRepository(b *testing.B) {
+	const symbols, links, files, sourceless = 4000, 30000, 64, 320
+	store := openCatalogStore(b)
+	base := store.AtGeneration(baseViewGeneration)
+	for _, prefix := range []string{"app", "app/sub", "app-web", "other"} {
+		nodes, edges := bulkFixture(symbols, links)
+		for _, node := range nodes {
+			node.ID, node.FilePath, node.RepoPrefix = prefix+"/"+node.ID, prefix+"/"+node.FilePath, prefix
+		}
+		for i, edge := range edges {
+			edge.From, edge.To, edge.FilePath, edge.Line = prefix+"/"+edge.From, prefix+"/"+edge.To, prefix+"/"+edge.FilePath, i
+		}
+		for i := range files {
+			file := fmt.Sprintf("%s/pkg/f%d.go", prefix, i)
+			nodes = append(nodes, &graph.Node{ID: file, Kind: graph.KindFile, Name: file, FilePath: file, RepoPrefix: prefix})
+		}
+		for i := range sourceless {
+			file := fmt.Sprintf("%s/pkg/f%d.go", prefix, i%files)
+			edges = append(edges, &graph.Edge{From: fmt.Sprintf("%s::Ext%d", file, i), To: "unresolved::P", Kind: graph.EdgeReferences, FilePath: file, Line: i})
+		}
+		if err := base.AddBatchChecked(nodes, edges); err != nil {
+			b.Fatal(err)
+		}
+	}
+	var counts GenerationCopyCounts
+	for i := 0; b.Loop(); i++ {
+		b.StopTimer()
+		destination := reservedGeneration(b, store, "bench-"+strconv.Itoa(i))
+		b.StartTimer()
+		var err error
+		if counts, err = store.CopyPayloadGeneration(context.Background(), baseViewGeneration, destination, "app"); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(rawGenerationRowCount(b, store, "edges", baseViewGeneration)), "links-in-store")
+	b.ReportMetric(float64(counts.Rows), "rows-copied")
+}
+
 // Given two repositories that call the same function of the standard library
 // and the same function of a dependency, which no repository owns, when one of
 // them is copied, then the copy holds both functions, their links to their
@@ -503,7 +589,7 @@ func TestCopyPayloadGenerationTakesTheSharedSymbolsItsLinksNeed(t *testing.T) {
 // repository predicate at all. That is deliberate: every repository-aware read
 // path re-applies the copy's own scope, so a scope that widened would be
 // invisible to all of them.
-func rawGenerationRowCount(t *testing.T, store *Store, table string, generationID int64) int64 {
+func rawGenerationRowCount(t testing.TB, store *Store, table string, generationID int64) int64 {
 	t.Helper()
 	var rows int64
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE `+viewGenColumnName+` = ?`, generationID).Scan(&rows); err != nil {
@@ -533,6 +619,60 @@ func generationTableHasRepoPrefix(t *testing.T, store *Store, table string) bool
 		}
 	}
 	return false
+}
+
+// A dangling high map entry must neither get reused as the destination
+// nor acquire a document when the copy fills gaps earlier in the range.
+func TestGenerationCopyFTSLeavesOrphansAndBindsEachOwner(t *testing.T) {
+	s := openCatalogStore(t)
+	const n = 2*generationCopyFTSChunk + 3
+	seedGenerationZero(t, s, copyFixtureRepo, n, 10)
+	// Each pair shares a node and ordinal. Ownership is by file, not by
+	// section, and both bodies must survive when their docids are live.
+	sections := make([]graph.ContentFTSItem, n)
+	for i := range sections {
+		path := fmt.Sprintf("%s/section%d.go", copyFixtureRepo, i/2)
+		sections[i] = graph.ContentFTSItem{NodeID: path, FilePath: path, Body: fmt.Sprintf("body %d", i)}
+	}
+	if err := s.AppendContent(copyFixtureRepo, sections); err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[string][]string)
+	for _, m := range generationFTSDocidMaps {
+		_, err := s.writerDB.Exec(`DELETE FROM ` + m.fts + ` WHERE rowid IN (SELECT fts_rowid FROM ` + m.ids + `
+ WHERE fts_rowid%11=0 OR fts_rowid=(SELECT max(fts_rowid) FROM ` + m.ids + `))`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[m.fts] = ftsDocuments(t, s, m, 0, copyFixtureRepo)
+		if len(want[m.fts]) <= generationCopyFTSChunk {
+			t.Fatalf("need multiple batches of live %s documents", m.fts)
+		}
+	}
+	to := reservedGeneration(t, s, "copy-orphans")
+	if _, err := s.CopyPayloadGeneration(t.Context(), 0, to, copyFixtureRepo); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range generationFTSDocidMaps {
+		for _, gen := range []int64{0, to} {
+			if got := ftsDocuments(t, s, m, gen, copyFixtureRepo); !slices.Equal(got, want[m.fts]) {
+				t.Fatalf("generation %d: %s documents differ from the live source", gen, m.fts)
+			}
+		}
+		sameOwner := "f.node_id=m.node_id"
+		if m.fts == "content_fts" {
+			sameOwner = "f.file_path=m.file_path"
+		}
+		var total, bound int
+		if err := s.db.QueryRow(`SELECT count(*), count(f.rowid) FROM `+m.ids+` m
+ LEFT JOIN `+m.fts+` f ON f.rowid=m.fts_rowid AND f.repo_prefix=m.repo_prefix AND `+sameOwner+`
+ WHERE m.view_gen=?`, to).Scan(&total, &bound); err != nil {
+			t.Fatal(err)
+		}
+		if total != len(want[m.fts]) || bound != total {
+			t.Fatalf("copied %d %s owners with %d matching documents, want %d", total, m.fts, bound, len(want[m.fts]))
+		}
+	}
 }
 
 // Generation zero is read, never written. It is the mutable working-copy view

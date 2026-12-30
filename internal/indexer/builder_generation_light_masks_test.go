@@ -12,6 +12,69 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestWriteMasksInitialBaseMatchesAllEdges(t *testing.T) {
+	store := builderOpenStore(t, "initial-mask-parity")
+	covered := builderGraphPath(builderRepoPrefix, "caller.go")
+	caller := covered + "::Caller"
+	first, second := builderRepoPrefix+"/unresolved::First", builderRepoPrefix+"/unresolved::Second"
+	// The two pathless functions need markers. The caller is file-covered,
+	// and the first function contributes two edges but only one marker.
+	store.AddBatch([]*graph.Node{
+		{ID: caller, Kind: graph.KindFunction, FilePath: covered, RepoPrefix: builderRepoPrefix},
+		{ID: first, Kind: graph.KindFunction, RepoPrefix: builderRepoPrefix},
+		{ID: second, Kind: graph.KindFunction, RepoPrefix: builderRepoPrefix},
+	}, []*graph.Edge{
+		{From: first, To: caller, Kind: graph.EdgeCalls, FilePath: covered},
+		{From: first, To: second, Kind: graph.EdgeCalls, FilePath: covered},
+		{From: second, To: caller, Kind: graph.EdgeCalls, FilePath: covered},
+		{From: caller, To: first, Kind: graph.EdgeCalls, FilePath: covered},
+	})
+	id, handle, err := store.BeginPayloadGeneration(t.Context(), store_sqlite.PayloadGenerationRequest{
+		OwnerKind: "dedicated_graph", GraphID: "graph-fixture", LayerID: "initial-base",
+		GenerationKind: dedicatedGenerationKind, TreeOID: "tree", CreatedAt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CopyPayloadGeneration(t.Context(), generationZero, id, builderRepoPrefix); err != nil {
+		t.Fatal(err)
+	}
+
+	builder := &SparseGenerationBuilder{Store: store, Logger: zap.NewNop()}
+	write := func(base LayerBase) (int, []store_sqlite.EdgeSourceMask) {
+		t.Helper()
+		var report BuildReport
+		req := BuildRequest{RepoPrefix: builderRepoPrefix, Base: base}
+		if err := builder.writeMasks(req, buildPlan{}, handle, &report); err != nil {
+			t.Fatal(err)
+		}
+		markers, err := handle.EdgeSourceMasks()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.EdgeSourceMarkers != len(markers) {
+			t.Fatalf("base %T: reported %d markers, stored %+v", base, report.EdgeSourceMarkers, markers)
+		}
+		return report.EdgeCount, markers
+	}
+
+	// Wrap the same empty graph to exercise AllEdges without changing the
+	// lower layer. Snapshot the fast path first: marker writes are upserts.
+	empty := graph.New()
+	gotCount, got := write(empty)
+	wantCount, want := write(struct{ LayerBase }{empty})
+	expected := []store_sqlite.EdgeSourceMask{
+		{SourceID: first, Mode: store_sqlite.OwnershipReplace},
+		{SourceID: second, Mode: store_sqlite.OwnershipReplace},
+	}
+	if wantCount != 4 || !reflect.DeepEqual(want, expected) {
+		t.Fatalf("AllEdges: got %d edges and markers %+v, want 4 edges and %+v", wantCount, want, expected)
+	}
+	if gotCount != wantCount || !reflect.DeepEqual(got, want) {
+		t.Fatalf("initial: %d edges, markers %+v; AllEdges: %d edges, markers %+v", gotCount, got, wantCount, want)
+	}
+}
+
 func TestWriteMasksPreservesMetadataHeavyPayloadAndOrphanClaims(t *testing.T) {
 	store := builderOpenStore(t, "light-mask-parity")
 	builder := &SparseGenerationBuilder{Store: store, Logger: zap.NewNop()}

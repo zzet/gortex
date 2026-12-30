@@ -20,12 +20,14 @@ import (
 type postHookInput struct {
 	HookEventName string         `json:"hook_event_name"`
 	ToolName      string         `json:"tool_name"`
+	ToolUseID     string         `json:"tool_use_id"`
+	AgentID       string         `json:"agent_id"`
 	ToolInput     map[string]any `json:"tool_input"`
 	ToolResponse  any            `json:"tool_response"`
 	CWD           string         `json:"cwd"`
 	// SessionID scopes the mutation briefing to this session's own edits.
-	// Absent from Codex payloads, which therefore fall back to the labeled
-	// whole-tree briefing.
+	// Claude and Codex both supply it. Older hosts that omit it fall back
+	// to the labeled whole-tree briefing.
 	SessionID string `json:"session_id"`
 
 	// Codex normalizes some Bash results to native tool shapes. Only the
@@ -35,7 +37,8 @@ type postHookInput struct {
 
 // runPostToolUse parses the PostToolUse payload and appends graph
 // enrichment as additionalContext when the tool was a Grep / Glob / Read
-// that touched the indexed graph. Other tools fall through to a no-op —
+// that touched the indexed graph, or an edit that left calls behind. Other
+// tools fall through to a no-op —
 // PostToolUse must never block the run.
 //
 // The handler is shape-aware:
@@ -47,6 +50,8 @@ type postHookInput struct {
 //     a follow-up tool call.
 //   - Read: look up the file's symbol count and importer count so the
 //     agent knows where the file lives before deciding to act.
+//   - Edit / Write: when the edit changed how many arguments a Go function
+//     takes, name the calls that no longer match (see postEdit).
 //
 // Every graph lookup goes over the daemon's AF_UNIX MCP socket (see
 // fileSummaryViaDaemon), the same channel the PreToolUse file-indexed
@@ -66,6 +71,18 @@ func runPostToolUseWithOrigin(data []byte, fromBash bool) {
 	input.fromBash = fromBash
 	if input.HookEventName != "PostToolUse" {
 		return
+	}
+	// The matcher sends every native edit here. One that postEdit cannot
+	// speak to costs no daemon probe and no telemetry record.
+	if nativeEditOutsideGo(input) {
+		return
+	}
+	if isCommitBatch(input.ToolName, input.ToolInput) {
+		response, _ := input.ToolResponse.(map[string]any)
+		observeHookBatch("claude", HookInput{
+			ToolName: input.ToolName, ToolInput: input.ToolInput, ToolUseID: input.ToolUseID,
+			SessionID: input.SessionID, AgentID: input.AgentID, CWD: input.CWD,
+		}, input.ToolResponse != nil && response["isError"] != true && response["is_error"] != true)
 	}
 	// Mutation response observation is local and remains useful with an older
 	// or newly unreachable daemon; it never probes/starts one.
@@ -125,6 +142,8 @@ func postToolContext(input postHookInput) string {
 		return postGlob(input)
 	case "Read":
 		return postRead(input)
+	case "Edit", "Write", "MultiEdit":
+		return postEdit(input)
 	}
 	return ""
 }

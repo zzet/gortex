@@ -273,7 +273,7 @@ func TestDiffContextLargeDiffPaginatesWithoutEmptyFiles(t *testing.T) {
 
 	spec, ok := srv.facades.operation("review", "diff_context")
 	require.True(t, ok)
-	capDoc := srv.facadeCapability(spec, true)
+	capDoc := srv.facadeCapability(spec, "schema")
 	facadeSchema := facadeSchemaMapForTest(t, capDoc["input_schema"])
 	facadeContinuation := map[string]any{
 		"operation": "diff_context",

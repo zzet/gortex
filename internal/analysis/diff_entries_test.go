@@ -119,6 +119,18 @@ func TestDiffResultNarrow(t *testing.T) {
 	require.Empty(t, full.Narrow(map[string]bool{}, nil).ChangedFiles)
 }
 
+func TestCompareSignatureRustMultiline(t *testing.T) {
+	g, id := indexedRustCallee(t, "fn map<T: Clone>(input: Vec<T>) {}", "map")
+	n := g.GetNode(id)
+	const proposed = `fn map<T: // bound
+    Clone>(input: Vec<T>, // first
+    fallback: T)`
+	require.Equal(t, SignatureDifferent, CompareSignature(g, n, proposed))
+	require.Equal(t, SignatureParameters, CompareSignature(g, n, "fn map<T: Clone>(// first\n    input: Vec<T>)"))
+	n.Meta["signature"] = `fn map(input: Tag<{"a  b"}>)`
+	require.Equal(t, SignatureDifferent, CompareSignature(g, n, `fn map(input: Tag<{"a b"}>)`))
+}
+
 func TestCompareSignature(t *testing.T) {
 	g := graph.New()
 	node := func(signature string) *graph.Node {

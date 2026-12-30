@@ -512,11 +512,17 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 	if asObj == nil {
 		return res
 	}
+	// The initial JSON budget or a field filter may already have removed the text.
+	if asObj["content"] == nil || asObj[budgetTruncatedKey] == true {
+		delete(rider, "content_freshness")
+	}
 	if existing, ok := asObj["freshness"].(map[string]any); ok {
 		for key, value := range rider {
 			existing[key] = value
 		}
+		reconcileFreshnessConsistency(existing)
 	} else {
+		reconcileFreshnessConsistency(rider)
 		asObj["freshness"] = rider
 	}
 	body, err := json.Marshal(asObj)
@@ -524,6 +530,51 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 		return res
 	}
 	return rebuildTextResult(res, string(body))
+}
+
+// reconcileFreshnessConsistency guarantees that an incomplete answer
+// (complete: false) never simultaneously claims fresh: true. When the route
+// wait succeeded but the tier answer itself is still pending/failed/incomplete,
+// fresh is downgraded to false and fresh_reason names the cause unless a more
+// specific reason is already set.
+func reconcileFreshnessConsistency(fields map[string]any) {
+	if len(fields) == 0 {
+		return
+	}
+	complete, hasComplete := fields["complete"].(bool)
+	if !hasComplete || complete {
+		return
+	}
+	if fresh, ok := fields["fresh"].(bool); ok && fresh {
+		fields["fresh"] = false
+		if reason, _ := fields["fresh_reason"].(string); reason == "" {
+			if state, _ := fields["graph_freshness"].(string); state != "" && state != "fresh" {
+				fields["fresh_reason"] = "graph_" + state
+			} else {
+				fields["fresh_reason"] = "incomplete_answer"
+			}
+		}
+	}
+}
+
+// syncReconciledFreshnessMeta mirrors a reconciled non-fresh rider (including
+// complete: false and graph_freshness) into the result _meta.freshness block
+// so _meta never disagrees with the body rider.
+func syncReconciledFreshnessMeta(res *mcp.CallToolResult, rider map[string]any) *mcp.CallToolResult {
+	if fresh, ok := rider["fresh"].(bool); !ok || fresh {
+		return res
+	}
+	sync := map[string]any{"fresh": false}
+	if reason, _ := rider["fresh_reason"].(string); reason != "" {
+		sync["fresh_reason"] = reason
+	}
+	if complete, ok := rider["complete"].(bool); ok && !complete {
+		sync["complete"] = false
+	}
+	if state, _ := rider["graph_freshness"].(string); state != "" {
+		sync["graph_freshness"] = state
+	}
+	return mergeFreshnessResultMeta(res, sync)
 }
 
 // Routed requests apply their view identity after the tier rider. Keep both
@@ -536,6 +587,7 @@ func mergeFreshnessResultMeta(res *mcp.CallToolResult, fields map[string]any) *m
 			fields = combined
 		}
 	}
+	reconcileFreshnessConsistency(fields)
 	return mergeResultMeta(res, map[string]any{"freshness": fields})
 }
 
@@ -577,6 +629,7 @@ func freshnessLineText(fields map[string]any) string {
 }
 
 func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
+	reconcileFreshnessConsistency(fields)
 	if looksLikeRenderedTextReadOrSearch(res) {
 		res = mergeFreshnessResultMeta(res, fields)
 	}
@@ -652,6 +705,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 	if gapCount == 0 {
 		if scope != "file" && (startup || snapshot.startup) {
 			label.state = "pending"
+			label.workspacePending = true
 		}
 		return label // idle reads do not resolve seeds or enumerate incoming edges
 	}
@@ -814,8 +868,11 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 			startup = startup || snapshot.startup
 		}
 	}
-	if label.state == "" && scope != "file" && startup {
-		label.state = "pending"
+	if scope != "file" && startup {
+		label.workspacePending = true
+		if label.state == "" {
+			label.state = "pending"
+		}
 	}
 	return label
 }
@@ -886,11 +943,18 @@ func freshnessTargets(name string, req mcp.CallToolRequest) (scope string, ids, 
 			return "relations", ids, nil
 		}
 	case "get_edit_plan", "explain_change_impact", "check_guards":
-		for _, id := range strings.Split(req.GetString("ids", ""), ",") {
-			if id = strings.TrimSpace(id); id != "" {
-				ids = append(ids, id)
-			}
+		ids = splitSymbolIDField(req.GetString("ids", ""))
+		if len(ids) > 0 {
+			return "relations", ids, nil
 		}
+	case "get_test_targets":
+		// Tests reach a symbol through other functions, so an edit without a
+		// direct link to it can change the answer. Like the searches above, a
+		// require_fresh answer covers the whole graph.
+		if requestBoolArg(&req, requireFreshArgName) {
+			return "relations", nil, nil
+		}
+		ids = splitSymbolIDField(req.GetString("ids", ""))
 		if len(ids) > 0 {
 			return "relations", ids, nil
 		}
@@ -937,6 +1001,12 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 		}
 	}
 	scope, ids, files := freshnessTargets(name, req)
+	var diskFile string
+	if name == "read_file" && res != nil && !res.IsError {
+		if file, ok := ctx.Value(diskReadFileKey{}).(*string); ok {
+			diskFile = *file
+		}
+	}
 	projected := false
 	var label relationFreshness
 	if scope != "" {
@@ -952,12 +1022,25 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 			fields := make(map[string]any)
 			label.apply(fields)
 			fields["freshness_scope"] = scope
+			if diskFile != "" {
+				fields["content_freshness"] = "exact"
+			}
 			res = decorateResultWithFreshness(res, fields)
 		}
 	}
 	beforeFileRiders := res
 	if !projected {
 		if rider := s.freshnessRiderFor(name, req); rider != nil {
+			if diskFile != "" && (rider["stale"] == true || label.state != "") {
+				// The mtime describes graph drift, not the source just read.
+				// Keep any stronger watcher verdict, including a failed tier.
+				delete(rider, "stale")
+				if label.state == "" {
+					label = relationFreshness{scope: "file", state: "pending", files: []string{diskFile}}
+				}
+				label.apply(rider)
+				rider["content_freshness"] = "exact"
+			}
 			res = decorateResultWithFreshness(res, rider)
 		}
 	}
@@ -967,8 +1050,8 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 	// A disk-drift or missing-file rider must not be joined to a fresh claim.
 	// Keep the producer's internal zero state unchanged; only an opted-in
 	// successful response renders its explicit equivalent.
-	if scope != "" && label.state == "" && res != nil && !res.IsError && res == beforeFileRiders {
-		label = s.explicitFreshness(ctx, req, label)
+	if scope != "" && label.state == "" && !isCompact(req) && res != nil && !res.IsError && res == beforeFileRiders {
+		label = s.explicitFreshness(ctx, req, label, explicitFreshnessIDs(name, req, ids), files)
 		if label.state != "" {
 			fields := make(map[string]any)
 			label.apply(fields)
@@ -989,8 +1072,23 @@ func (s *Server) normalizeFacadeFitRequest(req mcp.CallToolRequest) mcp.CallTool
 	return req
 }
 
-func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest, label relationFreshness) relationFreshness {
-	if label.state != "" || !requestBoolArg(&req, requireFreshArgName) || isCompact(req) {
+// explicitFreshnessIDs names the symbols a read tool's explicit label answers
+// for: get_test_targets waits for the whole graph, but answers about the
+// symbols it was asked for.
+func explicitFreshnessIDs(name string, req mcp.CallToolRequest, ids []string) []string {
+	if name == "get_test_targets" {
+		return splitSymbolIDField(req.GetString("ids", ""))
+	}
+	return ids
+}
+
+// explicitFreshness answers "fresh" for ids and files, the targets the caller
+// read, when every target lies in a canonical repository whose witness taken
+// before the read still holds. The caller supplies the targets and decides
+// whether its answer can carry the label (compact text cannot): reading them
+// from the shared arguments here would apply another tool's keys.
+func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest, label relationFreshness, ids, files []string) relationFreshness {
+	if label.state != "" || !requestBoolArg(&req, requireFreshArgName) {
 		return label
 	}
 	// Absence of a local receipt is not proof for another checkout, a source
@@ -1009,7 +1107,6 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 		inScope := func(file string) bool {
 			return slices.ContainsFunc(witness.prefixes, func(prefix string) bool { return strings.HasPrefix(file, prefix+"/") })
 		}
-		_, ids, files := freshnessTargets(req.Params.Name, req)
 		for _, id := range ids {
 			file := graph.IDFile(id)
 			if file == "" || !inScope(file) {
@@ -1030,6 +1127,58 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 		label.state = "fresh"
 	}
 	return label
+}
+
+// renewReadEvidence takes the evidence of a freshness label again, for a read
+// that is repeated after a wait: the witnesses, the pending edits and the gaps.
+func (s *Server) renewReadEvidence(ctx context.Context, req mcp.CallToolRequest) (context.Context, []*mutationReceipt, func()) {
+	ctx, release := s.captureExplicitFreshness(ctx, req)
+	if release == nil {
+		release = func() {}
+	}
+	ctx = s.captureToolFreshness(ctx)
+	return ctx, s.laggingMutationReceipts(ctx), release
+}
+
+// proveConsumerFreshness labels the answer of a tool that waited for its own
+// relation scope, once the graph is proven to have stayed current during its
+// read. Without that proof the answer is returned as it was.
+//
+// The proof rides on the answer and not on the request's view: a run that
+// answer_deadline left behind must not label the partial sent in its place.
+// attachViewRider reads it back.
+func (s *Server) proveConsumerFreshness(ctx context.Context, req mcp.CallToolRequest, freshness requestFreshness, ids, files []string, waited time.Duration, res *mcp.CallToolResult) *mcp.CallToolResult {
+	scope := "relations"
+	if freshness.scope == "derived" {
+		scope = freshness.scope // the weaker tier cannot answer for it
+	}
+	label := s.explicitFreshness(ctx, req, s.freshnessFor(ctx, scope, ids, files), ids, files)
+	if label.state != "fresh" || res == nil || res.IsError {
+		return res
+	}
+	fields := make(map[string]any)
+	label.apply(fields)
+	res = decorateResultWithFreshness(res, fields)
+	proof := maps.Clone(fields)
+	proof["waited_ms"] = waited.Milliseconds()
+	return mergeFreshnessResultMeta(res, proof)
+}
+
+// applyProvenFreshness replaces the "nothing here can be waited for" outcome
+// of a committed base with the proof the answer itself carries.
+func applyProvenFreshness(res *mcp.CallToolResult, fields map[string]any) {
+	if fields["fresh_reason"] != freshReasonCommittedBaseAdvance || res == nil || res.Meta == nil {
+		return
+	}
+	proof, _ := res.Meta.AdditionalFields["freshness"].(map[string]any)
+	if freshnessGraphState(proof) != "fresh" {
+		return
+	}
+	fields["fresh"] = true
+	delete(fields, "fresh_reason")
+	if waited, ok := proof["waited_ms"]; ok {
+		fields["waited_ms"] = waited
+	}
 }
 
 type explicitFreshnessPinKey struct{}
@@ -1064,8 +1213,10 @@ func (s *Server) canonicalFreshnessPrefixes(ctx context.Context) []string {
 // Capture accepted source witnesses for the actual canonical reader before
 // the read. Projection, editor layers and other checkout/ref readers retain
 // their existing scope and cannot borrow these canonical publication facts.
+// Whether the answer can carry the label (compact text cannot) is decided
+// where the label is claimed: compact is not an option of every tool.
 func (s *Server) captureExplicitFreshness(ctx context.Context, req mcp.CallToolRequest) (context.Context, func()) {
-	if !requestBoolArg(&req, requireFreshArgName) || isCompact(req) || s.materializer == nil || s.materializer.Leases == nil || s.multiIndexer == nil {
+	if !requestBoolArg(&req, requireFreshArgName) || s.materializer == nil || s.materializer.Leases == nil || s.multiIndexer == nil {
 		return ctx, nil
 	}
 	prefixes := s.canonicalFreshnessPrefixes(ctx)
@@ -1109,7 +1260,7 @@ type toolFreshnessBudget struct {
 
 func isRoutedPaginatedTool(name string) bool {
 	switch name {
-	case "diff_context", "winnow_symbols", "prefetch_context", "search_symbols":
+	case "diff_context", "review_patch", "winnow_symbols", "prefetch_context", "search_symbols":
 		return true
 	default:
 		return false
@@ -1188,7 +1339,9 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 		if snapshot, ok := ctx.Value(toolFreshnessSnapshotKey{}).(toolFreshnessSnapshot); ok {
 			label = s.freshnessFor(ctx, scope, ids, files, snapshot.receipts)
 		}
-		label = s.explicitFreshness(ctx, req, label)
+		if !isCompact(req) {
+			label = s.explicitFreshness(ctx, req, label, explicitFreshnessIDs(name, req, ids), files)
+		}
 	}
 	var reserve int
 	if isTextRead {
@@ -1569,8 +1722,12 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 	var fields map[string]any
 	if json.Unmarshal([]byte(body), &fields) == nil && fields != nil {
 		rider, labelled := fields["freshness"].(map[string]any)
-		if !labelled {
+		if !labelled && !reviewPackWithTiers(req) {
 			return res
+		}
+		// The final budget pass may drop the file body but retain freshness.
+		if req.Params.Name == "read_file" {
+			delete(rider, "content_freshness")
 		}
 		// Step 1a: shed bulky optional pending_files before sacrificing any result rows.
 		if _, hasPending := rider["pending_files"]; hasPending {
@@ -1671,11 +1828,18 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 				}
 			}
 		}
+		if reviewPackWithTiers(req) && fields["pack"] != nil {
+			return fitReviewPackJSON(ctx, req, res, fields, budget)
+		}
 		// Never generically discard committed v:2 search_symbols rows; diff_context trims
 		// trailing symbols cleanly with an adjusted cursor before falling back.
 		if isCommittedSymbolPage(req, fields) {
 			encoded, _ := json.Marshal(fields)
 			return responseBudgetError(len(encoded), budget)
+		}
+		if req.Params.Name == "review_patch" {
+			// The cursor commits to the exact bytes delivered, even inside a line.
+			return responseBudgetError(len(body), budget)
 		}
 		if req.Params.Name == "diff_context" {
 			if encoded, ok := fitDiffContextFreshnessJSON(ctx, fields, req, budget); ok {
@@ -1717,8 +1881,16 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		}
 		return responseBudgetError(len(encoded), budget)
 	}
+	if req.Params.Name == "review_patch" {
+		return responseBudgetError(len(body), budget)
+	}
 	if strings.HasPrefix(body, wire.Tag) {
-		trimmed := trimGCXSections([]byte(body), budget, true)
+		var trimmed []byte
+		if reviewPackWithTiers(req) {
+			trimmed = trimReviewPackGCX([]byte(body), budget)
+		} else {
+			trimmed = trimGCXSections([]byte(body), budget, true)
+		}
 		if len(trimmed) <= budget {
 			return rebuildTextResult(res, string(trimmed))
 		}
@@ -1863,13 +2035,30 @@ func dropLargestFields(fields map[string]any, budget int) ([]byte, bool) {
 	return nil, false
 }
 
+// waitsForLabelledVerdict names the relation consumers that still answer, with
+// a pending label, when their require_fresh wait expires.
+func waitsForLabelledVerdict(name string) bool {
+	return name == "verify_change" || name == "get_edit_plan" || name == "get_test_targets"
+}
+
+// withConsumerWaitDeadline fixes one deadline for the wait before such a
+// consumer's handler and the one inside it, so that a request without a
+// wait_deadline does not wait its default budget twice.
+func withConsumerWaitDeadline(ctx context.Context, name string, freshness requestFreshness) context.Context {
+	if !freshness.requireFresh || !waitsForLabelledVerdict(name) {
+		return ctx
+	}
+	return context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
+}
+
 func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp.CallToolRequest, freshness requestFreshness) *mcp.CallToolResult {
 	// These relation consumers own their scoped wait after lowering targets.
-	// An expired request yields their labelled verdict, not a pre-handler refusal.
-	switch name {
-	case "verify_change", "get_edit_plan", "change_contract", "preview_edit":
+	if name == "change_contract" || name == "preview_edit" {
 		return nil
 	}
+	// An expired request yields these consumers' labelled verdict, not a
+	// pre-handler refusal.
+	labelled := waitsForLabelledVerdict(name)
 	view := requestViewFromContext(ctx)
 	if !freshness.requireFresh || view != nil && view.readsOwnCheckout() {
 		return nil
@@ -1886,14 +2075,47 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 	if freshness.scope != "" {
 		scope = freshness.scope
 	}
+	if labelled {
+		for i := range ids {
+			ids[i] = s.resolveSymbolID(ctx, ids[i])
+		}
+	}
 	started := time.Now()
 	deadline := freshness.effectiveDeadline(started, ctx)
+	// A facade call can wait in the middleware and again before its leaf. The
+	// second outcome replaces the first, so it carries the time of both.
+	waitedSoFar := func() time.Duration {
+		waited := time.Since(started)
+		total := recordProjectedWatchedWait(ctx, waited)
+		if prior := view.freshnessOutcome(); prior != nil {
+			total = max(total, prior.waited+waited)
+		}
+		return total
+	}
+	// end closes a wait that did not reach its scope. Labelled consumers record
+	// how it ended and go on to their handler.
+	end := func(label relationFreshness) *mcp.CallToolResult {
+		label.waited = waitedSoFar()
+		if !labelled {
+			return label.requireFreshError()
+		}
+		reason := freshnessWaitEnd(ctx, false)
+		if label.state == "failed" {
+			reason = "graph_failed"
+		}
+		if view != nil {
+			view.mu.Lock()
+			view.freshness = &requestFreshnessOutcome{reason: reason, deadline: deadline, waited: label.waited}
+			view.mu.Unlock()
+		}
+		return nil
+	}
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		label := s.freshnessFor(ctx, scope, ids, files)
 		if label.state == "" {
-			waited := recordProjectedWatchedWait(ctx, time.Since(started))
+			waited := waitedSoFar()
 			if view != nil {
 				view.mu.Lock()
 				view.freshness = &requestFreshnessOutcome{fresh: true, deadline: deadline, waited: waited}
@@ -1902,14 +2124,20 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 			return nil
 		}
 		if label.state == "failed" || !time.Now().Before(deadline) {
-			label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
-			return label.requireFreshError()
+			return end(label)
+		}
+		if labelled {
+			// Only a call that has to wait gives its dispatch slot back. With
+			// nothing pending, the handler's walk stays under the cap.
+			releaseDispatchSlot(ctx)
+		}
+		if hook := s.freshnessWaitHook; hook != nil {
+			hook()
 		}
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
-			label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
-			return label.requireFreshError()
+			return end(label)
 		}
 	}
 }
@@ -1937,6 +2165,8 @@ func (f relationFreshness) apply(result map[string]any) {
 		result["reason"] = "store_busy"
 	} else if f.state == "pending" && f.publishing {
 		result["reason"] = "publication_in_flight"
+	} else if f.state == "pending" && len(f.files) == 0 && f.workspacePending {
+		result["reason"] = "workspace_relations_pending"
 	}
 	scope := f.scope
 	if scope == "" {

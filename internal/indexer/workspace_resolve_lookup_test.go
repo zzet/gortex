@@ -94,6 +94,80 @@ cross_workspace_deps:
 	assertWorkspaceLookupRule(t, lookup("reloaded-source"), "changed", "example.com/changed")
 }
 
+func TestCrossWorkspacePassUsesAllSlugOwners(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	global := fmt.Sprintf(`repos:
+  - path: %q
+    name: a
+  - path: %q
+    name: b
+    cross_workspace_deps:
+      - workspace: target
+        modules: [example.com/b]
+        mode: read-only
+`, a, b)
+	mi := slugClashMI(t, global, map[string]string{"a": a, "b": b}, map[string]string{
+		"a": "workspace: shared\n", "b": "workspace: shared\n",
+	})
+	lookup := mi.crossWorkspacePassLookup()
+	if got := lookup("shared"); len(got) != 0 {
+		t.Fatalf("non-publishing owner inherited the losing claimant's rules: %#v", got)
+	}
+	assertWorkspaceLookupRule(t, lookup("b"), "target", "example.com/b")
+}
+
+func TestCrossWorkspacePassTracksLivePublishers(t *testing.T) {
+	a, b, other := t.TempDir(), t.TempDir(), t.TempDir()
+	global := fmt.Sprintf(`repos:
+  - path: %q
+    name: other
+    cross_workspace_deps:
+      - workspace: ""
+  - path: %q
+    name: b
+    workspace: source
+    cross_workspace_deps:
+      - workspace: second
+        modules: [example.com/b]
+        mode: read-only
+projects:
+  tools:
+    repos:
+      - path: %q
+        name: a
+        workspace: source
+        cross_workspace_deps:
+          - workspace: first
+            modules: [example.com/a]
+            mode: read-only
+`, other, b, a)
+	mi := slugClashMI(t, global, map[string]string{"other": other}, map[string]string{"other": "workspace: source\n"})
+	mi.configMgr.LoadWorkspaceConfig("a", a)
+	mi.configMgr.LoadWorkspaceConfig("b", b)
+	mi.remoteHostsWorkspace = func(name string) bool {
+		t.Errorf("unexpected ownership check for %q without a live dependency", name)
+		return false
+	}
+	empty := mi.crossWorkspacePassLookup()
+	mi.remoteHostsWorkspace = nil
+
+	// Same config revision and repo count, different live publisher.
+	delete(mi.repos, "other")
+	mi.repos["a"] = &RepoMetadata{RepoPrefix: "a", RootPath: a}
+	one := mi.crossWorkspacePassLookup()
+	mi.repos["b"] = &RepoMetadata{RepoPrefix: "b", RootPath: b}
+	both := mi.crossWorkspacePassLookup()("source")
+	if got := empty("source"); len(got) != 0 {
+		t.Fatalf("inactive publishers contributed rules: %#v", got)
+	}
+	assertWorkspaceLookupRule(t, one("source"), "first", "example.com/a")
+	if len(both) != 2 {
+		t.Fatalf("expected both publishers, got %#v", both)
+	}
+	assertWorkspaceLookupRule(t, both[:1], "first", "example.com/a")
+	assertWorkspaceLookupRule(t, both[1:], "second", "example.com/b")
+}
+
 func TestCrossWorkspaceLookupDoesNotAllocateAfterConstruction(t *testing.T) {
 	repoDir := t.TempDir()
 	globalPath := filepath.Join(t.TempDir(), "config.yaml")

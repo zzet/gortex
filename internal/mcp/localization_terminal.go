@@ -638,9 +638,10 @@ func (s *localizationTerminalState) interceptAnswerReady(facade, operation strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reservation != nil {
-		// One MCP session can carry several agents; a directed read changes no
-		// localization state, so another agent's localize must not refuse it.
-		if localizationDirectedRead(facade, operation, arguments) {
+		// One MCP session can carry several agents; a directed read or a text
+		// search changes no localization state, so another agent's localize must
+		// not refuse it.
+		if localizationDirectedRead(facade, operation, arguments) || (facade == "search" && operation == "text") {
 			return nil, 0
 		}
 		return localizationInProgressResult(), 0
@@ -1668,9 +1669,10 @@ func (s *localizationTerminalState) authorizeWithToken(facade, operation string,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reservation != nil {
-		// One MCP session can carry several agents; a directed read changes no
-		// localization state, so another agent's localize must not refuse it.
-		if localizationDirectedRead(facade, operation, arguments) {
+		// One MCP session can carry several agents; a directed read or a text
+		// search changes no localization state, so another agent's localize must
+		// not refuse it.
+		if localizationDirectedRead(facade, operation, arguments) || (facade == "search" && operation == "text") {
 			return nil, 0
 		}
 		return localizationInProgressResult(), 0

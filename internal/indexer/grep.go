@@ -14,64 +14,20 @@ import (
 	"github.com/zzet/gortex/internal/search/trigram"
 )
 
-// GrepText runs a trigram-accelerated literal search for query across
-// the indexed repo, returning up to limit matching lines (a
-// non-positive limit returns every match). The trigram index is built
-// lazily on first use and reused across calls; it is rebuilt only when
-// a full or incremental index has advanced the repo generation, so a
-// burst of searches between reindexes all hit a warm index.
+// GrepText searches for query across the indexed repo. It returns up to limit
+// matching lines (all matches for a non-positive limit). A repository earns a
+// trigram index on repeated demand; until then the search streams known files.
 //
-// A streaming search stops when ctx is done and returns the matches found so
-// far, and a search that starts after that reads nothing. A caller that must
-// tell such a result from a complete one checks ctx.Err() afterwards. The
-// other Grep functions follow the same rule.
+// A search stops when ctx is done and returns the matches found so far. A
+// caller that must distinguish this from a complete result checks ctx.Err().
 func (idx *Indexer) GrepText(ctx context.Context, query string, limit int) []trigram.Match {
-	if query == "" || ctx.Err() != nil {
-		return nil
-	}
-	if s := idx.warmTrigramSearcher(); s != nil {
-		return s.Grep(query, limit)
-	}
-	// No index, and this repo has not earned one. Stream over the known
-	// file list instead: same recall, no index state. This is what keeps
-	// one unscoped fan-out from building an index for every tracked repo
-	// only for the budget to evict all but a few.
-	matches, _ := idx.GrepTextBounded(ctx, query, limit, 0)
-	return matches
+	return idx.GrepTextPathsExcept(ctx, query, nil, nil, limit)
 }
 
-// GrepTextPaths is GrepText restricted to files under one of the
-// forward-slash repo-relative prefixes. The restriction applies BEFORE
-// the limit cut — a scoped sweep must surface scoped matches even when
-// out-of-scope files own the head of the global ordering (issue #827).
-// Empty prefixes mean unscoped (identical to GrepText).
+// GrepTextPaths applies repo-relative prefixes and globs before the limit, so
+// out-of-scope matches cannot consume the page (#827). Empty means unscoped.
 func (idx *Indexer) GrepTextPaths(ctx context.Context, query string, prefixes []string, limit int) []trigram.Match {
-	if query == "" {
-		return nil
-	}
-	if len(prefixes) == 0 {
-		return idx.GrepText(ctx, query, limit)
-	}
-	// Apply the scope before doing any search work. Warming a repository's
-	// trigram cache reads every known file and can synchronously evict another
-	// repository's cache; neither belongs on a path-scoped request. Streaming
-	// the selected known paths also sees edits without refreshing that cache.
-	matches, _ := trigram.GrepPathsBounded(ctx, idx.rootPath,
-		filterKnownPathsByPrefix(idx.knownFilePaths(), prefixes), query, limit, 0)
-	return matches
-}
-
-// filterKnownPathsByPrefix keeps the known file list entries sitting
-// under one of the forward-slash repo-relative prefixes, matched on
-// segment boundaries — the same semantics the warm path applies.
-func filterKnownPathsByPrefix(paths, prefixes []string) []string {
-	out := make([]string, 0, len(paths))
-	for _, rel := range paths {
-		if trigram.PathUnderAnyPrefix(rel, prefixes) {
-			out = append(out, rel)
-		}
-	}
-	return out
+	return idx.GrepTextPathsExcept(ctx, query, prefixes, nil, limit)
 }
 
 // warmTrigramSearcher returns the current trigram searcher, rebuilding it
@@ -83,7 +39,6 @@ func (idx *Indexer) warmTrigramSearcher() *trigram.Searcher {
 	if !budget.allowsBuild() {
 		return nil
 	}
-	gen := idx.indexGen.Load()
 
 	// A repo already holding a current index skips the demand gate: the
 	// build is paid for, so re-earning it would only throw it away.
@@ -91,10 +46,20 @@ func (idx *Indexer) warmTrigramSearcher() *trigram.Searcher {
 		return nil
 	}
 
-	// trigramMu is held across the build on purpose: it collapses a burst
-	// of concurrent searches on one repo into a single build instead of
-	// several racing ones, each paying full corpus memory.
+	return idx.prepareTrigramSearcher(true)
+}
+
+// prepareTrigramSearcher applies tool writes and refreshes the cache lease.
+// Without build permission only an already-current searcher may be used:
+// bounded and scoped literal searches cannot trigger a build.
+func (idx *Indexer) prepareTrigramSearcher(allowBuild bool) *trigram.Searcher {
+	// Keep the lock across a build to collapse concurrent requests into one.
 	idx.trigramMu.Lock()
+	gen := idx.indexGen.Load()
+	if !allowBuild && (idx.trigramSearcher == nil || idx.trigramGen != gen) {
+		idx.trigramMu.Unlock()
+		return nil
+	}
 	if idx.trigramSearcher != nil && idx.trigramGen != gen && idx.canPatchTrigramLocked() {
 		// An incremental pass moved the generation but only touched a few
 		// files. Re-reading those beats re-reading the corpus.
@@ -125,7 +90,7 @@ func (idx *Indexer) warmTrigramSearcher() *trigram.Searcher {
 	// different repo, whose callback takes that repo's trigramMu. The lease
 	// captured above prevents a delayed callback from racing a later re-touch.
 	if release != nil {
-		budget.touch(idx, release, bytes)
+		idx.trigramBudget().touch(idx, release, bytes)
 	}
 	return searcher
 }
@@ -352,32 +317,10 @@ func (idx *Indexer) GrepRegexp(ctx context.Context, pattern, pathPrefix string, 
 	return matches, nil
 }
 
-// GrepRegexpPaths is GrepRegexp restricted to documents under one of
-// the forward-slash path prefixes, matched on segment boundaries. The
-// restriction applies BEFORE the limit cut, so a regexp query scoped
-// with `path` surfaces scoped matches even when out-of-scope files own
-// the head of the global ordering (issue #827 for regexp queries,
-// #845). Empty prefixes mean unscoped.
+// GrepRegexpPaths applies the same path filters as GrepTextPaths before
+// limiting regexp matches (#845).
 func (idx *Indexer) GrepRegexpPaths(ctx context.Context, pattern string, prefixes []string, limit int) ([]trigram.Match, error) {
-	if pattern == "" || ctx.Err() != nil {
-		return nil, nil
-	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, err
-	}
-	if s := idx.warmTrigramSearcher(); s != nil {
-		literals := extractRegexLiterals(pattern)
-		return s.GrepRegexpPaths(re, literals, prefixes, limit), nil
-	}
-	// Streaming fallback: the prefix restriction filters the known file
-	// list before the bounded scan, so the cold path keeps the same
-	// pre-truncation semantics as the warm one.
-	filtered := filterKnownPathsByPrefix(idx.knownFilePaths(), prefixes)
-	matches, _ := trigram.GrepRegexpPathsBounded(
-		ctx, idx.rootPath, filtered, re, "", limit, 0,
-	)
-	return matches, nil
+	return idx.GrepRegexpPathsExcept(ctx, pattern, prefixes, nil, limit)
 }
 
 // knownFilePaths returns a sorted snapshot of the repo's indexed files plus
@@ -424,7 +367,9 @@ func extractRegexLiterals(pattern string) []string {
 	walk = func(re *syntax.Regexp) {
 		switch re.Op {
 		case syntax.OpLiteral:
-			if s := string(re.Rune); len(s) >= 3 {
+			// A case-folded literal stands for every casing of the text, but the
+			// index is case-sensitive.
+			if s := string(re.Rune); len(s) >= 3 && re.Flags&syntax.FoldCase == 0 {
 				out = append(out, s)
 			}
 		case syntax.OpConcat, syntax.OpCapture:

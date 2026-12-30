@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -67,5 +68,68 @@ end
 	}
 	if !memberEdge {
 		t.Error("SaveButton should be member_of MainForm")
+	}
+}
+
+func TestDFMExtractor_ControlAfterCollectionItems(t *testing.T) {
+	const dfm = `object MainForm: TMainForm
+  object Panel: TPanel
+    object List: TListView
+      Columns = <
+        item
+          Caption = 'Name'
+        end
+        item [1]
+          Caption = 'Tags'
+          Items.Strings = (
+            'item'
+            'end')
+        end>
+      Groups = <>
+      OnClick = ListClick
+      object Popup: TPopupMenu
+      end
+    end
+    object SaveButton: TButton
+    end
+  end
+  object StatusBar: TStatusBar
+    Panels = <
+      item
+        SubItems = <
+          item
+          end>
+      end>
+  end
+  object CloseButton: TButton
+  end
+end
+`
+	res, err := NewDFMExtractor().Extract("MainForm.dfm", []byte(dfm))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parents := map[string]string{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeMemberOf {
+			parents[strings.TrimPrefix(e.From, "MainForm.dfm::")] = strings.TrimPrefix(e.To, "MainForm.dfm::")
+		}
+	}
+	want := map[string]string{
+		"Panel":       "MainForm",
+		"List":        "Panel",
+		"Popup":       "List",
+		"SaveButton":  "Panel",
+		"StatusBar":   "MainForm",
+		"CloseButton": "MainForm",
+	}
+	if !maps.Equal(parents, want) {
+		t.Errorf("parents = %v, want %v", parents, want)
+	}
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindType && n.Name != "MainForm" {
+			t.Errorf("%s became a form of its own", n.Name)
+		}
 	}
 }

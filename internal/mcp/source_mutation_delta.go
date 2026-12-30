@@ -142,16 +142,20 @@ func fileSymbolSnapshots(content []byte, nodes []*graph.Node) (map[string]fileSy
 		if node.StartLine < 1 || node.EndLine < node.StartLine || node.EndLine > len(offsets) {
 			return nil, "", fmt.Errorf("invalid_line_span")
 		}
-		start, end := offsets[node.StartLine-1], lineEnd(node.EndLine)
-		columns := node.StartColumn != 0 || node.EndColumn != 0
-		if node.StartColumn < 0 || node.EndColumn < 0 {
+		startLine, startColumn := symbolSourceLine(node), node.StartColumn
+		if node.Language == "rust" && node.Meta["rust_source_column"] != nil {
+			startColumn = metaInt(node, "rust_source_column")
+		}
+		start, end := offsets[startLine-1], lineEnd(node.EndLine)
+		columns := startColumn != 0 || node.EndColumn != 0
+		if startColumn < 0 || node.EndColumn < 0 {
 			return nil, "", fmt.Errorf("invalid_column_span")
 		}
 		if columns {
-			if node.StartColumn > lineEnd(node.StartLine)-start || node.EndColumn > end-offsets[node.EndLine-1] {
+			if startColumn > lineEnd(startLine)-start || node.EndColumn > end-offsets[node.EndLine-1] {
 				return nil, "", fmt.Errorf("invalid_column_span")
 			}
-			start += node.StartColumn
+			start += startColumn
 			end = offsets[node.EndLine-1] + node.EndColumn
 			if start < len(content) && !utf8.RuneStart(content[start]) || end < len(content) && !utf8.RuneStart(content[end]) {
 				return nil, "", fmt.Errorf("column_splits_utf8")
