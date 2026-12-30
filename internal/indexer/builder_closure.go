@@ -905,6 +905,7 @@ func (w *closureWalk) collectIntroduced(
 // a require in a PHP file.
 type closureInclude struct {
 	importer string // its path in the repository
+	language string // that of the importer, as resolver.IncludeLanguage gives it
 	spec     string
 	system   bool // #include <...>
 }
@@ -920,7 +921,7 @@ func (w *closureWalk) includedFiles(includes []closureInclude) []string {
 	w.buildDirIndexes()
 	byBase := map[string][]string{}
 	for file := range w.fileIndex {
-		if resolver.IncludeLanguage(file) != "" {
+		if resolver.IncludeLanguageNamed(w.fileLanguage[file]) != "" {
 			byBase[path.Base(file)] = append(byBase[path.Base(file)], file)
 		}
 	}
@@ -930,7 +931,7 @@ func (w *closureWalk) includedFiles(includes []closureInclude) []string {
 		if end == "" {
 			continue
 		}
-		language := resolver.IncludeLanguage(include.importer)
+		language := include.language
 		names := []string{end}
 		if language == "php" {
 			names = append(names, end+".php")
@@ -938,13 +939,13 @@ func (w *closureWalk) includedFiles(includes []closureInclude) []string {
 			names = append(names, end+".h", end+".hpp", end+".hh", end+".hxx")
 		}
 		beside := closureJoinRelative(path.Dir(builderGraphPath(w.req.RepoPrefix, include.importer)), include.spec)
-		if _, ok := w.fileIndex[beside]; ok && !include.system && !w.isDeleted(beside) && resolver.IncludeLanguage(beside) == language {
+		if _, ok := w.fileIndex[beside]; ok && !include.system && !w.isDeleted(beside) && resolver.IncludeLanguageNamed(w.fileLanguage[beside]) == language {
 			out = append(out, beside)
 			continue
 		}
 		for _, name := range names {
 			for _, file := range byBase[path.Base(name)] {
-				if resolver.IncludeLanguage(file) == language && strings.HasSuffix("/"+file, "/"+name) {
+				if resolver.IncludeLanguageNamed(w.fileLanguage[file]) == language && strings.HasSuffix("/"+file, "/"+name) {
 					out = append(out, file)
 				}
 			}
@@ -2789,9 +2790,15 @@ func (r *closureRefs) collect(result *parser.ExtractionResult) {
 		if receiver, _ := edge.Meta["receiver_type"].(string); receiver != "" {
 			r.addGoName(closureBareName(receiver), closureNameAny)
 		}
-		if spec, ok := strings.CutPrefix(edge.To, graph.UnresolvedMarker+"import::"); ok && resolver.IncludeLanguage(r.current) != "" {
-			kind, _ := edge.Meta["include_kind"].(string)
-			r.includes = append(r.includes, closureInclude{importer: r.current, spec: spec, system: kind == "system"})
+		if spec, ok := strings.CutPrefix(edge.To, graph.UnresolvedMarker+"import::"); ok {
+			language := resolver.IncludeLanguage(r.current)
+			if from := nodes[edge.From]; from != nil && from.Language != "" {
+				language = resolver.IncludeLanguageNamed(from.Language)
+			}
+			if language != "" {
+				kind, _ := edge.Meta["include_kind"].(string)
+				r.includes = append(r.includes, closureInclude{importer: r.current, language: language, spec: spec, system: kind == "system"})
+			}
 		}
 		if target, _ := edge.Meta[graph.MarkdownPathLinkMeta].(string); target != "" && !strings.HasPrefix(target, "/") && r.markdownLinks != nil {
 			if rel := closureJoinRelative(path.Dir(r.current), target); rel != "" {

@@ -122,7 +122,7 @@ func (idx *Indexer) pathIncluders(added, deleted []string) map[string]struct{} {
 				continue
 			}
 			if external && idx.resolver.IncludedNow(files, idx.repoPrefix, e.FilePath, specifier, e.Meta["include_kind"] != "system") == "" ||
-				!external && resolver.IncludeLanguage(e.FilePath) != resolver.IncludeLanguage(target) {
+				!external && idx.resolver.IncludeLanguageOf(e.FilePath) != idx.resolver.IncludeLanguageOf(target) {
 				continue
 			}
 			out[e.FilePath] = struct{}{}
@@ -345,7 +345,7 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		}
 		return "", means
 	}
-	if resolver.IsPathInclude(importer, specifier) {
+	if idx.resolver.IsPathInclude(importer, specifier) {
 		return "", false // pathIncluders has it
 	}
 	ext := path.Ext(importer)

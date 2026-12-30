@@ -99,7 +99,7 @@ func (f includeFiles) join(dir, rel string) string {
 func (r *Resolver) resolvePathInclude(e *graph.Edge, importPath, repo string) (linked, onlyFile bool) {
 	kind, _ := e.Meta["include_kind"].(string)
 	// The path comes before the node: the relative imports of other languages end here.
-	if kind != "quoted" && kind != "system" && !IsPathInclude(e.FilePath, importPath) {
+	if kind != "quoted" && kind != "system" && !isPathInclude(IncludeLanguage(e.FilePath), importPath) {
 		return false, false
 	}
 	source := r.cachedGetNode(e.From)
@@ -141,7 +141,7 @@ func (r *Resolver) resolvePathInclude(e *graph.Edge, importPath, repo string) (l
 // pathIncludeTarget returns the file that the path include e means, whose path is still open, or "".
 func (r *Resolver) pathIncludeTarget(e *graph.Edge, spec, repo string) string {
 	kind, _ := e.Meta["include_kind"].(string)
-	php := IncludeLanguage(e.FilePath) == "php"
+	php := r.IncludeLanguageOf(e.FilePath) == "php"
 	if php != (kind == "") || kind == "system" && IsCppStdlibHeader(spec) || !r.ensurePendingDirIndex() {
 		return ""
 	}
@@ -151,26 +151,24 @@ func (r *Resolver) pathIncludeTarget(e *graph.Edge, spec, repo string) string {
 
 // IsPathInclude reports whether an import in the file importer names a file by its path: any
 // include of the C family, and a require or include of a file in PHP.
-func IsPathInclude(importer, spec string) bool {
-	switch IncludeLanguage(importer) {
-	case "c":
-		return true
-	case "php":
-		return isPhpPathInclude(spec)
-	}
-	return false
+func (r *Resolver) IsPathInclude(importer, spec string) bool {
+	return isPathInclude(r.IncludeLanguageOf(importer), spec)
+}
+
+func isPathInclude(includeLanguage, spec string) bool {
+	return includeLanguage == "c" || includeLanguage == "php" && isPhpPathInclude(spec)
 }
 
 // IncludedNow returns the file that a path include in the file importer means if these are the
 // files of the repository with its name, or "". All of them are graph paths.
 func (r *Resolver) IncludedNow(files []string, repo, importer, spec string, quoted bool) string {
-	if !IsPathInclude(importer, spec) || !quoted && IsCppStdlibHeader(spec) {
+	language := r.IncludeLanguageOf(importer)
+	if !isPathInclude(language, spec) || !quoted && IsCppStdlibHeader(spec) {
 		return ""
 	}
-	language := IncludeLanguage(importer)
 	among := includeFiles{byBase: map[string][]graph.FileNodeIdentity{}, repo: repo, php: language == "php"}
 	for _, file := range files {
-		if IncludeLanguage(file) == language {
+		if r.IncludeLanguageOf(file) == language {
 			base := path.Base(file)
 			among.byBase[base] = append(among.byBase[base], graph.FileNodeIdentity{ID: file, FilePath: file, RepoPrefix: repo, Language: language})
 		}
@@ -197,6 +195,26 @@ func IncludeNames(file string) (names, rivals []string) {
 		}
 	}
 	return names, rivals
+}
+
+// IncludeLanguageOf is IncludeLanguage by the language that the graph has for the file: one named
+// .inc can be PHP, C, Pascal or assembly. A file that isn't there goes by its name.
+func (r *Resolver) IncludeLanguageOf(file string) string {
+	if n := r.cachedGetNode(file); n != nil && n.Language != "" {
+		return IncludeLanguageNamed(n.Language)
+	}
+	return IncludeLanguage(file)
+}
+
+// IncludeLanguageNamed is IncludeLanguage for a file in this language of the graph.
+func IncludeLanguageNamed(language string) string {
+	if isCFamilyLanguage(language) {
+		return "c"
+	}
+	if language == "php" {
+		return "php"
+	}
+	return ""
 }
 
 // IncludeLanguage returns "php" for a PHP file, "c" for one of C, C++ or Objective-C, and "" for

@@ -13,6 +13,7 @@ import (
 
 // includedFiles is what a file includes, directly or through others.
 type includedFiles struct {
+	php   bool // the file itself is PHP, not one of the C family
 	files map[string]bool
 	// sources belong to a header in files, by their name: util.c to util.h.
 	sources map[string]bool
@@ -36,13 +37,15 @@ const maxIncludedFiles = 1 << 20
 
 // includedBy returns what file includes, or nil for a file of another language.
 func (r *Resolver) includedBy(file string) *includedFiles {
-	if IncludeLanguage(file) == "" {
-		return nil
-	}
 	if known, ok := r.includedMemo.Load(file); ok {
 		return known.(*includedFiles)
 	}
-	found := &includedFiles{files: map[string]bool{}, sources: map[string]bool{}, folders: map[string]bool{}, otherFolders: map[string]bool{}}
+	language := r.IncludeLanguageOf(file)
+	if language == "" {
+		r.includedMemo.Store(file, (*includedFiles)(nil))
+		return nil
+	}
+	found := &includedFiles{php: language == "php", files: map[string]bool{}, sources: map[string]bool{}, folders: map[string]bool{}, otherFolders: map[string]bool{}}
 	direct := r.directIncludes(file)
 	for _, folder := range direct.otherFolders {
 		found.otherFolders[folder] = true
@@ -86,14 +89,14 @@ func (r *Resolver) directIncludes(file string) directIncludes {
 		return known.(directIncludes)
 	}
 	var found directIncludes
-	language := IncludeLanguage(file)
+	language := r.IncludeLanguageOf(file)
 	for _, e := range r.callerOutEdges(file) {
 		if e == nil || e.Kind != graph.EdgeImports {
 			continue
 		}
 		target := ""
 		if spec, open := strings.CutPrefix(graph.UnresolvedName(e.To), "import::"); open && graph.IsUnresolvedTarget(e.To) {
-			if !IsPathInclude(file, spec) {
+			if !isPathInclude(language, spec) {
 				if dir := r.importedDirForSpec(file, spec); dir != "" {
 					found.otherFolders = append(found.otherFolders, dir)
 				}
@@ -181,7 +184,7 @@ func (r *Resolver) preferIncluded(e *graph.Edge, candidates []*graph.Node, onObj
 		return candidates
 	}
 	sameFolder := func(c *graph.Node) bool { return r.dirFor(c.FilePath) == r.dirFor(e.FilePath) }
-	if onObject && IncludeLanguage(e.FilePath) == "php" {
+	if onObject && included.php {
 		functions := selectNodes(candidates, func(c *graph.Node) bool {
 			return included.sees(c.FilePath) || sameFolder(c) || included.otherFolders[r.dirFor(c.FilePath)]
 		})
@@ -231,7 +234,7 @@ func definitionsOf(found, all []*graph.Node) []*graph.Node {
 // prototypeSeen reports whether callerFile or a file that it includes declares target.
 func (r *Resolver) prototypeSeen(e *graph.Edge, callerFile string, target *graph.Node) bool {
 	included := r.includedBy(callerFile)
-	if included == nil || IncludeLanguage(target.FilePath) != "c" || target.Kind != graph.KindFunction || isFileLocalLinkage(target) {
+	if included == nil || !isCFamilyLanguage(target.Language) || target.Kind != graph.KindFunction || isFileLocalLinkage(target) {
 		return false
 	}
 	return slices.ContainsFunc(r.cachedFindNodesByNameInRepoForEdge(target.Name, r.callerRepoPrefix(e), e), func(n *graph.Node) bool {

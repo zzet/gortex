@@ -169,6 +169,12 @@ func TestCallsFollowTheIncludedFile(t *testing.T) {
 		"lib/src/other.c":           "#include \"store/store.h\"\nint store_other(int key) { return key; }\n",
 
 		"include/fmt/chrono.h": "#include <fmt/chrono.h>\nint chrono(void);\n",
+
+		// The C code in table.inc calls what it includes, not the scale of its folder.
+		"gen/table.inc": "#include \"scale.h\"\n#define ROWS 2\nint table(void) { return scale(ROWS); }\n",
+		"inc/scale.h":   "int scale(int rows);\n",
+		"inc/scale.c":   "#include \"scale.h\"\nint scale(int rows) { return rows; }\n",
+		"gen/other.c":   "int scale(int rows) { return 0; }\n",
 	}
 	for _, prefix := range []string{"", "repo"} {
 		t.Run("prefix="+prefix, func(t *testing.T) {
@@ -194,6 +200,7 @@ func TestCallsFollowTheIncludedFile(t *testing.T) {
 					"db/run.cc:" + strconv.Itoa(line+1) + " Add":                  "table/builder.cc::Builder.Add",
 					"test/unit/store.c:" + strconv.Itoa(line+1) + " store_remove": "lib/src/store.c::store_remove",
 					"test/unit/store.c:" + strconv.Itoa(line+1) + " store_other":  "lib/src/other.c::store_other",
+					"gen/table.inc:" + strconv.Itoa(line+2) + " scale":            "inc/scale.c::scale",
 				} {
 					target, _, _ := strings.Cut(got[site], " ")
 					require.Equal(t, at(want), target, "%s: %s in %v", when, site, got)
@@ -201,7 +208,8 @@ func TestCallsFollowTheIncludedFile(t *testing.T) {
 				for site, to := range got {
 					require.NotContains(t, to, "noop.php", "%s: %s", when, site)
 				}
-				require.NotContains(t, got["include/fmt/chrono.h:1 h"], at("include/fmt/chrono.h")+" ", when)
+				require.NotContains(t, got["include/fmt/chrono.h:"+strconv.Itoa(line)+" h"], at("include/fmt/chrono.h")+" ", when)
+				require.NotEmpty(t, got["include/fmt/chrono.h:"+strconv.Itoa(line)+" h"], when)
 			}
 			current := maps.Clone(files)
 			root := includeTree(t, current)
@@ -210,7 +218,7 @@ func TestCallsFollowTheIncludedFile(t *testing.T) {
 
 			var saved []string
 			for path, first := range map[string]string{
-				"admin/index.php": "<?php\n", "db/run.cc": "", "test/unit/store.c": "", "include/fmt/chrono.h": "",
+				"admin/index.php": "<?php\n", "db/run.cc": "", "test/unit/store.c": "", "include/fmt/chrono.h": "", "gen/table.inc": "",
 			} {
 				current[path] = first + "// saved\n" + strings.TrimPrefix(files[path], first)
 				abs := filepath.Join(root, filepath.FromSlash(path))

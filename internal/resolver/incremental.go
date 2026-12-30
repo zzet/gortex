@@ -128,5 +128,5 @@ func (r *Resolver) incrementalSkipped(e *graph.Edge) bool {
 	}
 	// The shape has only the end of an import's name, so `missing.h` looks like every other header.
 	spec, isImport := strings.CutPrefix(graph.UnresolvedName(e.To), "import::")
-	return e.Kind != graph.EdgeImports || !isImport || !IsPathInclude(e.FilePath, spec)
+	return e.Kind != graph.EdgeImports || !isImport || !r.IsPathInclude(e.FilePath, spec)
 }

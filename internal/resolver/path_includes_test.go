@@ -465,3 +465,30 @@ func TestPathInclude_AfterAnUnresolvedImport(t *testing.T) {
 		assert.Equal(t, tc.want, g.GetOutEdges(tc.file)[0].To)
 	}
 }
+
+// A file named .inc goes by the language that it was read in. In Pascal and assembly its calls keep
+// all of their candidates, in PHP and C its own file comes first.
+func TestIncGoesByItsLanguage(t *testing.T) {
+	for language, own := range map[string]bool{"pascal": false, "assembly": false, "php": true, "c": true} {
+		g := graph.New()
+		seedFile(g, "app/run.inc", language)
+		var candidates []*graph.Node
+		for _, file := range []string{"app/run.inc", "app/near.x", "other/far.x"} {
+			n := &graph.Node{ID: file + "::compute", Kind: graph.KindFunction, Name: "compute", FilePath: file, Language: language}
+			g.AddNode(n)
+			candidates = append(candidates, n)
+		}
+		call := &graph.Edge{From: "app/run.inc::compute", FilePath: "app/run.inc", To: "unresolved::compute", Kind: graph.EdgeCalls}
+		want := candidates
+		if own {
+			want = candidates[:1]
+		}
+		r := New(g)
+		assert.Equal(t, want, r.preferIncluded(call, candidates, false), language)
+		if included := r.includedBy("app/run.inc"); own && assert.NotNil(t, included, language) {
+			assert.Equal(t, language == "php", included.php, language)
+		} else if !own {
+			assert.Nil(t, included, language)
+		}
+	}
+}
