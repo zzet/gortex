@@ -189,12 +189,8 @@ func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats, resu
 				}
 			}
 		}
-		for {
-			// A restart-only pass has no terminal stamping phase to exclude
-			// keys from. Leave the untouched suffix in place instead of scanning it.
-			if resumeOnly && (lspResult.budgetExhausted || ctx.Err() != nil) {
-				break
-			}
+		// Only a full pass needs to scan the remaining keys for terminal stamping.
+		for !resumeOnly || (!lspResult.budgetExhausted && ctx.Err() == nil) {
 			spoolReadStart := time.Now()
 			records, done, err := iterator.next(lspPageRows)
 			lspResult.spoolReadDur += time.Since(spoolReadStart)

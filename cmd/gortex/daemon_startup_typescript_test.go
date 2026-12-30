@@ -224,7 +224,7 @@ func TestWarmupResumesStartupLSPAfterReadyBeforeServerClose(t *testing.T) {
 			}
 		})
 		if watcher != nil {
-			defer watcher.Stop()
+			defer func() { require.NoError(t, watcher.Stop()) }()
 		}
 		require.NoError(t, timings.err)
 		require.NoError(t, timings.resolveErr)
