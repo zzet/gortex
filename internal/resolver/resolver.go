@@ -521,6 +521,7 @@ type Resolver struct {
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
 	neluaByBase          map[string][]graph.FileNodeIdentity
+	phpIncludes          PHPIncludeIndex
 	buildPendingDirIndex func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
@@ -3660,12 +3661,14 @@ func (r *Resolver) scopedFiles() []string {
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
 	r.neluaByBase = nil
+	r.phpIncludes = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.pythonInitMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
 		r.indexNeluaModule(file)
+		r.phpIncludes.Add(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -3686,6 +3689,7 @@ func (r *Resolver) clearDirIndexes() {
 	r.lastDirIndex = nil
 	r.pythonInitMemo = nil
 	r.neluaByBase = nil
+	r.phpIncludes = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
 }
@@ -6440,6 +6444,16 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		return
 	}
 	callerRepo := r.callerRepoPrefix(e)
+	if include := phpIncludePath(e, importPath, r.cachedGetNode); include != "" {
+		r.ensurePendingDirIndex()
+		if r.phpIncludes.bind(e, callerRepo, include, importPath) {
+			stats.Resolved++
+		} else {
+			// A missing file cannot bind to a directory of the same name.
+			stats.External++
+		}
+		return
+	}
 	callerWorkspace := r.callerWorkspaceID(e)
 	goOwnership := r.goImportGateForEdge(e, importPath)
 	ambiguousQualName := false

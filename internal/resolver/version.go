@@ -184,7 +184,8 @@ import (
 // A call on a value whose type declares the method more than once binds to that type, not
 // to a class near the caller.
 // A Rust method overrides a trait method only where an impl block of that trait declares it.
-const ResolutionSemanticsVersion = 48
+// A PHP require or include binds to the file it names in the same repository.
+const ResolutionSemanticsVersion = 49
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

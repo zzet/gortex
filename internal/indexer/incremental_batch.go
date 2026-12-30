@@ -367,6 +367,9 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		}()
 	}
 
+	if more := idx.phpIncludeImporters(deletedFiles, staleFiles); len(more) > 0 {
+		staleFiles = appendUniqueSorted(staleFiles, more...)
+	}
 	passPlan, reparsed, failed, versionChanged := idx.reindexIncrementalStalePass(
 		staleFiles, markerBatch, surfaceFirstVersionChange, cargoBefore,
 	)
@@ -475,7 +478,12 @@ func (idx *Indexer) reindexIncrementalStalePass(
 		}
 		if start == len(files) && !withImporters {
 			withImporters = true
-			more := idx.importersOfAddedFiles(append(read, files...))
+			alreadyRead := append(read, files...)
+			phpImporters := idx.phpIncludeImporters(idx.addedFiles, alreadyRead)
+			more := idx.importersOfAddedFiles(alreadyRead)
+			if len(phpImporters) > 0 {
+				more = appendUniqueSorted(more, phpImporters...)
+			}
 			if len(cargoBefore) != 0 {
 				more = appendUniqueSorted(more, idx.cargoExampleImporters(cargoBefore)...)
 			}

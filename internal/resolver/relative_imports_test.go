@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -395,96 +396,92 @@ func TestResolveRelativeImports_CIncludeAngleSuffixFallback(t *testing.T) {
 	assert.Nil(t, e.Meta["resolved_via"], "suffix fallback is not stamped")
 }
 
-// phpImport builds a PHP require/include or use import edge for the tests.
-func phpImport(g graph.Store, from, target string) *graph.Edge {
-	e := &graph.Edge{From: from, To: "unresolved::import::" + target, Kind: graph.EdgeImports}
-	g.AddEdge(e)
-	return e
+// Exercise the real import sweep. Calling the relative pass alone used to
+// hide the fact that the sweep had already made every include external.
+func TestPHPPathIncludes(t *testing.T) {
+	for _, mode := range []string{"all", "file", "cross-repo"} {
+		t.Run(mode, func(t *testing.T) {
+			g := graph.New()
+			const from = "repo/src/app.phtml"
+			for _, file := range []string{
+				from, "repo/src/helper.php", "repo/helper.php", "repo/src/lib.php",
+				"repo/src/config.php", "repo/shared/util.php", "repo/root.php",
+				"repo/nested/root.php", "repo/deep/pkg/one.php", "repo/src/Upper.PHP",
+				"repo/a/dup.php", "repo/b/dup.php", "repo/missing.php/other.php",
+				"repo/App/Foo.php", "other/pkg/one.php", "other/foreign.php",
+			} {
+				repo, _, _ := strings.Cut(file, "/")
+				g.AddNode(&graph.Node{ID: file, FilePath: file, Kind: graph.KindFile, Language: "php", RepoPrefix: repo})
+			}
+			cases := []struct{ spec, want string }{
+				{"helper.php", "repo/src/helper.php"},
+				{"/lib.php", "repo/src/lib.php"},
+				{"./config", "repo/src/config.php"},
+				{"../shared/util.php", "repo/shared/util.php"},
+				{`..\shared\util.php`, "repo/shared/util.php"},
+				{"Upper.PHP", "repo/src/Upper.PHP"},
+				{"root.php", "repo/root.php"},
+				{"pkg/one.php", "repo/deep/pkg/one.php"},
+				{"./pkg/one.php", ""}, {"/pkg/one.php", ""}, {"../pkg/one.php", ""},
+				{"dup.php", ""}, {"missing.php", ""}, {"foreign.php", ""},
+				{"../../other/foreign.php", ""}, {"../../repo/helper.php", ""},
+				{"App/Foo", ""},
+			}
+			for i, tc := range cases {
+				g.AddEdge(&graph.Edge{From: from, FilePath: from, Line: i + 1, Kind: graph.EdgeImports, To: "unresolved::import::" + tc.spec})
+			}
+			switch mode {
+			case "all":
+				New(g).ResolveAll()
+			case "file":
+				New(g).ResolveFile(from)
+			case "cross-repo":
+				NewCrossRepo(g).ResolveAll()
+			}
+			edges := g.GetOutEdges(from)
+			require.Len(t, edges, len(cases))
+			for _, e := range edges {
+				tc := cases[e.Line-1]
+				want := tc.want
+				if want == "" {
+					want = "external::" + tc.spec
+				} else {
+					assert.Equal(t, graph.OriginASTResolved, e.Origin, tc.spec)
+				}
+				assert.Equal(t, want, e.To, tc.spec)
+				assert.False(t, e.CrossRepo, tc.spec)
+			}
+		})
+	}
 }
 
-// TestResolveRelativeImports_PhpLiteralInclude pins a literal require path
-// binding to the repo-relative file.
-func TestResolveRelativeImports_PhpLiteralInclude(t *testing.T) {
+func TestPHPIncludeAfterUnresolvedImport(t *testing.T) {
 	g := graph.New()
-	seedFile(g, "app.php", "php")
-	seedFile(g, "lib/helpers.php", "php")
-	e := phpImport(g, "app.php", "lib/helpers.php")
-
+	seedFile(g, "main.php", "php")
+	seedFile(g, "helper.php", "php")
+	const from = "main.php"
 	r := New(g)
-	r.resolveRelativeImports()
-
-	assert.Equal(t, "lib/helpers.php", e.To)
-	assert.Equal(t, graph.OriginASTResolved, e.Origin)
+	r.SetIncrementalSkip([]*graph.Edge{{From: from, FilePath: from, Kind: graph.EdgeImports, To: "unresolved::import::old.php"}})
+	g.AddEdge(&graph.Edge{From: from, FilePath: from, Kind: graph.EdgeImports, To: "unresolved::import::helper.php", Line: 3})
+	stats := r.ResolveFile(from)
+	assert.Equal(t, 1, stats.Resolved)
+	assert.Equal(t, "helper.php", g.GetOutEdges(from)[0].To)
 }
 
-// TestResolveRelativeImports_PhpDirInclude pins the `__DIR__ . '/lib/x.php'`
-// form (lowered to a leading-slash target) resolving relative to the file dir.
-func TestResolveRelativeImports_PhpDirInclude(t *testing.T) {
+func TestPHPIncludeRequiresPHPAndNoFQN(t *testing.T) {
 	g := graph.New()
-	seedFile(g, "app.php", "php")
-	seedFile(g, "lib/helpers.php", "php")
-	e := phpImport(g, "app.php", "/lib/helpers.php")
-
-	r := New(g)
-	r.resolveRelativeImports()
-
-	assert.Equal(t, "lib/helpers.php", e.To, "__DIR__-relative include resolves relative to the file dir")
-}
-
-// TestResolveRelativeImports_PhpSubdirRelativeInclude pins a `./`-relative
-// include from a file in a subdirectory.
-func TestResolveRelativeImports_PhpSubdirRelativeInclude(t *testing.T) {
-	g := graph.New()
-	seedFile(g, "src/app.php", "php")
-	seedFile(g, "src/helpers.php", "php")
-	e := phpImport(g, "src/app.php", "./helpers.php")
-
-	r := New(g)
-	r.resolveRelativeImports()
-
-	assert.Equal(t, "src/helpers.php", e.To)
-}
-
-// TestResolveRelativeImports_PhpExtensionlessInclude pins that `.php` is
-// appended when the include omits the extension.
-func TestResolveRelativeImports_PhpExtensionlessInclude(t *testing.T) {
-	g := graph.New()
-	seedFile(g, "src/app.php", "php")
-	seedFile(g, "src/config.php", "php")
-	e := phpImport(g, "src/app.php", "./config")
-
-	r := New(g)
-	r.resolveRelativeImports()
-
-	assert.Equal(t, "src/config.php", e.To, ".php is appended when the include omits it")
-}
-
-// TestResolveRelativeImports_PhpSuffixNet pins a project-root-relative include
-// reaching a uniquely-matching deeper file.
-func TestResolveRelativeImports_PhpSuffixNet(t *testing.T) {
-	g := graph.New()
-	seedFile(g, "public/index.php", "php")
-	seedFile(g, "app/lib/helpers.php", "php")
-	e := phpImport(g, "public/index.php", "lib/helpers.php")
-
-	r := New(g)
-	r.resolveRelativeImports()
-
-	assert.Equal(t, "app/lib/helpers.php", e.To, "project-root include resolves via the unique suffix net")
-}
-
-// TestResolveRelativeImports_PhpNamespaceUseUntouched pins that a `use`
-// namespace import (lowered to `App/Foo` with no `.php`) is not treated as a
-// path include — even when a same-named file exists — and stays for the main
-// import sweep to resolve.
-func TestResolveRelativeImports_PhpNamespaceUseUntouched(t *testing.T) {
-	g := graph.New()
-	seedFile(g, "app.php", "php")
-	seedFile(g, "src/Foo.php", "php")
-	e := phpImport(g, "app.php", "App/Foo")
-
-	r := New(g)
-	r.resolveRelativeImports()
-
-	assert.Equal(t, "unresolved::import::App/Foo", e.To, "namespace use is not treated as a path include")
+	seedFile(g, "src/main.inc", "pascal")
+	seedFile(g, "src/main.php", "php")
+	seedFile(g, "src/helper.php", "php")
+	for _, from := range []string{"src/main.inc", "src/main.php"} {
+		e := &graph.Edge{From: from, FilePath: from, Kind: graph.EdgeImports, To: "unresolved::import::./helper.php"}
+		if from == "src/main.php" {
+			e.Meta = map[string]any{"fqn": "App\\Missing"}
+		}
+		g.AddEdge(e)
+	}
+	New(g).ResolveAll()
+	for _, from := range []string{"src/main.inc", "src/main.php"} {
+		assert.Equal(t, "external::./helper.php", g.GetOutEdges(from)[0].To)
+	}
 }

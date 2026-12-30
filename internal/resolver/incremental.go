@@ -119,5 +119,12 @@ func (r *Resolver) incrementalSkipped(e *graph.Edge) bool {
 		return false
 	}
 	_, ok := r.incrementalSkip[r.edgeShape(e)]
+	// identifierFromTarget collapses all import paths to the same name.
+	// A prior miss says nothing about a PHP include on this save.
+	if ok && e.Kind == graph.EdgeImports {
+		if spec, found := strings.CutPrefix(graph.UnresolvedName(e.To), "import::"); found && phpIncludePath(e, spec, r.cachedGetNode) != "" {
+			return false
+		}
+	}
 	return ok
 }
