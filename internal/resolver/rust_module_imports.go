@@ -139,11 +139,19 @@ func rustSeparateTarget(file string, isFile func(string) bool) string {
 
 // RustImportRoot anchors crate-relative paths at the caller's target, both
 // during resolution and when looking for importers of a restored module.
+// An empty root means the target cannot be established.
 func RustImportRoot(file string, isFile func(string) bool) string {
 	if root := rustSeparateTarget(file, isFile); root != "" {
 		return root
 	}
-	return rustCrateRootDir(file)
+	root := rustCrateRootDir(file)
+	// A nested main.rs can be a custom [[bin]] entry point. Without
+	// its target path, neither the enclosing src nor the file's own
+	// directory is proof of which crate owns this import.
+	if path.Base(file) == "main.rs" && path.Dir(file) != root {
+		return ""
+	}
+	return root
 }
 
 // resolveRustUseFile resolves a `/`-joined Rust use path (anchored at
@@ -157,6 +165,9 @@ func resolveRustUseFile(srcFile string, segs []string, isFile func(id string) bo
 	switch segs[0] {
 	case "crate":
 		dir = RustImportRoot(srcFile, isFile)
+		if dir == "" {
+			return ""
+		}
 		rest = segs[1:]
 	case "self":
 		dir = rustCallModule{file: srcFile}.dir()
@@ -165,7 +176,7 @@ func resolveRustUseFile(srcFile string, segs []string, isFile func(id string) bo
 		dir = rustCallModule{file: srcFile}.dir()
 		root := RustImportRoot(srcFile, isFile)
 		for len(rest) > 0 && rest[0] == "super" {
-			if dir == root || dir == "." || dir == "/" {
+			if root == "" || dir == root || dir == "." || dir == "/" {
 				return ""
 			}
 			dir = path.Dir(dir)

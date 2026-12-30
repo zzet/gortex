@@ -284,6 +284,9 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 			return "", false
 		}
 		root := idx.rustImportRoot(importer)
+		if root == "" {
+			return "", false
+		}
 		for ; module != "." && module != "/" && module != ""; module = path.Dir(module) {
 			stem := path.Join(root, module)
 			_, file := names.files[stem+".rs"]

@@ -64,12 +64,15 @@ func TestRustModuleImportPlacement(t *testing.T) {
 		"src/both/mod.rs":      "pub fn item() {}\n",
 		"src/bin/tool/main.rs": "mod b;\nuse crate::b::run;\n",
 		"src/bin/tool/b.rs":    "pub fn run() {}\n",
+		"src/custom/main.rs":   "mod b;\nuse crate::b::other;\n",
+		"src/custom/b.rs":      "pub fn other() {}\n",
 	}
 	_, walk := importParityCase(t, tree)
 	refs := importParityVocabulary(t, walk, tree)
 	for spec, want := range map[string][]string{
 		"crate/b/part":    {builderGraphPath(builderRepoPrefix, "src/b.rs")},
 		"crate/b/run":     {builderGraphPath(builderRepoPrefix, "src/bin/tool/b.rs")},
+		"crate/b/other":   nil,
 		"crate/both/item": {builderGraphPath(builderRepoPrefix, "src/both.rs"), builderGraphPath(builderRepoPrefix, "src/both/mod.rs")},
 	} {
 		assertImportPlacement(t, walk, spec, refs.importCallers(spec), want)
