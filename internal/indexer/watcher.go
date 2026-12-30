@@ -359,6 +359,7 @@ type Watcher struct {
 	reconcileMu         sync.Mutex
 	reconcilePending    bool
 	reconcileGeneration uint64
+	reconcileDone       chan struct{} // closed when the worker in flight exits
 	reconcileFn         func()
 	reconcilePace       reconcilePace
 
@@ -2603,24 +2604,31 @@ func (w *Watcher) triggerOverflowReconcile(reason string) {
 }
 
 // triggerFullTreeReconcile schedules the walk. An expected one answers a known
-// change of state rather than lost events, so it does not wait for the pause.
-func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
+// change of state rather than lost events, so it does not wait for the pause. The
+// channel is closed once the worker covering this request has finished, or at
+// once when the watcher is stopping.
+func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) <-chan struct{} {
 	if !w.beginReconcileWork() {
-		return
+		stopped := make(chan struct{})
+		close(stopped)
+		return stopped
 	}
 	w.reconcileGeneration++
 	if expected {
 		w.reconcilePace.hurry()
 	}
 	if w.reconcilePending {
+		done := w.reconcileDone
 		w.reconcileMu.Unlock()
 		w.asyncWork.Done()
-		return
+		return done
 	}
 	w.reconcilePending = true
 	now := time.Now()
 	w.reconcilePace.signalled(now)
 	delay := w.reconcilePace.delay(now)
+	done := make(chan struct{})
+	w.reconcileDone = done
 	w.reconcileMu.Unlock()
 
 	if w.logger != nil {
@@ -2638,6 +2646,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 
 	go func() {
 		defer w.asyncWork.Done()
+		defer close(done)
 		normalExit := false
 		defer func() {
 			if normalExit {
@@ -2690,6 +2699,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 			w.reconcileMu.Unlock()
 		}
 	}()
+	return done
 }
 
 // dirScanEscalateCap bounds the scoped new-directory scan: a burst that

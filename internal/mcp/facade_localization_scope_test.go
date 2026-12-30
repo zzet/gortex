@@ -39,6 +39,22 @@ func TestFacadeExplorePathLowersToExplicitRepoSelector(t *testing.T) {
 	require.NotContains(t, arguments, "path", "legacy explore ignores path; it must be lowered to repo")
 }
 
+// Both path spellings must point subpath/glob callers at search, not promise them here.
+func TestFacadeExploreCapabilitySchemaDescribesPathAsRepoAnchor(t *testing.T) {
+	srv, _, _, _ := setupOverlayServer(t)
+	for _, operation := range []string{"task", "localize"} {
+		req := mcpgo.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"domain": "explore", "operation": operation, "detail": "schema"}
+		result, err := srv.handleCapabilities(context.Background(), req)
+		require.NoError(t, err)
+		properties := unmarshalResult(t, result)["input_schema"].(map[string]any)["properties"].(map[string]any)
+		top := properties["path"].(map[string]any)["description"]
+		opt := properties["options"].(map[string]any)["properties"].(map[string]any)["path"].(map[string]any)["description"]
+		require.Contains(t, top, "search options.path", operation)
+		require.Contains(t, opt, "search options.path", operation)
+	}
+}
+
 func TestResolveRepoPrefixAcceptsNestedTrackedPath(t *testing.T) {
 	fixture := newSharedWorkspaceServer(t, true)
 	nested := filepath.Join(fixture.repoB, "crates", "ignore", "src")

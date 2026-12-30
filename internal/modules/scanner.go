@@ -962,11 +962,8 @@ func ModuleNodeID(ecosystem, path, version string) string {
 // preserved verbatim — the edge endpoint must match the synthetic
 // manifest file node the indexer mints from the same spelling
 // (OS-native separators on Windows) or the edge dangles.
-// applyRepoPrefix downstream handles multi-repo namespacing for
-// the file→module edge, but module IDs themselves do not get
-// prefixed — the synthetic `module::` prefix matches the existing
-// `external::` / `annotation::` convention the exporter already
-// recognises.
+// In multi-repo mode the indexer prefixes both the module nodes and
+// the manifest edges. LinkImportsIn must use those same prefixed IDs.
 func BuildGraphArtifacts(filePath string, specs []Spec) ([]*graph.Node, []*graph.Edge) {
 	if len(specs) == 0 {
 		return nil, nil
@@ -1052,6 +1049,10 @@ func LinkImportsIn(g graph.Store, importNodes []*graph.Node, specs []Spec, ownMo
 			continue
 		}
 		moduleID := ModuleNodeID(spec.Ecosystem, spec.Path, spec.Version)
+		// Manifest nodes already carry the same repository prefix as the import.
+		if n.RepoPrefix != "" {
+			moduleID = n.RepoPrefix + "/" + moduleID
+		}
 		edges = append(edges, &graph.Edge{
 			From:     n.ID,
 			To:       moduleID,

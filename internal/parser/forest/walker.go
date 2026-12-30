@@ -266,6 +266,25 @@ func hasAnySuffix(s string, suffixes ...string) bool {
 
 // walkerName is nodeName for the declarations that do not lead with their name.
 func walkerName(language string, n *sitter.Node, src []byte) string {
+	// Groovy puts a method's name in the field `function`, after the return
+	// type, so `List<String> names()` is not a function called List. A method
+	// without a body, or with a `throws` clause, is a function_declaration.
+	if language == "groovy" && (n.Type() == "function_definition" || n.Type() == "function_declaration") {
+		if name := n.ChildByFieldName("function"); name != nil {
+			return strings.TrimSpace(name.Content(src))
+		}
+	}
+	// Haskell uses the node type `function` for the arrow of a type as well as
+	// for a binding. An arrow has a result and no name: `a -> b` is no function
+	// called a.
+	if language == "haskell" && n.Type() == "function" && n.ChildByFieldName("result") != nil {
+		return ""
+	}
+	// Haskell reads `(1 :: Int)` in an expression as a signature too. It has an
+	// expression and no name: `go env (1 :: Int)` declares no function called Int.
+	if language == "haskell" && n.Type() == "signature" && n.ChildByFieldName("expression") != nil {
+		return ""
+	}
 	if language == "fsharp" && (n.Type() == "type_definition" || n.Type() == "record_type_defn") {
 		return fsharpTypeName(n, src)
 	}

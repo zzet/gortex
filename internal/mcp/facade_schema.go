@@ -255,6 +255,12 @@ func facadePublicCapabilitySchema(
 		putPath(path, facadePublicValueSchema(facadeSchemaPlaceholder(field, legacyProperties[field]), legacyProperties[field]))
 		addLegacyPath(field, path)
 	}
+	// Top-level explore path gets the shared anchor guidance; options.path inherits it from the legacy field.
+	if spec.Facade == "explore" && (spec.Operation == "task" || spec.Operation == "localize") {
+		if _, ok := properties["path"]; ok {
+			putPath(facadePublicPath{field: "path"}, map[string]any{"type": "string", "description": explorePathParamDescription})
+		}
+	}
 	if (spec.Facade == "read" && spec.Operation == "file") || (spec.Facade == "search" && spec.Operation == "text") {
 		putPath(facadePublicPath{container: "output", field: "format"}, map[string]any{
 			"type":        "string",

@@ -154,9 +154,17 @@ func (b rustReceiverBindings) patternBinding(site, pattern, value *sitter.Node, 
 	}
 	if pattern.Type() == "identifier" && pattern.Content(b.src) == name {
 		if node := rustStripExpr(value); node != nil && node.Type() == "identifier" {
-			if t, _, _ := b.lookup(node, node.Content(b.src)); t != "" {
+			// Use the same lookup for the type and the initializer chain.
+			// Looking up each separately doubles the work at each nested pattern.
+			id := node.Content(b.src)
+			t, previous, root := b.lookup(node, id)
+			if t != "" {
 				return t, "", value, true
 			}
+			if previous != "" {
+				return "", previous, root, true
+			}
+			return "", id, node, true
 		}
 		c, atNode := b.exprChainAt(value)
 		if c != "" {
