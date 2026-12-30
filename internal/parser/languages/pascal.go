@@ -48,8 +48,8 @@ func (e *PascalExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// procIndex maps a lowercased callable name (bare and class-qualified) to
 	// its node ID, so a same-file call resolves directly to the definition.
 	procIndex := map[string]string{}
-	// impls holds the line range of each callable's first implementation.
-	impls := map[string]funcRange{}
+	// impls holds the line ranges of each callable's implementations.
+	impls := map[string][]funcRange{}
 
 	// Pass 1 — declarations. Builds procIndex for pass 2.
 	walkNodes(root, func(n *sitter.Node) {
@@ -307,7 +307,7 @@ func (e *PascalExtractor) emitPascalMethodDecl(n *sitter.Node, src []byte, fileP
 // class-qualified one (`function TFoo.Bar`) whose class declared it earlier is
 // not re-emitted, but is indexed so its body's calls resolve, and its lines go
 // to impls; a free proc or an out-of-file method is emitted here.
-func (e *PascalExtractor) emitPascalProcDef(n *sitter.Node, src []byte, filePath, fileID string, result *parser.ExtractionResult, seen map[string]bool, procIndex map[string]string, impls map[string]funcRange) {
+func (e *PascalExtractor) emitPascalProcDef(n *sitter.Node, src []byte, filePath, fileID string, result *parser.ExtractionResult, seen map[string]bool, procIndex map[string]string, impls map[string][]funcRange) {
 	decl := pascalFirstChild(n, "declProc")
 	if decl == nil {
 		return
@@ -318,9 +318,7 @@ func (e *PascalExtractor) emitPascalProcDef(n *sitter.Node, src []byte, filePath
 	}
 	id := filePath + "::" + qualified
 	line, endLine := int(n.StartPoint().Row)+1, int(n.EndPoint().Row)+1
-	if _, ok := impls[id]; !ok {
-		impls[id] = funcRange{id: id, startLine: line, endLine: endLine}
-	}
+	impls[id] = append(impls[id], funcRange{id: id, startLine: line, endLine: endLine})
 	pascalIndex(procIndex, bare, id)
 	pascalIndex(procIndex, qualified, id)
 	if seen[id] {
@@ -351,22 +349,33 @@ func (e *PascalExtractor) emitPascalProcDef(n *sitter.Node, src []byte, filePath
 }
 
 // movePascalMethodsToImpls gives each method that its class declares and this
-// file implements the lines of the implementation, where its body is. The lines
-// of the declaration stay in the metadata for buildFuncRanges.
-func movePascalMethodsToImpls(result *parser.ExtractionResult, fileID string, impls map[string]funcRange) {
+// file implements the lines of its first implementation, where its body is. The
+// lines of the declaration and of further overloads stay in the metadata for
+// buildFuncRanges.
+func movePascalMethodsToImpls(result *parser.ExtractionResult, fileID string, impls map[string][]funcRange) {
 	moved := map[string]bool{}
 	for _, n := range result.Nodes {
-		impl, ok := impls[n.ID]
-		if !ok || n.Kind != graph.KindMethod || n.StartLine == impl.startLine {
+		bodies := impls[n.ID]
+		if len(bodies) == 0 || n.Kind != graph.KindMethod {
+			continue
+		}
+		if len(bodies) > 1 {
+			overloads := make([]map[string]any, 0, len(bodies)-1)
+			for _, b := range bodies[1:] {
+				overloads = append(overloads, map[string]any{"line": b.startLine, "end_line": b.endLine})
+			}
+			n.Meta[metaOverloadRanges] = overloads
+		}
+		if n.StartLine == bodies[0].startLine {
 			continue
 		}
 		n.Meta[metaDeclarationLine], n.Meta[metaDeclarationEndLine] = n.StartLine, n.EndLine
-		n.StartLine, n.EndLine = impl.startLine, impl.endLine
+		n.StartLine, n.EndLine = bodies[0].startLine, bodies[0].endLine
 		moved[n.ID] = true
 	}
 	for _, edge := range result.Edges {
 		if edge.Kind == graph.EdgeDefines && edge.From == fileID && moved[edge.To] {
-			edge.Line = impls[edge.To].startLine
+			edge.Line = impls[edge.To][0].startLine
 		}
 	}
 }

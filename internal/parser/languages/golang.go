@@ -2777,9 +2777,12 @@ type funcRange struct {
 // metaDeclarationLine and metaDeclarationEndLine hold the 1-based lines of the
 // declaration of a method whose reported range is its implementation in the
 // same file (Pascal). A default value is written only in the declaration.
+// metaOverloadRanges holds the lines of the method's other implementations:
+// overloads share one node, whose reported range is the first one.
 const (
 	metaDeclarationLine    = "declaration_line"
 	metaDeclarationEndLine = "declaration_end_line"
+	metaOverloadRanges     = "overload_ranges"
 )
 
 func buildFuncRanges(result *parser.ExtractionResult) []funcRange {
@@ -2791,6 +2794,12 @@ func buildFuncRanges(result *parser.ExtractionResult) []funcRange {
 			})
 			if start, ok := n.Meta[metaDeclarationLine].(int); ok {
 				end, _ := n.Meta[metaDeclarationEndLine].(int)
+				ranges = append(ranges, funcRange{id: n.ID, startLine: start, endLine: end})
+			}
+			overloads, _ := n.Meta[metaOverloadRanges].([]map[string]any)
+			for _, o := range overloads {
+				start, _ := o["line"].(int)
+				end, _ := o["end_line"].(int)
 				ranges = append(ranges, funcRange{id: n.ID, startLine: start, endLine: end})
 			}
 		}

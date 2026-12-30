@@ -149,7 +149,8 @@ end.
 
 // TestPascalMethodBodyInSameFile pins that a method whose class is declared in
 // the same file covers its implementation, so what its body reads and passes by
-// name belongs to it, and that a default value in the declaration still does.
+// name belongs to it, also in the body of a second overload, and that a default
+// value in the declaration still does.
 func TestPascalMethodBodyInSameFile(t *testing.T) {
 	src := []byte(`unit u;
 interface
@@ -183,6 +184,8 @@ begin
 end;
 procedure TFoo.Load(A: string);
 begin
+  Writeln(DefaultName);
+  Register(Handler);
 end;
 end.
 `)
@@ -216,6 +219,8 @@ end.
 		{graph.EdgeReferences, "u.pas::TFoo.Go", "unresolved::fnvalue::Handler", 23},
 		{graph.EdgeReads, "u.pas::TFoo.Limit", "unresolved::valueref::MaxItems", 6},
 		{graph.EdgeReads, "u.pas::TFoo.Limit", "unresolved::valueref::MinItems", 7},
+		{graph.EdgeReads, "u.pas::TFoo.Load", "unresolved::valueref::DefaultName", 33},
+		{graph.EdgeReferences, "u.pas::TFoo.Load", "unresolved::fnvalue::Handler", 34},
 		{graph.EdgeDefines, "u.pas", "u.pas::TFoo.Go", 20},
 		{graph.EdgeMemberOf, "u.pas::TFoo.Go", "u.pas::TFoo", 5},
 	} {
