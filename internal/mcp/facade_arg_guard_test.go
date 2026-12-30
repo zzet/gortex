@@ -45,6 +45,32 @@ func TestFacadeUnknownOptionE2E(t *testing.T) {
 	require.NotContains(t, guardResultText(res), "_ignored_options")
 }
 
+// Asked for in the review of #3657: the option works on one kind, so the kind
+// that ignores it has to say so.
+func TestAnalyzeOptionOfAnotherKindE2E(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", FacadeSurfaceVersion)
+	srv, _ := setupTestServer(t)
+	ctx := guardE2ESession(t, srv, "analyze_kind_options")
+	args := func(kind string) map[string]any {
+		return map[string]any{"kind": kind, "options": map[string]any{"min_degree": 1}}
+	}
+
+	res := guardE2ECall(t, srv, ctx, 2, "analyze", args("kcore"))
+	require.False(t, res.IsError, guardResultText(res))
+	require.NotContains(t, guardResultText(res), "gnored_options")
+
+	res = guardE2ECall(t, srv, ctx, 3, "analyze", args("cycles"))
+	require.False(t, res.IsError, guardResultText(res))
+	require.Contains(t, guardResultText(res), "options.min_degree — not options of analyze(kind=cycles)")
+
+	t.Setenv(toolArgGuardEnv, "reject")
+	res = guardE2ECall(t, srv, ctx, 4, "analyze", args("cycles"))
+	require.True(t, res.IsError)
+	require.Contains(t, guardResultText(res), "options.min_degree")
+	res = guardE2ECall(t, srv, ctx, 5, "analyze", args("kcore"))
+	require.False(t, res.IsError, guardResultText(res))
+}
+
 func TestFacadeUnknownOptionReachesJSONReaders(t *testing.T) {
 	t.Setenv("GORTEX_TOOLS", FacadeSurfaceVersion)
 	srv, _ := setupTestServer(t)
@@ -123,6 +149,21 @@ func TestFacadeIgnoredOptions(t *testing.T) {
 		}, nil},
 		{"legacy shape of a reused name", "analyze", "hotspots", map[string]any{
 			"kind": "hotspots", "window_days": 30, "limit": 5,
+		}, []string{"limit"}},
+		{"option of another analyze kind", "analyze", "cycles", map[string]any{
+			"options": map[string]any{"window_days": 30, "scope": "internal/"},
+		}, []string{"options.window_days"}},
+		{"declared option of another analyze kind", "analyze", "dead_code", map[string]any{
+			"options": map[string]any{"include_fields": true, "threshold": 5},
+		}, []string{"options.threshold"}},
+		{"row cap on a kind without one", "analyze", "todos", map[string]any{
+			"options": map[string]any{"tag": "FIXME"}, "output": map[string]any{"limit": 5},
+		}, []string{"output.limit"}},
+		{"option of another admin analyze kind", "workspace_admin", "coverage", map[string]any{
+			"arguments": map[string]any{"profile": "cover.out", "older_than": 30},
+		}, []string{"arguments.older_than"}},
+		{"scope options of every analyze kind", "analyze", "routes", map[string]any{
+			"options": map[string]any{"repo": "a", "project": "b", "ref": "c", "type": "http"},
 		}, nil},
 		{"legacy scope on a reused name", "explore", "task", map[string]any{
 			"task": "find it", "project": "p",
@@ -196,6 +237,9 @@ func TestFacadeUndeclaredReadsMatchHandlers(t *testing.T) {
 	}
 	found := map[string]map[string]bool{}
 	for _, flag := range scan.undeclared(func(tool string) (map[string]struct{}, bool) {
+		if tool == "analyze" {
+			return nil, false // checked per kind in TestAnalyzeKindOptionsMatchHandlers
+		}
 		captured, ok := srv.facades.legacy(tool)
 		declared := map[string]struct{}{}
 		for key := range captured.tool.InputSchema.Properties {
