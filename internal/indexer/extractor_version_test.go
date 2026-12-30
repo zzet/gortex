@@ -381,8 +381,8 @@ func TestStaleLangsDetection(t *testing.T) {
 			"model.ml":     policySalt + "|ocaml@3",
 			"model.mli":    policySalt + "|ocaml@3",
 			"app.json5":    policySalt + "|json@3",
-			"app.d":        policySalt + "|d@2",
-			"app.di":       policySalt + "|d@2",
+			"app.d":        policySalt + "|d@3",
+			"app.di":       policySalt + "|d@3",
 			"app.gleam":    policySalt + "|gleam@2",
 			"app.res":      policySalt + "|rescript@2",
 			"app.resi":     policySalt + "|rescript@2",
@@ -907,6 +907,25 @@ func TestAutoHotkeyExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "autohotkey")); !reflect.DeepEqual(got, []string{"autohotkey"}) {
 		t.Fatalf("an index without an autohotkey version must restage autohotkey only: got %v", got)
+	}
+}
+
+// v0.64.15 could mix up files of these languages that it read at the same time,
+// so a store it wrote reads them again once, and no others.
+func TestFilesReadTogetherAreReadAgainAfterV06415(t *testing.T) {
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"properties": 2}, "d", "vhdl"))
+	if want := []string{"d", "properties", "vhdl"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("languages to read again: got %v, want %v", got, want)
+	}
+	for path, want := range map[string]string{
+		"conf/messages.properties": "|properties@3",
+		"source/app.d":             "|d@3",
+		"rtl/counter.vhd":          "|vhdl@2",
+		"rtl/PACKAGE.VHDL":         "|vhdl@2",
+	} {
+		if salt := merkleSaltFor(path); !strings.HasSuffix(salt, want) {
+			t.Errorf("salt of %s: got %q, want the suffix %q", path, salt, want)
+		}
 	}
 }
 
