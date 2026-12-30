@@ -3436,7 +3436,9 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		}
 		names, ok := namesByWorkspace[ws]
 		if !ok {
-			names = &lazySymbolNameIndex{repoPrefixes: mi.ReposInWorkspace(ws)}
+			repos := mi.ReposInWorkspace(ws)
+			repos[idx.repoPrefix] = true // never empty: an empty set means all repositories
+			names = &lazySymbolNameIndex{repoPrefixes: repos}
 			namesByWorkspace[ws] = names
 		}
 		idx.linkContentToCodeIndexed(g, names)
