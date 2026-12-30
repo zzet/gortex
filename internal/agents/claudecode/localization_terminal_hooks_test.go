@@ -108,7 +108,7 @@ func TestDesiredPostToolUseMatcherIsModeSpecific(t *testing.T) {
 	assert.Contains(t, enrich, CurrentPostToolUseMatcher)
 	for _, mode := range []string{HookModeDeny, HookModeEnrich, HookModeConsultUnlock, HookModeAdaptiveNudge} {
 		tools := strings.Split(desiredPostToolUseMatcher(mode), "|")
-		assert.Subset(t, tools, []string{"Edit", "Write", "MultiEdit"}, mode)
+		assert.Subset(t, tools, []string{"Edit", "Write", "MultiEdit", "Agent", "Task"}, mode)
 	}
 	for _, tool := range []string{"explore", "search", "read", "relations", "trace", "analyze"} {
 		assert.Contains(t, enrich, "mcp__gortex__"+tool)

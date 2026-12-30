@@ -67,9 +67,12 @@ type sessionState struct {
 	// stopped accepting new entries, so a briefing can admit that some of
 	// this session's own edits may be missing from the attributed set.
 	WrittenPathsTruncated bool `json:"written_paths_truncated,omitempty"`
-	// SubagentBriefingsByType holds what PreToolUse found for subagents that are
-	// about to start, until SubagentStart hands it to them.
-	SubagentBriefingsByType map[string]subagentBriefingQueue `json:"subagent_briefings_by_type,omitempty"`
+	// SubagentBriefings holds what PreToolUse found for a subagent, keyed by the
+	// tool_use_id of its launch, until SubagentStart hands it over.
+	SubagentBriefings map[string]subagentBriefing `json:"subagent_briefings,omitempty"`
+	// SubagentLaunches maps a subagent's agent_id to the tool_use_id that
+	// launched it.
+	SubagentLaunches map[string]string `json:"subagent_launches,omitempty"`
 	// UpdatedUnixNano stamps the last write so the janitor can age the
 	// file out even on filesystems with coarse mtimes.
 	UpdatedUnixNano int64 `json:"updated_unix_nano,omitempty"`

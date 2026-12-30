@@ -193,8 +193,8 @@ automatically inherit every tool the parent has.
   `tools: mcp__plugin_gortex_gortex__…` names for its plugin-scoped MCP server.
   The allowlist is **graph-only by construction**: it contains no
   `Bash`/`Grep`/`Glob`, so a spawned subagent cannot escape the graph.
-  The `PreToolUse` and `SubagentStart` hooks also give each spawned
-  subagent the symbols that match its task. The
+  The `PreToolUse`, `PostToolUse` and `SubagentStart` hooks also give each
+  background subagent the symbols that match its own task. The
   allowlists are validated in CI (`subagents_test.go`) so a tool rename
   can't silently drop a subagent's access. Programmatic access:
   `claudecode.SubAgentTools(def)` parses an allowlist out of a definition.

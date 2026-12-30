@@ -1,25 +1,18 @@
 package hooks
 
 import (
-	"cmp"
 	"encoding/json"
-	"slices"
-	"strings"
-
-	"github.com/zzet/gortex/internal/textsafe"
+	"time"
 )
 
-type subagentBriefingQueue struct {
-	PromptID        string             `json:"prompt_id,omitempty"`
-	Pending         []subagentBriefing `json:"pending"`
-	StartedAgentIDs []string           `json:"started_agent_ids,omitempty"`
+type subagentBriefing struct {
+	PromptID string `json:"prompt_id,omitempty"`
+	Context  string `json:"context"`
 }
 
-type subagentBriefing struct {
-	ToolUseID   string `json:"tool_use_id"`
-	Description string `json:"description,omitempty"`
-	Context     string `json:"context,omitempty"`
-}
+// subagentLaunchWait bounds how long SubagentStart waits for PostToolUse, which
+// Claude Code runs at the same moment.
+var subagentLaunchWait = time.Second
 
 // isClaudeSubagentTool also accepts Task, the tool's name before Claude Code
 // 2.1.63.
@@ -31,79 +24,81 @@ func isClaudeSubagentTool(tool string) bool {
 // SubagentStart hook. PreToolUse can't deliver it: its additionalContext goes to
 // the session that spawns the subagent, and in auto mode Claude Code can deny a
 // call whose prompt a hook changed.
+//
+// It skips a foreground launch. PostToolUse names that subagent only once it has
+// finished, so SubagentStart could not tell which launch it belongs to.
 func queueSubagentBriefing(input HookInput, port int) {
-	agentType, _ := input.ToolInput["subagent_type"].(string)
-	agentType = cmp.Or(agentType, "general-purpose")
-	description, _ := input.ToolInput["description"].(string)
-	briefing := subagentBriefing{
-		ToolUseID:   input.ToolUseID,
-		Description: textsafe.InlineLabel(description, 120),
+	background, isSet := input.ToolInput["run_in_background"].(bool)
+	task := subagentTask(input.ToolInput)
+	if isSet && !background || task == "" || input.ToolUseID == "" {
+		return
 	}
-	if task := subagentTask(input.ToolInput); task != "" {
-		briefing.Context = renderTaskContext(port, task)
+	context := renderTaskContext(port, task)
+	if context == "" {
+		return
 	}
 	updateSessionState(input.SessionID, func(st *sessionState) bool {
-		queue := st.SubagentBriefingsByType[agentType]
-		if queue.PromptID != input.PromptID {
-			queue = subagentBriefingQueue{PromptID: input.PromptID}
+		// No subagent takes the briefing of a denied launch, so clear old ones here.
+		for callID, briefing := range st.SubagentBriefings {
+			if briefing.PromptID != input.PromptID {
+				delete(st.SubagentBriefings, callID)
+			}
 		}
-		if slices.ContainsFunc(queue.Pending, func(b subagentBriefing) bool { return b.ToolUseID == briefing.ToolUseID }) {
-			return false
+		if len(st.SubagentBriefings) == 0 {
+			st.SubagentBriefings = make(map[string]subagentBriefing)
+			st.SubagentLaunches = nil
 		}
-		queue.Pending = append(queue.Pending, briefing)
-		if st.SubagentBriefingsByType == nil {
-			st.SubagentBriefingsByType = make(map[string]subagentBriefingQueue)
-		}
-		st.SubagentBriefingsByType[agentType] = queue
+		st.SubagentBriefings[input.ToolUseID] = subagentBriefing{PromptID: input.PromptID, Context: context}
 		return true
 	})
 }
 
-// takeSubagentBriefing returns the queued context for the subagent that starts.
-// SubagentStart names its type but not the call that spawned it, so when several
-// of one type start together, each gets all of their briefings, labelled.
+func recordSubagentLaunch(input postHookInput) {
+	response, _ := input.ToolResponse.(map[string]any)
+	agentID, _ := response["agentId"].(string)
+	if response["status"] != "async_launched" || agentID == "" ||
+		len(loadSessionState(input.SessionID).SubagentBriefings) == 0 {
+		return
+	}
+	updateSessionState(input.SessionID, func(st *sessionState) bool {
+		if st.SubagentLaunches == nil {
+			st.SubagentLaunches = make(map[string]string)
+		}
+		st.SubagentLaunches[agentID] = input.ToolUseID
+		return true
+	})
+}
+
 func takeSubagentBriefing(data []byte) string {
 	var input struct {
 		SessionID string `json:"session_id"`
-		PromptID  string `json:"prompt_id"`
 		AgentID   string `json:"agent_id"`
-		AgentType string `json:"agent_type"`
 	}
-	if json.Unmarshal(data, &input) != nil || input.AgentID == "" ||
-		len(loadSessionState(input.SessionID).SubagentBriefingsByType) == 0 {
+	if json.Unmarshal(data, &input) != nil || input.AgentID == "" {
 		return ""
 	}
-	var pending []subagentBriefing
+	for deadline := time.Now().Add(subagentLaunchWait); ; time.Sleep(20 * time.Millisecond) {
+		st := loadSessionState(input.SessionID)
+		if len(st.SubagentBriefings) == 0 {
+			return ""
+		}
+		if _, launched := st.SubagentLaunches[input.AgentID]; launched {
+			break
+		}
+		if time.Now().After(deadline) {
+			return ""
+		}
+	}
+	context := ""
 	updateSessionState(input.SessionID, func(st *sessionState) bool {
-		queue, ok := st.SubagentBriefingsByType[input.AgentType]
-		if !ok || queue.PromptID != input.PromptID || slices.Contains(queue.StartedAgentIDs, input.AgentID) {
-			return false
-		}
-		pending = queue.Pending
-		queue.StartedAgentIDs = append(queue.StartedAgentIDs, input.AgentID)
-		if len(queue.StartedAgentIDs) < len(queue.Pending) {
-			st.SubagentBriefingsByType[input.AgentType] = queue
-		} else {
-			delete(st.SubagentBriefingsByType, input.AgentType)
-		}
+		callID := st.SubagentLaunches[input.AgentID]
+		context = st.SubagentBriefings[callID].Context
+		delete(st.SubagentLaunches, input.AgentID)
+		delete(st.SubagentBriefings, callID)
 		return true
 	})
-	return renderSubagentBriefings(pending)
-}
-
-func renderSubagentBriefings(pending []subagentBriefing) string {
-	var sections strings.Builder
-	for _, briefing := range pending {
-		if briefing.Context != "" {
-			sections.WriteString("\n### " + cmp.Or(briefing.Description, "Untitled task") + "\n\n" + briefing.Context)
-		}
-	}
-	if sections.Len() == 0 {
+	if context == "" {
 		return ""
 	}
-	intro := "[Gortex] Symbols in the graph that match your task:\n"
-	if len(pending) > 1 {
-		intro = "[Gortex] Symbols in the graph that match each of the subagent tasks started together. Use only the section for your task:\n"
-	}
-	return intro + sections.String()
+	return "[Gortex] Symbols in the graph that match your task:\n\n" + context
 }

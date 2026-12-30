@@ -2,8 +2,11 @@ package hooks
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/profiles"
 )
@@ -131,135 +134,173 @@ func TestEnrichTask_OnlyStats_StillBriefs(t *testing.T) {
 func TestSubagentGetsItsTaskContext(t *testing.T) {
 	for _, tool := range []string{"Task", "Agent"} {
 		t.Run(tool, func(t *testing.T) {
-			spawn, start := subagentSession(t, tool, "function foo internal/foo.go:1")
-
-			if out := spawn("call-1", "prompt-1", "Explore", "Refactor auth"); out != "" {
+			session := newSubagentSession(t, tool)
+			if out := session.request("call-1", "auth"); out != "" {
 				t.Errorf("the spawning session got hook output: %s", out)
 			}
-			if got := start("agent-1", "prompt-1", "Explore"); !strings.Contains(got, "internal/foo.go:1") {
+			session.launch("call-1", "agent-1")
+
+			if got := session.start("agent-1"); !strings.Contains(got, "symbols for auth") {
 				t.Errorf("the subagent got no task context: %q", got)
 			}
-			if got := start("agent-2", "prompt-1", "Explore"); got != "" {
-				t.Errorf("a later subagent got a used briefing: %s", got)
+			if got := session.start("agent-1"); got != "" {
+				t.Errorf("the subagent got its briefing twice: %s", got)
 			}
 		})
 	}
 }
 
-func TestSubagentBriefingNeedsAMatchingSpawn(t *testing.T) {
-	spawn, start := subagentSession(t, "Agent", "function foo internal/foo.go:1")
-	spawn("call-1", "prompt-1", "Explore", "Refactor auth")
+func TestDeniedLaunchLeavesNoBriefingForALaterSubagent(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	session.request("denied", "auth")
+	session.request("allowed", "billing")
+	session.launch("allowed", "agent-1")
 
-	if got := start("agent-1", "prompt-1", "Plan"); got != "" {
-		t.Errorf("another agent type got the briefing: %s", got)
+	got := session.start("agent-1")
+	if !strings.Contains(got, "symbols for billing") || strings.Contains(got, "auth") {
+		t.Errorf("want only the briefing for billing, got: %q", got)
 	}
-	if got := start("agent-2", "prompt-2", "Explore"); got != "" {
-		t.Errorf("another prompt got the briefing: %s", got)
+	if got := session.start("agent-2"); got != "" {
+		t.Errorf("an unidentified subagent got the denied briefing: %s", got)
 	}
 }
 
-func TestSubagentWithoutTypeIsGeneralPurpose(t *testing.T) {
-	spawn, start := subagentSession(t, "Agent", "function foo internal/foo.go:1")
-	spawn("call-1", "prompt-1", "", "Refactor auth")
+func TestParallelSubagentsGetOnlyTheirOwnBriefing(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	session.request("call-1", "auth")
+	session.request("call-2", "billing")
+	session.launch("call-2", "agent-2")
+	session.launch("call-1", "agent-1")
 
-	if got := start("agent-1", "prompt-1", "general-purpose"); !strings.Contains(got, "internal/foo.go:1") {
+	first, second := session.start("agent-1"), session.start("agent-2")
+	if !strings.Contains(first, "symbols for auth") || strings.Contains(first, "billing") {
+		t.Errorf("agent-1: want only auth, got: %q", first)
+	}
+	if !strings.Contains(second, "symbols for billing") || strings.Contains(second, "auth") {
+		t.Errorf("agent-2: want only billing, got: %q", second)
+	}
+}
+
+func TestSubagentStartWaitsForItsLaunch(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	subagentLaunchWait = 10 * time.Second
+	session.request("call-1", "auth")
+	launched := make(chan struct{})
+	go func() {
+		defer close(launched)
+		time.Sleep(50 * time.Millisecond)
+		session.launch("call-1", "agent-1")
+	}()
+
+	got := session.start("agent-1")
+	<-launched
+	if !strings.Contains(got, "symbols for auth") {
 		t.Errorf("the subagent got no task context: %q", got)
 	}
 }
 
-func TestParallelSubagentsGetLabelledBriefings(t *testing.T) {
-	spawn, start := subagentSession(t, "Agent", "function foo internal/foo.go:1")
-	spawn("call-1", "prompt-1", "Explore", "Refactor auth")
-	spawn("call-2", "prompt-1", "Explore", "Trace billing")
-
-	for _, agent := range []string{"agent-1", "agent-2"} {
-		got := start(agent, "prompt-1", "Explore")
-		for _, task := range []string{"### Refactor auth", "### Trace billing"} {
-			if strings.Count(got, task) != 1 {
-				t.Errorf("%s: want %q once:\n%s", agent, task, got)
-			}
-		}
+func TestForegroundSubagentGetsNoBriefing(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	session.toolInput["run_in_background"] = false
+	session.reply = func(task string) string {
+		t.Errorf("looked up %q for a briefing that can't be delivered", task)
+		return task
 	}
-	if got := start("agent-3", "prompt-1", "Explore"); got != "" {
-		t.Errorf("the briefings outlived their subagents: %s", got)
-	}
-}
+	session.request("call-1", "auth")
 
-func TestHookInstalledTwiceBriefsTheSubagentOnce(t *testing.T) {
-	spawn, start := subagentSession(t, "Agent", "function foo internal/foo.go:1")
-	spawn("call-1", "prompt-1", "Explore", "Refactor auth")
-	spawn("call-1", "prompt-1", "Explore", "Refactor auth")
-
-	if got := start("agent-1", "prompt-1", "Explore"); strings.Count(got, "### Refactor auth") != 1 {
-		t.Errorf("want the task once, got: %q", got)
-	}
-	if got := start("agent-1", "prompt-1", "Explore"); got != "" {
-		t.Errorf("the second hook briefed the subagent again: %s", got)
-	}
-}
-
-func TestSubagentWithoutMatchingSymbolsGetsNoBriefing(t *testing.T) {
-	spawn, start := subagentSession(t, "Agent", "")
-	spawn("call-1", "prompt-1", "Explore", "Write a haiku")
-
-	if got := start("agent-1", "prompt-1", "Explore"); got != "" {
+	if got := session.start("agent-1"); got != "" {
 		t.Errorf("want no output, got: %s", got)
 	}
 }
 
 func TestSubagentBriefingNamesSymbolsFromLongOneLineJSON(t *testing.T) {
-	spawn, start := subagentSession(t, "Agent", `{"blast_radius":{"warning":"`+strings.Repeat("x", 400)+`"},"relevant_symbols":[`+
-		`{"id":"src/dates.ts::formatDate","kind":"function","signature":"function formatDate(date: Date): string","start_line":5},`+
-		`{"id":"src/dates.ts::formatDate#param:date@0","kind":"param","start_line":5},`+
-		`{"id":"src/dates.ts::DateFormat","kind":"type","start_line":9}]}`)
-	spawn("call-1", "prompt-1", "Explore", "Find date formatting")
+	session := newSubagentSession(t, "Agent")
+	session.reply = func(string) string {
+		return `{"blast_radius":{"warning":"` + strings.Repeat("x", 400) + `"},"relevant_symbols":[` +
+			`{"id":"src/dates.ts::formatDate","kind":"function","signature":"function formatDate(date: Date): string","start_line":5},` +
+			`{"id":"src/dates.ts::formatDate#param:date@0","kind":"param","start_line":5},` +
+			`{"id":"src/dates.ts::DateFormat","kind":"type","start_line":9}]}`
+	}
+	session.request("call-1", "dates")
+	session.launch("call-1", "agent-1")
 
-	got := start("agent-1", "prompt-1", "Explore")
-	want := "- src/dates.ts::formatDate (line 5): function formatDate(date: Date): string\n- src/dates.ts::DateFormat (line 9): type\n"
+	got := session.start("agent-1")
+	want := "\n\n- src/dates.ts::formatDate (line 5): function formatDate(date: Date): string\n- src/dates.ts::DateFormat (line 9): type\n"
 	if !strings.HasSuffix(got, want) {
-		t.Errorf("want the briefing to end with:\n%s\ngot:\n%s", want, got)
+		t.Errorf("want the briefing to end with:%s\ngot:\n%s", want, got)
 	}
 }
 
-func subagentSession(t *testing.T, tool, symbols string) (spawn func(callID, promptID, agentType, description string) string, start func(agentID, promptID, agentType string) string) {
+type subagentSession struct {
+	t         *testing.T
+	tool      string
+	cwd       string
+	port      int
+	toolInput map[string]any
+	reply     func(task string) string
+}
+
+func newSubagentSession(t *testing.T, tool string) *subagentSession {
 	t.Helper()
 	t.Setenv(hookSessionDirEnvVar, t.TempDir())
-	srv := newFakeServer(map[string]string{
-		"graph_stats":   `{"total_nodes":1,"total_edges":0,"by_language":{"go":1}}`,
-		"smart_context": symbols,
-	})
+	wait := subagentLaunchWait
+	subagentLaunchWait = 50 * time.Millisecond
+	t.Cleanup(func() { subagentLaunchWait = wait })
+	session := &subagentSession{
+		t: t, tool: tool, cwd: t.TempDir(),
+		toolInput: map[string]any{"subagent_type": "Explore"},
+		reply:     func(task string) string { return "symbols for " + task },
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		text := `{"total_nodes":1}`
+		if strings.HasSuffix(r.URL.Path, "/smart_context") {
+			var body struct {
+				Arguments struct {
+					Task string `json:"task"`
+				} `json:"arguments"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			text = session.reply(body.Arguments.Task)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"content": []map[string]any{{"type": "text", "text": text}}})
+	}))
 	t.Cleanup(srv.Close)
-	port := portFromURL(t, srv.URL)
-	cwd := t.TempDir()
+	session.port = portFromURL(t, srv.URL)
+	return session
+}
 
-	spawn = func(callID, promptID, agentType, description string) string {
-		toolInput := map[string]any{"description": description, "prompt": "Rename SessionStore across the codebase"}
-		if agentType != "" {
-			toolInput["subagent_type"] = agentType
-		}
-		data := mustJSON(t, map[string]any{
-			"hook_event_name": "PreToolUse", "session_id": "session", "prompt_id": promptID, "cwd": cwd,
-			"tool_name": tool, "tool_use_id": callID, "tool_input": toolInput, "permission_mode": "auto",
-		})
-		return captureStdout(t, func() { runPreToolUse(data, port, ModeDeny) })
+func (s *subagentSession) payload(event string, fields map[string]any) []byte {
+	fields["hook_event_name"], fields["session_id"], fields["prompt_id"], fields["cwd"] = event, "session", "prompt", s.cwd
+	return mustJSON(s.t, fields)
+}
+
+func (s *subagentSession) request(callID, task string) string {
+	s.toolInput["description"] = task
+	data := s.payload("PreToolUse", map[string]any{
+		"tool_name": s.tool, "tool_use_id": callID, "tool_input": s.toolInput, "permission_mode": "auto",
+	})
+	return captureStdout(s.t, func() { runPreToolUse(data, s.port, ModeDeny) })
+}
+
+func (s *subagentSession) launch(callID, agentID string) {
+	runPostToolUse(s.payload("PostToolUse", map[string]any{
+		"tool_name": s.tool, "tool_use_id": callID,
+		"tool_response": map[string]any{"status": "async_launched", "agentId": agentID},
+	}))
+}
+
+func (s *subagentSession) start(agentID string) string {
+	data := s.payload("SubagentStart", map[string]any{"agent_id": agentID, "agent_type": "Explore"})
+	out := captureStdout(s.t, func() { runSubagentStart(data) })
+	if out == "" {
+		return ""
 	}
-	start = func(agentID, promptID, agentType string) string {
-		data := mustJSON(t, map[string]any{
-			"hook_event_name": "SubagentStart", "session_id": "session", "prompt_id": promptID, "cwd": cwd,
-			"agent_id": agentID, "agent_type": agentType,
-		})
-		out := captureStdout(t, func() { runSubagentStart(data) })
-		if out == "" {
-			return ""
-		}
-		var parsed HookOutput
-		if err := json.Unmarshal([]byte(out), &parsed); err != nil || parsed.HookSpecificOutput == nil {
-			t.Fatalf("invalid hook output (%v): %s", err, out)
-		}
-		if parsed.HookSpecificOutput.HookEventName != "SubagentStart" || parsed.HookSpecificOutput.PermissionDecision != "" {
-			t.Errorf("unexpected hook output: %s", out)
-		}
-		return parsed.HookSpecificOutput.AdditionalContext
+	var parsed HookOutput
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil || parsed.HookSpecificOutput == nil {
+		s.t.Fatalf("invalid hook output (%v): %s", err, out)
 	}
-	return spawn, start
+	if parsed.HookSpecificOutput.HookEventName != "SubagentStart" || parsed.HookSpecificOutput.PermissionDecision != "" {
+		s.t.Errorf("unexpected hook output: %s", out)
+	}
+	return parsed.HookSpecificOutput.AdditionalContext
 }
