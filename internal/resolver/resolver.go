@@ -6501,9 +6501,9 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Resolved++
 		return
 	}
-	if target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string); target != "" {
-		// A Markdown path names a file, never a package, so the name cascade below must not bind it.
-		if to := markdownLinkTarget(r.cachedGetNode, callerFile, callerRepo, target); to != "" {
+	if target := graph.RelativeFileLinkTarget(e.Meta); target != "" {
+		// An exact relative path names a file, never a package.
+		if to := relativeFileLinkTarget(r.cachedGetNode, callerFile, callerRepo, target); to != "" {
 			e.To = to
 			stats.Resolved++
 			return
@@ -8438,7 +8438,11 @@ func (r *Resolver) buildReachabilityIndex() {
 	// Seed with each indexed file's own directory, and memoise the per-file
 	// dir so filterByReachability never recomputes filePathDir per edge.
 	dirByPath := make(map[string]string)
+	var rubyFiles []string
 	seedFile := func(file graph.FileNodeIdentity) {
+		if file.Language == "ruby" {
+			rubyFiles = append(rubyFiles, file.FilePath)
+		}
 		dir := filePathDir(file.FilePath)
 		dirByPath[file.FilePath] = dir
 		addDir(file.ID, dir)
@@ -8480,7 +8484,11 @@ func (r *Resolver) buildReachabilityIndex() {
 		placements = graph.NodePlacementsByIDs(r.graph, idList)
 	}
 
+	fileLinks := r.fileLinkOnlyTargets(rubyFiles)
 	for _, e := range imports {
+		if fileLinks[e.FilePath][e.To] {
+			continue
+		}
 		var importedDir string
 		switch {
 		case graph.IsUnresolvedTarget(e.To) && strings.HasPrefix(graph.UnresolvedName(e.To), "import::"):
@@ -8658,7 +8666,10 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 			// answer — fallback results are never retained.
 			stats.fallback = true
 			projected = r.legacyImportTargetsByFile(projectFiles)
-		} else if adjacency != nil {
+		} else {
+			r.filterFileLinkReachability(projected)
+		}
+		if complete && adjacency != nil {
 			// Retain raw projections for every projected file, including
 			// ones absent from the result map — known-empty is knowledge
 			// too, else importless files re-project forever.
@@ -8760,7 +8771,7 @@ func (r *Resolver) legacyImportTargetsByFile(filePaths []string) map[string][]st
 	for _, filePath := range filePaths {
 		for _, id := range idsByFile[filePath] {
 			for _, edge := range byNode[id] {
-				if edge != nil && edge.Kind == graph.EdgeImports {
+				if edge != nil && edge.Kind == graph.EdgeImports && !isExactFileLink(edge) {
 					out[filePath] = append(out[filePath], edge.To)
 				}
 			}

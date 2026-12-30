@@ -1524,9 +1524,13 @@ func (r *Resolver) buildImportClosureFiltered(repos map[string]struct{}) map[str
 		}
 		sort.Strings(repoPrefixes)
 	}
+	var rubyFiles []string
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, repoPrefixes) {
 		if file.FilePath != "" && inScope(file.ID) {
 			add(file.FilePath, filePathDir(file.FilePath))
+			if file.Language == "ruby" {
+				rubyFiles = append(rubyFiles, file.FilePath)
+			}
 		}
 	}
 	// Materialise metadata-free import projections and batch-load only the
@@ -1552,7 +1556,11 @@ func (r *Resolver) buildImportClosureFiltered(repos map[string]struct{}) map[str
 			ids[e.To] = struct{}{}
 		}
 	}
+	fileLinks := r.fileLinkOnlyTargets(rubyFiles)
 	for e := range graph.EdgesLightSeq(r.graph, graph.EdgeImports) {
+		if fileLinks[e.FilePath][e.To] {
+			continue
+		}
 		// Skip imports still pointing at an unresolved placeholder or an
 		// out-of-repo stub — neither names an in-repo directory that a
 		// name-only call candidate could legitimately live in.
@@ -1689,7 +1697,7 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 	}
 	targets := make(map[string]struct{})
 	addImport := func(e *graph.Edge) {
-		if e == nil || importClosureSkipsTarget(e.To) {
+		if e == nil || isExactFileLink(e) || importClosureSkipsTarget(e.To) {
 			return
 		}
 		imports = append(imports, e)
@@ -1706,6 +1714,7 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 		projected, complete = projector.ProjectImportAdjacency(wanted)
 	}
 	if complete {
+		r.filterFileLinkReachability(projected)
 		for _, file := range wanted {
 			for _, to := range projected[file] {
 				addImport(&graph.Edge{From: file, To: to, Kind: graph.EdgeImports, FilePath: file})

@@ -512,10 +512,26 @@ func (e *RubyExtractor) emitRequire(m parser.QueryResult, filePath, fileID strin
 		return
 	}
 	path := m.Captures["req.path"]
-	result.Edges = append(result.Edges, &graph.Edge{
+	edge := &graph.Edge{
 		From: fileID, To: "unresolved::import::" + path.Text,
 		Kind: graph.EdgeImports, FilePath: filePath, Line: path.StartLine + 1,
-	})
+	}
+	// Only a literal, unqualified require_relative names a file beside the
+	// caller. Ordinary require uses Ruby's load path, not this directory.
+	if method == "require_relative" && path.Text != "" &&
+		path.Node.Parent().NamedChildCount() == 1 &&
+		m.Captures["req.def"].Node.ChildByFieldName("receiver") == nil {
+		target := path.Text
+		switch {
+		case strings.HasSuffix(target, ".rb"), strings.HasSuffix(target, ".so"),
+			strings.HasSuffix(target, ".o"), strings.HasSuffix(target, ".dll"),
+			strings.HasSuffix(target, ".bundle"):
+		default:
+			target += ".rb"
+		}
+		edge.Meta = map[string]any{graph.RelativeFileLinkMeta: target}
+	}
+	result.Edges = append(result.Edges, edge)
 }
 
 func (e *RubyExtractor) emitConstant(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, seen map[string]bool) {

@@ -2754,6 +2754,16 @@ func (cr *CrossRepoResolver) bareGoNameMeans(e *graph.Edge, name string, n *grap
 }
 
 func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, stats *CrossRepoStats) {
+	if target, _ := e.Meta[graph.RelativeFileLinkMeta].(string); target != "" {
+		if to := relativeFileLinkTarget(cr.cachedGetNode, jsTSImportCallerFile(e), cr.callerRepoPrefix(e), target); to != "" {
+			e.To, e.Origin = to, graph.OriginASTResolved
+			stats.Resolved++
+		} else {
+			e.To = "external::" + target
+			stats.Unresolved++
+		}
+		return
+	}
 	if isNeluaRequire(e) {
 		// An unmatched module is not evidence of a foreign package.
 		stats.Unresolved++

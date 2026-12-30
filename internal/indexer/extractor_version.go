@@ -58,7 +58,7 @@ var extractorVersions = map[string]int{
 	"groovy":     2,  // a method is named by its own name, not by the return type before it, so `List<String> names()` is the function names (was: unversioned, the implicit baseline 1)
 	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
-	"ruby":       4,  // setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
+	"ruby":       5,  // literal require_relative records its exact source-file path; setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
 	"perl":       2,  // POD, comments and the text after `__END__` are no code, a package ends where the next one starts, and each keeps its own `new` (was: unversioned, the implicit baseline 1)
 	"tcl":        2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
@@ -157,7 +157,7 @@ var extractorRestateVersions = map[string]int{
 	"go":     18, // re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again)
 	"rust":   16, // replace Rust links from the previous resolution rules
 	"php":    10, // drop calls on parent that an earlier save bound to self
-	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
+	"ruby":   5,  // re-resolve calls with the new relative-import reachability (was: drop calls an earlier save bound to a method on a different constant)
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language

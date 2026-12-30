@@ -1,0 +1,151 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
+package indexer
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+func TestRubyRequireRelativeFreshAndSave(t *testing.T) {
+	for _, prefix := range []string{"", "repo"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			g, idx, dir := indexMarkdownFiles(t, prefix, map[string]string{
+				"lib/app.rb":       "require_relative 'helper'\nrequire_relative '../shared.rb'\nrequire_relative 'missing'\nrequire 'other'\n",
+				"lib/helper.rb":    "def helper; end\n",
+				"shared.rb":        "def shared; end\n",
+				"decoy/helper.rb":  "def helper; end\n",
+				"decoy/missing.rb": "def missing; end\n",
+				"lib/other.rb":     "def other; end\n",
+			})
+			caller := idx.prefixPath("lib/app.rb")
+			helper := idx.prefixPath("lib/helper.rb")
+			check := func() {
+				links := map[int]string{}
+				for _, edge := range g.GetOutEdges(caller) {
+					if edge.Kind == graph.EdgeImports && graph.RelativeFileLinkTarget(edge.Meta) != "" {
+						links[edge.Line] = edge.To
+					}
+				}
+				assert.Equal(t, map[int]string{
+					1: helper, 2: idx.prefixPath("shared.rb"), 3: "external::missing.rb",
+				}, links)
+			}
+			check()
+			callerPath := filepath.Join(dir, "lib", "app.rb")
+			helperPath := filepath.Join(dir, "lib", "helper.rb")
+			for _, file := range []string{callerPath, helperPath} {
+				body, err := os.ReadFile(file)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(file, append(body, "\n# edited\n"...), 0o644))
+				require.NoError(t, idx.IndexFile(file))
+				check()
+			}
+			require.NoError(t, os.Remove(helperPath))
+			_, err := idx.IncrementalReindexPaths(dir, []string{helperPath})
+			require.NoError(t, err)
+			targets := markdownImportTargets(g, caller)
+			assert.True(t, targets["external::helper.rb"])
+			assert.False(t, targets[helper])
+		})
+	}
+}
+
+func TestClosureCarriesRubyRequireRelativeTargets(t *testing.T) {
+	treeA := map[string]string{
+		"lib/app.rb":      "def run; end\n",
+		"lib/helper.rb":   "def helper; end\n",
+		"shared.rb":       "def shared; end\n",
+		"other/helper.rb": "def other_helper; end\n",
+	}
+	treeB := map[string]string{}
+	for path, body := range treeA {
+		treeB[path] = body
+	}
+	treeB["lib/app.rb"] = "require_relative 'helper'\nrequire_relative '../shared'\n\ndef run; end\n"
+	c := buildClosureCase(t, treeA, treeB)
+	assertClosureCarries(t, c.report, "lib/helper.rb", "shared.rb")
+	builderAssertReadersAgree(t, c.composed, c.flat)
+}
+
+// Removing the new metadata recreates the old extractor's import edges.
+type rubyWithoutRelativeMarker struct{ parser.Extractor }
+
+func (e rubyWithoutRelativeMarker) Extract(file string, src []byte) (*parser.ExtractionResult, error) {
+	result, err := e.Extractor.Extract(file, src)
+	if result != nil {
+		for _, edge := range result.Edges {
+			delete(edge.Meta, graph.RelativeFileLinkMeta)
+		}
+	}
+	return result, err
+}
+
+func TestRubyRelativeImportWarmUpgrade(t *testing.T) {
+	root := t.TempDir()
+	writeFileMk(t, filepath.Join(root, "lib", "app.rb"), "require_relative 'helper'\n")
+	writeFileMk(t, filepath.Join(root, "lib", "helper.rb"), "def helper; end\n")
+	entry := config.RepoEntry{Path: root, Name: "repo"}
+	cm := newTestConfigManager(t)
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "index.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	reg := parser.NewRegistry()
+	ruby := languages.NewRubyExtractor()
+	reg.Register(rubyWithoutRelativeMarker{ruby})
+	seed := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	_, err = seed.ReconcileRepoCtx(t.Context(), entry, nil)
+	require.NoError(t, err)
+	const caller = "repo/lib/app.rb"
+	const target = "repo/lib/helper.rb"
+	require.True(t, markdownImportTargets(store, caller)["external::helper"])
+	require.False(t, markdownImportTargets(store, caller)[target])
+	previous := seed.GetIndexer(entry.Name).FileMtimes()
+	state, found, err := store.GetRepoIndexState(entry.Name)
+	require.NoError(t, err)
+	require.True(t, found)
+	state.ExtractorVersions = snapshotJSON(t, map[string]int{"ruby": 4})
+	require.NoError(t, store.SetRepoIndexState(state))
+
+	reg.Register(ruby)
+	restarted := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	result, err := restarted.ReconcileRepoCtx(t.Context(), entry, previous)
+	require.NoError(t, err)
+	require.Equal(t, 2, result.StaleFileCount)
+	require.True(t, markdownImportTargets(store, caller)[target])
+	require.False(t, markdownImportTargets(store, caller)["external::helper"])
+}
+
+func TestRubyRelativeImportDoesNotInventReceiver(t *testing.T) {
+	g, idx, _ := indexMarkdownFiles(t, "repo", map[string]string{
+		"lib/main.rb":       "require_relative 'dep/helper'\nmodule Guard\n  def osx? platform = RUBY_PLATFORM\n    platform.include? 'darwin'\n  end\nend\n",
+		"lib/dep/helper.rb": "def helper; end\n",
+		"lib/dep/decoy.rb":  "def include?(value); end\n",
+	})
+	caller := idx.prefixPath("lib/main.rb")
+	assert.True(t, markdownImportTargets(g, caller)[idx.prefixPath("lib/dep/helper.rb")])
+	found := false
+	for e := range g.EdgesByKind(graph.EdgeCalls) {
+		if e.FilePath == caller && strings.HasSuffix(e.To, "include?") {
+			found = true
+			assert.Equal(t, "unresolved::*.include?", e.To,
+				"requiring a different file is not proof that an unknown receiver uses this method")
+		}
+	}
+	require.True(t, found, "fixture must extract the receiver call")
+}
