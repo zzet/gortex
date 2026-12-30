@@ -40,7 +40,20 @@ func (r *Resolver) fileLinkOnlyTargets(rubyFiles []string) map[string]map[string
 
 // filterFileLinkReachability preserves the normal adjacency projection and
 // removes only directory-wide evidence contributed solely by exact file links.
-func (r *Resolver) filterFileLinkReachability(projected map[string][]string) {
+func (r *Resolver) filterFileLinkReachability(projected map[string][]string, sources map[string]*graph.Node) {
+	// Interactive preparation has already hydrated caller nodes. Reuse their
+	// language evidence when the directory index is intentionally lazy.
+	languages := map[string]string{}
+	if r.dirIndex == nil {
+		for _, node := range sources {
+			if node == nil || node.FilePath == "" || node.Language == "" {
+				continue
+			}
+			if languages[node.FilePath] != "ruby" {
+				languages[node.FilePath] = node.Language
+			}
+		}
+	}
 	var rubyFiles, unknown []string
 	for file, targets := range projected {
 		if len(targets) == 0 {
@@ -58,7 +71,13 @@ func (r *Resolver) filterFileLinkReachability(projected map[string][]string) {
 			break
 		}
 		if !known {
-			unknown = append(unknown, file)
+			if language := languages[file]; language != "" {
+				if language == "ruby" {
+					rubyFiles = append(rubyFiles, file)
+				}
+			} else {
+				unknown = append(unknown, file)
+			}
 		}
 	}
 	// Indexed Ruby file nodes have the recording path as their ID, including

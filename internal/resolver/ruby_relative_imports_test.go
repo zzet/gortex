@@ -89,3 +89,40 @@ func TestRelativeRubyImportDoesNotCrossRepositories(t *testing.T) {
 		})
 	}
 }
+
+func TestRubyRelativeLinkOriginParity(t *testing.T) {
+	g := graph.New()
+	seedFile(g, "lib/app.rb", "ruby")
+	seedFile(g, "lib/helper.rb", "ruby")
+	for _, target := range []string{"helper.rb", "missing.rb"} {
+		local := graph.Edge{From: "lib/app.rb", FilePath: "lib/app.rb", Kind: graph.EdgeImports,
+			To: "unresolved::import::" + target, Origin: graph.OriginASTInferred,
+			Meta: map[string]any{graph.RelativeFileLinkMeta: target}}
+		cross := local
+		localStats, crossStats := ResolveStats{}, CrossRepoStats{}
+		New(g).resolveImport(&local, target, &localStats)
+		NewCrossRepo(g).resolveImport(&cross, target, &crossStats)
+		assert.Equal(t, local.To, cross.To)
+		assert.Equal(t, local.Origin, cross.Origin)
+		assert.Equal(t, localStats.Resolved, crossStats.Resolved)
+		assert.Equal(t, localStats.Unresolved+localStats.External, crossStats.Unresolved)
+	}
+}
+
+// A bare package-directory import and an exact relative file link must not
+// become interchangeable merely because the directory shares the file stem.
+func TestRubyRelativeFileShadowsSameNamedDirectory(t *testing.T) {
+	g := graph.New()
+	for _, file := range []string{"lib/app.rb", "lib/foo.rb", "lib/foo/decoy.rb"} {
+		seedFile(g, file, "ruby")
+	}
+	r := New(g)
+	r.buildDirIndexes()
+	ordinary := graph.Edge{From: "lib/app.rb", FilePath: "lib/app.rb", Kind: graph.EdgeImports, To: "unresolved::import::foo"}
+	exact := ordinary
+	exact.Meta = map[string]any{graph.RelativeFileLinkMeta: "foo.rb"}
+	r.resolveImport(&ordinary, "foo", &ResolveStats{})
+	r.resolveImport(&exact, "foo", &ResolveStats{})
+	assert.Equal(t, "lib/foo/decoy.rb", ordinary.To)
+	assert.Equal(t, "lib/foo.rb", exact.To)
+}

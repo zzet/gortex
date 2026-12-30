@@ -3,6 +3,8 @@
 package indexer
 
 import (
+	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,8 +63,54 @@ func TestRubyRequireRelativeFreshAndSave(t *testing.T) {
 			targets := markdownImportTargets(g, caller)
 			assert.True(t, targets["external::helper.rb"])
 			assert.False(t, targets[helper])
+			require.NoError(t, os.WriteFile(helperPath, []byte("def helper; end\n"), 0o644))
+			_, err = idx.IncrementalReindexPaths(dir, []string{helperPath})
+			require.NoError(t, err)
+			check()
+			sharedPath := filepath.Join(dir, "shared.rb")
+			require.NoError(t, os.Remove(sharedPath))
+			_, err = idx.IncrementalReindexPaths(dir, []string{sharedPath})
+			require.NoError(t, err)
+			assert.True(t, markdownImportTargets(g, caller)["external::../shared.rb"])
+			require.NoError(t, os.WriteFile(sharedPath, []byte("def shared; end\n"), 0o644))
+			_, err = idx.IncrementalReindexPaths(dir, []string{sharedPath})
+			require.NoError(t, err)
+			check()
 		})
 	}
+}
+
+func TestRubyRelativeRestoreDoesNotUseGuessCap(t *testing.T) {
+	files := map[string]string{"other/decoy.rb": "require_relative 'helper'\n"}
+	for i := range 8 {
+		files[fmt.Sprintf("lib/caller%d.rb", i)] = "require_relative 'helper'\n"
+	}
+	g, idx, dir := indexMarkdownFiles(t, "repo", files)
+	helper := filepath.Join(dir, "lib", "helper.rb")
+	require.NoError(t, os.WriteFile(helper, []byte("# helper\n"), 0o644))
+	_, err := idx.IncrementalReindexPaths(dir, []string{helper})
+	require.NoError(t, err)
+	for i := range 8 {
+		caller := idx.prefixPath(fmt.Sprintf("lib/caller%d.rb", i))
+		assert.True(t, markdownImportTargets(g, caller)[idx.prefixPath("lib/helper.rb")])
+	}
+	assert.True(t, markdownImportTargets(g, idx.prefixPath("other/decoy.rb"))["external::helper.rb"])
+}
+
+func TestClosureRestoresRubyRequireRelativeTargets(t *testing.T) {
+	treeA := map[string]string{
+		"lib/app.rb":   "require_relative 'helper'\nrequire_relative '../shared.rb'\n",
+		"other/app.rb": "require_relative 'helper'\n",
+	}
+	treeB := map[string]string{}
+	for name, body := range treeA {
+		treeB[name] = body
+	}
+	treeB["lib/helper.rb"] = "# helper\n"
+	treeB["shared.rb"] = "# shared\n"
+	c := buildClosureCase(t, treeA, treeB)
+	assertClosureCarries(t, c.report, "lib/app.rb")
+	builderAssertReadersAgree(t, c.composed, c.flat)
 }
 
 func TestClosureCarriesRubyRequireRelativeTargets(t *testing.T) {
@@ -148,4 +196,19 @@ func TestRubyRelativeImportDoesNotInventReceiver(t *testing.T) {
 		}
 	}
 	require.True(t, found, "fixture must extract the receiver call")
+}
+
+// Persisted ancestry has a shared dictionary; finding external targets must
+// not read every import edge through the composed reader.
+type rubyLinkNoScanReader struct{ graph.Reader }
+
+func (r rubyLinkNoScanReader) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
+	panic("unexpected full edge scan")
+}
+
+func TestRubyRelativeClosureUsesPersistedExternalTargetDictionary(t *testing.T) {
+	store := builderOpenStore(t, "ruby-targets")
+	store.AddEdge(&graph.Edge{From: "repo/app.rb", FilePath: "repo/app.rb", Kind: graph.EdgeImports, To: "external::helper.rb"})
+	base := commitLayerBase{Reader: rubyLinkNoScanReader{store}, facts: ancestryRefFacts{handles: []*store_sqlite.Store{store}}}
+	assert.Contains(t, graph.ExternalImportTargets(base), "external::helper.rb")
 }

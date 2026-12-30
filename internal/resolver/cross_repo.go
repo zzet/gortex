@@ -2756,10 +2756,11 @@ func (cr *CrossRepoResolver) bareGoNameMeans(e *graph.Edge, name string, n *grap
 func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, stats *CrossRepoStats) {
 	if target, _ := e.Meta[graph.RelativeFileLinkMeta].(string); target != "" {
 		if to := relativeFileLinkTarget(cr.cachedGetNode, jsTSImportCallerFile(e), cr.callerRepoPrefix(e), target); to != "" {
-			e.To, e.Origin = to, graph.OriginASTResolved
+			e.To = to
 			stats.Resolved++
 		} else {
 			e.To = "external::" + target
+			// CrossRepoStats groups external misses with unresolved imports.
 			stats.Unresolved++
 		}
 		return

@@ -8667,10 +8667,10 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 			stats.fallback = true
 			projected = r.legacyImportTargetsByFile(projectFiles)
 		} else {
-			r.filterFileLinkReachability(projected)
+			r.filterFileLinkReachability(projected, sources)
 		}
 		if complete && adjacency != nil {
-			// Retain raw projections for every projected file, including
+			// Retain filtered reachability projections for every projected file, including
 			// ones absent from the result map — known-empty is knowledge
 			// too, else importless files re-project forever.
 			for _, filePath := range projectFiles {

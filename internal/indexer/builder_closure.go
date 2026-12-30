@@ -805,6 +805,7 @@ func (w *closureWalk) collectIntroduced(
 		w.extractInto(rel, &refs)
 	}
 	w.collectPlaceholderReferrers(refs.defines, dependents)
+	w.collectAddedRubyFileLinkReferrers(dependents)
 	if w.err != nil {
 		return semantic
 	}
@@ -887,6 +888,41 @@ func (w *closureWalk) collectIntroduced(
 		out[graphPath] = struct{}{}
 	}
 	return semantic
+}
+
+// collectAddedRubyFileLinkReferrers revisits unchanged callers whose exact
+// file link was parked in the base because the file did not exist there.
+func (w *closureWalk) collectAddedRubyFileLinkReferrers(out map[string]struct{}) {
+	var added []string
+	for _, change := range w.req.Changes {
+		if change.Kind == LayerPathAdded {
+			added = append(added, builderGraphPath(w.req.RepoPrefix, change.Path))
+		}
+	}
+	exact := rubyRelativeAddedFiles(added)
+	if len(exact.paths) == 0 || w.err != nil {
+		return
+	}
+	var targets []string
+	for _, target := range graph.ExternalImportTargets(w.req.Base) {
+		if exact.canMean(target) {
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	for _, edges := range w.req.Base.GetInEdgesByNodeIDs(targets) {
+		for _, e := range edges {
+			if e == nil || e.Kind != graph.EdgeImports {
+				continue
+			}
+			link, _ := e.Meta[graph.RelativeFileLinkMeta].(string)
+			if link != "" && exact.matches(w.req.RepoPrefix, e.FilePath, link) {
+				out[e.FilePath] = struct{}{}
+			}
+		}
+	}
 }
 
 // pythonStemFiles places relative Python imports, which the resolver binds to

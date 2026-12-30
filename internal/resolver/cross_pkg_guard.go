@@ -1714,7 +1714,7 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 		projected, complete = projector.ProjectImportAdjacency(wanted)
 	}
 	if complete {
-		r.filterFileLinkReachability(projected)
+		r.filterFileLinkReachability(projected, r.nodeByID)
 		for _, file := range wanted {
 			for _, to := range projected[file] {
 				addImport(&graph.Edge{From: file, To: to, Kind: graph.EdgeImports, FilePath: file})

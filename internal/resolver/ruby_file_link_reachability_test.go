@@ -64,3 +64,24 @@ func TestRubyRelativeFileLinkReachability(t *testing.T) {
 		})
 	}
 }
+
+// The caller's language has already been read while scoping the pending page.
+type rubyLinkReadCounter struct {
+	*graph.Graph
+	reads int
+}
+
+func (g *rubyLinkReadCounter) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	g.reads++
+	return g.Graph.GetNodesByIDs(ids)
+}
+
+func TestFileLinkReachabilityReusesNonRubyCallerLanguage(t *testing.T) {
+	g := &rubyLinkReadCounter{Graph: graph.New()}
+	r := New(g)
+	projected := map[string][]string{"repo/main.go": {"repo/dep/thing.go"}}
+	sources := map[string]*graph.Node{"main": {ID: "main", FilePath: "repo/main.go", Language: "go"}}
+	r.filterFileLinkReachability(projected, sources)
+	assert.Equal(t, 0, g.reads)
+	assert.Equal(t, []string{"repo/dep/thing.go"}, projected["repo/main.go"])
+}
