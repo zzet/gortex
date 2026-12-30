@@ -98,7 +98,8 @@ func (c *initialCopyCursor) advance(ctx context.Context, tx *sql.Tx, to int64, r
 		} else if page.Rows == 0 {
 			return counts, nil
 		}
-		if c.done || counts.Rows >= int64(budget) || c.sidecars.needsSymbolWindow() || time.Since(started) >= chainFoldStepTarget {
+		if c.done || counts.Rows >= int64(budget) || c.graph.needsSourceWindow() ||
+			c.sidecars.needsSymbolWindow() || time.Since(started) >= chainFoldStepTarget {
 			return counts, nil
 		}
 	}
@@ -154,6 +155,15 @@ func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, to int64
 	var steps, stalls int
 	budget := chainFoldFirstRows
 	for !cursor.done {
+		if cursor.graph.needsSourceWindow() {
+			phase := cursor.graph.phase
+			if err := cursor.graph.prepareSourceWindow(ctx, s.db, repo, initialSourceWindow); err != nil {
+				return counts, err
+			}
+			if cursor.graph.phase != phase {
+				budget = chainFoldFirstRows
+			}
+		}
 		if cursor.sidecars.needsSymbolWindow() {
 			if err := cursor.sidecars.loadSymbolWindow(ctx, s.db, repo, initialSymbolWindow); err != nil {
 				return counts, err
@@ -196,7 +206,7 @@ func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, to int64
 			moved, err = next.advance(step, tx, to, repo, budget)
 			// Only extend a full, fast edge page. A late waiter can still
 			// interrupt both pages until the transaction commits.
-			if err != nil || extra < chainFoldMinRows || next.graph.phase != initialOwnedEdges ||
+			if err != nil || extra < chainFoldMinRows || next.graph.phase != initialOwnedEdges || next.graph.needsSourceWindow() ||
 				moved.Rows < int64(budget) || time.Since(started) >= chainFoldStepTarget || s.CompetingWriteWanted() {
 				return err
 			}

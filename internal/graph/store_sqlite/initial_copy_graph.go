@@ -68,6 +68,11 @@ func (c initialGraphCursor) step(ctx context.Context, tx *sql.Tx, to int64, repo
 		moved.Rows = moved.Nodes
 		return c, moved, false, err
 	}
+	if c.phase == initialOwnedEdges {
+		moved.Rows, err = c.copyOwnedLinks(ctx, tx, to, limit)
+		moved.Edges = moved.Rows
+		return c, moved, false, err
+	}
 	if len(c.sources) == 0 {
 		if c.phase == initialSharedTargets {
 			moved.Rows, done, err = c.copyTargets(ctx, tx, to, limit)
@@ -87,12 +92,7 @@ func (c initialGraphCursor) step(ctx context.Context, tx *sql.Tx, to int64, repo
 			return c, moved, false, err
 		}
 	}
-	if c.phase == initialOwnedEdges {
-		moved.Rows, err = c.copyOwnedLinks(ctx, tx, to, limit)
-		moved.Edges = moved.Rows
-	} else {
-		moved.Rows, err = c.copyLinks(ctx, tx, to, repo, limit)
-	}
+	moved.Rows, err = c.copyLinks(ctx, tx, to, repo, limit)
 	return c, moved, false, err
 }
 
@@ -133,16 +133,38 @@ func (c *initialGraphCursor) copyNodes(ctx context.Context, tx *sql.Tx, to int64
 	return count, err
 }
 
+// Group adjacent node IDs before sorting by dictionary key. Whole-repo
+// key order scatters target and file index writes; tying the group size to
+// the edge budget repeatedly revisits the source indexes after short pages.
+const initialSourceWindow = 6 << 10
+
+func (c *initialGraphCursor) needsSourceWindow() bool {
+	return len(c.sources) == 0 && (c.phase == initialOwnedEdges || c.phase == initialSourceless)
+}
+
+// Read outside the writer. Isolated nodes need not have dictionary keys;
+// advance past those windows as well, closing each read before the next.
+func (c *initialGraphCursor) prepareSourceWindow(ctx context.Context, db *sql.DB, repo string, limit int) error {
+	for c.needsSourceWindow() {
+		if err := c.readSources(ctx, db, 0, repo, limit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Page the driving index before filtering. Even a repository full of
 // isolated nodes or dictionary entries with no eligible links yields.
-func (c *initialGraphCursor) readSources(ctx context.Context, tx *sql.Tx, to int64, repo string, limit int) error {
+func (c *initialGraphCursor) readSources(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, to int64, repo string, limit int) error {
 	var rows *sql.Rows
 	var err error
 	if c.phase == initialSourceless {
 		if !c.started {
 			c.after = repo + "/"
 		}
-		rows, err = tx.QueryContext(ctx, `
+		rows, err = q.QueryContext(ctx, `
  SELECT s.text, CASE WHEN NOT EXISTS (SELECT 1 FROM nodes n WHERE n.view_gen = 0 AND n.id = s.text) THEN s.key END
  FROM symbol_ids s WHERE s.text`+c.lowerBound()+`? AND s.text < ? ORDER BY s.text LIMIT ?`, c.after, repo+"0", limit)
 	} else {
@@ -153,7 +175,7 @@ func (c *initialGraphCursor) readSources(ctx context.Context, tx *sql.Tx, to int
 		if c.phase == initialRootEdges {
 			gen = to
 		}
-		rows, err = tx.QueryContext(ctx, `
+		rows, err = q.QueryContext(ctx, `
  SELECT n.id, (SELECT key FROM symbol_ids WHERE text = n.id)
  FROM nodes n INDEXED BY nodes_by_repo
  WHERE n.repo_prefix = ? AND n.view_gen = ? AND n.id`+c.lowerBound()+`? ORDER BY n.id LIMIT ?`, owner, gen, c.after, limit)
@@ -163,8 +185,8 @@ func (c *initialGraphCursor) readSources(ctx context.Context, tx *sql.Tx, to int
 	}
 	defer rows.Close()
 	count := 0
+	var key sql.NullInt64
 	for rows.Next() {
-		var key sql.NullInt64
 		if err := rows.Scan(&c.after, &key); err != nil {
 			return err
 		}

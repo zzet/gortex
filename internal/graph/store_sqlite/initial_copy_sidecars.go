@@ -25,10 +25,11 @@ var initialSidecarTables = slices.DeleteFunc(payloadSweepTables(), func(table st
 // The cursor owns no live statement. A step may share its immutable SQL with
 // the previous cursor, but never writes into that cursor's key slice.
 type initialSidecarCursor struct {
-	table  int
-	page   *initialSidecarPage
-	after  []any
-	docids []int64
+	table   int
+	page    *initialSidecarPage
+	after   []any
+	docids  []int64
+	byOwner bool
 }
 
 func (c initialSidecarCursor) operation() string {
@@ -177,10 +178,76 @@ func (c initialSidecarCursor) needsSymbolWindow() bool {
 	return len(c.docids) == 0 && c.operation() == "symbol_fts"
 }
 
-// Read and sort only a bounded range of this repository, off the writer.
+// Prefer the map's primary key for a dense repository spanning several
+// windows. These bounded probes on the repository index never count the
+// entire workspace: require more than a window of owned documents and at
+// most half a window of foreign rows on either side. Membership is still
+// checked per row, including when another repository writes between reads.
+func denseSymbolMap(ctx context.Context, db *sql.DB, repo string, limit int) (bool, error) {
+	var dense bool
+	err := db.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS(
+ SELECT 1 FROM symbol_fts_rowid INDEXED BY symbol_fts_rowid_by_repo
+ WHERE view_gen=0 AND repo_prefix=?1 LIMIT 1 OFFSET ?2)
+ THEN NOT EXISTS(SELECT 1 FROM symbol_fts_rowid INDEXED BY symbol_fts_rowid_by_repo
+ WHERE view_gen=0 AND repo_prefix<?1 LIMIT 1 OFFSET ?3)
+ AND NOT EXISTS(SELECT 1 FROM symbol_fts_rowid INDEXED BY symbol_fts_rowid_by_repo
+ WHERE view_gen=0 AND repo_prefix>?1 LIMIT 1 OFFSET ?3)
+ ELSE 0 END`, repo, limit, limit/2).Scan(&dense)
+	return dense, err
+}
+
+// Bound the raw key range before filtering, even if an entire window is
+// foreign. The continuation key is the last key examined, not the last hit.
+func (c *initialSidecarCursor) loadOwnerWindow(ctx context.Context, db *sql.DB, repo string, limit int) error {
+	query := `SELECT node_id, CASE WHEN repo_prefix=? THEN fts_rowid END
+ FROM symbol_fts_rowid NOT INDEXED WHERE view_gen=0`
+	args := []any{repo}
+	if c.after != nil {
+		query += " AND node_id>?"
+		args = append(args, c.after[0])
+	}
+	rows, err := db.QueryContext(ctx, query+" ORDER BY node_id LIMIT ?", append(args, limit)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var last string
+	var id sql.NullInt64
+	var seen int
+	ids := make([]int64, 0, limit)
+	for rows.Next() {
+		if err := rows.Scan(&last, &id); err != nil {
+			return err
+		}
+		if id.Valid {
+			ids = append(ids, id.Int64)
+		}
+		seen++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	c.docids, c.after = ids, nil
+	if seen == limit {
+		c.after = []any{last}
+	}
+	return nil
+}
+
+// Read a bounded range off the writer, sorting only for the scoped walk.
 // A source mutation before the write invalidates the page's normal witness.
 // The window is immutable: rollback must not consume any of its docids.
 func (c *initialSidecarCursor) loadSymbolWindow(ctx context.Context, db *sql.DB, repo string, limit int) error {
+	if c.after == nil {
+		dense, err := denseSymbolMap(ctx, db, repo, limit)
+		if err != nil {
+			return err
+		}
+		c.byOwner = dense
+	}
+	if c.byOwner {
+		return c.loadOwnerWindow(ctx, db, repo, limit)
+	}
 	query := `SELECT fts_rowid FROM (
  SELECT node_id,fts_rowid FROM symbol_fts_rowid INDEXED BY symbol_fts_rowid_by_repo
  WHERE view_gen=0 AND repo_prefix=?`

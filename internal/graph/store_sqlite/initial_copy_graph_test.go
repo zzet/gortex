@@ -37,6 +37,15 @@ func TestInitialGraphPagesMatchOneShotAfterRollback(t *testing.T) {
 	link := func(from, to, path string) {
 		edges = append(edges, &graph.Edge{From: from, To: to, Kind: graph.EdgeCalls, FilePath: path, Line: 7})
 	}
+	// Cross empty source windows, then give one target incoming links
+	// from several windows, regardless of how the write budgets split them.
+	for i := range 12 {
+		id := fmt.Sprintf("%s::F%02d", file, i)
+		nodes = append(nodes, &graph.Node{ID: id, Kind: graph.KindFunction, Name: id, FilePath: file, RepoPrefix: repo})
+		if i%3 == 2 {
+			link(id, leaf, file)
+		}
+	}
 	link(caller, other, file) // Owned edge, foreign target.
 	link(other, foreign, other)
 	link(root, caller, file) // A shared source seeded only by its recording file.
@@ -76,6 +85,9 @@ func TestInitialGraphPagesMatchOneShotAfterRollback(t *testing.T) {
 		if step >= 300 {
 			t.Fatalf("graph walk did not finish in %s", cursor.operation())
 		}
+		if err := cursor.prepareSourceWindow(ctx, store.db, repo, 2); err != nil {
+			t.Fatal(err)
+		}
 		// Simulate abandoning a page and retrying the same cursor with a
 		// smaller budget, including mid-adjacency and mid-cycle retries.
 		for attempt, limit := range []int{5, 1 + step%3} {
@@ -105,6 +117,14 @@ func TestInitialGraphPagesMatchOneShotAfterRollback(t *testing.T) {
 			}
 			cursor, done = next, finished
 		}
+	}
+	var callers []string
+	for _, edge := range readInEdgePages(t, store.AtGeneration(to), leaf, 1, nil) {
+		callers = append(callers, edge.From)
+	}
+	slices.Sort(callers)
+	if !slices.Equal(callers, []string{file + "::F02", file + "::F05", file + "::F08", file + "::F11", cycle}) {
+		t.Fatalf("incoming pages after retries: %v", callers)
 	}
 	if got.Nodes != want.Nodes || got.Edges != want.Edges {
 		t.Fatalf("owned counts got %+v, one-shot %+v", got, want)

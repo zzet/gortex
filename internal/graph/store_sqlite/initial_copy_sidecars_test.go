@@ -9,6 +9,93 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+func TestInitialCopyDenseSymbolWindowsSurviveForeignInsertions(t *testing.T) {
+	ctx := t.Context()
+	s := openCatalogStore(t)
+	const repo = "app"
+	seed := func(prefix string, ids ...string) {
+		t.Helper()
+		var nodes []*graph.Node
+		var docs []graph.SymbolFTSItem
+		for _, id := range ids {
+			nodes = append(nodes, &graph.Node{ID: id, Name: id, RepoPrefix: prefix, Kind: graph.KindFunction})
+			docs = append(docs, graph.SymbolFTSItem{NodeID: id, Tokens: "common"})
+		}
+		if err := s.AddBatchChecked(nodes, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.BatchUpsertSymbolFTS(docs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wanted := []string{"a0", "a1", "a2", "a3", "z0", "z1", "z2", "z3", "z4"}
+	reversed := slices.Clone(wanted)
+	slices.Reverse(reversed)
+	seed(repo, reversed...)
+	to := reservedGeneration(t, s, "owner-stream")
+	w := captureInitialWitness(t, s, repo)
+	c := initialSidecarCursor{table: len(initialSidecarTables)}
+	for i := 0; c.operation() == "symbol_fts"; i++ {
+		if i > 16 {
+			t.Fatal("symbol windows did not advance")
+		}
+		if c.needsSymbolWindow() {
+			if err := c.loadSymbolWindow(ctx, s.db, repo, 4); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 0 { // Two entire foreign windows between the original owners.
+			seed("foreign", "b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7")
+		}
+		tx, err := s.writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.validateInitialCopyTx(ctx, tx); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		next, _, _, err := c.step(ctx, tx, to, repo, 2)
+		if err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		c = next
+	}
+	docs, _, err := s.SymbolFTSGenerationRows(ctx, to, "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, doc := range docs {
+		ids = append(ids, doc.NodeID)
+	}
+	if !slices.Equal(ids, wanted) {
+		t.Fatalf("copied document owners: %v, want %v", ids, wanted)
+	}
+	hits, err := s.AtGeneration(to).SearchSymbolsRepoScopedContext(ctx, "common", []string{repo}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 3 {
+		t.Fatalf("search returned %d results", len(hits))
+	}
+	for i, h := range hits {
+		if h.NodeID != wanted[i] {
+			t.Fatalf("tie %d: %s, want %s", i, h.NodeID, wanted[i])
+		}
+	}
+}
+
 func TestInitialSidecarPagesMatchOneShot(t *testing.T) {
 	ctx := t.Context()
 	s := openCatalogStore(t)
