@@ -326,7 +326,11 @@ func (s *Server) registerFacadeTools() {
 		tool := s.facadeToolDefinition(facade)
 		var handler server.ToolHandlerFunc
 		if facade == "capabilities" {
-			handler = s.handleCapabilities
+			// capabilities has one flat request shape, so the closed-schema
+			// guard fits it as is.
+			closed := tool
+			closed.InputSchema.AdditionalProperties = false
+			handler = wrapToolArgGuard(closed, s.handleCapabilities)
 		} else {
 			handler = func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 				return s.handleFacade(ctx, facade, req)
@@ -1252,6 +1256,9 @@ func (s *Server) checkFacadeRequest(ctx context.Context, spec facadeOperationSpe
 	if invalid := s.validateFacadeInput(spec, req.GetArguments()); invalid != nil {
 		return invalid, facadeOutcomeInvalidArgument
 	}
+	if refusal := s.rejectIgnoredFacadeOptions(spec, *req); refusal != nil {
+		return refusal, facadeOutcomeInvalidArgument
+	}
 	return nil, ""
 }
 
@@ -1524,6 +1531,9 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		}
 	}
 	result = decorateFacadeResultIdentity(result, spec)
+	if err == nil {
+		s.warnIgnoredFacadeOptions(ctx, spec, req, result)
+	}
 	if state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt); state != nil {
 		state.decorate = func(raw *mcpgo.CallToolResult) *mcpgo.CallToolResult {
 			raw = ensureExplicitJSONPayload(ctx, spec.Facade, forwarded, raw)
