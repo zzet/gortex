@@ -539,9 +539,12 @@ func (idx *Indexer) readersOfPythonReexports() []string {
 // pythonReexportRereadDrop is what a reader read again in this pass drops
 // from its reuse (pythonReexportRereadDropFor).
 type pythonReexportRereadDrop struct {
-	// names are the names its own parked or woken references spell: their
-	// earlier links are decided anew.
+	// names are the names its own parked or woken references spell, and own
+	// the reuse keys of the fresh references that spell one of them: their
+	// earlier links are decided anew. A method call of the same name
+	// (`c.fetch()`) is none of them and keeps its link.
 	names map[string]struct{}
+	own   []reuseKey
 	// shared are the other names its fresh references spell on a line with
 	// one of names. One edge stood for the references of a line that land on
 	// one definition, so the earlier link of such a name is dropped when it
@@ -569,15 +572,20 @@ func (idx *Indexer) pythonReexportRereadDropFor(absPath string, fresh []*graph.E
 		if e == nil || (e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeImports) || !graph.IsUnresolvedTarget(e.To) {
 			return ""
 		}
-		return reuseIdentifier(graph.UnresolvedName(e.To))
+		raw := graph.UnresolvedName(e.To)
+		if strings.HasPrefix(raw, "*.") {
+			return "" // a method call: no re-export binds it
+		}
+		return reuseIdentifier(raw)
 	}
 	lines := make(map[pythonReexportSite]struct{})
+	drop := &pythonReexportRereadDrop{names: r.names, targets: r.targets, lines: lines}
 	for _, e := range fresh {
 		if _, named := r.names[refName(e)]; named {
 			lines[pythonReexportSite{e.From, e.Line}] = struct{}{}
+			drop.own = append(drop.own, reuseKeysOf(e)...)
 		}
 	}
-	drop := &pythonReexportRereadDrop{names: r.names, targets: r.targets, lines: lines}
 	for _, e := range fresh {
 		if _, onLine := lines[pythonReexportSite{e.From, e.Line}]; !onLine {
 			continue
@@ -596,17 +604,45 @@ func (idx *Indexer) pythonReexportRereadDropFor(absPath string, fresh []*graph.E
 
 // apply drops the earlier links the reader decides anew from reuse.
 func (d *pythonReexportRereadDrop) apply(reuse map[reuseKey]*reuseVal) {
-	for key, val := range reuse {
-		if _, own := d.names[key.name]; own {
+	for _, key := range d.own {
+		if _, ok := reuse[key]; ok {
 			poisonReuse(reuse, key)
-			continue
 		}
+	}
+	for key, val := range reuse {
 		if _, shared := d.shared[key.name]; shared && val != nil {
 			if _, target := d.targets[val.to]; target {
 				poisonReuse(reuse, key)
 			}
 		}
 	}
+}
+
+// reuseKeysOf returns the reuse keys a lookup for e tries (lookupReuseVal).
+func reuseKeysOf(e *graph.Edge) []reuseKey {
+	raw := graph.UnresolvedName(e.To)
+	name := reuseIdentifier(raw)
+	if name == "" {
+		return nil
+	}
+	recv := edgeReceiverType(e)
+	q := edgeBindingQualifier(e)
+	keys := []reuseKey{
+		{from: e.From, kind: e.Kind, name: raw, jsScope: jsScopeExact},
+		{from: e.From, kind: e.Kind, recv: recv, qualifier: q.reuseKey(), name: name},
+	}
+	if q.pythonImport != "" {
+		bare := q
+		bare.pythonImport, bare.pythonAttr = "", false
+		keys = append(keys, reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: bare.reuseKey(), name: name})
+	}
+	if recv != "" {
+		for _, k := range keys[1:] {
+			k.recv = ""
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }
 
 // pendingNames are the names whose open references of the reader are no

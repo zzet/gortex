@@ -782,6 +782,11 @@ func TestPythonReexportEachSaveMatchesFreshIndex(t *testing.T) {
 				"app/use.py": "from pkg.sub import fetch\nfrom pkg.sub.impl import load\n\n\ndef use():\n    return fetch(\"u\") + load(\"v\")\n",
 			},
 			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
+		{name: "a re-exported and a direct call on one line, the __init__ deleted",
+			files: map[string]string{
+				"app/use.py": "from pkg.sub import fetch\nfrom pkg.sub.impl import load\n\n\ndef use():\n    return fetch(\"u\") + load(\"v\")\n",
+			},
+			steps: []map[string]string{{"pkg/sub/__init__.py": gone}, {"pkg/sub/__init__.py": sub}}},
 		{name: "a direct and a re-exported call on one line",
 			files: map[string]string{
 				"app/use.py": "from pkg.sub import fetch\nfrom pkg.sub.impl import load\n\n\ndef use():\n    return load(\"v\") + fetch(\"u\")\n",
@@ -941,7 +946,8 @@ func TestPythonReexportReaderKeepsItsOtherLinks(t *testing.T) {
 // and of the other names of their line that were bound to the same
 // definition. Here the calls of a method chain on the line of the re-exported
 // call, and on another line, were confirmed by the type check, and keep that
-// after the re-export goes and comes back.
+// after the re-export goes and comes back. So does a method of the re-exported
+// name (`c.fetch()`, `self.fetch()`): no re-export binds a method call.
 func TestPythonReexportReaderKeepsConfirmedLinksOnTheLine(t *testing.T) {
 	const sub = "from .impl import load as fetch\n"
 	files := map[string]string{
@@ -950,12 +956,13 @@ func TestPythonReexportReaderKeepsConfirmedLinksOnTheLine(t *testing.T) {
 		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
 		"app/use.py": "from pkg.sub import fetch\n\n\nclass Query:\n    def where(self, x):\n        return self\n\n\n" +
 			"def select(x):\n    return Query()\n\n\n" +
-			"def use():\n    q = select(1).where(2)\n    return fetch(select(\"u\").where(\"v\")), q\n",
+			"class Client:\n    def fetch(self):\n        return 1\n\n    def run(self):\n        return self.fetch()\n\n\n" +
+			"def use():\n    c = Client()\n    c.fetch()\n    q = select(1).where(2)\n    return fetch(select(\"u\").where(\"v\")), q\n",
 	}
 	const reexported = "repo/pkg/sub/impl.py::load"
 	confirmedOf := func(store graph.Store) []string {
 		var out []string
-		for _, e := range store.GetOutEdges("repo/app/use.py::use") {
+		for _, e := range append(store.GetOutEdges("repo/app/use.py::use"), store.GetOutEdges("repo/app/use.py::Client.run")...) {
 			if e.Kind == graph.EdgeCalls && e.To != reexported && e.Origin == "lsp_resolved" {
 				out = append(out, fmt.Sprintf("%s@%d", e.To, e.Line))
 			}
@@ -972,7 +979,7 @@ func TestPythonReexportReaderKeepsConfirmedLinksOnTheLine(t *testing.T) {
 				}
 				store, idx := indexPythonRepo(t, storeKind, dir)
 				var calls []*graph.Edge
-				for _, e := range store.GetOutEdges("repo/app/use.py::use") {
+				for _, e := range append(store.GetOutEdges("repo/app/use.py::use"), store.GetOutEdges("repo/app/use.py::Client.run")...) {
 					if e.Kind == graph.EdgeCalls && e.To != reexported && !graph.IsUnresolvedTarget(e.To) {
 						semantic.ConfirmEdge(e, "pyright")
 						calls = append(calls, e)
@@ -982,7 +989,7 @@ func TestPythonReexportReaderKeepsConfirmedLinksOnTheLine(t *testing.T) {
 					persister.PersistEdgeAttributesBatch(calls)
 				}
 				before := confirmedOf(store)
-				require.Len(t, before, 4, "select and where on both lines")
+				require.Len(t, before, 6, "select and where on both lines, and the two Client.fetch calls")
 				for _, body := range []string{"# fetch is gone\n", sub} {
 					writeFileMk(t, filepath.Join(dir, "pkg/sub/__init__.py"), body)
 					if batch {

@@ -515,8 +515,18 @@ func otherGoForm(e *graph.Edge, target *graph.Node) bool {
 	return false
 }
 
-// applyReuseVal points a pending edge at a captured resolution.
+// applyReuseVal points a pending edge at a captured resolution. The re-export
+// stamps a bind carries are those of the reference its edge stood for: one
+// edge stands for the references of a line that land on one definition. They
+// stay only on the reference that waits on the same placeholder.
 func applyReuseVal(e *graph.Edge, v *reuseVal) {
+	spelled := e.To
+	defer func() {
+		if stub := stringMeta(e.Meta, graph.PyReexportStubMeta); stub != "" && stub != spelled {
+			delete(e.Meta, graph.PyReexportStubMeta)
+			delete(e.Meta, graph.PyReexportViaMeta)
+		}
+	}()
 	e.To = v.to
 	e.Confidence = v.confidence
 	e.ConfidenceLabel = v.confLabel
