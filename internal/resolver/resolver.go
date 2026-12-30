@@ -7120,7 +7120,15 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 	if pick := r.solidityImportedCallee(e, candidates); pick != nil {
-		bindImportCall(e, pick, resolutionImportClosure, stats)
+		// Bare-name Solidity calls include member calls (`token.transfer(...)`)
+		// and `emit` expressions, so bind via import hops at ast_inferred
+		// rather than ast_resolved.
+		e.To, e.Origin, e.Confidence = pick.ID, graph.OriginASTInferred, 0.7
+		if e.Meta == nil {
+			e.Meta = make(map[string]any)
+		}
+		e.Meta["resolution"] = resolutionImportClosure
+		stats.Resolved++
 		return
 	}
 

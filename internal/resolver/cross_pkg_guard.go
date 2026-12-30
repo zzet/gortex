@@ -1553,6 +1553,11 @@ func (r *Resolver) buildImportClosureFiltered(repos map[string]struct{}) map[str
 		}
 	}
 	for e := range graph.EdgesLightSeq(r.graph, graph.EdgeImports) {
+		if resolved := r.resolveSolidityExternalImport(e.From, e.To); resolved != "" {
+			eCopy := *e
+			eCopy.To = resolved
+			e = &eCopy
+		}
 		// Skip imports still pointing at an unresolved placeholder or an
 		// out-of-repo stub — neither names an in-repo directory that a
 		// name-only call candidate could legitimately live in.
@@ -1689,7 +1694,15 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 	}
 	targets := make(map[string]struct{})
 	addImport := func(e *graph.Edge) {
-		if e == nil || importClosureSkipsTarget(e.To) {
+		if e == nil {
+			return
+		}
+		if resolved := r.resolveSolidityExternalImport(e.From, e.To); resolved != "" {
+			eCopy := *e
+			eCopy.To = resolved
+			e = &eCopy
+		}
+		if importClosureSkipsTarget(e.To) {
 			return
 		}
 		imports = append(imports, e)
@@ -1771,6 +1784,9 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 			if solComplete {
 				for _, file := range solFrontier {
 					for _, to := range solProjected[file] {
+						if resolved := r.resolveSolidityExternalImport(file, to); resolved != "" {
+							to = resolved
+						}
 						if importClosureSkipsTarget(to) {
 							continue
 						}
@@ -1785,7 +1801,15 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 			} else {
 				for row := range graph.EdgesInScopeSeq(r.graph, nil, solFrontier, graph.EdgeImports) {
 					e := row.Edge
-					if e == nil || importClosureSkipsTarget(e.To) {
+					if e == nil {
+						continue
+					}
+					if resolved := r.resolveSolidityExternalImport(e.From, e.To); resolved != "" {
+						eCopy := *e
+						eCopy.To = resolved
+						e = &eCopy
+					}
+					if importClosureSkipsTarget(e.To) {
 						continue
 					}
 					reexports = append(reexports, e)

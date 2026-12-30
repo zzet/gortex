@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -109,21 +111,19 @@ contract Unrelated {
 		mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
 		_, err = mi.IndexAll()
 		require.NoError(t, err)
-		_, err = mi.IndexRepo("oz")
-		require.NoError(t, err)
 
 		want := []string{
 			"oz/contracts/access/AccessControl.sol::grantRole -[calls (ast_resolved)]-> oz/contracts/access/AccessControl.sol::onlyRole",
 			"oz/contracts/access/AccessControl.sol::onlyRole -[calls (ast_resolved)]-> oz/contracts/access/AccessControl.sol::_checkRole",
 			"oz/contracts/access/extensions/AccessControlEnumerable.sol -[imports (ast_resolved)]-> oz/contracts/access/AccessControl.sol",
-			"oz/contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_resolved)]-> oz/contracts/access/AccessControl.sol::_checkRole",
-			"oz/contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_resolved)]-> oz/contracts/access/AccessControl.sol::onlyRole",
+			"oz/contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_inferred)]-> oz/contracts/access/AccessControl.sol::_checkRole",
+			"oz/contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_inferred)]-> oz/contracts/access/AccessControl.sol::onlyRole",
 			"oz/contracts/governance/Governor.sol -[imports (ast_resolved)]-> oz/contracts/access/extensions/AccessControlEnumerable.sol",
-			"oz/contracts/governance/Governor.sol::execute -[calls (ast_resolved)]-> oz/contracts/access/AccessControl.sol::_checkRole",
-			"oz/contracts/governance/Governor.sol::execute -[calls (ast_resolved)]-> oz/contracts/access/AccessControl.sol::onlyRole",
+			"oz/contracts/governance/Governor.sol::execute -[calls (ast_inferred)]-> oz/contracts/access/AccessControl.sol::_checkRole",
+			"oz/contracts/governance/Governor.sol::execute -[calls (ast_inferred)]-> oz/contracts/access/AccessControl.sol::onlyRole",
 			"oz/contracts/other/Unrelated.sol::run -[calls ()]-> unresolved::onlyRole",
 		}
-		require.Equal(t, want, collect(g), "fresh IndexRepo")
+		require.Equal(t, want, collect(g), "fresh IndexAll")
 
 		writeFile(t, acPath, accessControl+"\n// saved\n")
 		_, err = mi.IncrementalReindexRepo("oz", []string{acPath})
@@ -144,11 +144,11 @@ contract Unrelated {
 			"contracts/access/AccessControl.sol::grantRole -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::onlyRole",
 			"contracts/access/AccessControl.sol::onlyRole -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::_checkRole",
 			"contracts/access/extensions/AccessControlEnumerable.sol -[imports (ast_resolved)]-> contracts/access/AccessControl.sol",
-			"contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::_checkRole",
-			"contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::onlyRole",
+			"contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::_checkRole",
+			"contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::onlyRole",
 			"contracts/governance/Governor.sol -[imports (ast_resolved)]-> contracts/access/extensions/AccessControlEnumerable.sol",
-			"contracts/governance/Governor.sol::execute -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::_checkRole",
-			"contracts/governance/Governor.sol::execute -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::onlyRole",
+			"contracts/governance/Governor.sol::execute -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::_checkRole",
+			"contracts/governance/Governor.sol::execute -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::onlyRole",
 			"contracts/other/Unrelated.sol::run -[calls ()]-> unresolved::onlyRole",
 		}
 		require.Equal(t, want, collect(idx.Graph()), "fresh SQLite Index")
@@ -157,5 +157,47 @@ contract Unrelated {
 		_, err = idx.IncrementalReindexPaths(dir, []string{acPath})
 		require.NoError(t, err)
 		require.Equal(t, want, collect(idx.Graph()), "after saving AccessControl.sol")
+	})
+
+	t.Run("sqlite_indexer_imported_file_added_later", func(t *testing.T) {
+		dir := t.TempDir()
+		acPath := filepath.Join(dir, "contracts", "access", "AccessControl.sol")
+		extPath := filepath.Join(dir, "contracts", "access", "extensions", "AccessControlEnumerable.sol")
+		govPath := filepath.Join(dir, "contracts", "governance", "Governor.sol")
+		unrelPath := filepath.Join(dir, "contracts", "other", "Unrelated.sol")
+		for _, p := range []string{extPath, govPath, unrelPath} {
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		}
+		writeFile(t, extPath, extension)
+		writeFile(t, govPath, governance)
+		writeFile(t, unrelPath, unrelated)
+
+		idx, _ := newSQLiteIndexer(t)
+		idx.SetRootPath(dir)
+		_, err := idx.Index(dir)
+		require.NoError(t, err)
+
+		// Before AccessControl.sol exists, ext's import is stored as external::
+		// and all calls to onlyRole/_checkRole stay unresolved.
+		require.Contains(t, collect(idx.Graph()),
+			"contracts/access/extensions/AccessControlEnumerable.sol -[imports ()]-> external::../AccessControl.sol")
+
+		// Add AccessControl.sol afterwards without touching importers.
+		writeFile(t, acPath, accessControl)
+		_, err = idx.IncrementalReindexPaths(dir, []string{acPath})
+		require.NoError(t, err)
+
+		want := []string{
+			"contracts/access/AccessControl.sol::grantRole -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::onlyRole",
+			"contracts/access/AccessControl.sol::onlyRole -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::_checkRole",
+			"contracts/access/extensions/AccessControlEnumerable.sol -[imports ()]-> external::../AccessControl.sol",
+			"contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::_checkRole",
+			"contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::onlyRole",
+			"contracts/governance/Governor.sol -[imports (ast_resolved)]-> contracts/access/extensions/AccessControlEnumerable.sol",
+			"contracts/governance/Governor.sol::execute -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::_checkRole",
+			"contracts/governance/Governor.sol::execute -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::onlyRole",
+			"contracts/other/Unrelated.sol::run -[calls ()]-> unresolved::onlyRole",
+		}
+		require.Equal(t, want, collect(idx.Graph()), "after adding AccessControl.sol")
 	})
 }

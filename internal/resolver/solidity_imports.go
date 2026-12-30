@@ -35,10 +35,86 @@ func (r *Resolver) resolveSolidityImport(from, repo, spec string) string {
 		return ""
 	}
 	targetID := prefix + candidate
-	if n := r.cachedGetNode(targetID); n != nil && n.Kind == graph.KindFile {
+	if n := r.requireGetNode(targetID); n != nil && n.Kind == graph.KindFile {
 		return n.ID
 	}
 	return ""
+}
+
+// resolveSolidityExternalImport resolves a stored `external::<path>` import
+// edge target from a `.sol` file to its in-repo file node ID when that file
+// now exists in the graph (e.g. upgraded stores or files added after an
+// importer was first indexed).
+func (r *Resolver) resolveSolidityExternalImport(from, to string) string {
+	if !strings.HasSuffix(from, ".sol") {
+		return ""
+	}
+	ext, ok := strings.CutPrefix(to, "external::")
+	if !ok {
+		return ""
+	}
+	repo := ""
+	if n := r.requireGetNode(from); n != nil {
+		repo = n.RepoPrefix
+	}
+	return r.resolveSolidityImport(from, repo, ext)
+}
+
+func (r *Resolver) resolveSolidityImportTarget(fromFile, repo, target string) string {
+	if target == "" {
+		return ""
+	}
+	if strings.HasSuffix(fromFile, ".sol") {
+		if raw := graph.UnresolvedName(target); strings.HasPrefix(raw, "import::") {
+			target = r.resolveSolidityImport(fromFile, repo, strings.TrimPrefix(raw, "import::"))
+		} else if ext, ok := strings.CutPrefix(target, "external::"); ok {
+			target = r.resolveSolidityImport(fromFile, repo, ext)
+		}
+	}
+	if target == "" || importClosureSkipsTarget(target) {
+		return ""
+	}
+	return target
+}
+
+// solidityImportHops computes and caches the shortest import hop distance from
+// callerFile to every transitively imported file once per caller `.sol` file
+// per resolver pass.
+func (r *Resolver) solidityImportHops(callerFile, repo string) map[string]int {
+	imports := r.callerEvidence(callerFile)
+	imports.solHopsOnce.Do(func() {
+		visited := map[string]struct{}{callerFile: {}}
+		frontier := []string{callerFile}
+		var hops map[string]int
+		for depth := 1; len(frontier) > 0; depth++ {
+			var next []string
+			for _, cur := range frontier {
+				for _, imp := range r.callerOutEdges(cur) {
+					if imp == nil || imp.Kind != graph.EdgeImports {
+						continue
+					}
+					target := r.resolveSolidityImportTarget(cur, repo, imp.To)
+					if target == "" {
+						continue
+					}
+					if _, seen := visited[target]; seen {
+						continue
+					}
+					visited[target] = struct{}{}
+					if hops == nil {
+						hops = make(map[string]int)
+					}
+					hops[target] = depth
+					if strings.HasSuffix(target, ".sol") {
+						next = append(next, target)
+					}
+				}
+			}
+			frontier = next
+		}
+		imports.solHops = hops
+	})
+	return imports.solHops
 }
 
 // solidityImportedCallee resolves a bare Solidity call or modifier use to a
@@ -48,57 +124,31 @@ func (r *Resolver) solidityImportedCallee(e *graph.Edge, candidates []*graph.Nod
 	if e == nil || !strings.HasSuffix(e.FilePath, ".sol") || len(candidates) == 0 {
 		return nil
 	}
-	byFile := make(map[string][]*graph.Node, len(candidates))
-	for _, c := range candidates {
-		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) && c.FilePath != "" {
-			byFile[c.FilePath] = append(byFile[c.FilePath], c)
-		}
-	}
-	if len(byFile) == 0 {
+	hops := r.solidityImportHops(e.FilePath, r.callerRepoPrefix(e))
+	if len(hops) == 0 {
 		return nil
 	}
-	repo := r.callerRepoPrefix(e)
-	visited := map[string]struct{}{e.FilePath: {}}
-	frontier := []string{e.FilePath}
-	for len(frontier) > 0 {
-		var next []string
-		var pick *graph.Node
-		ambiguous := false
-		for _, cur := range frontier {
-			for _, imp := range r.callerOutEdges(cur) {
-				if imp == nil || imp.Kind != graph.EdgeImports {
-					continue
-				}
-				target := imp.To
-				if raw := graph.UnresolvedName(target); strings.HasPrefix(raw, "import::") {
-					target = r.resolveSolidityImport(cur, repo, strings.TrimPrefix(raw, "import::"))
-				}
-				if target == "" || importClosureSkipsTarget(target) {
-					continue
-				}
-				if _, seen := visited[target]; seen {
-					continue
-				}
-				visited[target] = struct{}{}
-				if hits := byFile[target]; len(hits) > 0 {
-					if len(hits) > 1 || (pick != nil && pick.ID != hits[0].ID) {
-						ambiguous = true
-					} else {
-						pick = hits[0]
-					}
-				}
-				if strings.HasSuffix(target, ".sol") {
-					next = append(next, target)
-				}
-			}
+	var pick *graph.Node
+	bestHop := 0
+	ambiguous := false
+	for _, c := range candidates {
+		if (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) || c.FilePath == "" {
+			continue
 		}
-		if ambiguous {
-			return nil
+		d, ok := hops[c.FilePath]
+		if !ok {
+			continue
 		}
-		if pick != nil {
-			return pick
+		if pick == nil || d < bestHop {
+			pick = c
+			bestHop = d
+			ambiguous = false
+		} else if d == bestHop && c.ID != pick.ID {
+			ambiguous = true
 		}
-		frontier = next
 	}
-	return nil
+	if ambiguous {
+		return nil
+	}
+	return pick
 }
