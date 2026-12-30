@@ -93,6 +93,8 @@ type nodeArena struct {
 	ci     int      // index of the current chunk within chunks
 	used   int      // slots used in chunks[ci]
 	named  namedIndex
+	wide   map[uintptr]*wideNode // by node id, for nodes with many children
+	deep   bool                  // the tree has more than indexNesting levels
 }
 
 // nodeArenaMark identifies one allocation cursor within an arena. Marks are
@@ -237,7 +239,7 @@ func putArena(a *nodeArena) {
 		return
 	}
 	a.reset()
-	a.kinds = nil
+	a.kinds, a.wide, a.deep = nil, nil, false
 	a.trimRetained(arenaPoolRetainBytes)
 	if uintptr(cap(a.named.nodes))*unsafe.Sizeof(Node{}) > arenaPoolRetainBytes {
 		a.named = namedIndex{}
@@ -377,7 +379,7 @@ func (n *Node) Child(i int) *Node {
 	if i < 0 {
 		return nil
 	}
-	c, ok := childDirect(n.inner, i)
+	c, ok := n.childAt(i, false)
 	if !ok {
 		return nil
 	}
@@ -390,7 +392,7 @@ func (n *Node) NamedChild(i int) *Node {
 	if i < 0 {
 		return nil
 	}
-	c, ok := namedChildDirect(n.inner, i)
+	c, ok := n.childAt(i, true)
 	if !ok {
 		return nil
 	}
@@ -478,7 +480,10 @@ func (n *Node) Parent() *Node {
 // NextSibling returns the next sibling (named or anonymous) or nil. Direct C
 // call, arena-allocated result, no heap node.
 func (n *Node) NextSibling() *Node {
-	c, ok := nextSiblingDirect(n.inner)
+	c, ok, known := n.next(false)
+	if !known {
+		c, ok = nextSiblingDirect(n.inner)
+	}
 	if !ok {
 		return nil
 	}
@@ -496,7 +501,10 @@ func (n *Node) PrevSibling() *Node {
 
 // NextNamedSibling returns the next named sibling or nil.
 func (n *Node) NextNamedSibling() *Node {
-	c, ok := nextNamedSiblingDirect(n.inner)
+	c, ok, known := n.next(true)
+	if !known {
+		c, ok = nextNamedSiblingDirect(n.inner)
+	}
 	if !ok {
 		return nil
 	}
@@ -552,6 +560,7 @@ func (n *Node) Equal(other *Node) bool {
 type Tree struct {
 	inner *ts.Tree
 	arena *nodeArena // pooled; taken lazily on first RootNode, returned on Close
+	deep  bool       // more than indexNesting levels: RootNode indexes it
 }
 
 // Inner exposes the underlying *ts.Tree for internal use.
@@ -575,6 +584,10 @@ func (t *Tree) RootNode() *Node {
 	nn.inner = *root
 	a.kinds = kindNames(root.Language())
 	nn.arena = a
+	if t.deep {
+		a.deep = true
+		nn.IndexNamed()
+	}
 	return nn
 }
 
@@ -655,24 +668,31 @@ func sourceReader(src []byte) func(int, ts.Point) []byte {
 // ParseCtx parses src under ctx's deadline, returning a *Tree the
 // caller must Close. Cancellation is polled via a ProgressCallback;
 // exact-to-the-byte interruption isn't guaranteed — tree-sitter calls
-// the callback at its own cadence.
+// the callback at its own cadence. A tree nested too deeply is not
+// returned; the error is ErrTooDeep. A parse that stops moving forward ends
+// with ErrStalled.
 func (p *Parser) ParseCtx(ctx context.Context, old *Tree, src []byte) (*Tree, error) {
 	var oldTree *ts.Tree
 	if old != nil {
 		oldTree = old.inner
 	}
-	cancelled := false
+	cancelled, stalled := false, false
+	progress := newProgress(len(src))
 	opts := &ts.ParseOptions{
-		ProgressCallback: func(_ ts.ParseState) bool {
+		ProgressCallback: func(state ts.ParseState) bool {
 			if ctx.Err() != nil {
 				cancelled = true
 				return true // true aborts the parse
 			}
-			return false
+			stalled = !progress.moved(state.CurrentByteOffset)
+			return stalled
 		},
 	}
 	tree := p.inner.ParseWithOptions(sourceReader(src), oldTree, opts)
 	if tree == nil {
+		if stalled {
+			return nil, ErrStalled
+		}
 		if cancelled {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -681,7 +701,12 @@ func (p *Parser) ParseCtx(ctx context.Context, old *Tree, src []byte) (*Tree, er
 		}
 		return nil, fmt.Errorf("tree-sitter: parse returned nil")
 	}
-	return &Tree{inner: tree}, nil
+	deep := deeperThan(tree, indexNesting)
+	if deep && tooDeep(tree) {
+		tree.Close()
+		return nil, ErrTooDeep
+	}
+	return &Tree{inner: tree, deep: deep}, nil
 }
 
 // Query is a compiled tree-sitter query. It caches CaptureNames so

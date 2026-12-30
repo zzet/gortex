@@ -1,7 +1,7 @@
 package languages
 
 import (
-	"github.com/alexaandru/go-sitter-forest/elm"
+	"github.com/gortexhq/sitter-repairs/elm"
 
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/forest"

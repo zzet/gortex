@@ -18,6 +18,7 @@ import (
 	"encoding/gob"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
 )
 
 func init() {
@@ -47,6 +48,7 @@ type extractResponse struct {
 	Seq          uint64
 	Nodes        []*graph.Node
 	Edges        []*graph.Edge
+	ConstValues  []parser.ConstValue
 	ParseErrors  int
 	ParseChecked bool
 	HasParseErr  bool
@@ -61,6 +63,7 @@ type extractResponse struct {
 type Result struct {
 	Nodes        []*graph.Node
 	Edges        []*graph.Edge
+	ConstValues  []parser.ConstValue
 	ParseErrors  int
 	ParseChecked bool
 	HasParseErr  bool
