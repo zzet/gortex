@@ -1742,15 +1742,58 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 	}
 	for frontier := nextFiles(targets); len(frontier) > 0; {
 		hop := make(map[string]struct{})
-		for row := range graph.EdgesInScopeSeq(r.graph, nil, frontier, graph.EdgeReExports) {
-			e := row.Edge
-			if e == nil || importClosureSkipsTarget(e.To) {
-				continue
+		var barrelFrontier, solFrontier []string
+		for _, file := range frontier {
+			if strings.HasSuffix(file, ".sol") {
+				solFrontier = append(solFrontier, file)
+			} else {
+				barrelFrontier = append(barrelFrontier, file)
 			}
-			reexports = append(reexports, e)
-			collect(e)
-			if e.To != "" {
-				hop[e.To] = struct{}{}
+		}
+		if len(barrelFrontier) > 0 {
+			for row := range graph.EdgesInScopeSeq(r.graph, nil, barrelFrontier, graph.EdgeReExports) {
+				e := row.Edge
+				if e == nil || importClosureSkipsTarget(e.To) {
+					continue
+				}
+				reexports = append(reexports, e)
+				collect(e)
+				if e.To != "" {
+					hop[e.To] = struct{}{}
+				}
+			}
+		}
+		if len(solFrontier) > 0 {
+			solProjected, solComplete := map[string][]string(nil), false
+			if projector, ok := r.graph.(graph.ImportAdjacencyProjector); ok {
+				solProjected, solComplete = projector.ProjectImportAdjacency(solFrontier)
+			}
+			if solComplete {
+				for _, file := range solFrontier {
+					for _, to := range solProjected[file] {
+						if importClosureSkipsTarget(to) {
+							continue
+						}
+						e := &graph.Edge{From: file, To: to, Kind: graph.EdgeImports, FilePath: file}
+						reexports = append(reexports, e)
+						collect(e)
+						if to != "" {
+							hop[to] = struct{}{}
+						}
+					}
+				}
+			} else {
+				for row := range graph.EdgesInScopeSeq(r.graph, nil, solFrontier, graph.EdgeImports) {
+					e := row.Edge
+					if e == nil || importClosureSkipsTarget(e.To) {
+						continue
+					}
+					reexports = append(reexports, e)
+					collect(e)
+					if e.To != "" {
+						hop[e.To] = struct{}{}
+					}
+				}
 			}
 		}
 		frontier = nextFiles(hop)
@@ -1790,18 +1833,37 @@ func (r *Resolver) assembleImportClosure(
 		set[dir] = struct{}{}
 	}
 
-	// Collapse symbol-level re-export edges to unique file targets.
+	// Collapse symbol-level re-export edges (and transitive Solidity imports)
+	// to unique file targets.
 	reexpTargets := make(map[string]map[string]struct{})
+	addTransitive := func(fromFile, toFile string) {
+		if fromFile == "" || toFile == "" {
+			return
+		}
+		if reexpTargets[fromFile] == nil {
+			reexpTargets[fromFile] = make(map[string]struct{})
+		}
+		reexpTargets[fromFile][toFile] = struct{}{}
+	}
 	for _, e := range reexports {
 		barrel := e.FilePath
 		if from, ok := placements[e.From]; ok && from.FilePath != "" {
 			barrel = from.FilePath
 		}
-		if to, ok := placements[e.To]; ok && to.FilePath != "" && barrel != "" {
-			if reexpTargets[barrel] == nil {
-				reexpTargets[barrel] = make(map[string]struct{})
-			}
-			reexpTargets[barrel][to.FilePath] = struct{}{}
+		if to, ok := placements[e.To]; ok && to.FilePath != "" {
+			addTransitive(barrel, to.FilePath)
+		}
+	}
+	for _, e := range imports {
+		callerFile := e.FilePath
+		if from, ok := placements[e.From]; ok && from.FilePath != "" {
+			callerFile = from.FilePath
+		}
+		if !strings.HasSuffix(callerFile, ".sol") {
+			continue
+		}
+		if to, ok := placements[e.To]; ok && to.FilePath != "" {
+			addTransitive(callerFile, to.FilePath)
 		}
 	}
 

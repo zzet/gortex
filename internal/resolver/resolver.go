@@ -6434,6 +6434,18 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		}
 		return
 	}
+	if isSolidityImport(e) {
+		// Resolve relative and repo-root Solidity imports before the call guard
+		// builds its import closure, on both fresh indexes and incremental saves.
+		if target := r.resolveSolidityImport(e.From, r.callerRepoPrefix(e), importPath); target != "" {
+			e.To, e.Origin = target, graph.OriginASTResolved
+			stats.Resolved++
+		} else {
+			e.To = "external::" + importPath
+			stats.External++
+		}
+		return
+	}
 	if isLuaRequireEdge(e) {
 		// resolveLuaRequires owns this one; see the note on the helper.
 		stats.Unresolved++
@@ -7104,6 +7116,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 
 	// Only file-level evidence remains after the explicit and generated binding tiers.
 	if pick := r.pickImportEvidenceCallee(e.FilePath, funcName, candidates); pick != nil {
+		bindImportCall(e, pick, resolutionImportClosure, stats)
+		return
+	}
+	if pick := r.solidityImportedCallee(e, candidates); pick != nil {
 		bindImportCall(e, pick, resolutionImportClosure, stats)
 		return
 	}

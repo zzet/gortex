@@ -2518,7 +2518,7 @@ func (cr *CrossRepoResolver) onlyOwnDeclaration(e *graph.Edge, candidates []*gra
 		return ""
 	}
 	switch caller.Language {
-	case "go", "rust", "typescript", "tsx":
+	case "go", "rust", "typescript", "tsx", "solidity":
 		return ""
 	case "java":
 		if !memberCall {
