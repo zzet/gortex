@@ -12,10 +12,10 @@ import (
 // are indent-delimited. We capture `fn`/`def` functions, `struct`
 // and `trait` types, plus `from ... import ...` and `import ...`.
 var (
-	mojoFuncRe   = regexp.MustCompile(`(?m)^\s*(?:async\s+)?(?:fn|def)\s+(\w+)\s*\(`)
-	mojoTypeRe   = regexp.MustCompile(`(?m)^\s*(?:struct|trait)\s+(\w+)`)
-	mojoFromRe   = regexp.MustCompile(`(?m)^\s*from\s+([\w.]+)\s+import\s+`)
-	mojoImportRe = regexp.MustCompile(`(?m)^\s*import\s+([\w.]+)`)
+	mojoFuncRe   = regexp.MustCompile(`(?m)^[ \t]*(?:async\s+)?(?:fn|def)\s+(\w+)\s*[\[(]`)
+	mojoTypeRe   = regexp.MustCompile(`(?m)^[ \t]*(?:struct|trait)\s+(\w+)`)
+	mojoFromRe   = regexp.MustCompile(`(?m)^[ \t]*from\s+([\w.]+)\s+import\s+`)
+	mojoImportRe = regexp.MustCompile(`(?m)^[ \t]*import\s+([\w.]+)`)
 	mojoCallRe   = regexp.MustCompile(`\b([a-zA-Z_]\w*)\s*\(`)
 )
 
@@ -28,6 +28,9 @@ func (e *MojoExtractor) Language() string     { return "mojo" }
 func (e *MojoExtractor) Extensions() []string { return []string{".mojo", ".🔥"} }
 
 func (e *MojoExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
+	// Docstrings, strings and comments hold no code, and a docstring at a lower
+	// indent does not end a block. Mojo writes them as GDScript does.
+	src = gdMaskLiterals(src)
 	lines := strings.Split(string(src), "\n")
 	result := &parser.ExtractionResult{}
 
@@ -62,7 +65,10 @@ func (e *MojoExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	for _, m := range mojoFuncRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
 		line := lineAt(src, m[0])
-		add(name, graph.KindFunction, line, findIndentedBlockEnd(lines, line))
+		// The body follows the signature, which can span several lines and
+		// close at the indent of the `fn`.
+		body := lineAt(src, mojoSignatureEnd(src, m[1]-1))
+		add(name, graph.KindFunction, line, findIndentedBlockEnd(lines, body))
 	}
 	for _, m := range mojoTypeRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
@@ -105,6 +111,24 @@ func (e *MojoExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 
 	return result, nil
+}
+
+// mojoSignatureEnd returns the offset of the `)` that closes the argument list
+// of a function. open is the offset of the `[` or `(` after its name.
+func mojoSignatureEnd(src []byte, open int) int {
+	depth := 0
+	for i := open; i < len(src); i++ {
+		switch src[i] {
+		case '[', '(', '{':
+			depth++
+		case ']', ')', '}':
+			depth--
+			if depth <= 0 && src[i] == ')' {
+				return i
+			}
+		}
+	}
+	return open
 }
 
 func isMojoKeyword(s string) bool {

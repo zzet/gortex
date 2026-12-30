@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -65,4 +67,69 @@ func TestMojoExtractor_EmptyInput(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
+}
+
+// mojoFacts returns "name start-end" of each declaration, "caller -> callee@line"
+// of each call and "import module" of each import.
+func mojoFacts(t *testing.T, src string) []string {
+	t.Helper()
+	res, err := NewMojoExtractor().Extract("f.mojo", []byte(src))
+	require.NoError(t, err)
+	var got []string
+	for _, n := range res.Nodes {
+		if n.Kind != graph.KindFile {
+			got = append(got, fmt.Sprintf("%s %d-%d", n.Name, n.StartLine, n.EndLine))
+		}
+	}
+	for _, ed := range res.Edges {
+		switch ed.Kind {
+		case graph.EdgeCalls:
+			got = append(got, fmt.Sprintf("%s -> %s@%d", strings.TrimPrefix(ed.From, "f.mojo::"), strings.TrimPrefix(ed.To, "unresolved::"), ed.Line))
+		case graph.EdgeImports:
+			got = append(got, "import "+strings.TrimPrefix(ed.To, "unresolved::import::"))
+		}
+	}
+	return got
+}
+
+func TestMojoExtractor_TextIsNotCode(t *testing.T) {
+	assert.Equal(t, []string{"run 5-14", "run -> load@6", "run -> store@14"}, mojoFacts(t, `"""Example:
+
+fn shown(): pass
+"""
+fn run():
+    load("call(1)")  # then save(x)
+    """
+import os
+from math import sqrt
+struct Old:
+fn older():
+    gone()
+    """
+    store('fn x(')
+`))
+}
+
+func TestMojoExtractor_Signatures(t *testing.T) {
+	assert.Equal(t, []string{"add 2-3", "scale 5-12", "last 14-15", "add -> sum@3", "scale -> mul@11", "scale -> div@12"}, mojoFacts(t, `
+fn add[T: Num](a: T, b: T) -> T:
+    return sum(a, b)
+
+fn scale[
+    T: Num,
+    n: Int = (2),
+](
+    a: T,
+) raises -> T:
+    mul(a, n)
+    return div(a)
+
+def last(a: Int, b: List[Int] = [(1)]):
+    pass
+`))
+}
+
+func TestMojoExtractor_UnfinishedSignature(t *testing.T) {
+	assert.Equal(t, []string{"f 1-1"}, mojoFacts(t, "fn f[T"))
+	assert.Equal(t, []string{"f 1-1"}, mojoFacts(t, "fn f("))
 }
