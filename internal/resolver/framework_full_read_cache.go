@@ -483,7 +483,7 @@ func frameworkMemberMethodsSize(methods map[string][]graph.MemberMethodInfo) (ro
 		for _, info := range infos {
 			rows++
 			bytes += 80 + len(info.MethodID) + len(info.Name) +
-				len(info.FilePath) + len(info.RepoPrefix)
+				len(info.FilePath) + len(info.RepoPrefix) + len(info.Language)
 		}
 	}
 	return rows, bytes

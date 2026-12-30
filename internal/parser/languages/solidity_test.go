@@ -138,3 +138,30 @@ func TestSolidityExtractor_NamesStartingLikeASizedType(t *testing.T) {
 		"unresolved::bytesToHex",
 	}, calls)
 }
+
+func TestSolidityExtractor_KeywordsBeforeAParenthesisAreNoCalls(t *testing.T) {
+	src := []byte(`contract Vault is Base, Guard {
+    function get(uint256 id) public view override(Base, Guard) returns (uint256) {
+        return min(id, type(uint256).max);
+    }
+
+    function pay(address to) public returns(bool) {
+        try token.send(to) returns (bool ok) {
+            return ok;
+        } catch (bytes memory reason) {
+            log(reason);
+        }
+    }
+}
+`)
+	res, err := NewSolidityExtractor().Extract("Vault.sol", src)
+	require.NoError(t, err)
+
+	var calls []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls {
+			calls = append(calls, e.To)
+		}
+	}
+	assert.ElementsMatch(t, []string{"unresolved::min", "unresolved::send", "unresolved::log"}, calls)
+}

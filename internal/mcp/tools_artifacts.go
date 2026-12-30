@@ -17,6 +17,11 @@ import (
 // maxArtifactContentBytes caps the file body get_artifact inlines.
 const maxArtifactContentBytes = 64 * 1024
 
+// artifactCutMargin is how much more get_artifact redacts than it serves when a
+// file is too large to be redacted as a whole. A longer value on one line can still
+// be split.
+const artifactCutMargin = 8 * 1024
+
 // SetArtifacts installs the `.gortex.yaml::artifacts` manifest so the
 // search_artifacts / get_artifact tools can materialise it. Called by
 // the server / daemon entrypoint right after NewServer.
@@ -139,12 +144,22 @@ func (s *Server) handleGetArtifact(ctx context.Context, req mcp.CallToolRequest)
 			truncated := len(content) > maxArtifactContentBytes
 			if truncated {
 				// Redact before the cut, which can split a secret.
-				if int64(len(content)) <= readFileWholeFileRedactionLimit() {
+				switch {
+				case int64(len(content)) <= readFileWholeFileRedactionLimit():
 					content = s.redactForRead("", art.Path, content)
-				} else if s.redactConfigSecretsEnabled(art.Path) &&
-					secretredact.NeedsWholeFileRedaction(art.Path, []byte(content), isConfigLeafContent("", art.Path, "")) {
+				case s.redactConfigSecretsEnabled(art.Path) &&
+					secretredact.NeedsWholeFileRedaction(art.Path, []byte(content), isConfigLeafContent("", art.Path, "")):
 					content = ""
 					result["content_withheld"] = "the file is too large to withhold its multiline credentials here; read it with read_file"
+				default:
+					// Only secrets within a line are left. If this cut splits one, its
+					// first part is at the end, which is dropped.
+					content = cutArtifactText(content, maxArtifactContentBytes+artifactCutMargin)
+					splitsLine := !strings.HasSuffix(content, "\n")
+					content = s.redactForRead("", art.Path, content)
+					if splitsLine {
+						content = cutArtifactText(content, max(len(content)-artifactCutMargin, 0))
+					}
 				}
 				content = cutArtifactText(content, maxArtifactContentBytes)
 			}

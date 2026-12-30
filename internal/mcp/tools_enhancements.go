@@ -603,8 +603,9 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 	// Compute combined scores and build candidates
 	var candidates []prefetchCandidate
 	for id, sc := range scoreMap {
-		// Exclude recently viewed symbols themselves
-		if slices.Contains(recentIDs, id) {
+		// Exclude recently viewed symbols themselves. The graph around them can
+		// lead into another workspace.
+		if slices.Contains(recentIDs, id) || !s.nodeInSessionScope(ctx, sc.node) {
 			continue
 		}
 

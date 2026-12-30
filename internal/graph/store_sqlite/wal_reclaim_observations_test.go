@@ -145,6 +145,98 @@ func TestWALReclaimFinalCauseSurvivesDisappearingDemand(t *testing.T) {
 	}
 }
 
+func TestWALReclaimLateWriterDefersAfterBackfill(t *testing.T) {
+	for _, stage := range []string{"short_reset_before", "adaptive_admission"} {
+		t.Run(stage, func(t *testing.T) {
+			s, db := f2CheckpointFixture(t)
+			cfg := walReclaimConfig{thresholdBytes: 1, ceilingBytes: 1 << 30, readerWait: time.Second}
+			path := s.dbPath + "-wal"
+			var writer func() error
+			var release func()
+			if stage == "short_reset_before" {
+				previous := walReclaimRoundObserver
+				defer func() { walReclaimRoundObserver = previous }()
+				walReclaimRoundObserver = func(at string, _ uint64, _ int, _ error) {
+					if at == stage && writer == nil {
+						// Queue a real foreground waiter, but don't restart the
+						// log between the yield and the progress snapshot.
+						writer = f2Async(t, func() error {
+							err := s.writeMu.LockContext(t.Context())
+							if err == nil {
+								s.writeMu.Unlock()
+							}
+							return err
+						})
+						require.Eventually(t, func() bool { return s.writeMu.waiting() > 0 }, time.Second, time.Millisecond)
+					}
+				}
+			} else {
+				// Leave a growing tail on the same WAL after a slow, complete
+				// convergence copy. It won't fit the first short hold.
+				previousRate := walHoldCopyRate.Swap(0)
+				defer walHoldCopyRate.Store(previousRate)
+				previousCopy, previousHold := walCheckpointCallObserver, walIdleResetHook
+				defer func() { walCheckpointCallObserver, walIdleResetHook = previousCopy, previousHold }()
+				var reader *sql.Tx
+				copies := 0
+				walCheckpointCallObserver = func(mode string, _ time.Time, _ time.Duration) {
+					if mode != "PASSIVE" {
+						return
+					}
+					copies++
+					switch copies {
+					case 1:
+						growWAL(t, s, 2)
+						var err error
+						reader, err = s.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+						require.NoError(t, err)
+						t.Cleanup(func() { _ = reader.Rollback() })
+						var count int
+						require.NoError(t, reader.QueryRow(`SELECT count(*) FROM wal_churn`).Scan(&count))
+					case 2:
+						time.Sleep(walReclaimResetHold + time.Millisecond)
+						growWAL(t, s, 3)
+						require.NoError(t, reader.Rollback())
+					}
+				}
+				walIdleResetHook = func() {
+					if release == nil {
+						release = s.AnnounceWrite()
+						t.Cleanup(release)
+					}
+				}
+			}
+
+			res := s.reclaimWALOnce(cfg, db, path)
+			if stage == "short_reset_before" {
+				require.NotNil(t, writer)
+				require.NoError(t, writer())
+			} else {
+				require.NotNil(t, release)
+				release()
+				require.Positive(t, res.takeAdaptiveWriterBudget(), "the refused adaptive copy must still be eligible")
+			}
+			require.Equal(t, walReclaimDeferred, res.outcome, res.reason)
+			require.Equal(t, "writer_waiting", res.reason)
+			require.True(t, res.progressed)
+			require.NotZero(t, s.walReclaim.starvation.since.Load(), "pressure must remember the deferral")
+			stats := s.WALReclaimStats()
+			require.Zero(t, stats.Failures)
+			require.EqualValues(t, 1, stats.Deferrals)
+			require.EqualValues(t, 1, stats.CancelledWriterParked+stats.CancelledWriteIntent+stats.CancelledOther)
+			if stage == "short_reset_before" {
+				require.EqualValues(t, 1, stats.CancelledWriterParked)
+			} else {
+				require.EqualValues(t, 1, stats.CancelledWriteIntent)
+			}
+			res = s.reclaimWALOnce(cfg, db, path)
+			require.Equal(t, walReclaimReset, res.outcome, res.reason)
+			require.True(t, walLogIsReset(s.dbPath, path))
+			require.Zero(t, s.walReclaim.starvation.since.Load())
+		})
+	}
+}
+
 func TestWALReclaimDemandConsumersRetainOneAttemptCause(t *testing.T) {
 	attempt := &backgroundCheckpointAttempt{}
 	ctx := context.WithValue(t.Context(), walReclaimAttemptKey{}, attempt)
