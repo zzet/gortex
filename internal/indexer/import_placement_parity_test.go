@@ -58,15 +58,18 @@ import (
 
 func TestRustModuleImportPlacement(t *testing.T) {
 	tree := map[string]string{
-		"src/lib.rs":      "mod b;\nuse crate::b::part;\nuse crate::both::item;\n",
-		"src/b.rs":        "pub fn part() {}\n",
-		"src/both.rs":     "pub fn item() {}\n",
-		"src/both/mod.rs": "pub fn item() {}\n",
+		"src/lib.rs":           "mod b;\nuse crate::b::part;\nuse crate::both::item;\n",
+		"src/b.rs":             "pub fn part() {}\n",
+		"src/both.rs":          "pub fn item() {}\n",
+		"src/both/mod.rs":      "pub fn item() {}\n",
+		"src/bin/tool/main.rs": "mod b;\nuse crate::b::run;\n",
+		"src/bin/tool/b.rs":    "pub fn run() {}\n",
 	}
 	_, walk := importParityCase(t, tree)
 	refs := importParityVocabulary(t, walk, tree)
 	for spec, want := range map[string][]string{
 		"crate/b/part":    {builderGraphPath(builderRepoPrefix, "src/b.rs")},
+		"crate/b/run":     {builderGraphPath(builderRepoPrefix, "src/bin/tool/b.rs")},
 		"crate/both/item": {builderGraphPath(builderRepoPrefix, "src/both.rs"), builderGraphPath(builderRepoPrefix, "src/both/mod.rs")},
 	} {
 		assertImportPlacement(t, walk, spec, refs.importCallers(spec), want)

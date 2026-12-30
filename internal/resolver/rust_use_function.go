@@ -119,17 +119,9 @@ func (p rustPlace) in(n *graph.Node) rustPlace {
 // them, so tests/common/mod.rs is the module common of every file in tests.
 func (r *Resolver) rustUsePlace(file string) rustPlace {
 	place := rustPlace{file: file}
-	for _, dir := range []string{"src/bin/", "tests/", "benches/", "examples/"} {
-		i := strings.LastIndex("/"+file, "/"+dir)
-		if i < 0 || dir != "src/bin/" && strings.Contains("/"+file, "/src/") {
-			continue
-		}
-		place.crate, place.ok = file[:i+len(dir)-1], true
-		rest := file[i+len(dir):]
-		if folder, inside, deep := strings.Cut(rest, "/"); deep && r.cachedGetNode(place.crate+"/"+folder+"/main.rs") != nil {
-			place.crate, rest = place.crate+"/"+folder, inside
-		}
-		_, place.module = rustTraitCrateAndModule(rest)
+	if root := rustSeparateTarget(file, func(id string) bool { return r.cachedGetNode(id) != nil }); root != "" {
+		place.crate, place.ok = root, true
+		_, place.module = rustTraitCrateAndModule(strings.TrimPrefix(file, root+"/"))
 		return place
 	}
 	place.crate, place.module = rustTraitCrateAndModule(file)

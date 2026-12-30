@@ -13,7 +13,7 @@ import (
 // module-level dependency shows up in get_dependencies. The Rust extractor
 // lowers `use crate::foo::bar;` to an `unresolved::import::crate/foo/bar` edge
 // (the `::` separators rewritten to `/`); this pass anchors the path —
-// `crate` at the crate src root, `self` at the caller's module directory,
+// `crate` at the target root, `self` at the caller's module directory,
 // `super` one directory up per segment — and resolves it longest-prefix-first
 // against `foo/bar.rs` | `foo/bar/mod.rs`, dropping trailing segments (the
 // imported item or glob) until a module file matches. Refuses on ambiguity
@@ -116,6 +116,36 @@ func (r *Resolver) rustModuleFile(id, repo string) bool {
 	return ok && files[i].RepoPrefix == repo
 }
 
+// rustSeparateTarget returns the root directory of a conventional Cargo
+// target outside the library. A directory containing main.rs is a target
+// of its own, otherwise its modules belong to the targets one level up.
+func rustSeparateTarget(file string, isFile func(string) bool) string {
+	for _, dir := range []string{"src/bin/", "tests/", "benches/", "examples/"} {
+		i := strings.LastIndex("/"+file, "/"+dir)
+		if i < 0 || dir != "src/bin/" && strings.Contains("/"+file, "/src/") {
+			continue
+		}
+		root := file[:i+len(dir)-1]
+		if folder, _, deep := strings.Cut(file[i+len(dir):], "/"); deep {
+			main := root + "/" + folder + "/main.rs"
+			if main == file || isFile(main) {
+				return root + "/" + folder
+			}
+		}
+		return root
+	}
+	return ""
+}
+
+// RustImportRoot anchors crate-relative paths at the caller's target, both
+// during resolution and when looking for importers of a restored module.
+func RustImportRoot(file string, isFile func(string) bool) string {
+	if root := rustSeparateTarget(file, isFile); root != "" {
+		return root
+	}
+	return rustCrateRootDir(file)
+}
+
 // resolveRustUseFile resolves a `/`-joined Rust use path (anchored at
 // crate/self/super) to a module file ID, or "" when no unique file matches.
 func resolveRustUseFile(srcFile string, segs []string, isFile func(id string) bool) string {
@@ -126,14 +156,14 @@ func resolveRustUseFile(srcFile string, segs []string, isFile func(id string) bo
 	rest := segs
 	switch segs[0] {
 	case "crate":
-		dir = rustCrateRootDir(srcFile)
+		dir = RustImportRoot(srcFile, isFile)
 		rest = segs[1:]
 	case "self":
 		dir = rustCallModule{file: srcFile}.dir()
 		rest = segs[1:]
 	case "super":
 		dir = rustCallModule{file: srcFile}.dir()
-		root := rustCrateRootDir(srcFile)
+		root := RustImportRoot(srcFile, isFile)
 		for len(rest) > 0 && rest[0] == "super" {
 			if dir == root || dir == "." || dir == "/" {
 				return ""

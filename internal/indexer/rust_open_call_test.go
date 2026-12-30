@@ -303,6 +303,42 @@ func (w *startWorkspace) saveRustSteps(t *testing.T, files map[string]string, st
 	return now
 }
 
+func TestRustModuleImportBinaryRoot(t *testing.T) {
+	const caller = "app/src/bin/tool/main.rs"
+	const module = "app/src/bin/tool/b.rs"
+	const part = "pub fn part() {}\n"
+	files := unrelatedRustFiles()
+	files["app/Cargo.toml"] = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+	files["app/src/lib.rs"] = "pub mod b;\n"
+	files["app/src/b.rs"] = part
+	files[caller] = "mod b;\nuse crate::b::part;\nfn main() { part(); }\n"
+	files[module] = part
+	w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
+	check := func(stage, wantImport, wantCall string) {
+		t.Helper()
+		var imports, calls []string
+		for _, e := range w.store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeImports {
+				imports = append(imports, e.To)
+			}
+		}
+		for _, e := range w.store.GetOutEdges(caller + "::main") {
+			if e.Kind == graph.EdgeCalls {
+				calls = append(calls, e.To)
+			}
+		}
+		require.Equal(t, []string{wantImport}, imports, "%s import", stage)
+		require.Equal(t, []string{wantCall}, calls, "%s call", stage)
+	}
+	check("fresh", module, module+"::part")
+	files = w.saveRustSteps(t, files, []map[string]string{{caller: "\n" + files[caller]}}, "together")
+	check("saved", module, module+"::part")
+	files = w.saveRustSteps(t, files, []map[string]string{{module: ""}}, "together")
+	check("deleted", "external::crate/b/part", "unresolved::part")
+	w.saveRustSteps(t, files, []map[string]string{{module: part}}, "together")
+	check("restored", module, module+"::part")
+}
+
 func TestRustModuleImportOnSave(t *testing.T) {
 	const caller = "app/src/lib.rs"
 	files := unrelatedRustFiles()

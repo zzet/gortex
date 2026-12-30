@@ -18,6 +18,9 @@ func TestRustModuleImportThroughResolver(t *testing.T) {
 		caller, spec, want string
 	}{
 		{"src/lib.rs", "crate/b/part", "src/b.rs"},
+		{"src/bin/tool/sub.rs", "crate/b/part", "src/bin/tool/b.rs"},
+		{"src/bin/tool/main.rs", "super/b/part", "external::super/b/part"},
+		{"src/bin/other.rs", "crate/b/part", "src/bin/b.rs"},
 		{"src/lib.rs", "crate/b as other", "src/b.rs"},
 		{"src/lib.rs", "crate/b/{part, sub/name}", "src/b.rs"},
 		{"src/lib.rs", "crate/{b, foo}", "external::crate/{b, foo}"},
@@ -33,7 +36,10 @@ func TestRustModuleImportThroughResolver(t *testing.T) {
 		t.Run(tc.caller+"/"+tc.spec, func(t *testing.T) {
 			g := graph.New()
 			seedFile(g, tc.caller, "rust")
-			for _, id := range []string{"src/b.rs", "src/foo/bar.rs", "src/both.rs", "src/both/mod.rs", "part/decoy.rs"} {
+			for _, id := range []string{
+				"src/b.rs", "src/foo/bar.rs", "src/both.rs", "src/both/mod.rs", "part/decoy.rs",
+				"src/bin/tool/main.rs", "src/bin/tool/b.rs", "src/bin/b.rs",
+			} {
 				if id == tc.caller {
 					continue
 				}
