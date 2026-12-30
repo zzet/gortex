@@ -269,6 +269,95 @@ func SymbolInfosForFiles(g graph.Store, filePaths []string) map[string][]SymbolI
 	return index
 }
 
+// SymbolInfosForNames builds the name index restricted to symbols with
+// the given names inside repoPrefixes — the save path's lookup for the
+// FULL set of same-named declarations (including files nobody just
+// saved), so the shared-name rule judges against every candidate the
+// full index would see. An empty repoPrefixes slice, or one containing
+// "", unions every repo. Kinds and the length floor match buildSymbolIndex.
+func SymbolInfosForNames(g graph.Store, names []string, repoPrefixes []string) map[string][]SymbolInfo {
+	if g == nil || len(names) == 0 {
+		return nil
+	}
+	wildcard := len(repoPrefixes) == 0
+	scope := make(map[string]bool, len(repoPrefixes))
+	for _, prefix := range repoPrefixes {
+		if prefix == "" {
+			wildcard = true
+		}
+		scope[prefix] = true
+	}
+	seen := make(map[string]bool, len(names))
+	uniq := make([]string, 0, len(names))
+	for _, name := range names {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			uniq = append(uniq, name)
+		}
+	}
+	found := g.FindNodesByNames(uniq)
+	index := make(map[string][]SymbolInfo)
+	for _, name := range uniq {
+		for _, n := range found[name] {
+			if n == nil || len(n.Name) < minRefTokenLen {
+				continue
+			}
+			switch n.Kind {
+			case graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface:
+			default:
+				continue
+			}
+			if !wildcard && !scope[n.RepoPrefix] {
+				continue
+			}
+			index[n.Name] = append(index[n.Name], SymbolInfo{
+				ID:       n.ID,
+				Owner:    symbolOwner(n.QualName, n.Name, n.ID),
+				FilePath: n.FilePath,
+			})
+		}
+	}
+	for name := range index {
+		sortSymbolInfos(index[name])
+	}
+	return index
+}
+
+// IdentifierTokens splits text into its distinct identifier-shaped tokens
+// ([A-Za-z_][A-Za-z0-9_]*) of at least the scanner's length floor, capped
+// at the scanner's byte limit. The save path uses it to find candidate
+// symbol names in an edited document's text.
+func IdentifierTokens(text string) []string {
+	if len(text) > maxScanBytes {
+		text = text[:maxScanBytes]
+	}
+	seen := make(map[string]bool)
+	var out []string
+	start := -1
+	flush := func(end int) {
+		if start < 0 {
+			return
+		}
+		tok := text[start:end]
+		if len(tok) >= minRefTokenLen && !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+		start = -1
+	}
+	for i := 0; i < len(text); i++ {
+		if isIdentByte(text[i]) {
+			if start < 0 {
+				start = i
+			}
+		} else {
+			flush(i)
+		}
+	}
+	flush(len(text))
+	return out
+}
+
 // symbolOwner extracts the owning type segment from a qualified name
 // ("pkg.Worker.Process" -> "Worker"). The segment before the symbol name
 // only counts as an owner when it reads like a type (capitalised), so a

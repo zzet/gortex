@@ -52,3 +52,31 @@ func TestSymbolNameIndexStreamsExactKindsWithoutAllNodes(t *testing.T) {
 	require.Equal(t, []string{"repoA/t.go::UsefulType"}, idsOf(gotRepoA["UsefulType"]))
 	require.NotContains(t, gotRepoA, "UsefulIface")
 }
+
+func TestSymbolInfosForNames_ScopeKindsAndOwner(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "repoA/pkg/a.go::Process", Kind: graph.KindFunction, Name: "Process", FilePath: "repoA/pkg/a.go", RepoPrefix: "repoA"},
+		{ID: "repoB/pkg/b.go::Worker.Process", Kind: graph.KindMethod, Name: "Process", QualName: "Worker.Process", FilePath: "repoB/pkg/b.go", RepoPrefix: "repoB"},
+		{ID: "repoA/pkg/c.go::HiddenField", Kind: graph.KindField, Name: "Process", FilePath: "repoA/pkg/c.go", RepoPrefix: "repoA"},
+		{ID: "repoC/pkg/d.go::Foreign.Process", Kind: graph.KindMethod, Name: "Process", QualName: "Foreign.Process", FilePath: "repoC/pkg/d.go", RepoPrefix: "repoC"},
+	}, nil)
+
+	idsOf := func(infos []SymbolInfo) []string {
+		ids := make([]string, 0, len(infos))
+		for _, info := range infos {
+			ids = append(ids, info.ID)
+		}
+		return ids
+	}
+
+	workspace := SymbolInfosForNames(g, []string{"Process"}, []string{"repoA", "repoB"})
+	require.Equal(t, []string{"repoA/pkg/a.go::Process", "repoB/pkg/b.go::Worker.Process"},
+		idsOf(workspace["Process"]),
+		"scope keeps workspace mates, drops foreign repos and non-symbol kinds, sorted by ID")
+	require.Equal(t, "Worker", workspace["Process"][1].Owner)
+	require.Equal(t, "repoB/pkg/b.go", workspace["Process"][1].FilePath)
+
+	wildcard := SymbolInfosForNames(g, []string{"Process"}, nil)
+	require.Len(t, wildcard["Process"], 3, "empty scope unions every repo (field kind still filtered)")
+}

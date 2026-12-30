@@ -612,10 +612,12 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 	work.fanout = mergeDerivedFanout(work.fanout, observation.close())
 	err = run.finish()
 	if err == nil && work.receipt != nil {
-		// A save evicted and re-added its files' symbols, taking the
-		// content documents' EdgeMotivates links to them along. Re-mint
-		// those links against the saved files' symbols only.
-		idx.relinkContentToFiles(appendUniqueSorted(work.receipt.DefinitionFiles, work.receipt.ChangedFiles...))
+		// A save evicted and re-added its files' nodes, taking the
+		// content documents' EdgeMotivates links along. Re-mint them
+		// (and their cross-repo parallels) for the saved files.
+		if added, touched := idx.relinkContentToFiles(appendUniqueSorted(work.receipt.DefinitionFiles, work.receipt.ChangedFiles...)); added > 0 {
+			topology.add(true, touched)
+		}
 	}
 	topology.add(run.topologyChanged || work.parked, run.frontier)
 	done = true

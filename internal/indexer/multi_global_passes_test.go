@@ -16,6 +16,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
@@ -536,6 +537,249 @@ func TestMultiIndexer_SaveAndRestore_KeepsContentLinks(t *testing.T) {
 	require.NoError(t, idx.IndexFile(mainGo))
 	assert.Equal(t, fresh, motivatesTargets(),
 		"restoring the code file must restore its content links")
+}
+
+// contentLinkPairs collects the EdgeMotivates links and their
+// cross_repo_motivates parallels as comparable from->to|kind keys.
+func contentLinkPairs(g graph.Store) map[string]bool {
+	out := make(map[string]bool)
+	for _, kind := range []graph.EdgeKind{graph.EdgeMotivates, graph.EdgeCrossRepoMotivates} {
+		for edge := range g.EdgesByKind(kind) {
+			out[edge.From+"->"+edge.To+"|"+string(kind)] = true
+		}
+	}
+	return out
+}
+
+// freshContentLinkPairs indexes the same on-disk repos from scratch in a
+// new in-memory graph and returns its content links: the ground truth a
+// save sequence must reproduce exactly.
+func freshContentLinkPairs(t *testing.T, tmpCfg string) map[string]bool {
+	t.Helper()
+	cm, err := config.NewConfigManager(tmpCfg)
+	require.NoError(t, err)
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	reg.Register(languages.NewTextExtractor())
+	reg.Register(languages.NewMarkdownExtractor())
+	g := graph.New()
+	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+	_, err = mi.IndexAll()
+	require.NoError(t, err)
+	return contentLinkPairs(g)
+}
+
+func contentLinkTestMI(t *testing.T, gc *config.GlobalConfig, store graph.Store) (*MultiIndexer, string) {
+	t.Helper()
+	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
+	gc.SetConfigPath(tmpCfg)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(tmpCfg)
+	require.NoError(t, err)
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	reg.Register(languages.NewTextExtractor())
+	reg.Register(languages.NewMarkdownExtractor())
+	return NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop()), tmpCfg
+}
+
+// Saving an edited content document must rebuild its links from the new
+// text: removed mentions drop, added mentions link, exactly as a fresh
+// index of the final files computes them.
+func TestMultiIndexer_SaveEditedDocument_MatchesFreshIndex(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/editdoc\n\ngo 1.22\n")
+	writeFile(t, filepath.Join(dir, "main.go"), `package main
+
+func ProcessOrder() string { return "ok" }
+
+func ValidateInvoice() string { return "ok" }
+`)
+	spec := filepath.Join(dir, "spec.txt")
+	writeFile(t, spec, "ProcessOrder validates inventory before charging.\n")
+
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: dir, Name: "repo"}}}
+	pinRepoYAMLSlugs(gc)
+	g := graph.New()
+	mi, tmpCfg := contentLinkTestMI(t, gc, g)
+	_, err := mi.IndexAll()
+	require.NoError(t, err)
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g))
+
+	idx := mi.GetIndexer("repo")
+	require.NotNil(t, idx)
+
+	// Remove the ProcessOrder mention, add a ValidateInvoice mention.
+	writeFile(t, spec, "ValidateInvoice settles completed orders.\n")
+	require.NoError(t, idx.IndexFile(spec))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g),
+		"edited document links must equal a fresh index")
+
+	// Mention both again.
+	writeFile(t, spec, "ProcessOrder and ValidateInvoice cooperate.\n")
+	require.NoError(t, idx.IndexFile(spec))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g),
+		"edited document links must equal a fresh index")
+}
+
+// A name shared by two symbols must not link on the save path either:
+// with only the saved file's candidates in view, "Process" alone would
+// wrongly link the saved file's Process.
+func TestMultiIndexer_SaveSharedName_MatchesFreshIndex(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/sharedname\n\ngo 1.22\n")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "pkg"), 0o755))
+	aGo := filepath.Join(dir, "pkg", "a.go")
+	bGo := filepath.Join(dir, "pkg", "b.go")
+	writeFile(t, aGo, "package pkg\n\nfunc Process() string { return \"a\" }\n")
+	writeFile(t, bGo, "package pkg\n\ntype Worker struct{}\n\nfunc (Worker) Process() string { return \"b\" }\n")
+	spec := filepath.Join(dir, "spec.txt")
+	writeFile(t, spec, "Process validates inventory before charging.\n")
+
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: dir, Name: "repo"}}}
+	pinRepoYAMLSlugs(gc)
+	g := graph.New()
+	mi, tmpCfg := contentLinkTestMI(t, gc, g)
+	_, err := mi.IndexAll()
+	require.NoError(t, err)
+	assert.Empty(t, contentLinkPairs(g), "ambiguous bare name links nothing at fresh index")
+
+	idx := mi.GetIndexer("repo")
+	require.NotNil(t, idx)
+
+	// Saving pkg/a.go must not manufacture the ambiguous link.
+	writeFile(t, aGo, "package pkg\n\n// Charge path.\nfunc Process() string { return \"a\" }\n")
+	require.NoError(t, idx.IndexFile(aGo))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g),
+		"saving one of the shared-name files must not link the bare name")
+
+	// Naming the owner selects the method; saving a.go afterwards keeps it.
+	writeFile(t, spec, "Worker.Process validates inventory before charging.\n")
+	require.NoError(t, idx.IndexFile(spec))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g))
+	writeFile(t, aGo, "package pkg\n\n// Settlement path.\nfunc Process() string { return \"a\" }\n")
+	require.NoError(t, idx.IndexFile(aGo))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g),
+		"unsaved file's link survives saving the other file")
+
+	// Naming the file selects the function.
+	writeFile(t, spec, "Process validates inventory (pkg/a.go).\n")
+	require.NoError(t, idx.IndexFile(spec))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g))
+}
+
+// A document in repo A linked to a symbol in repo B of the same workspace
+// must regain its link (and cross_repo parallel) when B's code file is
+// saved, and when A's document itself is saved.
+func TestMultiIndexer_SaveCrossRepoWorkspace_MatchesFreshIndex(t *testing.T) {
+	repoDir := func(name, code string) string {
+		dir := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/"+name+"\n\ngo 1.22\n")
+		writeFile(t, filepath.Join(dir, "main.go"), code)
+		return dir
+	}
+	dirA1 := repoDir("repo-a1", "package main\n\nfunc Keep() string { return \"ok\" }\n")
+	dirA2 := repoDir("repo-a2", "package main\n\nfunc ProcessOrder() string { return \"ok\" }\n")
+	dirB := repoDir("repo-b", "package main\n\nfunc ProcessOrder() string { return \"ok\" }\n")
+	spec := filepath.Join(dirA1, "spec.txt")
+	writeFile(t, spec, "ProcessOrder in repo-a2/main.go validates inventory before charging.\n")
+
+	gc := &config.GlobalConfig{
+		Repos: []config.RepoEntry{
+			{Path: dirA1, Name: "repo-a1", Workspace: "alpha"},
+			{Path: dirA2, Name: "repo-a2", Workspace: "alpha"},
+			{Path: dirB, Name: "repo-b", Workspace: "beta"},
+		},
+	}
+	g := graph.New()
+	mi, tmpCfg := contentLinkTestMI(t, gc, g)
+	_, err := mi.IndexAll()
+	require.NoError(t, err)
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g))
+
+	a2Main := filepath.Join(dirA2, "main.go")
+	writeFile(t, a2Main, "package main\n\n// Charge path.\nfunc ProcessOrder() string { return \"ok\" }\n")
+	require.NoError(t, mi.GetIndexer("repo-a2").IndexFile(a2Main))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g),
+		"saving repo B's code file restores repo A's document link and its cross-repo parallel")
+
+	writeFile(t, spec, "ProcessOrder in repo-a2/main.go validates charges before inventory.\n")
+	require.NoError(t, mi.GetIndexer("repo-a1").IndexFile(spec))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g),
+		"saving repo A's document relinks across the workspace, not into beta")
+}
+
+// After saves, closing and reopening the SQLite store must keep the
+// content links (the disk-backed path, not just in-memory state).
+func TestMultiIndexer_SaveRestartKeepsContentLinks(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/restart\n\ngo 1.22\n")
+	mainGo := filepath.Join(dir, "main.go")
+	writeFile(t, mainGo, "package main\n\nfunc ProcessOrder() string { return \"ok\" }\n")
+	spec := filepath.Join(dir, "spec.txt")
+	writeFile(t, spec, "ProcessOrder validates inventory before charging.\n")
+
+	dbPath := filepath.Join(t.TempDir(), "g.sqlite")
+	store, err := store_sqlite.Open(dbPath)
+	require.NoError(t, err)
+
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: dir, Name: "repo"}}}
+	pinRepoYAMLSlugs(gc)
+	mi, _ := contentLinkTestMI(t, gc, store)
+	_, err = mi.IndexAll()
+	require.NoError(t, err)
+
+	idx := mi.GetIndexer("repo")
+	require.NotNil(t, idx)
+	writeFile(t, mainGo, "package main\n\n// Charge path.\nfunc ProcessOrder() string { return \"ok\" }\n")
+	require.NoError(t, idx.IndexFile(mainGo))
+	writeFile(t, spec, "ProcessOrder validates charges before inventory.\n")
+	require.NoError(t, idx.IndexFile(spec))
+
+	want := contentLinkPairs(store)
+	require.NotEmpty(t, want, "saves must have minted the content link")
+	require.NoError(t, store.Close())
+
+	reopened, err := store_sqlite.Open(dbPath)
+	require.NoError(t, err)
+	defer func() { _ = reopened.Close() }()
+	assert.Equal(t, want, contentLinkPairs(reopened),
+		"content links must survive a store restart")
+}
+
+// A name whose first camel-case word is a single letter (xOffset) must be
+// found by the content-index lookup on the save path: the lowered query
+// keeps it as one FTS token instead of dropping the one-letter prefix.
+func TestMultiIndexer_SaveCamelCaseSingleLetterPrefix_MatchesFreshIndex(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/xoffset\n\ngo 1.22\n")
+	mainGo := filepath.Join(dir, "main.go")
+	writeFile(t, mainGo, "package main\n\nfunc xOffset() int { return 1 }\n")
+	writeFile(t, filepath.Join(dir, "spec.txt"), "xOffset shifts the page origin.\n")
+
+	dbPath := filepath.Join(t.TempDir(), "g.sqlite")
+	store, err := store_sqlite.Open(dbPath)
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: dir, Name: "repo"}}}
+	pinRepoYAMLSlugs(gc)
+	mi, tmpCfg := contentLinkTestMI(t, gc, store)
+	_, err = mi.IndexAll()
+	require.NoError(t, err)
+	fresh := freshContentLinkPairs(t, tmpCfg)
+	require.NotEmpty(t, fresh, "fresh index links the document to xOffset")
+	assert.Equal(t, fresh, contentLinkPairs(store))
+
+	writeFile(t, mainGo, "package main\n\n// Charge path.\nfunc xOffset() int { return 1 }\n")
+	require.NoError(t, mi.GetIndexer("repo").IndexFile(mainGo))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(store),
+		"saving the code file must restore the link found through the content index")
 }
 
 // The surviving discard, pinned: a full-coverage batch projection is

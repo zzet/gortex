@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"fmt"
 	"iter"
 	"sort"
 	"testing"
@@ -180,4 +181,74 @@ func TestLinkContentToCodeBuildsNameIndexOnceForContent(t *testing.T) {
 
 	require.Equal(t, 1, g.seqCalls, "the symbol-name index must be built lazily once, not per chunk")
 	require.Equal(t, 2, countEdges(g, graph.EdgeMotivates), "both content chunks must link to the symbols they name")
+}
+
+type fileNodesCountingGraph struct {
+	*graph.Graph
+	fileNodesCalls int
+}
+
+func (g *fileNodesCountingGraph) GetFileNodesByPaths(paths []string) map[string][]*graph.Node {
+	g.fileNodesCalls++
+	return g.Graph.GetFileNodesByPaths(paths)
+}
+
+// A save in a repository with no content documents must exit before any
+// per-save name work: no saved-file node reads, no symbol index.
+func TestRelinkContentToFiles_SkipsWorkWithoutDocuments(t *testing.T) {
+	g := &fileNodesCountingGraph{Graph: graph.New()}
+	g.AddBatch([]*graph.Node{
+		{ID: "main.go::ProcessOrder", Kind: graph.KindFunction, Name: "ProcessOrder", FilePath: "main.go"},
+	}, nil)
+
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	idx.relinkContentToFiles([]string{"main.go"})
+
+	require.Zero(t, g.fileNodesCalls, "no content documents: saved-file nodes must not even be read")
+}
+
+// The save path budget is what remains after the content links already in
+// the graph: an exhausted budget adds nothing, a one-edge remainder adds
+// at most one new link.
+func TestRelinkContentToFiles_RespectsExistingBudget(t *testing.T) {
+	fixture := func(filler int) *graph.Graph {
+		nodes := []*graph.Node{
+			{ID: "main.go::ProcessOrder", Kind: graph.KindFunction, Name: "ProcessOrder", FilePath: "main.go"},
+			{ID: "main.go::SecondSymbol", Kind: graph.KindFunction, Name: "SecondSymbol", FilePath: "main.go"},
+			{ID: "main.go::Filler", Kind: graph.KindFunction, Name: "Filler", FilePath: "main.go"},
+			{ID: "spec.txt::doc:0", Kind: graph.KindDoc, FilePath: "spec.txt",
+				Meta: map[string]any{"data_class": "content", "section_text": "ProcessOrder and SecondSymbol cooperate."}},
+		}
+		var edges []*graph.Edge
+		for i := 0; i < filler; i++ {
+			id := fmt.Sprintf("filler%d.txt::doc:0", i)
+			nodes = append(nodes, &graph.Node{ID: id, Kind: graph.KindDoc,
+				FilePath: fmt.Sprintf("filler%d.txt", i),
+				Meta:     map[string]any{"data_class": "content", "section_text": "Filler"}})
+			edges = append(edges, &graph.Edge{From: id, To: "main.go::Filler", Kind: graph.EdgeMotivates})
+		}
+		g := graph.New()
+		g.AddBatch(nodes, edges)
+		return g
+	}
+	specLinks := func(g graph.Store) int {
+		n := 0
+		for edge := range g.EdgesByKind(graph.EdgeMotivates) {
+			if edge.From == "spec.txt::doc:0" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// contentLinkEdgeBudget floors at 2000: 2000 existing content links
+	// exhaust it entirely.
+	g := fixture(2000)
+	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"})
+	require.Zero(t, specLinks(g), "exhausted budget: relink must add nothing")
+
+	// One edge of budget remains: at most one of the two candidate links.
+	g = fixture(1999)
+	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"})
+	require.Equal(t, 1, specLinks(g), "one remaining budget edge: relink adds at most one new link")
 }
