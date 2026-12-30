@@ -62,12 +62,13 @@ func TestContentLinkingAndGlobalPassAvoidAllNodesWithCrossRepoParity(t *testing.
 		return idx
 	}
 
+	// The direct path scopes the name index to the indexer's own
+	// repository, so the repoA document links only the repoA symbol.
 	baseline := contentLinkFixture()
 	newIndexer(baseline).linkContentToCode()
 	want := contentLinkTargets(baseline, graph.EdgeMotivates)
 	require.Equal(t, []string{
 		"repoA/pkg/a.go::SharedSymbol",
-		"repoB/pkg/b.go::SharedSymbol",
 	}, want)
 
 	counting := &allNodesCountingGraph{Graph: contentLinkFixture()}
@@ -75,14 +76,22 @@ func TestContentLinkingAndGlobalPassAvoidAllNodesWithCrossRepoParity(t *testing.
 	require.Zero(t, counting.allNodesCalls)
 	require.Equal(t, want, contentLinkTargets(counting, graph.EdgeMotivates))
 
+	// A workspace-scoped holder covering both repositories (as the global
+	// pass supplies for same-workspace repos) retains the cross-repository
+	// link and its cross_repo_motivates parallel.
 	global := &allNodesCountingGraph{Graph: contentLinkFixture()}
-	newIndexer(global).linkContentToCode()
+	newIndexer(global).linkContentToCodeIndexed(global, &lazySymbolNameIndex{
+		repoPrefixes: map[string]bool{"repoA": true, "repoB": true},
+	})
 	resolver.DetectCrossRepoEdges(global)
 	require.Zero(t, global.allNodesCalls, "the automatic global cold path must never request a node snapshot")
-	require.Equal(t, want, contentLinkTargets(global, graph.EdgeMotivates))
+	require.Equal(t, []string{
+		"repoA/pkg/a.go::SharedSymbol",
+		"repoB/pkg/b.go::SharedSymbol",
+	}, contentLinkTargets(global, graph.EdgeMotivates))
 	require.Equal(t, []string{"repoB/pkg/b.go::SharedSymbol"},
 		contentLinkTargets(global, graph.EdgeCrossRepoMotivates),
-		"global name union must retain cross-repository content links")
+		"within-workspace name union must retain cross-repository content links")
 }
 
 func TestLinkContentToCode(t *testing.T) {

@@ -163,6 +163,32 @@ func SymbolNameIndex(g graph.Store, repoPrefix string) map[string][]string {
 	return buildSymbolIndex(g, repoPrefix)
 }
 
+// SymbolNameIndexForRepos is SymbolNameIndex unioned over several
+// repository prefixes — one workspace's repositories, so a workspace-scoped
+// caller never sees symbols from other workspaces. An empty set, or a set
+// containing "", unions every repo (the legacy SymbolNameIndex(g, "")
+// behaviour).
+func SymbolNameIndexForRepos(g graph.Store, repoPrefixes map[string]bool) map[string][]string {
+	if len(repoPrefixes) == 0 || repoPrefixes[""] {
+		return buildSymbolIndex(g, "")
+	}
+	prefixes := make([]string, 0, len(repoPrefixes))
+	for prefix := range repoPrefixes {
+		prefixes = append(prefixes, prefix)
+	}
+	sort.Strings(prefixes)
+	index := make(map[string][]string)
+	for _, prefix := range prefixes {
+		for name, ids := range buildSymbolIndex(g, prefix) {
+			index[name] = append(index[name], ids...)
+		}
+	}
+	for name := range index {
+		sort.Strings(index[name])
+	}
+	return index
+}
+
 // ScanSymbolRefs returns the IDs of every symbol whose name appears as a whole
 // token in data, capped and bounded exactly like the artifact reference
 // scanner. Pass an index from SymbolNameIndex.

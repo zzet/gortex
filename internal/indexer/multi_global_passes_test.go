@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -378,6 +379,95 @@ func ProcessOrder() string { return "ok" }
 	mi.runGlobalGraphPasses(context.Background(), mi.graph, nil, false)
 	assert.Equal(t, before, countEdges(g, graph.EdgeMotivates),
 		"re-running the global passes must not duplicate EdgeMotivates edges")
+}
+
+// Content documents must link only to symbols in their own workspace: a
+// document in workspace alpha naming ProcessOrder links to the alpha
+// repositories' symbols (including across repos inside alpha) but never
+// to the same-named symbol in workspace beta, so beta's why-view stays
+// free of alpha's document text.
+func TestMultiIndexer_IndexAll_LinksContentDocumentsWithinWorkspaceOnly(t *testing.T) {
+	repoDir := func(name string) string {
+		dir := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/"+name+"\n\ngo 1.22\n")
+		writeFile(t, filepath.Join(dir, "main.go"), `package main
+
+func ProcessOrder() string { return "ok" }
+`)
+		return dir
+	}
+	dirA1 := repoDir("repo-a1")
+	dirA2 := repoDir("repo-a2")
+	dirB := repoDir("repo-b")
+	writeFile(t, filepath.Join(dirA1, "spec.txt"),
+		"ProcessOrder validates inventory before charging.\n")
+	writeFile(t, filepath.Join(dirB, "spec.txt"),
+		"ProcessOrder validates inventory before charging.\n")
+
+	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{
+		Repos: []config.RepoEntry{
+			{Path: dirA1, Name: "repo-a1", Workspace: "alpha"},
+			{Path: dirA2, Name: "repo-a2", Workspace: "alpha"},
+			{Path: dirB, Name: "repo-b", Workspace: "beta"},
+		},
+	}
+	gc.SetConfigPath(tmpCfg)
+	require.NoError(t, gc.Save())
+
+	cm, err := config.NewConfigManager(tmpCfg)
+	require.NoError(t, err)
+
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	reg.Register(languages.NewTextExtractor())
+	reg.Register(languages.NewMarkdownExtractor())
+
+	g := graph.New()
+	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+
+	results, err := mi.IndexAll()
+	require.NoError(t, err)
+	require.Len(t, results, 3)
+
+	symbolByRepo := make(map[string]string)
+	fileByNodeID := make(map[string]string)
+	for _, n := range g.AllNodes() {
+		fileByNodeID[n.ID] = n.FilePath
+		if n.Name == "ProcessOrder" && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
+			for _, repo := range []string{"repo-a1", "repo-a2", "repo-b"} {
+				if strings.Contains(n.FilePath, repo) {
+					symbolByRepo[repo] = n.ID
+				}
+			}
+		}
+	}
+	require.Len(t, symbolByRepo, 3, "every repo's ProcessOrder symbol must be in the graph")
+
+	targetsFrom := func(repo, suffix string, kind graph.EdgeKind) []string {
+		var targets []string
+		for edge := range g.EdgesByKind(kind) {
+			if strings.Contains(fileByNodeID[edge.From], repo) && strings.HasSuffix(fileByNodeID[edge.From], suffix) {
+				targets = append(targets, edge.To)
+			}
+		}
+		sort.Strings(targets)
+		return targets
+	}
+
+	assert.Equal(t,
+		[]string{symbolByRepo["repo-a1"], symbolByRepo["repo-a2"]},
+		targetsFrom("repo-a1", "spec.txt", graph.EdgeMotivates),
+		"alpha document links only within alpha, across both alpha repos")
+	assert.Equal(t,
+		[]string{symbolByRepo["repo-b"]},
+		targetsFrom("repo-b", "spec.txt", graph.EdgeMotivates),
+		"beta document links only within beta")
+	assert.Equal(t,
+		[]string{symbolByRepo["repo-a2"]},
+		targetsFrom("repo-a1", "spec.txt", graph.EdgeCrossRepoMotivates),
+		"the within-workspace cross-repo link keeps its cross_repo_motivates parallel")
 }
 
 // The surviving discard, pinned: a full-coverage batch projection is

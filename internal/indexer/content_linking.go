@@ -36,16 +36,25 @@ func (idx *Indexer) linkContentToCode() {
 
 // lazySymbolNameIndex builds the symbol-name index on first use and caches
 // it, so a repository with no content chunks never pays for the full
-// symbol scan. The MultiIndexer global pass shares one holder across
-// repositories, building the (repo-union) index at most once per pass.
+// symbol scan. The index is scoped to repoPrefixes — the repositories of
+// one workspace — so a document never links to a same-named symbol in a
+// foreign workspace; the MultiIndexer global pass shares one holder per
+// workspace, building each workspace's index at most once per pass. An
+// empty repoPrefixes keeps the legacy union across all repositories (no
+// repository identity to scope by).
 type lazySymbolNameIndex struct {
-	built bool
-	names map[string][]string
+	built        bool
+	names        map[string][]string
+	repoPrefixes map[string]bool
 }
 
 func (l *lazySymbolNameIndex) get(g graph.Store) map[string][]string {
 	if !l.built {
-		l.names = artifacts.SymbolNameIndex(g, "") // union across all repos
+		if len(l.repoPrefixes) == 0 {
+			l.names = artifacts.SymbolNameIndex(g, "")
+		} else {
+			l.names = artifacts.SymbolNameIndexForRepos(g, l.repoPrefixes)
+		}
 		l.built = true
 	}
 	return l.names
@@ -57,7 +66,18 @@ func (l *lazySymbolNameIndex) get(g graph.Store) map[string][]string {
 // there rather than directly on idx.graph. Content bodies still resolve
 // through this indexer's content searcher.
 func (idx *Indexer) linkContentToCodeOn(g graph.Store) {
-	idx.linkContentToCodeIndexed(g, &lazySymbolNameIndex{})
+	idx.linkContentToCodeIndexed(g, &lazySymbolNameIndex{repoPrefixes: idx.contentLinkRepoPrefixes()})
+}
+
+// contentLinkRepoPrefixes scopes the direct (single-indexer) path to this
+// indexer's own repository: a standalone indexer knows no workspace mates,
+// so cross-repository same-workspace links are left to the MultiIndexer
+// global pass, which supplies the full workspace prefix set.
+func (idx *Indexer) contentLinkRepoPrefixes() map[string]bool {
+	if idx.repoPrefix == "" {
+		return nil
+	}
+	return map[string]bool{idx.repoPrefix: true}
 }
 
 // linkContentToCodeIndexed is linkContentToCodeOn with a caller-supplied
