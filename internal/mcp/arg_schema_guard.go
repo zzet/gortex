@@ -121,7 +121,13 @@ func (s *Server) attachPendingArgGuardRider(ctx context.Context, res *mcp.CallTo
 	if pending == nil || pending.text == "" {
 		return res
 	}
-	attachRiderToResult(res, pending.text, pending.ignored)
+	if cappedExploreTaskMarked(ctx) && res != nil && !res.IsError {
+		// Marked capped task: the rider (caller text) is screened below and
+		// kept in _meta.diagnostics instead of a content block.
+		res = appendResultDiagnostics(res, pending.text)
+	} else {
+		attachRiderToResult(res, pending.text, pending.ignored)
+	}
 	if s.sanitizeInjection && res != nil && !res.IsError {
 		if hits := detectInjection(pending.text); len(hits) > 0 {
 			if res.Meta == nil || res.Meta.AdditionalFields["gortex_security"] == nil {
