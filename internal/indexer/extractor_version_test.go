@@ -520,6 +520,24 @@ func TestNixExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestAssemblyExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewAssemblyExtractor().Extensions() {
+		if ext == ".inc" {
+			continue // counted as PHP
+		}
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "assembly" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|assembly@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "assembly")); !reflect.DeepEqual(got, []string{"assembly"}) {
+		t.Fatalf("an index without an assembly version must restage assembly only: got %v", got)
+	}
+}
+
 func TestDelphiFormExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for path, lang := range map[string]string{
 		"dir/file.dfm": "dfm",
