@@ -14,7 +14,8 @@ type luaModule struct{ name, path string }
 // end byte of the called name. The receiver is `require("m")` itself or a local
 // that `local x = require("m")` binds, as Lua's scopes have it.
 //
-// A local that the file assigns again has no known module, and a function that
+// A `require` that a parameter or another local hides loads no known module. A
+// local that the file assigns again has none either, and a function that
 // the file itself puts into the module (`function x.name()`) isn't the module's.
 func luaReceiverModules(root *sitter.Node, src []byte) map[uint32]luaModule {
 	w := &luaModuleWalk{src: src, calls: map[uint32]luaModule{}, assigned: map[string]bool{}}
@@ -34,6 +35,7 @@ type luaModuleWalk struct {
 type luaLocal struct {
 	name   string
 	module luaModule
+	loader bool // `local require = require`
 	outer  *luaLocal
 }
 
@@ -125,7 +127,7 @@ func (w *luaModuleWalk) declare(n *sitter.Node, scope *luaLocal) *luaLocal {
 	if names == nil {
 		return scope
 	}
-	value := 0
+	value, before := 0, scope
 	for i, count := 0, int(names.NamedChildCount()); i < count; i++ {
 		name := names.NamedChild(i)
 		if name.Type() != "identifier" {
@@ -133,7 +135,9 @@ func (w *luaModuleWalk) declare(n *sitter.Node, scope *luaLocal) *luaLocal {
 		}
 		local := &luaLocal{name: name.Content(w.src), outer: scope}
 		if values != nil && value < int(values.NamedChildCount()) {
-			local.module = luaRequiredModule(values.NamedChild(value), w.src)
+			initial := values.NamedChild(value)
+			local.module = w.requiredModule(initial, before)
+			local.loader = initial.Type() == "identifier" && initial.Content(w.src) == "require" && w.isLoader(before)
 		}
 		value++
 		scope = local
@@ -164,7 +168,7 @@ func (w *luaModuleWalk) noteCall(n *sitter.Node, scope *luaLocal) {
 	if table == nil {
 		return
 	}
-	module := luaRequiredModule(table, w.src)
+	module := w.requiredModule(table, scope)
 	if table.Type() == "identifier" {
 		name := table.Content(w.src)
 		if w.assigned[name] || w.assigned[luaCalleeKey(callee, w.src)] {
@@ -182,21 +186,31 @@ func (w *luaModuleWalk) noteCall(n *sitter.Node, scope *luaLocal) {
 	}
 }
 
-// luaRequiredModule returns the module of a `require("m")` call. A require of a
+// isLoader reports whether `require` is Lua's own in this scope.
+func (w *luaModuleWalk) isLoader(scope *luaLocal) bool {
+	for ; scope != nil; scope = scope.outer {
+		if scope.name == "require" {
+			return scope.loader && !w.assigned["require"]
+		}
+	}
+	return !w.assigned["require"]
+}
+
+// requiredModule returns the module of a `require("m")` call. A require of a
 // variable names none.
-func luaRequiredModule(n *sitter.Node, src []byte) luaModule {
+func (w *luaModuleWalk) requiredModule(n *sitter.Node, scope *luaLocal) luaModule {
 	if n == nil || n.Type() != "function_call" {
 		return luaModule{}
 	}
 	callee, args := n.ChildByFieldName("name"), n.ChildByFieldName("arguments")
-	if callee == nil || args == nil || callee.Type() != "identifier" || callee.Content(src) != "require" {
+	if callee == nil || args == nil || callee.Type() != "identifier" || callee.Content(w.src) != "require" || !w.isLoader(scope) {
 		return luaModule{}
 	}
 	arg := args.NamedChild(0)
 	if arg == nil || arg.Type() == "identifier" {
 		return luaModule{}
 	}
-	name, path := resolveLuaRequireTarget(arg, src)
+	name, path := resolveLuaRequireTarget(arg, w.src)
 	return luaModule{name, path}
 }
 

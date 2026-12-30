@@ -203,14 +203,15 @@ func TestResolveLuaRequire_FileListedTwice(t *testing.T) {
 	assert.Equal(t, "ui/Foo.luau", r.resolveLuaRequire(edge, "", "Foo"))
 }
 
-// A module without a file is a library's only if the repository has nothing of
-// its name. Several matches and a Luau alias leave the call to the name.
+// A module without a file is a library's unless a file of the repository fits its
+// whole path. Several that fit, and a Luau alias, leave the call to the name.
 func TestResolveLuaModuleCall_LibraryOrUnknown(t *testing.T) {
 	for module, want := range map[string]string{
 		"pl.path": "", "lib.dup": "own.lua::M.run", "@pkg/Tool": "own.lua::M.run", "@pkg/React": "", "Tool.React": "",
+		"pl.dup": "", "@pkg/pl/dup": "", "./dup": "", "../lib/dup": "", "./both": "own.lua::M.run",
 	} {
 		g := graph.New()
-		for _, file := range []string{"main.lua", "own.lua", "a/lib/dup.lua", "b/lib/dup.lua", "ui/Tool/init.luau", "lib/init.lua"} {
+		for _, file := range []string{"main.lua", "own.lua", "a/lib/dup.lua", "b/lib/dup.lua", "ui/Tool/init.luau", "lib/init.lua", "both.luau", "both/init.luau"} {
 			seedFile(g, file, "lua")
 		}
 		g.AddNode(&graph.Node{ID: "main.lua::f", Kind: graph.KindFunction, Name: "f", FilePath: "main.lua", Language: "lua"})

@@ -40,7 +40,8 @@ func (r *Resolver) resolveLuaRequire(e *graph.Edge, repo, spec string) string {
 // resolveLuaModuleCall decides a call whose receiver is a required module
 // (`local x = require("m")`, then `x.name(…)`) and reports whether it did. The
 // call goes to the function that the module's file declares. If the repository
-// has no such file, the function is a library's, and the call stays open. A file
+// has no file that the module could be, the function is a library's, and the call
+// stays open. If it has several, or an alias hides which, the name decides. A file
 // that doesn't declare the name often passes on the function of another file, so
 // the rules for names go on from there.
 func (r *Resolver) resolveLuaModuleCall(e *graph.Edge, name string, stats *ResolveStats) bool {
@@ -52,7 +53,7 @@ func (r *Resolver) resolveLuaModuleCall(e *graph.Edge, name string, stats *Resol
 	repo := r.callerRepoPrefix(e)
 	file := r.resolveLuaRequire(e, repo, spec)
 	if file == "" {
-		if r.luaFiles(repo).mayHave(spec) {
+		if r.luaFiles(repo).mayHave(e, spec) {
 			return false
 		}
 		stats.Unresolved++
@@ -99,16 +100,29 @@ func (f luaRepoFiles) at(p string) string {
 	return ""
 }
 
-// mayHave reports a module that got no file although the repository has one of
-// its name: several match, or an alias leads to it.
-func (f luaRepoFiles) mayHave(spec string) bool {
-	if !isLuauPathRequire(spec) {
-		spec = strings.ReplaceAll(spec, ".", "/")
+// mayHave reports whether the repository has a file that the module could be,
+// for a module that resolveLuaRequire bound to none: several files match, or the
+// path starts at an alias or an instance that only a config file places.
+func (f luaRepoFiles) mayHave(e *graph.Edge, spec string) bool {
+	anywhere, modPath := true, strings.Trim(strings.ReplaceAll(spec, ".", "/"), "/")
+	if _, isRoblox := e.Meta["roblox_path"]; isRoblox {
+		modPath = spec
+	} else if isLuauPathRequire(spec) {
+		var ok bool
+		if modPath, ok = luauRequireModulePath(strings.TrimPrefix(e.FilePath, f.prefix), spec); ok {
+			anywhere = false
+		} else if !strings.HasPrefix(spec, "@") {
+			return false // outside the repository
+		} else {
+			_, modPath, _ = strings.Cut(spec, "/")
+		}
 	}
-	for _, p := range luaFileCandidates(path.Base(spec)) {
-		dir, isInit := strings.CutSuffix(p, "/init"+path.Ext(p))
+	for _, p := range luaFileCandidates(modPath) {
+		if f.at(p) != "" {
+			return true
+		}
 		for _, file := range f.byBase[path.Base(p)] {
-			if file.RepoPrefix == f.repo && (!isInit || path.Base(path.Dir(file.FilePath)) == dir) {
+			if anywhere && file.RepoPrefix == f.repo && strings.HasSuffix(file.FilePath, "/"+p) {
 				return true
 			}
 		}

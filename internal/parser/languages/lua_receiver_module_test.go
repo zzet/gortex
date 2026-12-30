@@ -76,6 +76,43 @@ function patched.six() end
 	}
 }
 
+// `require` is only Lua's own where nothing hides it.
+func TestLuaCallRecordsModuleOfOwnRequireOnly(t *testing.T) {
+	const src = `local require = require
+local a = require("m.a")
+local function f(require)
+  local b = require("m.b")
+  b.one()
+  require("m.b").two()
+  a.three()
+end
+local function g()
+  local b, require = require("m.b"), loader()
+  b.four()
+  require("m.c").five()
+  local d = require("m.d")
+  d.six()
+end
+`
+	for name, extractor := range map[string]parser.Extractor{"a.lua": NewLuaExtractor(), "a.luau": NewLuauExtractor()} {
+		for source, want := range map[string]map[int]string{
+			src: {7: "m.a", 11: "m.b"},
+			"local a = require(\"m.a\")\nlocal function f()\n  a.one()\nend\nfunction require() end\n": {},
+			"local a = require(\"m.a\")\nlocal function f()\n  a.one()\nend\nrequire = other\n":        {},
+		} {
+			result, err := extractor.Extract(name, []byte(source))
+			require.NoError(t, err)
+			got := map[int]string{}
+			for _, e := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+				if module, ok := e.Meta[graph.LuaModuleMeta].(string); ok {
+					got[e.Line] = module
+				}
+			}
+			require.Equal(t, want, got, "%s: %s", name, source)
+		}
+	}
+}
+
 func TestLuaCallRecordsRobloxReceiverModule(t *testing.T) {
 	const src = `local Shared = game:GetService("ReplicatedStorage").Shared
 local Util: any = require(Shared.Util)

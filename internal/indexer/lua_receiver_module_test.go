@@ -24,6 +24,8 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 	files := map[string]string{
 		"app/queue.lua": "local Queue = {}\nfunction Queue.join(self, items) end\nfunction Queue.only() end\nreturn Queue\n",
 		"app/text.lua":  "local Text = {}\nfunction Text.join(a, b) end\nreturn Text\n",
+		// Not pl.path, although the last part is the same.
+		"app/path.lua": "return {}\n",
 		// Passes on what app.queue declares.
 		"app/all.lua":       "return setmetatable({}, { __index = require(\"app.queue\") })\n",
 		"one/dup.lua":       "return require(\"app.queue\")\n",
