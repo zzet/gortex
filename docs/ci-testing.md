@@ -386,8 +386,7 @@ A shard build uses `-tags gortex_<group>_sharded,gortex_<group>_shard<k>`: the
 package, every untagged test file and the files tagged for shard k. It runs
 every test in that binary, except that shards after the first skip the tests
 defined in untagged files, which shard 1 runs. A build without the tags, such
-as a plain `go test ./internal/mcp` or the macOS `indexer-race` job, still
-compiles and runs every test.
+as a plain `go test ./internal/mcp`, still compiles and runs every test.
 
 - A package can have more jobs than file shards. Job k of n builds file shard k
   modulo their count, and the jobs that build the same file shard divide its
@@ -397,6 +396,9 @@ compiles and runs every test.
 - `mcp` on macOS stays one job. It builds and runs shard 1, then shard 2, each
   with its own binary and its own `mcp:<k>/2` log label. The job's budget and
   reruns cover both.
+- The macOS `indexer-race` job works the same way, with the log labels
+  `indexer-race:<k>/2`. One race build of every indexer test file does not fit
+  in the runner's memory and took up to 54 minutes.
 
 Each shard's log line ends with `file shard K, N untagged test files in every
 shard`. Shards that are not numbered from 1 without gaps, or a partition count

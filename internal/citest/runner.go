@@ -989,8 +989,9 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 				if err != nil {
 					return report, err
 				}
-				// One race build of every indexer test file, not file shards.
-				if err := j.runShard("indexer", large["indexer"], Partition{Group: "indexer", Count: 1}, dir, true, darwinRaceTests, fileShards{}); err != nil {
+				// One file shard after the other: a race build of all test files
+				// together does not fit in a macOS runner's memory.
+				if err := j.runPackage("indexer", large["indexer"], Partition{Group: "indexer", Count: 1}, dir, true, darwinRaceTests); err != nil {
 					return report, err
 				}
 			}
