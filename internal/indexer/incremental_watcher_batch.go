@@ -1623,11 +1623,14 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	if needed && !fallbackWholeRepo && receipt != nil && receipt.Complete && len(receipt.EvictedNames) > 0 {
 		vanished = vanishedReceiptNames(mi.graph, receipt)
 	}
+	// Evicting an existing file can already require resolution. Restoring
+	// go.mod can add just a file node with no master work, yet rebind
+	// unchanged callers. Module paths and replacements advance the snapshot
+	// generation, but comments and require versions do not.
+	crossRuns := needed || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0)) ||
+		(touchesGoModule(ownCrossRepoFiles) && mi.goModuleRetry.NeedsPass(mi.goModuleSnapshotView().generation))
 	fenceFailed := false
 	if idx != nil {
-		// The cross-repo pass below runs on ownCrossRepoFiles whenever the
-		// master resolve does or the reparse parked npm/require callers.
-		crossRuns := needed || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0))
 		frontier := files
 		if crossRuns {
 			frontier = appendUniqueSorted(appendUniqueSorted(nil, files...), ownCrossRepoFiles...)
@@ -1775,7 +1778,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, semanticFiles...)
 			}
 		}
-		if !masterFailed && (needed || len(semanticFiles) > 0 || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0))) {
+		if !masterFailed && (crossRuns || len(semanticFiles) > 0) {
 			if idx != nil {
 				idx.observeIncrementalCatchup("cross_repo", ownCrossRepoFiles)
 			}

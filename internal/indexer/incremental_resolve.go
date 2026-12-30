@@ -967,10 +967,12 @@ func applyResolvedOutEdgesRestoring(g graph.Store, edges []*graph.Edge, idx map[
 // — it carries no evidence about the usings a captured extension bind
 // was narrowed under — so a stamp change must drop the whole snapshot:
 // reuse would restore a target the new usings refuse, and the prior-
-// unresolved skip would park a call the new usings can bind. Non-C#
-// files carry none of these keys and always stamp to the zero value.
+// unresolved skip would park a call the new usings can bind. The types a
+// Java file imports one by one count for the same reason: they decide what
+// a type name binds to. Files of other languages carry none of these keys
+// and always stamp to the zero value.
 type csharpVisibilityStamp struct {
-	all     string // every using stamp, canonicalised
+	all     string // every using or import stamp, canonicalised
 	globals string // the global_usings component alone (compilation-scoped)
 }
 
@@ -1001,8 +1003,9 @@ func csharpVisibilityStampFromMeta(meta map[string]any) csharpVisibilityStamp {
 	}
 	all := strings.Join([]string{
 		section("usings"), globals, section("using_static"), section("scoped_usings"),
+		section("java_imports"),
 	}, "\x1e")
-	if all == "\x1e\x1e\x1e" {
+	if all == "\x1e\x1e\x1e\x1e" {
 		all = ""
 	}
 	return csharpVisibilityStamp{all: all, globals: globals}

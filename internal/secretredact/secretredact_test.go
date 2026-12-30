@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestConfigLeafRedactsCredentialForms covers the credential formats a config
@@ -27,7 +28,24 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"docker auth", "config.yaml", "auths:\n  ghcr.io:\n    auth: RG9ja2VyQXV0aFZhbHVlMTIz\n", "RG9ja2VyQXV0aFZhbHVlMTIz"},
 		{"kube client-key-data", "kube.yaml", "users:\n- user:\n    client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVk\n", "LS0tLS1CRUdJTiBSU0Eg"},
 		{"k8s secret data", "secret.yaml", "kind: Secret\ndata:\n  db: c3VwZXJzZWNyZXR2YWx1ZQ==\nstringData:\n  conn: plain-text-value-123\n", "c3VwZXJzZWNyZXR2YWx1ZQ"},
+		{"k8s secret with CRLF", "secret.yaml", "kind: Secret\r\ndata:\r\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\r\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret with a comment", "secret.yaml", "kind: Secret # for the demo\ndata: # base64\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret, quoted kind", "secret.yaml", "\"kind\": \"Secret\"\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret in a list", "secrets.yaml", "kind: List\nitems:\n  - apiVersion: v1\n    kind: Secret\n    data:\n      tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret in a list, data first", "secrets.yaml", "kind: List\nitems:\n- data:\n    tls.crt: S3ViZURhdGFWYWx1ZQ==\n  kind: Secret\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret in a list, wide marker", "secrets.yaml", "kind: List\nitems:\n-   kind: Secret\n    data:\n      tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret in a list, template lines", "secrets.yaml", "items:\n  - kind: Secret\n{{- if .Values.tls }}\n    data:\n{{- end }}\n      tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret, data on one line", "secret.yaml", "kind: Secret\nstringData: {tls.crt: S3ViZURhdGFWYWx1ZQ==}\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret, data with an anchor", "secret.yaml", "kind: Secret\ndata: &d\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret, literal in a template action", "secret.yaml", "kind: Secret\ndata:\n  tls.crt: |\n    {{ \"S3ViZURhdGFWYWx1ZQ==\" }}\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret as JSON, brace on the next line", "secret.json", "{\n  \"kind\": \"Secret\",\n  \"data\":\n  {\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"\n  }\n}\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret as JSON, data on one line", "secret.json", "{\n  \"kind\": \"Secret\",\n  \"data\": {\"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"}\n}\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret as JSON, data begun on the line", "secret.json", "{\n  \"kind\": \"Secret\",\n  \"data\": {\"a\": \"b\",\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"}\n}\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret as JSON", "secret.json", "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Secret\",\n  \"data\": {\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"\n  }\n}\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret stringData", "secret.yaml", "kind: Secret\nstringData:\n  conn: plain-text-value-123\n", "plain-text-value-123"},
+		{"k8s secret beside a config map", "all.yaml", "kind: ConfigMap\ndata:\n  color: blue\n---\nkind: Secret\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret or config map by template", "all.yaml", "{{- if .Values.hide }}\nkind: Secret\n{{- else }}\nkind: ConfigMap\n{{- end }}\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s kind from a template", "all.yaml", "kind: Secret\n---\nkind: {{ .Values.kind }}\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"basic auth header", "c.yaml", "headers:\n  Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==\n", "dXNlcjpwYXNzd29yZDEyMw"},
 		{"passphrase", ".env", "SSH_PASSPHRASE=CorrectHorseBattery\n", "CorrectHorseBattery"},
 		{"pwd", ".env", "DB_PWD=CorrectHorseBattery\n", "CorrectHorseBattery"},
@@ -111,6 +129,11 @@ func TestConfigLeafKeepsNonSecrets(t *testing.T) {
 		"password:\n  # set via env\n",
 		"secrets:\n  - name: db\n    key: password\n",
 		"kind: ConfigMap\ndata:\n  color: blue-green-teal\n",
+		"kind: Secret\ndata: {}\n",
+		"kind: ConfigMap\ndata:\n  color: blue-green-teal\n---\nkind: Secret\ndata: {}\n--- # colors\r\ndata:\r\n  color: blue-green-teal\r\nkind: \"ConfigMap\"\r\n",
+		"kind: Secret\ndata: {{ .Values.data }}\n",
+		"kind: List\nitems:\n  - kind: Secret\n    metadata:\n      name: demo\n  - kind: ConfigMap\n    data:\n      color: blue-green-teal\n",
+		"{\n  \"schema\": {\n    \"properties\": {\n      \"data\": {\n        \"description\": \"the entries\"\n      }\n    },\n    \"x-kubernetes-group-version-kind\": [\n      {\n        \"kind\": \"Secret\",\n        \"version\": \"v1\"\n      }\n    ]\n  }\n}\n",
 		// References to a secret held elsewhere.
 		"GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
 		"password: ${DB_PASSWORD}\n",
@@ -883,6 +906,24 @@ func TestConfigLeafPreservesLineCountAcrossMultilineRedactions(t *testing.T) {
 	}
 }
 
+// A long list of credential keys without a value must not take quadratic time.
+func TestConfigLeafLongCredentialList(t *testing.T) {
+	in := "api_keys:\n" + strings.Repeat("  - token:\n", 20000) + "  - token:\n      listedValue1\nname: demo\n"
+	start := time.Now()
+	out, hits := ConfigLeaf("list.yaml", in)
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("%d KB took %v", len(in)/1024, took)
+	}
+	if hits != 1 || strings.Contains(out, "listedValue1") || !strings.HasSuffix(out, "name: demo\n") {
+		t.Fatalf("hits = %d, end = %q", hits, out[len(out)-60:])
+	}
+	start = time.Now()
+	ConfigLeaf("list.yaml", "a:\n"+strings.Repeat("  kind: Secret\n", 40000))
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("repeated kind lines took %v", took)
+	}
+}
+
 func TestNeedsWholeFileRedaction(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -896,6 +937,13 @@ func TestNeedsWholeFileRedaction(t *testing.T) {
 			path:       "pkg/auth.go",
 			configLeaf: false,
 			body:       "package auth\nconst tok = \"ghp_0123456789abcdef0123456789abcdef0123\"\nconst dsn = \"postgres://u:pass@host/db\"\n",
+			want:       false,
+		},
+		{
+			name:       "certificate in an ordinary file",
+			path:       "docs/ca.txt",
+			body:       "-----BEGIN CERTIFICATE-----\nMIID\n-----END CERTIFICATE-----\n",
+			configLeaf: false,
 			want:       false,
 		},
 		{

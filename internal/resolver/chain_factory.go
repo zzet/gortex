@@ -45,6 +45,7 @@ func resolveFactoryChains(g graph.Store, cands *frameworkPassCandidates) int {
 	}
 	resolved := 0
 	var batch []graph.EdgeReindex
+	lookups := newFactoryChainLookups(g)
 	for e := range stream {
 		if e == nil || e.Meta == nil {
 			continue
@@ -63,11 +64,11 @@ func resolveFactoryChains(g graph.Store, cands *frameworkPassCandidates) int {
 		if method == "" {
 			continue
 		}
-		recvType := walkChainExprType(g, expr)
+		recvType := lookups.exprType(expr)
 		if recvType == "" {
 			continue
 		}
-		target, conformanceWalked := resolveMemberByTypeConformant(g, recvType, method)
+		target, conformanceWalked := lookups.memberTarget(recvType, method)
 		if target == "" || target == e.From {
 			continue
 		}
@@ -87,38 +88,78 @@ func resolveFactoryChains(g graph.Store, cands *frameworkPassCandidates) int {
 	return resolved
 }
 
-// walkChainExprType returns the type a factory-chain receiver expression
-// evaluates to, walking the graph: the base segment's factory return type (or
-// the base itself when it names a known type), then each subsequent segment's
-// method return type (conformance-aware). Returns "" on the first hop it cannot
-// type.
-func walkChainExprType(g graph.Store, expr string) string {
+// factoryChainLookups answers one run's questions about declarations and reads
+// each name, and the subtypes of each type, from the store once. Many chains
+// repeat a few names (nushell's 1,967 chains use 62), and both reads can be
+// large: a common name has hundreds of declarations, a common type thousands of
+// incoming edges. The answers hold for the run, because it retargets its edges
+// after the last chain and changes no declaration.
+type factoryChainLookups struct {
+	g        graph.Store
+	decls    map[string][]factoryChainDecl
+	subtypes map[string][]string
+}
+
+// factoryChainDecl is what a chain needs of a function, method, type or
+// interface. The node itself is not kept: a name can match many.
+type factoryChainDecl struct {
+	id, receiver, returnType string
+	kind                     graph.NodeKind
+	hasReceiver              bool
+}
+
+func newFactoryChainLookups(g graph.Store) *factoryChainLookups {
+	return &factoryChainLookups{g: g, decls: map[string][]factoryChainDecl{}, subtypes: map[string][]string{}}
+}
+
+// named returns the functions, methods, types and interfaces called name.
+func (l *factoryChainLookups) named(name string) []factoryChainDecl {
+	if decls, ok := l.decls[name]; ok {
+		return decls
+	}
+	var decls []factoryChainDecl
+	for _, n := range l.g.FindNodesByName(name) {
+		if n == nil || (n.Kind != graph.KindFunction && n.Kind != graph.KindMethod && !isTypeNodeKind(n.Kind)) {
+			continue
+		}
+		decl := factoryChainDecl{id: n.ID, kind: n.Kind}
+		var receiver any
+		receiver, decl.hasReceiver = n.Meta["receiver"]
+		decl.receiver, _ = receiver.(string)
+		decl.returnType, _ = n.Meta["return_type"].(string)
+		decls = append(decls, decl)
+	}
+	l.decls[name] = decls
+	return decls
+}
+
+// exprType returns the type a factory-chain receiver expression evaluates to:
+// the base segment's factory return type (or the base itself when it names a
+// known type), then each subsequent segment's method return type
+// (conformance-aware). Returns "" on the first hop it cannot type.
+func (l *factoryChainLookups) exprType(expr string) string {
 	parts := strings.Split(stripChainArgs(strings.ReplaceAll(expr, "::", ".")), ".")
-	if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
+	base := strings.TrimSpace(parts[0])
+	if base == "" {
 		return ""
 	}
-	currentType := graphFactoryReturnType(g, strings.TrimSpace(parts[0]))
+	currentType := l.factoryReturnType(base)
 	if currentType == "" {
-		if graphHasType(g, strings.TrimSpace(parts[0])) {
-			currentType = strings.TrimSpace(parts[0])
-		} else {
+		if !l.hasType(base) {
 			return ""
 		}
+		currentType = base
 	}
-	for i := 1; i < len(parts); i++ {
-		seg := strings.TrimSpace(parts[i])
+	for _, part := range parts[1:] {
+		seg := strings.TrimSpace(part)
 		if seg == "" {
 			return ""
 		}
-		n, _ := findMethodNodeConformant(g, currentType, seg)
-		if n == nil {
+		method, _ := l.conformantMethod(currentType, seg)
+		if method == nil || method.returnType == "" {
 			return ""
 		}
-		rt, _ := n.Meta["return_type"].(string)
-		if rt == "" {
-			return ""
-		}
-		currentType = rt
+		currentType = method.returnType
 	}
 	return currentType
 }
@@ -145,27 +186,23 @@ func stripChainArgs(expr string) string {
 	return b.String()
 }
 
-// graphFactoryReturnType returns the declared return type of a free function /
+// factoryReturnType returns the declared return type of a free function /
 // constructor named name (the chain seed). A receiver-less declaration wins
 // over a same-named method; ambiguity among free functions drops.
-func graphFactoryReturnType(g graph.Store, name string) string {
+func (l *factoryChainLookups) factoryReturnType(name string) string {
 	fnRT, methodRT := "", ""
-	for _, n := range g.FindNodesByName(name) {
-		if n == nil || (n.Kind != graph.KindFunction && n.Kind != graph.KindMethod) {
+	for _, decl := range l.named(name) {
+		if isTypeNodeKind(decl.kind) || decl.returnType == "" {
 			continue
 		}
-		rt, _ := n.Meta["return_type"].(string)
-		if rt == "" {
+		if decl.hasReceiver {
+			methodRT = decl.returnType
 			continue
 		}
-		if _, hasRecv := n.Meta["receiver"]; hasRecv {
-			methodRT = rt
-		} else {
-			if fnRT != "" && fnRT != rt {
-				return "" // ambiguous free function
-			}
-			fnRT = rt
+		if fnRT != "" && fnRT != decl.returnType {
+			return "" // ambiguous free function
 		}
+		fnRT = decl.returnType
 	}
 	if fnRT != "" {
 		return fnRT
@@ -173,10 +210,10 @@ func graphFactoryReturnType(g graph.Store, name string) string {
 	return methodRT
 }
 
-// graphHasType reports whether the graph holds a type/interface named name.
-func graphHasType(g graph.Store, name string) bool {
-	for _, n := range g.FindNodesByName(name) {
-		if n != nil && isTypeNodeKind(n.Kind) {
+// hasType reports whether the graph holds a type/interface named name.
+func (l *factoryChainLookups) hasType(name string) bool {
+	for _, decl := range l.named(name) {
+		if isTypeNodeKind(decl.kind) {
 			return true
 		}
 	}
@@ -187,67 +224,93 @@ func isTypeNodeKind(k graph.NodeKind) bool {
 	return k == graph.KindType || k == graph.KindInterface
 }
 
-// resolveMemberByTypeConformant binds member to typeName's method, or — when
-// typeName declares it nowhere — to the method on a unique implementor/subtype
-// of typeName (the conformance walk via implements/extends edges). The second
-// return reports whether a conformance hop was needed.
-func resolveMemberByTypeConformant(g graph.Store, typeName, member string) (string, bool) {
-	if direct := resolveMemberByType(g, typeName, member); direct != "" {
-		return direct, false
+// memberTarget binds member to typeName's method, or — when typeName declares
+// it nowhere — to the method on a unique implementor/subtype of typeName (the
+// conformance walk via implements/extends edges). The second return reports
+// whether a conformance hop was needed.
+func (l *factoryChainLookups) memberTarget(typeName, member string) (string, bool) {
+	if direct := l.uniqueMember(typeName, member, false); direct != nil {
+		return direct.id, false
 	}
-	if n, walked := findMethodNodeConformant(g, typeName, member); n != nil && walked {
-		return n.ID, true
+	if method, walked := l.conformantMethod(typeName, member); method != nil && walked {
+		return method.id, true
 	}
 	return "", false
 }
 
-// findMethodNodeConformant returns the method node named member on typeName,
-// or — via the implements/extends conformance walk — on a unique subtype /
-// implementor of typeName. The second return reports whether the conformance
-// walk supplied the match.
-func findMethodNodeConformant(g graph.Store, typeName, member string) (*graph.Node, bool) {
-	if n := findMethodNodeByType(g, typeName, member); n != nil {
-		return n, false
+// conformantMethod returns the method named member on typeName, or — via the
+// implements/extends conformance walk — on a unique subtype / implementor of
+// typeName. The second return reports whether the conformance walk supplied the
+// match.
+func (l *factoryChainLookups) conformantMethod(typeName, member string) (*factoryChainDecl, bool) {
+	if method := l.uniqueMember(typeName, member, true); method != nil {
+		return method, false
 	}
-	var match *graph.Node
-	for _, tn := range g.FindNodesByName(typeName) {
-		if tn == nil || !isTypeNodeKind(tn.Kind) {
+	var match *factoryChainDecl
+	for _, subtype := range l.subtypesOf(typeName) {
+		method := l.uniqueMember(subtype, member, true)
+		if method == nil {
 			continue
 		}
-		for _, ie := range g.GetInEdges(tn.ID) {
-			if ie == nil || (ie.Kind != graph.EdgeImplements && ie.Kind != graph.EdgeExtends) {
-				continue
-			}
-			impl := g.GetNode(ie.From)
-			if impl == nil || impl.Name == "" {
-				continue
-			}
-			if n := findMethodNodeByType(g, impl.Name, member); n != nil {
-				if match != nil && match.ID != n.ID {
-					return nil, true // ambiguous across implementors — drop
-				}
-				match = n
-			}
+		if match != nil && match.id != method.id {
+			return nil, true // ambiguous across implementors — drop
 		}
+		match = method
 	}
 	return match, match != nil
 }
 
-// findMethodNodeByType returns the sole method named member whose
-// Meta["receiver"] is typeName, or nil when none or more than one exists.
-func findMethodNodeByType(g graph.Store, typeName, member string) *graph.Node {
-	var match *graph.Node
-	for _, n := range g.FindNodesByName(member) {
-		if n == nil || (n.Kind != graph.KindMethod && n.Kind != graph.KindFunction) {
+// subtypesOf returns the names of the types that implement or extend a type
+// named typeName.
+func (l *factoryChainLookups) subtypesOf(typeName string) []string {
+	if names, ok := l.subtypes[typeName]; ok {
+		return names
+	}
+	var ids []string
+	for _, decl := range l.named(typeName) {
+		if !isTypeNodeKind(decl.kind) {
 			continue
 		}
-		if recv, _ := n.Meta["receiver"].(string); recv != typeName {
+		for _, e := range l.g.GetInEdges(decl.id) {
+			if e != nil && (e.Kind == graph.EdgeImplements || e.Kind == graph.EdgeExtends) {
+				ids = append(ids, e.From)
+			}
+		}
+	}
+	var names []string
+	if len(ids) > 0 {
+		nodes := l.g.GetNodesByIDs(ids)
+		seen := make(map[string]struct{}, len(nodes))
+		for _, id := range ids {
+			n := nodes[id]
+			if n == nil || n.Name == "" {
+				continue
+			}
+			if _, dup := seen[n.Name]; !dup {
+				seen[n.Name] = struct{}{}
+				names = append(names, n.Name)
+			}
+		}
+	}
+	l.subtypes[typeName] = names
+	return names
+}
+
+// uniqueMember returns the sole method named member whose receiver is typeName,
+// or nil when none or more than one exists. functions also admits a function
+// that records a receiver.
+func (l *factoryChainLookups) uniqueMember(typeName, member string, functions bool) *factoryChainDecl {
+	decls := l.named(member)
+	var match *factoryChainDecl
+	for i := range decls {
+		decl := &decls[i]
+		if decl.receiver != typeName || decl.kind != graph.KindMethod && (!functions || decl.kind != graph.KindFunction) {
 			continue
 		}
-		if match != nil && match.ID != n.ID {
+		if match != nil && match.id != decl.id {
 			return nil
 		}
-		match = n
+		match = decl
 	}
 	return match
 }

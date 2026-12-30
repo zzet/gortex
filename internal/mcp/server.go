@@ -755,6 +755,8 @@ type Server struct {
 	// redaction changes it (redactNodeFileContext); bounded by count.
 	nodeFileRedactions     sync.Map
 	nodeFileRedactionCount atomic.Int64
+	// lastReadable is the last result of readableFile for a config file.
+	lastReadable atomic.Pointer[readableText]
 
 	// toolBudgetOnce / toolBudgetCached memoise the project-size-scaled
 	// exploration-call budget appended to navigation tools' descriptions

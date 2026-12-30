@@ -185,3 +185,23 @@ func TestAgentWriteTarget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(realRoot, "sub-moved", "x.txt"), got)
 }
+
+// A batch deletes a file only while its folder is still inside the repository.
+func TestBatchDeletionStaysInsideTheRepository(t *testing.T) {
+	srv, realRoot, agentCtx, _ := gitRecheckFixture(t, "keep/old.txt")
+	outside := filepath.Join(t.TempDir(), "old.txt")
+	require.NoError(t, os.WriteFile(outside, []byte("not ours\n"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Dir(outside), filepath.Join(realRoot, "sub")))
+	remove := func(rel string) error {
+		path := filepath.Join(realRoot, filepath.FromSlash(rel))
+		ctx, release, err := acquireMutationPath(agentCtx, path)
+		require.NoError(t, err)
+		defer release()
+		_, err = srv.commitFileMutation(ctx, "batch_edit", "", "", rel, path, nil, 0, sourceMutationOperation{kind: batchForwardRemove})
+		return err
+	}
+	require.ErrorIs(t, remove("sub/old.txt"), errMutationNotApplied)
+	require.FileExists(t, outside)
+	require.NoError(t, remove("keep/old.txt"))
+	require.NoFileExists(t, filepath.Join(realRoot, "keep", "old.txt"))
+}
