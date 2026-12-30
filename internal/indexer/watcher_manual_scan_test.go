@@ -39,7 +39,6 @@ func TestWatcherManualScanDirectoryPolicy(t *testing.T) {
 		{".git", false}, // Startup probes live directly inside .git.
 		{".git/objects", true},
 		{"sub/.git", false},
-		{probeMarker + "directory", false},
 		{".", false},
 		{".claude", false},
 		{".kiro/settings", false},

@@ -100,6 +100,8 @@ func (w *Watcher) isProbeMarkerPath(path string) bool {
 	if roots := w.watchRoots.Load(); roots != nil {
 		return slices.ContainsFunc(*roots, func(r watchRoot) bool { return dir == r.reported || dir == r.registered })
 	}
+	// Start publishes watchRoots before creating any probes. A filter
+	// used without starting the watcher has only the index root.
 	return dir == w.indexer.rootPath
 }
 
