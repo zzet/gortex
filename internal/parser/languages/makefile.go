@@ -17,7 +17,8 @@ import (
 var (
 	makeTargetRe  = regexp.MustCompile(`(?m)^([A-Za-z_][\w./-]*(?:\.[A-Za-z_][\w./-]*)?)\s*:(?:[^=]|$)`)
 	makeDefineRe  = regexp.MustCompile(`(?m)^define\s+([A-Za-z_]\w*)`)
-	makeIncludeRe = regexp.MustCompile(`(?m)^(?:-include|sinclude|include)\s+(.+)$`)
+	makeIncludeRe = regexp.MustCompile(`(?m)^(?:-include|sinclude|include)[ \t]+(.+)$`)
+	makeVarRefRe  = regexp.MustCompile(`^\$(?:\([\w.-]+\)|\{[\w.-]+\})`)
 	makeVarRe     = regexp.MustCompile(`(?m)^([A-Za-z_][\w]*)\s*(?::=|\?=|\+=|=)\s*`)
 
 	// The next two add only what the ones above miss: the targets of a rule
@@ -155,10 +156,13 @@ func (e *MakefileExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 	}
 
 	for _, m := range makeIncludeRe.FindAllSubmatchIndex(src, -1) {
-		arg := strings.TrimSpace(string(src[m[2]:m[3]]))
+		arg := string(src[m[2]:m[3]])
 		line := lineAt(src, m[0])
-		// `include a.mk b.mk` may list several files.
-		for _, f := range strings.Fields(arg) {
+		// A trailing backslash continues the list on the next line.
+		for end := line; strings.HasSuffix(strings.TrimRight(arg, " \t\r"), "\\") && end < len(lines); end++ {
+			arg = strings.TrimRight(arg, " \t\r") + " " + lines[end]
+		}
+		for _, f := range makeIncludeFiles(arg) {
 			result.Edges = append(result.Edges, &graph.Edge{
 				From: fileNode.ID, To: "unresolved::import::" + f,
 				Kind: graph.EdgeImports, FilePath: filePath, Line: line,
@@ -198,6 +202,58 @@ type makeTopHit struct {
 	kind graph.NodeKind
 	// shared marks a target of a rule that names several.
 	shared bool
+}
+
+// makeIncludeFiles lists the files an include directive names. A `$(...)`
+// or `${...}` reference may hold spaces and stays in one word, a `#` outside
+// one starts a comment, and `include = x` is an assignment. A word made of
+// a function call or a reference alone (`$(wildcard *.d)`, `$(DEP)`) names no
+// file. A word that starts with a plain reference is kept whole
+// (`$(ROOT)/conf/$(ARCH).mk`); any other word that holds a reference is
+// dropped (`conf-$(ARCH).mk`).
+func makeIncludeFiles(arg string) []string {
+	if t := strings.TrimLeft(arg, " \t"); strings.HasPrefix(t, "=") || strings.HasPrefix(t, ":=") || strings.HasPrefix(t, "::=") || strings.HasPrefix(t, "?=") || strings.HasPrefix(t, "+=") || strings.HasPrefix(t, "!=") {
+		return nil
+	}
+	var files []string
+	var word strings.Builder
+	depth := 0
+	flush := func() {
+		w := word.String()
+		word.Reset()
+		if w == "" {
+			return
+		}
+		if strings.Contains(w, "$") {
+			ref := makeVarRefRe.FindString(w)
+			if ref == "" || len(ref) == len(w) {
+				return
+			}
+		}
+		files = append(files, w)
+	}
+	for i := 0; i < len(arg); i++ {
+		c := arg[i]
+		switch {
+		case c == '\\' && i+1 < len(arg) && arg[i+1] == '#':
+			word.WriteByte('#')
+			i++
+			continue
+		case c == '#' && depth == 0:
+			flush()
+			return files
+		case (c == '(' || c == '{') && (depth > 0 || i > 0 && arg[i-1] == '$'):
+			depth++
+		case (c == ')' || c == '}') && depth > 0:
+			depth--
+		case (c == ' ' || c == '\t' || c == '\r' || c == '\\' && (i+1 == len(arg) || arg[i+1] == ' ' || arg[i+1] == '\t' || arg[i+1] == '\r')) && depth == 0:
+			flush()
+			continue
+		}
+		word.WriteByte(c)
+	}
+	flush()
+	return files
 }
 
 func isMakeConditional(s string) bool {

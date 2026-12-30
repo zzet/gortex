@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"strings"
 
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -10,13 +11,29 @@ import (
 // `namespace fs = std::filesystem;`, `using Base = Widget<int>;` and typedefs.
 // The namespaces that `using namespace` opens are under the empty name, and a
 // template parameter T stands for `typename::T`, which no namespace or class is.
-type cppScopeAliases map[string][]cppScopeAlias
+type cppScopeAliases struct {
+	names  map[string][]cppScopeAlias
+	types  map[string][]cppScopeAlias // classes, which hide an alias further out
+	blocks map[string][]cppScopeBlock // by namespace
+}
 
-// cppScopeAlias is one declaration, with the byte range it applies in.
+// cppScopeAlias is one declaration, with the byte range it applies in. One in a
+// namespace applies in the later blocks of that namespace as well.
 type cppScopeAlias struct {
 	target     []string
 	start, end uint32
 	inClass    bool
+	namespace  string
+}
+
+type cppScopeBlock struct{ start, end uint32 }
+
+func newCppScopeAliases() cppScopeAliases {
+	return cppScopeAliases{
+		names:  map[string][]cppScopeAlias{},
+		types:  map[string][]cppScopeAlias{},
+		blocks: map[string][]cppScopeBlock{},
+	}
 }
 
 func (a cppScopeAliases) add(def *sitter.Node, src []byte) {
@@ -25,12 +42,15 @@ func (a cppScopeAliases) add(def *sitter.Node, src []byte) {
 	case "template_declaration":
 		a.addTemplateParameters(def, src)
 		return
+	case "namespace_definition":
+		a.addNamespace(def, src)
+		return
 	case "using_declaration":
 		text := strings.TrimSuffix(strings.TrimSpace(def.Content(src)), ";")
 		if words := strings.Fields(text); len(words) == 3 && words[1] == "namespace" {
-			alias := cppAliasAt(def, strings.Split(words[2], "::"))
+			alias := cppAliasAt(def, strings.Split(words[2], "::"), src)
 			alias.start = def.EndByte()
-			a[""] = append(a[""], alias)
+			a.names[""] = append(a.names[""], alias)
 		}
 		return
 	case "namespace_alias_definition":
@@ -46,21 +66,77 @@ func (a cppScopeAliases) add(def *sitter.Node, src []byte) {
 		return
 	}
 	text := name.Content(src)
-	a[text] = append(a[text], cppAliasAt(def, scopes))
+	a.names[text] = append(a.names[text], cppAliasAt(def, scopes, src))
+}
+
+func (a cppScopeAliases) addType(name string, def *sitter.Node, src []byte) {
+	if def.ChildByFieldName("body") != nil || cppStandaloneSpecifier(def) {
+		a.types[name] = append(a.types[name], cppAliasAt(def, nil, src))
+	}
+}
+
+// addNamespace records the block of a namespace. That of a::b is one of a too,
+// and starts earlier as such, so that a name in a::b comes first.
+func (a cppScopeAliases) addNamespace(def *sitter.Node, src []byte) {
+	if cppNamespaceIsOpen(def, src) {
+		return
+	}
+	name := def.ChildByFieldName("name")
+	_, path := enclosingCppNamespace(def, src)
+	start := name.StartByte()
+	for part := range strings.SplitSeq(name.Content(src), "::") {
+		if own := strings.TrimSpace(part); !strings.HasPrefix(own, "inline ") {
+			path = cppJoinNamespace(path, []string{own})
+			a.blocks[path] = append(a.blocks[path], cppScopeBlock{start: start, end: def.EndByte()})
+		}
+		start += uint32(len(part) + len("::"))
+	}
+}
+
+// cppNamespaceIsOpen reports whether the names in a namespace are also names in
+// the block around it, as in an unnamed or inline one.
+func cppNamespaceIsOpen(def *sitter.Node, src []byte) bool {
+	return def.ChildByFieldName("name") == nil || bytes.HasPrefix(src[def.StartByte():def.EndByte()], []byte("inline"))
 }
 
 // cppAliasAt returns an alias that applies in the block def is in.
-func cppAliasAt(def *sitter.Node, target []string) cppScopeAlias {
+func cppAliasAt(def *sitter.Node, target []string, src []byte) cppScopeAlias {
 	alias := cppScopeAlias{target: target, end: ^uint32(0)}
 	block := def.Parent()
-	for block != nil && (block.Type() == "template_declaration" || strings.HasPrefix(block.Type(), "preproc_")) {
+	for block != nil && cppBlockIsOpen(block, src) {
 		block = block.Parent()
 	}
 	if block != nil {
 		alias.start, alias.end = block.StartByte(), block.EndByte()
 		alias.inClass = block.Type() == "field_declaration_list"
+		if block.Type() == "namespace_definition" {
+			_, alias.namespace = enclosingCppNamespace(def, src)
+		}
 	}
 	return alias
+}
+
+// cppBlockIsOpen reports whether a name declared in node applies around it too.
+func cppBlockIsOpen(node *sitter.Node, src []byte) bool {
+	switch kind := node.Type(); kind {
+	case "template_declaration", "linkage_specification", "declaration_list":
+		return true // the list is the body of a namespace or of extern "C"
+	case "namespace_definition":
+		return cppNamespaceIsOpen(node, src)
+	default:
+		return strings.HasPrefix(kind, "preproc_")
+	}
+}
+
+// from returns where the block around pos that alias applies in starts.
+func (a cppScopeAliases) from(alias cppScopeAlias, pos uint32) (uint32, bool) {
+	start, found := alias.start, alias.start <= pos && pos < alias.end
+	for _, block := range a.blocks[alias.namespace] {
+		if alias.start <= block.start && block.start <= pos && pos < block.end {
+			start, found = block.start, true
+		}
+	}
+	return start, found
 }
 
 func (a cppScopeAliases) addTemplateParameters(def *sitter.Node, src []byte) {
@@ -80,7 +156,7 @@ func (a cppScopeAliases) addTemplateParameters(def *sitter.Node, src []byte) {
 			continue
 		}
 		text := name.Content(src)
-		a[text] = append(a[text], cppScopeAlias{
+		a.names[text] = append(a.names[text], cppScopeAlias{
 			target: []string{"typename", text}, start: def.StartByte(), end: def.EndByte(),
 		})
 	}
@@ -89,15 +165,16 @@ func (a cppScopeAliases) addTemplateParameters(def *sitter.Node, src []byte) {
 // opened returns the namespaces that `using namespace` opens at byte pos.
 func (a cppScopeAliases) opened(pos uint32) []string {
 	var out []string
-	for _, using := range a[""] {
-		if using.start <= pos && pos < using.end {
+	for _, using := range a.names[""] {
+		if _, found := a.from(using, pos); found {
 			out = append(out, strings.Join(a.expand(using.target, pos), "::"))
 		}
 	}
 	return out
 }
 
-// cppAliasTarget returns the segments of the namespace or type an alias names.
+// cppAliasTarget returns the segments of the namespace or type that an alias
+// names, or that a call has in front of its arguments.
 func cppAliasTarget(node *sitter.Node, src []byte) []string {
 	var scopes []string
 	for node != nil {
@@ -119,7 +196,7 @@ func cppAliasTarget(node *sitter.Node, src []byte) []string {
 				scopes = append(scopes, strings.TrimSpace(part))
 			}
 			return scopes
-		case "namespace_identifier", "type_identifier", "template_type":
+		case "namespace_identifier", "type_identifier", "template_type", "identifier", "template_function":
 			return append(scopes, cppScopeSegment(node, src))
 		default:
 			return nil
@@ -142,21 +219,28 @@ func (a cppScopeAliases) expand(scopes []string, pos uint32) []string {
 	return scopes
 }
 
-// lookup returns the target of the innermost alias around pos. A method defined
-// outside its class is not in the block of the class's aliases, so one that is
-// declared once applies there too.
+// lookup returns the target of the innermost alias around pos, unless a class
+// further in has the same name. A method defined outside its class is not in the
+// block of the class's aliases, so one that is declared once applies there too.
 func (a cppScopeAliases) lookup(name string, pos uint32) []string {
-	var best *cppScopeAlias
-	for i, alias := range a[name] {
-		if alias.start <= pos && pos < alias.end && (best == nil || alias.start >= best.start) {
-			best = &a[name][i]
+	named := a.names[name]
+	var target []string
+	var best uint32
+	for _, alias := range named {
+		if start, found := a.from(alias, pos); found && (target == nil || start >= best) {
+			target, best = alias.target, start
 		}
 	}
-	if best == nil && len(a[name]) == 1 && a[name][0].inClass {
-		best = &a[name][0]
-	}
-	if best == nil {
+	if target == nil {
+		if len(named) == 1 && named[0].inClass {
+			return named[0].target
+		}
 		return nil
 	}
-	return best.target
+	for _, class := range a.types[name] {
+		if start, found := a.from(class, pos); found && start > best {
+			return nil
+		}
+	}
+	return target
 }
