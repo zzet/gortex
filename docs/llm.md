@@ -185,6 +185,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `airub` | `https://api.airub.ru/v1` | `gpt-5.4-mini` | `AIRUB_API_KEY` | `frontier` |
 | `api-route` | `https://global.api-route.com/v1` | `gpt-6.1-sol` | `API_ROUTE_API_KEY` | `frontier` |
 | `atlara` | `https://api.atlara.ai/v1` | `deepseek/deepseek-v4-flash` | `ATLARA_API_KEY` | `frontier` |
+| `atmorouter` | `https://atmorouter.dev/v1` | `ds/deepseek-flash` | `ATMOROUTER_API_KEY` | `frontier` |
 | `brocoding` | `https://brocod.ing/v1` | `deepseek-v4.1` | `BROCODING_API_KEY` | `frontier` |
 | `cheapaimodel` | `https://api.cheapaimodel.ai/v1` | `deepseek-v4-1-flash` | `CHEAPAIMODEL_API_KEY` | `frontier` |
 | `cheaperinference` | `https://api.cheaperinference.com/v1` | `gpt-5.4-mini` | `CHEAPER_INFERENCE_API_KEY` | `frontier` |
@@ -227,7 +228,7 @@ The `hopscotch` preset uses `schema_mode: prompt` for the same reason: with `jso
 
 Hopscotch also serves embeddings through the same base URL and key. Pass `--embeddings-url https://api.hopscotchlabs.ai/v1 --embeddings-model cohere/embed-english-v3.0` (or set `embedding.provider: api` with that `api_url` and `api_model`) and put the Hopscotch key in `GORTEX_EMBEDDINGS_API_KEY`. Embedding model ids are the ones in `GET /v1/models` whose `uniblock.endpoint_families` includes `embeddings`.
 
-The `cheapaimodel`, `flatkey`, `haryai`, `impact-relay`, `notholy`, `scrokroad`, `teamorouter` and `voight` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
+The `atmorouter`, `cheapaimodel`, `flatkey`, `haryai`, `impact-relay`, `notholy`, `scrokroad`, `teamorouter` and `voight` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
 
 When `llm.provider` names `X`, gortex resolves it in this order: a true built-in provider `X` → your custom provider `X` (global `providers.json`, the opt-in repo-local one, or inline `llm.custom.X`) → the preset `X`. Your own entry always wins over a same-named preset, as a whole — no preset field leaks into it. `GORTEX_LLM_MODEL` / `GORTEX_LLM_EFFORT` apply on top of whichever entry is resolved.
 

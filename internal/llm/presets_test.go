@@ -87,6 +87,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
 	}
 
+	atmo := Config{Provider: "atmorouter"}
+	cp, ok = atmo.ActiveCustom()
+	if !ok || cp.BaseURL != "https://atmorouter.dev/v1" || cp.Model != "ds/deepseek-flash" || cp.APIKeyEnv != "ATMOROUTER_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(atmo) != ProfileFrontier {
+		t.Errorf("atmorouter preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atmo))
+	}
+
 	fk := Config{Provider: "flatkey"}
 	cp, ok = fk.ActiveCustom()
 	if !ok || cp.BaseURL != "https://router.flatkey.ai/v1" || cp.Model != "deepseek-v4-1-flash-1214" || cp.APIKeyEnv != "FLATKEY_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(fk) != ProfileFrontier {
