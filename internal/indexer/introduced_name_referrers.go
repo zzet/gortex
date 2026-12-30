@@ -87,9 +87,13 @@ func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, 
 		langs = sortedStringKeys(languages)
 	}
 	nodes := graph.FindNodesByNamesInRepoLanguages(idx.graph, names, idx.repoPrefix, langs)
-	used := make(map[string]struct{})
-	maxRows := introducedNameRowBudget(maxFiles)
-	rows := 0 // call rows read so far, kept or not
+	// Each name's declarations: methods of the name that a call bound to
+	// them may now mean the added one instead.
+	type nameTargets struct {
+		targets map[string]*graph.Node
+		ids     []string
+	}
+	declared := make(map[string]nameTargets, len(names))
 	for _, name := range names {
 		a := byName[name]
 		_, anyLanguage := a.languages[""]
@@ -114,6 +118,21 @@ func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, 
 			}
 		}
 		sort.Strings(ids)
+		declared[name] = nameTargets{targets: targets, ids: ids}
+	}
+	// The names with the fewest declarations are read first, then by name, so
+	// a name with many declarations can't leave a cheap one unread just by
+	// sorting before it. The order is deterministic, and the file cap sees the
+	// names in the same order.
+	sort.SliceStable(names, func(i, j int) bool {
+		return len(declared[names[i]].ids) < len(declared[names[j]].ids)
+	})
+	used := make(map[string]struct{})
+	maxRows := introducedNameRowBudget(maxFiles)
+	rows := 0 // call rows read so far, kept or not
+	for _, name := range names {
+		a := byName[name]
+		targets, ids := declared[name].targets, declared[name].ids
 		group := introducedName{name: name, targets: make(map[string]*graph.Node)}
 		if len(ids) > 0 && maxRows > 0 && rows >= maxRows {
 			group.unread = true // the budget ran out before this name

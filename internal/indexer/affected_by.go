@@ -101,7 +101,12 @@ type affectedByTruncation struct {
 	Dropped []string
 	// Unnamed counts the dropped files the pass could not name, because it
 	// stopped before reading their references. It rides the receipt as a
-	// size without names (graph.ReceiptFanoutTruncation.Dropped).
+	// size without names (graph.ReceiptFanoutTruncation.Dropped). That size
+	// is a lower bound: a cut that also names files, or a receipt fact merged
+	// with one that does, reports the named files only
+	// (MergeReceiptFanoutTruncation), and a name cut part way through its
+	// reads names only the files read so far. The fact still reads
+	// incomplete either way.
 	Unnamed int
 }
 
