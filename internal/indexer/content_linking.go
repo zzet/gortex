@@ -417,23 +417,50 @@ func (idx *Indexer) contentCandidateBodies(g graph.Store, cs graph.ContentSearch
 	return bodies, fileByID
 }
 
-// relinkContentToFiles re-mints the EdgeMotivates links a save destroyed,
-// aiming to reproduce exactly what a fresh index of the final files
-// would compute within the workspace scope. Two branches:
+// contentLinkPriorNames reduces receipt evicted stub names (the plain
+// Name and QualName forms ReceiptNamesForEvictedSymbol records) to the
+// plain symbol names the content index keys by: the last dotted
+// segment. Import-stub forms never name a symbol and are dropped.
+func contentLinkPriorNames(prior []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, name := range prior {
+		if i := strings.LastIndex(name, "."); i >= 0 {
+			name = name[i+1:]
+		}
+		if name == "" || strings.ContainsAny(name, "::/") || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+// relinkContentToFiles re-judges the EdgeMotivates links a save may
+// have invalidated, aiming to reproduce exactly what a fresh index of
+// the final files would compute within the workspace scope. Two
+// branches:
 //
 //   - Saved content documents: their chunks are rescanned against every
 //     same-named symbol in the workspace scope (names harvested from the
 //     new text), so edited mentions drop and add correctly.
-//   - Saved code files: documents naming their symbols are rescanned
-//     against the FULL same-name candidate set in(scope) — so the
-//     shared-name rule judges as the fresh index does — keeping only
-//     hits in the saved files.
+//   - Names whose declaration set changed: what the saved files declare
+//     now, plus what they declared before the save (priorNames, the
+//     receipt's evicted names). Existing links to those names survive
+//     only when a rescan of the chunk against the FULL same-name
+//     candidate set still yields them — a duplicate landing elsewhere
+//     makes a bare mention ambiguous and its stale link is removed
+//     (cross-repo parallel included), while a duplicate going away
+//     restores the link. Only links the rescan rejects are removed, so
+//     valid links never churn through the budget.
 //
 // New links draw on the remaining shared edge budget (existing content
-// links counted), and cross-repo parallels are materialised for the new
-// edges. Returns the number of edges added (motivates + cross-repo) and
+// links counted after removals, so freed edges are reusable), and
+// cross-repo parallels are materialised for the new edges. Returns the
+// number of links changed (removed and added, parallels included) and
 // the touched files, for topology accounting by the caller.
-func (idx *Indexer) relinkContentToFiles(graphPaths []string) (int, []string) {
+func (idx *Indexer) relinkContentToFiles(graphPaths []string, priorNames []string) (int, []string) {
 	if idx == nil || len(graphPaths) == 0 {
 		return 0, nil
 	}
@@ -457,10 +484,130 @@ func (idx *Indexer) relinkContentToFiles(graphPaths []string) (int, []string) {
 		}
 	}
 
-	remaining, existingPairs := contentLinkRemainingBudget(g)
-	if remaining <= 0 {
-		return 0, nil
+	// Names whose declaration set this save may have changed: what the
+	// saved files declare now, plus what they declared before the save.
+	affected := make(map[string]bool)
+	for name := range artifacts.SymbolInfosForFiles(g, graphPaths) {
+		affected[name] = true
 	}
+	for _, name := range contentLinkPriorNames(priorNames) {
+		affected[name] = true
+	}
+	scopeSet := make(map[string]bool, len(scope))
+	for _, repo := range scope {
+		scopeSet[repo] = true
+	}
+	touched := make(map[string]bool)
+	changed := 0
+	var affectedIndex map[string][]artifacts.SymbolInfo
+	var affectedBodies map[string]string
+	var affectedFiles map[string]string
+	if len(affected) > 0 {
+		names := make([]string, 0, len(affected))
+		for name := range affected {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		affectedIndex = artifacts.SymbolInfosForNames(g, names, scope)
+
+		// Enumerate existing links to affected names and remove the
+		// ones a rescan of the chunk's body no longer yields. Chunks
+		// whose bodies cannot be read keep their links unjudged.
+		existing := make(map[string][]*graph.Edge)
+		chunkNodes := make(map[string]*graph.Node)
+		toNodes := make(map[string]*graph.Node)
+		for e := range g.EdgesByKind(graph.EdgeMotivates) {
+			if e == nil {
+				continue
+			}
+			to, ok := toNodes[e.To]
+			if !ok {
+				to = g.GetNode(e.To)
+				toNodes[e.To] = to
+			}
+			if to == nil || !affected[to.Name] {
+				continue
+			}
+			from, ok := chunkNodes[e.From]
+			if !ok {
+				from = g.GetNode(e.From)
+				chunkNodes[e.From] = from
+			}
+			if from == nil || !graph.IsContentNode(from) || !scopeSet[from.RepoPrefix] {
+				continue
+			}
+			existing[e.From] = append(existing[e.From], e)
+		}
+		if len(existing) > 0 {
+			chunks := make([]*graph.Node, 0, len(existing))
+			for id := range existing {
+				chunks = append(chunks, chunkNodes[id])
+			}
+			bodies := idx.contentBodiesForChunks(cs, chunks)
+			var stale []*graph.Edge
+			for id, edges := range existing {
+				body := bodies[id]
+				if body == "" {
+					continue
+				}
+				desired := make(map[string]bool)
+				for _, hit := range artifacts.ScanSymbolRefs([]byte(body), affectedIndex) {
+					desired[hit] = true
+				}
+				for _, e := range edges {
+					if !desired[e.To] {
+						stale = append(stale, e)
+					}
+				}
+			}
+			if len(stale) > 0 {
+				changed += graph.RemoveEdgesExact(g, stale)
+				for _, e := range stale {
+					if g.RemoveEdge(e.From, e.To, graph.EdgeCrossRepoMotivates) {
+						changed++
+					}
+					touched[chunkNodes[e.From].FilePath] = true
+					if to := toNodes[e.To]; to != nil && to.FilePath != "" {
+						touched[to.FilePath] = true
+					}
+				}
+			}
+			affectedBodies = bodies
+			affectedFiles = make(map[string]string, len(chunks))
+			for _, c := range chunks {
+				affectedFiles[c.ID] = c.FilePath
+			}
+		}
+
+		// Restoration candidates: chunks mentioning affected names that
+		// still have declarations in scope to link to.
+		var searchNames []string
+		for _, name := range names {
+			if len(affectedIndex[name]) > 0 {
+				searchNames = append(searchNames, name)
+			}
+		}
+		if len(searchNames) > 0 {
+			bodies, fileByID := idx.contentCandidateBodies(g, cs, scope, searchNames)
+			if affectedBodies == nil {
+				affectedBodies, affectedFiles = bodies, fileByID
+			} else {
+				for id, body := range bodies {
+					if _, ok := affectedBodies[id]; !ok {
+						affectedBodies[id] = body
+					}
+				}
+				for id, file := range fileByID {
+					if _, ok := affectedFiles[id]; !ok {
+						affectedFiles[id] = file
+					}
+				}
+			}
+		}
+	}
+
+	// The budget is computed after removals, so freed edges are reusable.
+	remaining, existingPairs := contentLinkRemainingBudget(g)
 
 	var edges []*graph.Edge
 	addedPairs := make(map[[2]string]bool)
@@ -476,16 +623,13 @@ func (idx *Indexer) relinkContentToFiles(graphPaths []string) (int, []string) {
 			}
 		}
 	}
-	addHits := func(chunkID, filePath, text string, hits []string, only map[string]bool) {
+	addHits := func(chunkID, filePath, text string, hits []string) {
 		if stopped || text == "" {
 			return
 		}
 		signal := mineDocSignal(text)
 		for _, sym := range hits {
 			if sym == chunkID {
-				continue
-			}
-			if only != nil && !only[sym] {
 				continue
 			}
 			pair := [2]string{chunkID, sym}
@@ -510,7 +654,8 @@ func (idx *Indexer) relinkContentToFiles(graphPaths []string) (int, []string) {
 		}
 	}
 
-	if len(docChunks) > 0 {
+	register(affectedIndex)
+	if remaining > 0 && len(docChunks) > 0 {
 		bodies := idx.contentBodiesForChunks(cs, docChunks)
 		seen := make(map[string]bool)
 		var names []string
@@ -526,44 +671,45 @@ func (idx *Indexer) relinkContentToFiles(graphPaths []string) (int, []string) {
 		register(full)
 		for _, chunk := range docChunks {
 			text := bodies[chunk.ID]
-			addHits(chunk.ID, chunk.FilePath, text, artifacts.ScanSymbolRefs([]byte(text), full), nil)
+			addHits(chunk.ID, chunk.FilePath, text, artifacts.ScanSymbolRefs([]byte(text), full))
 		}
 	}
 
-	savedIndex := artifacts.SymbolInfosForFiles(g, graphPaths)
-	if len(savedIndex) > 0 && !stopped {
-		savedIDs := make(map[string]bool)
-		var savedNames []string
-		for name, infos := range savedIndex {
-			savedNames = append(savedNames, name)
-			for _, info := range infos {
-				savedIDs[info.ID] = true
+	if remaining > 0 && !stopped && len(affectedIndex) > 0 {
+		ids := make([]string, 0, len(affectedBodies))
+		for id := range affectedBodies {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			addHits(id, affectedFiles[id], affectedBodies[id],
+				artifacts.ScanSymbolRefs([]byte(affectedBodies[id]), affectedIndex))
+			if stopped {
+				break
 			}
 		}
-		full := artifacts.SymbolInfosForNames(g, savedNames, scope)
-		register(full)
-		bodies, fileByID := idx.contentCandidateBodies(g, cs, scope, savedNames)
-		for id, text := range bodies {
-			addHits(id, fileByID[id], text, artifacts.ScanSymbolRefs([]byte(text), full), savedIDs)
-		}
 	}
 
-	if len(edges) == 0 {
-		return 0, nil
+	if len(edges) > 0 {
+		g.AddBatch(nil, edges)
 	}
-	g.AddBatch(nil, edges)
-	touched := make(map[string]bool)
 	for f := range sourceFiles {
 		touched[f] = true
 	}
 	for f := range targetFileSet {
 		touched[f] = true
 	}
+	if len(touched) == 0 {
+		return 0, nil
+	}
 	files := make([]string, 0, len(touched))
 	for f := range touched {
 		files = append(files, f)
 	}
 	sort.Strings(files)
-	cross := resolver.DetectCrossRepoEdgesForFiles(g, files)
-	return newCount + cross, files
+	cross := 0
+	if len(edges) > 0 {
+		cross = resolver.DetectCrossRepoEdgesForFiles(g, files)
+	}
+	return changed + newCount + cross, files
 }

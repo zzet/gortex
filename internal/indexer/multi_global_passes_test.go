@@ -670,6 +670,111 @@ func TestMultiIndexer_SaveSharedName_MatchesFreshIndex(t *testing.T) {
 	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g))
 }
 
+// A save that changes a name's declaration set anywhere in the workspace
+// must re-judge the links already minted for that name: adding a second
+// ProcessOrder makes the bare mention ambiguous, so the stale link to the
+// first declaration must go; removing the duplicate again must restore
+// it — exactly what a fresh index of the final files computes.
+func TestMultiIndexer_SaveDuplicateDeclaration_MatchesFreshIndex(t *testing.T) {
+	hasLinkTo := func(store graph.Store, name string) bool {
+		for key := range contentLinkPairs(store) {
+			if strings.Contains(key, "::"+name+"|") {
+				return true
+			}
+		}
+		return false
+	}
+
+	run := func(t *testing.T, store graph.Store) {
+		dir := filepath.Join(t.TempDir(), "repo")
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "pkg"), 0o755))
+		writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/dupdecl\n\ngo 1.22\n")
+		writeFile(t, filepath.Join(dir, "pkg", "a.go"),
+			"package pkg\n\nfunc ProcessOrder() string { return \"a\" }\n\nfunc ValidateStock() string { return \"ok\" }\n")
+		writeFile(t, filepath.Join(dir, "spec.txt"),
+			"ProcessOrder validates inventory. ValidateStock checks the shelves.\n")
+
+		gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: dir, Name: "repo"}}}
+		pinRepoYAMLSlugs(gc)
+		mi, tmpCfg := contentLinkTestMI(t, gc, store)
+		_, err := mi.IndexAll()
+		require.NoError(t, err)
+		assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(store))
+		require.True(t, hasLinkTo(store, "ProcessOrder"), "fresh index links the bare mention")
+		require.True(t, hasLinkTo(store, "ValidateStock"), "fresh index links the control mention")
+
+		idx := mi.GetIndexer("repo")
+		require.NotNil(t, idx)
+		bGo := filepath.Join(dir, "pkg", "b.go")
+
+		// A second ProcessOrder declaration makes the bare mention ambiguous.
+		writeFile(t, bGo, "package pkg\n\nfunc ProcessOrder() string { return \"b\" }\n")
+		require.NoError(t, idx.IndexFile(bGo))
+		assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(store),
+			"adding a duplicate declaration must drop the now-ambiguous bare link")
+		assert.False(t, hasLinkTo(store, "ProcessOrder"), "stale link to the first declaration must be gone")
+		assert.True(t, hasLinkTo(store, "ValidateStock"), "unrelated valid link must survive")
+
+		// Removing the duplicate makes the bare mention unambiguous again.
+		writeFile(t, bGo, "package pkg\n\nfunc OtherThing() string { return \"b\" }\n")
+		require.NoError(t, idx.IndexFile(bGo))
+		assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(store),
+			"removing the duplicate declaration must restore the bare link")
+		assert.True(t, hasLinkTo(store, "ProcessOrder"), "link to the surviving declaration must be restored")
+		assert.True(t, hasLinkTo(store, "ValidateStock"), "unrelated valid link must still survive")
+	}
+
+	t.Run("memory", func(t *testing.T) { run(t, graph.New()) })
+	t.Run("sqlite", func(t *testing.T) {
+		store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "g.sqlite"))
+		require.NoError(t, err)
+		defer func() { _ = store.Close() }()
+		run(t, store)
+	})
+}
+
+// The same re-judgement across a workspace boundary: a document in repo A
+// linked to repo B's ProcessOrder must lose the link (and its cross-repo
+// parallel) when a duplicate lands in B, and regain both when it goes.
+func TestMultiIndexer_SaveDuplicateDeclarationCrossRepo_MatchesFreshIndex(t *testing.T) {
+	repoDir := func(name, code string) string {
+		dir := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/"+name+"\n\ngo 1.22\n")
+		writeFile(t, filepath.Join(dir, "main.go"), code)
+		return dir
+	}
+	dirA := repoDir("repo-a", "package main\n\nfunc Keep() string { return \"ok\" }\n")
+	dirB := repoDir("repo-b", "package main\n\nfunc ProcessOrder() string { return \"ok\" }\n")
+	writeFile(t, filepath.Join(dirA, "spec.txt"), "ProcessOrder validates inventory before charging.\n")
+
+	gc := &config.GlobalConfig{
+		Repos: []config.RepoEntry{
+			{Path: dirA, Name: "repo-a", Workspace: "alpha"},
+			{Path: dirB, Name: "repo-b", Workspace: "alpha"},
+		},
+	}
+	g := graph.New()
+	mi, tmpCfg := contentLinkTestMI(t, gc, g)
+	_, err := mi.IndexAll()
+	require.NoError(t, err)
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g))
+	require.Len(t, contentLinkPairs(g), 2, "cross-workspace link plus its cross_repo parallel")
+
+	otherGo := filepath.Join(dirB, "other.go")
+	writeFile(t, otherGo, "package main\n\nfunc ProcessOrder() string { return \"dup\" }\n")
+	require.NoError(t, mi.GetIndexer("repo-b").IndexFile(otherGo))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g),
+		"duplicate in the mate repo must drop the bare link and its cross-repo parallel")
+	assert.Empty(t, contentLinkPairs(g), "ambiguous bare mention links nothing, parallel included")
+
+	writeFile(t, otherGo, "package main\n\nfunc OtherThing() string { return \"x\" }\n")
+	require.NoError(t, mi.GetIndexer("repo-b").IndexFile(otherGo))
+	assert.Equal(t, freshContentLinkPairs(t, tmpCfg), contentLinkPairs(g),
+		"removing the duplicate must restore the link and its parallel")
+	require.Len(t, contentLinkPairs(g), 2, "link and parallel restored")
+}
+
 // A document in repo A linked to a symbol in repo B of the same workspace
 // must regain its link (and cross_repo parallel) when B's code file is
 // saved, and when A's document itself is saved.

@@ -613,9 +613,12 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 	err = run.finish()
 	if err == nil && work.receipt != nil {
 		// A save evicted and re-added its files' nodes, taking the
-		// content documents' EdgeMotivates links along. Re-mint them
-		// (and their cross-repo parallels) for the saved files.
-		if added, touched := idx.relinkContentToFiles(appendUniqueSorted(work.receipt.DefinitionFiles, work.receipt.ChangedFiles...)); added > 0 {
+		// content documents' EdgeMotivates links along, and may have
+		// changed a name's declaration set workspace-wide. Re-judge the
+		// links (and their cross-repo parallels) for the saved files:
+		// re-mint what eviction took and what the new declaration sets
+		// restore, drop what they make ambiguous.
+		if _, touched := idx.relinkContentToFiles(appendUniqueSorted(work.receipt.DefinitionFiles, work.receipt.ChangedFiles...), work.receipt.EvictedNames); len(touched) > 0 {
 			topology.add(true, touched)
 		}
 	}
