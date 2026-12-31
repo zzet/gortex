@@ -164,11 +164,19 @@ func (c *composedMutationReader) GetOutEdgesByNodeIDs(ids []string) map[string][
 		return out
 	}
 
-	baseOut := lowerLayerReader(c.lower.base).GetOutEdgesByNodeIDs(baseIDs)
+	baseOut := graph.OutEdgesByNodeIDsOfKinds(lowerLayerReader(c.lower.base), baseIDs, []graph.EdgeKind{graph.EdgeCalls, graph.EdgeWrites})
 	var targetIDs []string
 	for _, id := range baseIDs {
 		for _, e := range baseOut[id] {
-			if e == nil || e.Kind != graph.EdgeCalls || graph.IsUnresolvedTarget(e.To) {
+			// Only non-superseded receiver calls are followed by indirectMutationEdgesForRoots;
+			// skip ordinary and superseded calls so lower-layer target lookups stay bounded.
+			if e == nil {
+				continue
+			}
+			if _, gone := c.lower.superseded[e.FilePath]; gone {
+				continue
+			}
+			if !isReceiverCallEdge(e) || graph.IsUnresolvedTarget(e.To) {
 				continue
 			}
 			targetIDs = append(targetIDs, e.To)
@@ -181,6 +189,11 @@ func (c *composedMutationReader) GetOutEdgesByNodeIDs(ids []string) map[string][
 	return out
 }
 
+func isReceiverCallEdge(e *graph.Edge) bool {
+	rf, rs := receiverCallMeta(e)
+	return rf != "" || rs
+}
+
 type mutationCallSite struct {
 	line      int
 	name      string
@@ -189,12 +202,7 @@ type mutationCallSite struct {
 }
 
 func callSiteOf(e *graph.Edge) mutationCallSite {
-	var rf string
-	var rs bool
-	if e.Meta != nil {
-		rf, _ = e.Meta["recv_field"].(string)
-		rs, _ = e.Meta["recv_self"].(bool)
-	}
+	rf, rs := receiverCallMeta(e)
 	return mutationCallSite{line: e.Line, name: bareCallName(e.To), recvField: rf, recvSelf: rs}
 }
 
@@ -213,7 +221,7 @@ func mergeUnchangedOutEdges(
 	}
 	resolvedInLayer := make(map[mutationCallSite]candidate)
 	for _, e := range layerEdges {
-		if e == nil || e.Kind != graph.EdgeCalls || graph.IsUnresolvedTarget(e.To) {
+		if !isReceiverCallEdge(e) || graph.IsUnresolvedTarget(e.To) {
 			continue
 		}
 		site := callSiteOf(e)
@@ -234,7 +242,7 @@ func mergeUnchangedOutEdges(
 		if _, gone := superseded[e.FilePath]; gone {
 			continue
 		}
-		if e.Kind == graph.EdgeCalls {
+		if isReceiverCallEdge(e) {
 			deadTarget := graph.IsUnresolvedTarget(e.To) || liveTargets[e.To] == nil
 			if deadTarget {
 				if cand := resolvedInLayer[callSiteOf(e)]; cand.count == 1 && cand.edge != nil {

@@ -317,4 +317,55 @@ func TestComposedMutationReaderEdgeCases(t *testing.T) {
 			t.Fatal("expected non-nil for dirty layer with Base")
 		}
 	})
+
+	t.Run("GetOutEdgesByNodeIDs checks targets only for receiver calls", func(t *testing.T) {
+		caller := &graph.Node{ID: "repo/pkg/a.go::S.A", Kind: graph.KindMethod, FilePath: "repo/pkg/a.go", Meta: map[string]any{"receiver": "S"}}
+		recvTarget := &graph.Node{ID: "repo/pkg/b.go::S.B", Kind: graph.KindMethod, FilePath: "repo/pkg/b.go", Meta: map[string]any{"receiver": "S"}}
+		recvFieldTarget := &graph.Node{ID: "repo/pkg/c.go::T.C", Kind: graph.KindMethod, FilePath: "repo/pkg/c.go", Meta: map[string]any{"receiver": "T"}}
+		otherTarget := &graph.Node{ID: "repo/other/log.go::Log", Kind: graph.KindFunction, FilePath: "repo/other/log.go"}
+		baseEdges := map[string][]*graph.Edge{
+			caller.ID: {
+				{From: caller.ID, To: recvTarget.ID, Kind: graph.EdgeCalls, FilePath: "repo/pkg/a.go", Line: 10, Meta: map[string]any{"recv_self": true}},
+				{From: caller.ID, To: recvFieldTarget.ID, Kind: graph.EdgeCalls, FilePath: "repo/pkg/a.go", Line: 11, Meta: map[string]any{"recv_field": "t"}},
+				{From: caller.ID, To: otherTarget.ID, Kind: graph.EdgeCalls, FilePath: "repo/pkg/a.go", Line: 12},
+			},
+		}
+		base := &stubOutEdgeReader{
+			stubFieldDeclReader: stubFieldDeclReader{nodes: map[string]*graph.Node{
+				caller.ID: caller, recvTarget.ID: recvTarget, recvFieldTarget.ID: recvFieldTarget, otherTarget.ID: otherTarget,
+			}},
+			outEdges: baseEdges,
+		}
+		lower := &lowerLayerMutations{ctx: context.Background(), base: commitLayerBase{Reader: base}, repo: "repo"}
+		comp := lower.compose(graph.New(), nil)
+		got := comp.GetOutEdgesByNodeIDs([]string{caller.ID})
+		if len(got[caller.ID]) != 3 {
+			t.Fatalf("got %d edges, want 3", len(got[caller.ID]))
+		}
+		fetched := make(map[string]bool, len(base.getIDs))
+		for _, id := range base.getIDs {
+			fetched[id] = true
+		}
+		if fetched[otherTarget.ID] {
+			t.Fatalf("GetNodesByIDs unexpectedly fetched non-receiver target %s (all: %v)", otherTarget.ID, base.getIDs)
+		}
+		for _, want := range []string{recvTarget.ID, recvFieldTarget.ID} {
+			if !fetched[want] {
+				t.Fatalf("GetNodesByIDs skipped receiver target %s (all: %v)", want, base.getIDs)
+			}
+		}
+	})
+}
+
+type stubOutEdgeReader struct {
+	stubFieldDeclReader
+	outEdges map[string][]*graph.Edge
+}
+
+func (s *stubOutEdgeReader) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	out := make(map[string][]*graph.Edge, len(ids))
+	for _, id := range ids {
+		out[id] = s.outEdges[id]
+	}
+	return out
 }

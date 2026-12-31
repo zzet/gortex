@@ -26,6 +26,15 @@ type receiverMutationReader interface {
 	FindNodesByNames(names []string) map[string][]*graph.Node
 }
 
+func receiverCallMeta(edge *graph.Edge) (field string, self bool) {
+	if edge == nil || edge.Kind != graph.EdgeCalls || edge.Meta == nil {
+		return "", false
+	}
+	field, _ = edge.Meta["recv_field"].(string)
+	self, _ = edge.Meta["recv_self"].(bool)
+	return field, self
+}
+
 // indirectMutationEdgesForRoots is indirectMutationEdgesForMethods with the
 // backward expansion restricted to the roots named in expandFrom (every root
 // when expandFrom is nil). Every root is evaluated and emitted; only callers
@@ -48,15 +57,6 @@ func indirectMutationEdgesForRoots(
 		receiver, _ := node.Meta["receiver"].(string)
 		return receiver
 	}
-	receiverCall := func(edge *graph.Edge) (field string, self bool) {
-		if edge == nil || edge.Kind != graph.EdgeCalls || edge.Meta == nil {
-			return "", false
-		}
-		field, _ = edge.Meta["recv_field"].(string)
-		self, _ = edge.Meta["recv_self"].(bool)
-		return field, self
-	}
-
 	impacted := make(map[string]*graph.Node)
 	walked := make(map[string]struct{}, len(seedMethods)) // methods whose callers are read
 	frontier := make([]string, 0, len(seedMethods))
@@ -84,7 +84,7 @@ func indirectMutationEdgesForRoots(
 		seenCandidates := make(map[string]struct{})
 		for _, target := range frontier {
 			for _, edge := range incoming[target] {
-				field, self := receiverCall(edge)
+				field, self := receiverCallMeta(edge)
 				if field == "" && !self {
 					continue
 				}
@@ -132,8 +132,8 @@ func indirectMutationEdgesForRoots(
 		for _, id := range frontier {
 			outByMethod[id] = adjacency[id]
 			for _, edge := range adjacency[id] {
-				field, self := receiverCall(edge)
-				if field == "" && !self {
+				field, self := receiverCallMeta(edge)
+				if (field == "" && !self) || graph.IsUnresolvedTarget(edge.To) {
 					continue
 				}
 				if _, seen := analysisMethods[edge.To]; seen {
@@ -172,7 +172,7 @@ func indirectMutationEdgesForRoots(
 					writeTargetIDs = append(writeTargetIDs, edge.To)
 				}
 			case graph.EdgeCalls:
-				field, _ := receiverCall(edge)
+				field, _ := receiverCallMeta(edge)
 				if field != "" {
 					if _, seen := seenFieldNames[field]; !seen {
 						seenFieldNames[field] = struct{}{}
@@ -246,7 +246,7 @@ func indirectMutationEdgesForRoots(
 	calls := make([]receiverCallFact, 0)
 	for id := range analysisMethods {
 		for _, edge := range outByMethod[id] {
-			field, self := receiverCall(edge)
+			field, self := receiverCallMeta(edge)
 			if field == "" && !self {
 				continue
 			}
