@@ -358,7 +358,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "lua", "luau")), []string{"lua", "luau"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("stale languages of a store without Lua versions = %v, want %v", got, want)
 		}
-		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@4"; got != want {
+		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@5"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@4"; got != want {
