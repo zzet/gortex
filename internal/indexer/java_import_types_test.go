@@ -94,8 +94,9 @@ func TestJavaTypeFollowsItsImport(t *testing.T) {
 		})
 	}
 
-	// Only the imports of Java files count here. These are the links that a Kotlin file had before.
-	kotlinLinks := []string{"5 extends repo/app/Test.java::Test", "6 instantiates repo/app/Test.java::Test"}
+	// A Kotlin file follows its single import of the name too (#3582): the
+	// imported app.other.Test wins over the same-package app.Test.
+	kotlinLinks := []string{"5 extends repo/app/other/Test.java::Test", "6 instantiates repo/app/other/Test.java::Test"}
 	t.Run("a Kotlin file", func(t *testing.T) {
 		dir := builderTempDir(t, "repo")
 		builderWriteTree(t, dir, map[string]string{"app/Use.kt": kotlinUse, "app/Test.java": samePackage, "app/other/Test.java": otherTest})
@@ -142,7 +143,13 @@ func TestJavaTypeFollowsItsImport(t *testing.T) {
 			builderIndex(t, clean, dir)
 			links := typeLinksOf(store, "repo/app/Use.java")
 			require.Equal(t, typeLinksOf(clean, "repo/app/Use.java"), links, step.name)
-			require.Equal(t, kotlinLinks, typeLinksOf(store, "repo/app/Use.kt"), step.name)
+			// The Kotlin file follows its import of app.other.Test (#3582):
+			// bound while that type exists, open once it is deleted.
+			wantKotlin := kotlinLinks
+			if step.file == "app/other/Test.java" && step.text == "" {
+				wantKotlin = []string{"5 extends unresolved::Test", "6 instantiates unresolved::Test"}
+			}
+			require.Equal(t, wantKotlin, typeLinksOf(store, "repo/app/Use.kt"), step.name)
 			if step.want == "" {
 				require.NotContains(t, fmt.Sprint(links), "Test.java::Test", step.name)
 				continue

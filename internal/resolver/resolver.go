@@ -7502,6 +7502,18 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 		return
 	}
 
+	// Kotlin: the file's single import of this name decides which same-named
+	// type it means. An explicit import with no matching candidate leaves the
+	// edge unresolved — never the function fallback below. See
+	// kotlin_type_narrow.go.
+	if narrowed, imported := r.kotlinNarrowByImport(e, name, candidates); imported {
+		if len(narrowed) == 0 {
+			stats.Unresolved++
+			return
+		}
+		candidates = narrowed
+	}
+
 	// Land the edge on the canonical type/interface definition (real,
 	// exported, top-level, non-test), preferring same-package only as a
 	// tiebreak. See bestTypeCandidate / resolveTypeRef for the rationale:
@@ -7585,6 +7597,18 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	if candidates = r.javaKeepImportedType(e, name, candidates); len(candidates) == 0 {
 		stats.Unresolved++
 		return
+	}
+
+	// Kotlin: the file's single import of this name decides which same-named
+	// type it means. An explicit import with no matching candidate leaves the
+	// edge unresolved — never a same-file or ranked parent. See
+	// kotlin_type_narrow.go.
+	if narrowed, imported := r.kotlinNarrowByImport(e, name, candidates); imported {
+		if len(narrowed) == 0 {
+			stats.Unresolved++
+			return
+		}
+		candidates = narrowed
 	}
 
 	if spec, _ := e.Meta[graph.ParentImportMeta].(string); spec != "" && len(candidates) > 1 {

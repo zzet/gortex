@@ -128,7 +128,8 @@ var metaStringSliceKeys = map[string]bool{
 	"notes": true, "methods": true, "arg_names": true, "repos": true,
 	"usings": true, "global_usings": true, "using_static": true,
 	"scoped_usings": true, "global_using_static": true,
-	"java_imports": true,
+	"java_imports":   true,
+	"kotlin_imports": true,
 }
 
 // metaMapSliceKeys are keys whose array value must be []map[string]any.

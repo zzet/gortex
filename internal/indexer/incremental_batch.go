@@ -60,6 +60,12 @@ type incrementalBatchStage struct {
 	importsAdded           bool // read again because it imports an added file (added_importers.go)
 	reuse                  map[reuseKey]*reuseVal
 	priorPending           []*graph.Edge
+	// importRestamp caches importOnlyRestamp: a visibility-stamp move confined
+	// to the Java/Kotlin import sections of a file whose source bytes are
+	// unchanged (the extractor first recording imports), which keeps the
+	// proven links instead of dropping the whole snapshot.
+	importRestampChecked bool
+	importRestamp        bool
 	// rustMount records prior Rust #[path] mount edges observed in this
 	// stage's prior out-edges during the capture read.
 	rustMount bool
@@ -95,6 +101,32 @@ func (stage *incrementalBatchStage) releasePrepared() {
 	stage.prepared = nil
 	stage.src = nil
 	stage.result = nil
+}
+
+// importOnlyRestamp reports that this stage's visibility-stamp move is confined
+// to the Java/Kotlin import sections while the file's source bytes are unchanged
+// — the extractor first recording imports it did not emit before, not an import
+// edit. The imports are identical, so the proven resolutions stay; only a real
+// import edit (changed source) or a C# using move re-prices verdicts. Memoized:
+// the structural drop, the prior-binding carry and the declaration surface all
+// consult it for the same stage.
+func (stage *incrementalBatchStage) importOnlyRestamp(idx *Indexer) bool {
+	if stage == nil {
+		return false
+	}
+	if stage.importRestampChecked {
+		return stage.importRestamp
+	}
+	stage.importRestampChecked = true
+	if stage.result == nil || len(stage.priorNodes) == 0 || stage.src == nil {
+		return false
+	}
+	prior := csharpVisibilityStampForNodes(stage.priorNodes)
+	fresh := csharpVisibilityStampForNodes(stage.result.Nodes)
+	if prior.importOnlyChange(fresh) && idx.IndexedContentMatches(stage.relPath, stage.src) {
+		stage.importRestamp = true
+	}
+	return stage.importRestamp
 }
 
 type fileReadReceipt struct {
@@ -738,6 +770,11 @@ func (idx *Indexer) reindexIncrementalChunk(
 		if stage.metadataOnly && unchangedRawEdgesAndSpans(priorNodes, stage.result.Nodes) {
 			stage.priorRawEdgesCompleted = idx.rawEdgesPriorCompleted(graphPath, priorNodes)
 		}
+		// Decide once, here where the indexer and the untouched source are in
+		// hand, whether this stage's stamp move is an import-only restamp that
+		// keeps its proven links. The structural drop, the declaration surface
+		// and the prior-binding carry all read the cached decision.
+		stage.importOnlyRestamp(idx)
 		stage.bytes = estimateParseGraphBytes(stage.result.Nodes, stage.result.Edges) + int64(len(stage.src))
 		stages = append(stages, stage)
 		nodeCount += len(stage.result.Nodes)
@@ -1153,8 +1190,12 @@ func (idx *Indexer) commitIncrementalStages(
 		// in the file: reuse would restore an extension target the new
 		// usings refuse, and the prior-unresolved skip would park a call
 		// the new usings can bind. Drop the snapshot and force the full
-		// structural path — resolutions may legitimately change.
-		if csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
+		// structural path — resolutions may legitimately change. An
+		// import-only restamp on unchanged source is not such a change:
+		// the extractor merely began recording imports the file already
+		// had, so the proven links (extension chains among them) stay.
+		if csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) &&
+			!stage.importOnlyRestamp(idx) {
 			stage.reuse, stage.priorPending = nil, nil
 			stage.metadataOnly = false
 		}

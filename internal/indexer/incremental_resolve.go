@@ -962,18 +962,30 @@ func applyResolvedOutEdgesRestoring(g graph.Store, edges []*graph.Edge, idx map[
 	return len(retargeted)
 }
 
-// csharpVisibilityStamp canonicalises the file-node using stamps that
-// price C# visibility verdicts. The reuse key is source-side shape only
+// csharpVisibilityStamp canonicalises the file-node using and import
+// stamps that price visibility verdicts: C# usings narrow extension
+// binds, and the types a Java or Kotlin file imports one by one decide
+// what a type name binds to. The reuse key is source-side shape only
 // — it carries no evidence about the usings a captured extension bind
 // was narrowed under — so a stamp change must drop the whole snapshot:
 // reuse would restore a target the new usings refuse, and the prior-
-// unresolved skip would park a call the new usings can bind. The types a
-// Java file imports one by one count for the same reason: they decide what
-// a type name binds to. Files of other languages carry none of these keys
-// and always stamp to the zero value.
+// unresolved skip would park a call the new usings can bind. Files of
+// other languages carry none of these keys and always stamp to the zero
+// value.
 type csharpVisibilityStamp struct {
 	all     string // every using or import stamp, canonicalised
 	globals string // the global_usings component alone (compilation-scoped)
+	cs      string // the C# using sections alone (usings, globals, using_static, scoped_usings)
+	imports string // the Java/Kotlin single-type import sections alone
+}
+
+// importOnlyChange reports a stamp move confined to the Java/Kotlin import
+// sections: the C# using surface that prices extension visibility is unchanged.
+// Such a move on a file whose source bytes are unchanged is the extractor first
+// recording imports it did not emit before, not an import edit — the imports
+// themselves are identical, so no import-priced verdict moves.
+func (s csharpVisibilityStamp) importOnlyChange(other csharpVisibilityStamp) bool {
+	return s.cs == other.cs && s.globals == other.globals && s.imports != other.imports
 }
 
 func csharpVisibilityStampFromMeta(meta map[string]any) csharpVisibilityStamp {
@@ -1001,14 +1013,15 @@ func csharpVisibilityStampFromMeta(meta map[string]any) csharpVisibilityStamp {
 	if gs := section("global_using_static"); gs != "" {
 		globals += "\x1e" + gs
 	}
-	all := strings.Join([]string{
+	cs := strings.Join([]string{
 		section("usings"), globals, section("using_static"), section("scoped_usings"),
-		section("java_imports"),
 	}, "\x1e")
-	if all == "\x1e\x1e\x1e\x1e" {
+	imports := strings.Join([]string{section("java_imports"), section("kotlin_imports")}, "\x1e")
+	all := cs + "\x1e" + imports
+	if all == "\x1e\x1e\x1e\x1e\x1e" {
 		all = ""
 	}
-	return csharpVisibilityStamp{all: all, globals: globals}
+	return csharpVisibilityStamp{all: all, globals: globals, cs: cs, imports: imports}
 }
 
 // csharpVisibilityStampForNodes stamps the file node of an extraction
