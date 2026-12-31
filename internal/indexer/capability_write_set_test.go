@@ -176,6 +176,29 @@ func TestCollapseCapabilityIdentitiesIsOrderIndependent(t *testing.T) {
 	}
 }
 
+// `s.count.Add(1)` reads count and changes it through Add. The row that says
+// so stays, whatever order the two come in; a direct write stays before both.
+func TestCollapseCapabilityIdentitiesKeepsTheMutation(t *testing.T) {
+	row := func(meta map[string]any) *graph.Edge {
+		return &graph.Edge{From: "m", To: "f", Kind: graph.EdgeAccessesField, FilePath: "a.go", Line: 3, Meta: meta}
+	}
+	for _, direct := range []string{"read", "write"} {
+		for _, first := range []int{0, 1} {
+			rows := []*graph.Edge{row(map[string]any{"access": direct}), row(map[string]any{"access": "write", "indirect": true, "via": "Add"})}
+			out := collapseCapabilityIdentities([]*graph.Edge{rows[first], rows[1-first]})
+			if len(out) != 1 {
+				t.Fatalf("collapsed to %d rows, want 1", len(out))
+			}
+			if indirect, _ := out[0].Meta["indirect"].(bool); indirect != (direct == "read") {
+				t.Errorf("direct %s, order %d: kept %v", direct, first, out[0].Meta)
+			}
+			if out[0].Meta["access"] != "write" {
+				t.Errorf("direct %s, order %d: access is not write: %v", direct, first, out[0].Meta)
+			}
+		}
+	}
+}
+
 // adjacencyRecordingStore records every batched adjacency read by node ID.
 type adjacencyRecordingStore struct {
 	graph.Store

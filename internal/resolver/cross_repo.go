@@ -2168,6 +2168,8 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 			*e = before
 			e.To = oldTo
 		}
+	case strings.HasPrefix(target, "*.") && e.Meta[graph.MetaFieldRead] != nil:
+		stats.Unresolved++ // no method of another repository
 	case strings.HasPrefix(target, "*."):
 		cr.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
 	case e.Meta["rust_value_path"] != nil && (e.Kind == graph.EdgeInstantiates || e.Kind == graph.EdgeReferences):

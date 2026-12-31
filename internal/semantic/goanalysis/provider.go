@@ -1497,7 +1497,10 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 						continue
 					}
 
-					existing := useSites.pick(use.site(), use.bucket())
+					existing := useSites.read(use)
+					if existing == nil {
+						existing = useSites.pick(use.site(), use.bucket())
+					}
 					if existing != nil {
 						if existing.Confidence < 1.0 {
 							semantic.ConfirmEdge(existing, p.Name())
@@ -2593,6 +2596,7 @@ type resolvedGoUse struct {
 	graphPath    string
 	line         int
 	kind         graph.EdgeKind
+	field        bool // a use of a struct field, which the extractor may have recorded as a read
 	external     *externalUseIdentity
 }
 
@@ -2925,6 +2929,22 @@ func (s *goUseSites) pick(site goUseSite, key goUseBucketKey) *graph.Edge {
 	return nil
 }
 
+// read returns the link that the extractor recorded for a use of a field as a
+// read: the types don't tell a read from any other use, so the use would get a
+// second link of its own kind. It returns nil if there is none on the line.
+func (s *goUseSites) read(use resolvedGoUse) *graph.Edge {
+	if !use.field {
+		return nil
+	}
+	b := s.bucket(goUseBucketKey{from: use.callerID, to: use.targetNodeID, kind: graph.EdgeReads})
+	for _, edge := range b.byLine[goUseLine{file: use.graphPath, line: use.line}] {
+		if b.holds(edge) {
+			return edge
+		}
+	}
+	return nil
+}
+
 // packageMayContainGraphVisibleGoCaller retains packages with a graph-visible
 // caller and conservatively retains //line or /*line-directed syntax.
 // resolveGoUse maps each identifier's final position, which can differ from
@@ -3023,6 +3043,9 @@ func resolveGoUseWithPaths(
 		graphPath:    graphPath,
 		line:         pos.Line,
 		kind:         inferEdgeKindFromObj(obj),
+	}
+	if v, ok := obj.(*types.Var); ok {
+		use.field = v.IsField()
 	}
 	if external {
 		use.external = externals.projectedUse(obj, targetNodeID)

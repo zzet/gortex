@@ -17,8 +17,8 @@ import (
 
 // detachedDataflowTree has a file whose dataflow edges touch no node of its
 // own: a field and a function of types.go feed each other in use.go. Bump's
-// argument starts at a placeholder, which is no node at all, and the save
-// itself binds the start of Pass's argument.
+// argument starts at a placeholder, which is no node at all (Box has no field
+// size), and the save itself binds the start of Pass's argument.
 func detachedDataflowTree() map[string]string {
 	return map[string]string{
 		"go.mod":     "module example.com/detached\n\ngo 1.22\n",
@@ -41,7 +41,7 @@ func detachedDataflowUse(lines int) string {
 		"\tLast = Prefix(n.ID)\n}\n\n" +
 		"func Pair(n *Node) {\n\tn.ID, n.Alias = Prefix(n.ID), Prefix(n.Alias)\n}\n\n" +
 		"func Again(n *Node) {\n\tn.Alias = Prefix(n.Alias)\n}\n\n" +
-		"func Bump(b *Box) {\n\tb.Set(b.n + 1)\n}\n\n" +
+		"func Bump(b *Box) {\n\tb.Set(b.size + 1)\n}\n\n" +
 		"func Twice(v int) int {\n\treturn v * 2\n}\n\nfunc Apply(f func(int) int) {}\n\nfunc Pass() {\n\tApply(Twice)\n}\n\n" +
 		"func Local(n *Node) string {\n\tp := Prefix(n.ID)\n\t_ = len(p)\n\treturn n.ID\n}\n"
 }

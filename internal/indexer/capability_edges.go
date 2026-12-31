@@ -366,6 +366,8 @@ func synthesizeCapabilityEdgesScopedContext(ctx context.Context, g graph.Store, 
 			FilePath: s.file, Line: s.line, Origin: s.origin, Meta: s.meta,
 		})
 	}
-	g.AddBatch(nodes, collapseCapabilityIdentities(edges))
+	rows := collapseCapabilityIdentities(edges)
+	fieldAccess -= len(edges) - len(rows) // only these share a line and a target
+	g.AddBatch(nodes, rows)
 	return readsEnv, execProc, fieldAccess, nil
 }

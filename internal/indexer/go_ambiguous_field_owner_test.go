@@ -177,10 +177,13 @@ func TestAmbiguousGoFieldOwnerIsNeverElectedByDirectory(t *testing.T) {
 		_, err := idx.Index(write(t))
 		require.NoError(t, err)
 		idx.Close()
-		for e := range g.EdgesByKind(graph.EdgeReferences) {
-			site := fieldUseSite{from: e.From, line: e.Line}
-			if e.Meta["semantic_source"] == "go-types" && strings.HasSuffix(e.To, ".Lane") && slices.Contains(sites, site) {
-				compiler[site] = append(compiler[site], e.To)
+		// A read is confirmed where the extractor recorded one.
+		for _, kind := range []graph.EdgeKind{graph.EdgeReferences, graph.EdgeReads} {
+			for e := range g.EdgesByKind(kind) {
+				site := fieldUseSite{from: e.From, line: e.Line}
+				if e.Meta["semantic_source"] == "go-types" && strings.HasSuffix(e.To, ".Lane") && slices.Contains(sites, site) {
+					compiler[site] = append(compiler[site], e.To)
+				}
 			}
 		}
 	}

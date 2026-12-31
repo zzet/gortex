@@ -3,6 +3,7 @@ package languages
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -207,6 +208,24 @@ const qGoAll = `
   (return_statement
     (expression_list
       (identifier) @retident.name) @retident.list)
+
+  ; Assignment targets that are no assignment_statement: for s.i = range x
+  ; and case s.v = <-ch. They are no reads.
+  (range_clause
+    left: (expression_list
+      (selector_expression
+        field: (field_identifier) @target.field)))
+
+  (receive_statement
+    left: (expression_list
+      (selector_expression
+        field: (field_identifier) @target.field)))
+
+  ; Every selector. Those that no pattern above has taken are reads:
+  ; x := s.port, if s.port > 0, a[s.port], &s.port and so on.
+  (selector_expression
+    operand: (_) @sel.receiver
+    field: (field_identifier) @sel.field) @sel.expr
 ]
 `
 
@@ -370,6 +389,14 @@ type goDeferredValueSel struct {
 	kind     graph.EdgeKind
 }
 
+// goSelectorRead is a selector that is read unless another pattern has taken it.
+type goSelectorRead struct {
+	field, receiver string
+	line            int
+	fieldStart      uint32 // where the field name starts: the key of the taken selectors
+	plain           bool   // the receiver is a single name, so it may be a package
+}
+
 type goDeferredValueIdent struct {
 	name string
 	line int
@@ -471,12 +498,36 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	var writes []goDeferredValueSel
 	var executorFields []goExecutorField
 	var packageName string
+	// selReads buffers every selector, and takenSels the field names of those
+	// that are calls, assignment targets or reads recorded by a pattern of
+	// their own. A match may come before or after the one that takes it.
+	var selReads []goSelectorRead
+	takenSels := map[uint32]struct{}{}
+	take := func(field *parser.CapturedNode) {
+		takenSels[field.Node.StartByte()] = struct{}{}
+	}
+	// guessedPkgs are the names a package may have if the last element of its
+	// import path is no identifier: yaml for gopkg.in/yaml.v3.
+	guessedPkgs := map[string]struct{}{}
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
 
 		case m.Captures["pkg.name"] != nil:
 			packageName = m.Captures["pkg.name"].Text
+
+		case m.Captures["sel.expr"] != nil:
+			receiver, field := m.Captures["sel.receiver"], m.Captures["sel.field"]
+			selReads = append(selReads, goSelectorRead{
+				field:      field.Text,
+				receiver:   receiver.Text,
+				line:       field.StartLine + 1,
+				fieldStart: field.Node.StartByte(),
+				plain:      receiver.Node.Type() == "identifier",
+			})
+
+		case m.Captures["target.field"] != nil:
+			take(m.Captures["target.field"])
 
 		case m.Captures["func.def"] != nil:
 			root.WithScratch(func() {
@@ -495,7 +546,13 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			e.emitTypeAlias(m, filePath, fileID, src, result, seenTypeName)
 
 		case m.Captures["import.spec"] != nil:
-			importPaths = append(importPaths, e.emitImport(m, filePath, fileID, result, imports, fileNode))
+			importPath := e.emitImport(m, filePath, fileID, result, imports, fileNode)
+			importPaths = append(importPaths, importPath)
+			if m.Captures["import.alias"] == nil {
+				for _, name := range goGuessedPackageNames(importPath) {
+					guessedPkgs[name] = struct{}{}
+				}
+			}
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
@@ -530,6 +587,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["callmg.expr"] != nil:
 			expr := m.Captures["callmg.expr"]
+			take(m.Captures["callmg.method"])
 			calls = append(calls, goDeferredCall{
 				method:      m.Captures["callmg.method"].Text,
 				receiver:    m.Captures["callmg.receiver"].Text,
@@ -543,6 +601,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
+			take(m.Captures["callm.method"])
 			method := m.Captures["callm.method"].Text
 			receiver := m.Captures["callm.receiver"].Text
 			dc := goDeferredCall{
@@ -796,6 +855,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["selarg.list"] != nil:
 			list := m.Captures["selarg.list"]
+			take(m.Captures["selarg.field"])
 			valueSels = append(valueSels, goDeferredValueSel{
 				field:    m.Captures["selarg.field"].Text,
 				receiver: m.Captures["selarg.receiver"].Text,
@@ -834,6 +894,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["assign.def"] != nil:
 			def := m.Captures["assign.def"]
+			take(m.Captures["assign.field"])
 			writes = append(writes, goDeferredValueSel{
 				field:    m.Captures["assign.field"].Text,
 				receiver: m.Captures["assign.receiver"].Text,
@@ -843,6 +904,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["incsel.def"] != nil:
 			def := m.Captures["incsel.def"]
+			take(m.Captures["incsel.field"])
 			writes = append(writes, goDeferredValueSel{
 				field:    m.Captures["incsel.field"].Text,
 				receiver: m.Captures["incsel.receiver"].Text,
@@ -852,6 +914,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["decsel.def"] != nil:
 			def := m.Captures["decsel.def"]
+			take(m.Captures["decsel.field"])
 			writes = append(writes, goDeferredValueSel{
 				field:    m.Captures["decsel.field"].Text,
 				receiver: m.Captures["decsel.receiver"].Text,
@@ -861,6 +924,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["fieldsel.elem"] != nil:
 			elem := m.Captures["fieldsel.elem"]
+			take(m.Captures["fieldsel.method"])
 			fieldValSels = append(fieldValSels, goDeferredValueSel{
 				field:    m.Captures["fieldsel.method"].Text,
 				receiver: m.Captures["fieldsel.receiver"].Text,
@@ -870,6 +934,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["retsel.list"] != nil:
 			list := m.Captures["retsel.list"]
+			take(m.Captures["retsel.field"])
 			valueSels = append(valueSels, goDeferredValueSel{
 				field:    m.Captures["retsel.field"].Text,
 				receiver: m.Captures["retsel.receiver"].Text,
@@ -1282,6 +1347,31 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		result.Edges = append(result.Edges, edge)
 	}
 
+	// Every other selector that is read: x := b.Size, if b.Size > 0, &b.Size.
+	for _, v := range selReads {
+		if _, taken := takenSels[v.fieldStart]; taken {
+			continue
+		}
+		callerID := findEnclosingFunc(funcRanges, v.line)
+		if v.plain && !paramNamesByFunc[callerID][v.receiver] && recvNameByID[callerID] != v.receiver {
+			// http.StatusOK names something in a package. A parameter or
+			// receiver hides an import of the same name, as for calls.
+			if _, guessed := guessedPkgs[v.receiver]; guessed || imports[v.receiver] != "" {
+				continue
+			}
+		}
+		if callerID == "" {
+			callerID = filePath
+		}
+		edge := &graph.Edge{
+			From: callerID, To: "unresolved::*." + v.field,
+			Kind: graph.EdgeReads, FilePath: filePath, Line: v.line,
+			Meta: map[string]any{graph.MetaFieldRead: true},
+		}
+		stampRecvType(edge, callerID, v.receiver)
+		result.Edges = append(result.Edges, edge)
+	}
+
 	// Temporal step/executor field: `ActivityExecutor{ActivityName: "X"}`.
 	// PURPOSE — emits a marker edge so the resolver can join the string
 	// literal at the construction site to the dispatch that reads this field.
@@ -1361,7 +1451,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 // dedupeGoFieldEdges collapses `unresolved::*.field` edges that share
 // (from, to, kind, line) so the graph and the store, which apply opposite
 // keep-first / keep-last rules to such duplicates, agree. The edge carrying
-// receiver_type wins; otherwise the first one stays.
+// receiver_type wins; otherwise the first one stays. A read keeps the receiver
+// types of the others (graph.MetaSameLineReceivers), and may mean a method if
+// one of the others may (graph.MetaFieldRead).
 func dedupeGoFieldEdges(result *parser.ExtractionResult) {
 	type key struct {
 		from, to string
@@ -1385,9 +1477,24 @@ func dedupeGoFieldEdges(result *parser.ExtractionResult) {
 			out = append(out, ed)
 			continue
 		}
-		if _, has := out[i].Meta["receiver_type"]; !has {
-			if _, typed := ed.Meta["receiver_type"]; typed {
-				out[i] = ed
+		if out[i].Meta[graph.MetaFieldRead] == nil {
+			delete(ed.Meta, graph.MetaFieldRead)
+		} else if ed.Meta[graph.MetaFieldRead] == nil {
+			delete(out[i].Meta, graph.MetaFieldRead)
+		}
+		typ, typed := ed.Meta["receiver_type"].(string)
+		if !typed {
+			continue
+		}
+		kept, has := out[i].Meta["receiver_type"].(string)
+		if !has {
+			out[i] = ed
+		} else if ed.Kind == graph.EdgeReads && kept != typ {
+			others, _ := out[i].Meta[graph.MetaSameLineReceivers].(string)
+			if others == "" {
+				out[i].Meta[graph.MetaSameLineReceivers] = typ
+			} else if !slices.Contains(strings.Split(others, ","), typ) {
+				out[i].Meta[graph.MetaSameLineReceivers] = others + "," + typ
 			}
 		}
 	}
@@ -2193,6 +2300,19 @@ func goNameBeforeMajorVersion(importPath string) string {
 		name = name[:end]
 	}
 	return name
+}
+
+// goGuessedPackageNames returns the names that the package of an import may
+// have if the last element of its path is no identifier: go and cmp for
+// `github.com/google/go-cmp`, yaml and v3 for `gopkg.in/yaml.v3`.
+func goGuessedPackageNames(importPath string) []string {
+	names := strings.FieldsFunc(importPath[strings.LastIndex(importPath, "/")+1:], func(r rune) bool {
+		return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	if len(names) < 2 {
+		return nil
+	}
+	return names
 }
 
 // isExternalGoImport returns true when the import path doesn't look

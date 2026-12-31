@@ -1301,3 +1301,15 @@ func ConfidenceLabelFor(kind EdgeKind, confidence float64) string {
 // an edge only to a declaration that really is generic, which is the one
 // property a true instantiation guarantees and the impostors never have.
 const MetaGenericInstantiation = "generic_instantiation"
+
+// MetaSameLineReceivers is the edge Meta key that lists, separated by commas,
+// the receiver types of the other reads of a field of this name on the line, as
+// for `b.Size < c.Size`. Until they are linked all of them have the target
+// `*.Size`, so they share one row. The resolver gives each its own row when it
+// links that one.
+const MetaSameLineReceivers = "same_line_receivers"
+
+// MetaFieldRead is the edge Meta key of a read that links to a field or stays
+// open: in `n := row.Names` the name alone is no reason to pick a method Names
+// of another type. Methods used as values have candidates of their own.
+const MetaFieldRead = "field_read"

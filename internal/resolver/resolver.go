@@ -2683,6 +2683,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 				// Without a cold shadow this pass can bind straight into another
 				// tracked repository; give those calls their parallel here.
 				DetectCrossRepoEdgesForReindexes(r.graph, crossRepoReindexes(reindexBatch))
+				r.addSameLineReads(reindexBatch)
 				reindexTotal += len(reindexBatch)
 				if pageRevisionKnown {
 					// Ignore this pass's own committed mutations. A later delta
@@ -5292,6 +5293,7 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 		for _, ri := range reindexBatch {
 			r.noteRetargetedCall(ri.Edge)
 		}
+		r.addSameLineReads(reindexBatch)
 		legs.lap("placeholder_reconcile")
 	}
 	// Cross-package name-match guard — same contract as in ResolveAll.
@@ -6098,7 +6100,15 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// as EdgeWrites: assigning a func value to a method-typed
 		// field slot is still a write semantically.
 		fieldName := strings.TrimPrefix(target, "*.")
+		if !r.pickSameLineReceiver(e, fieldName) {
+			stats.Unresolved++
+			break
+		}
 		if !r.resolveFieldRef(e, fieldName, stats) {
+			if e.Meta[graph.MetaFieldRead] != nil {
+				stats.Unresolved++
+				break
+			}
 			before := e.To
 			r.resolveMethodCall(e, fieldName, stats)
 			if e.Kind == graph.EdgeReads && e.To != before {

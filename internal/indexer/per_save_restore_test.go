@@ -426,6 +426,6 @@ func TestPerSaveFallbackRestoresDerivedRows(t *testing.T) {
 		}))
 	}
 	want := rows(clean)
-	require.Len(t, want, 4, "fixture: one implements, reads_env, executes_process and accesses_field row")
+	require.Len(t, want, 5, "fixture: one implements, reads_env and executes_process row, and an accesses_field row for hits and for side")
 	require.ElementsMatch(t, want, rows(store))
 }
