@@ -1200,6 +1200,9 @@ func edgeReceiverType(e *graph.Edge) string {
 		return ""
 	}
 	if rt, ok := e.Meta["receiver_type"].(string); ok {
+		if scope, _ := e.Meta["receiver_scope"].(string); scope != "" {
+			return scope + "::" + rt
+		}
 		return rt
 	}
 	// Builtin receivers ride their own stamp (kept out of receiver_type
@@ -1219,6 +1222,10 @@ func edgeReceiverType(e *graph.Edge) string {
 	// from the same caller resolved to.
 	if v, _ := e.Meta["py_object_receiver"].(bool); v {
 		return "py:object"
+	}
+	// A C++ call on a data member looks in the class of that member.
+	if member, _ := e.Meta["cpp_receiver"].(string); member != "" {
+		return "cpp:member:" + member
 	}
 	// A bare C++ call in a method looks in the caller's class first, so its key
 	// must not share the binding of `::size()` or `other.size()`.

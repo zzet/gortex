@@ -152,6 +152,7 @@ type cppDeferredCall struct {
 	scopes    []string
 	startByte uint32
 	receiver  string
+	object    cppReceiver
 	argTypes  []string
 }
 
@@ -219,11 +220,13 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 			case m.Captures["callm.expr"] != nil:
 				expr := m.Captures["callm.expr"]
 				calls = append(calls, cppDeferredCall{
-					name:     m.Captures["callm.method"].Text,
-					line:     expr.StartLine + 1,
-					isMember: true,
-					receiver: cppCallReceiverText(expr.Node, src),
-					argTypes: extractCppCallArgTypes(expr.Node, src),
+					name:      m.Captures["callm.method"].Text,
+					line:      expr.StartLine + 1,
+					isMember:  true,
+					startByte: expr.Node.StartByte(),
+					receiver:  cppCallReceiverText(expr.Node, src),
+					object:    cppReceiverOf(expr.Node, src),
+					argTypes:  extractCppCallArgTypes(expr.Node, src),
 				})
 
 			case m.Captures["callq.expr"] != nil:
@@ -292,11 +295,16 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		emitCppReferenceForms(root, src, filePath, fileID, funcRanges, result)
 	})
 
+	var variables cppVariables
+	root.WithScratch(func() { variables = collectCppVariables(root, src) })
+
 	methods := make(map[string]bool)
+	classes := make(map[string]string)
 	namespaces := make(map[string]string)
 	for _, n := range result.Nodes {
 		if n.Kind == graph.KindMethod {
 			methods[n.ID] = true
+			classes[n.ID], _ = n.Meta["receiver"].(string)
 		}
 		if ns, _ := n.Meta["scope_ns_read"].(string); ns != "" {
 			namespaces[n.ID], _, _ = strings.Cut(ns, ",")
@@ -345,6 +353,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		}
 		if c.isMember && c.receiver != "" {
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, nil, result))
+			stampCppReceiver(edge, c.object, c.startByte, classes[callerID], variables)
 		}
 		result.Edges = append(result.Edges, edge)
 	}
@@ -389,6 +398,8 @@ func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID 
 		meta["scope_parent"] = parent
 	}
 	stampCppBases(meta, def.Node, src)
+	stampCppOuterClass(meta, def.Node, src)
+	stampCppMemberTypes(meta, def.Node, src)
 	if !emitCppTypeNode(def.Node, classID, className, filePath, fileID, def.StartLine+1, def.EndLine+1, meta, result, seen) {
 		return
 	}

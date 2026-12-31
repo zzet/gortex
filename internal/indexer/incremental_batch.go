@@ -478,6 +478,7 @@ func (idx *Indexer) reindexIncrementalStalePass(
 		if start == len(files) && !withImporters {
 			withImporters = true
 			more := idx.importersOfAddedFiles(append(read, files...))
+			idx.noteDeletionImporterPHP(markerBatch, more)
 			if len(cargoBefore) != 0 {
 				more = appendUniqueSorted(more, idx.cargoExampleImporters(cargoBefore)...)
 			}

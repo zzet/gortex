@@ -6539,7 +6539,7 @@ func (idx *Indexer) indexFile(
 		if resolveStats != nil && len(resolveStats.RebindPartialNames) > 0 {
 			markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(resolveStats.RebindPartialNames, []string{idx.repoPrefix}))
 		}
-		if idx.isDeletionImporter(absPath) && languages.IsPHPSourcePath(graphPath) {
+		if (idx.isDeletionImporter(absPath) || idx.isAddedImporter(absPath)) && languages.IsPHPSourcePath(graphPath) {
 			idx.dispatchDeletionImporterPHPFiles([]string{graphPath})
 		}
 		// A global-using edit changes every dependent file's visibility

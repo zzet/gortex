@@ -369,12 +369,11 @@ func (r *Resolver) cppClassMethods(e *graph.Edge, name, ns string, candidates []
 	for dir := range r.reachableDirsByFile[e.FilePath] {
 		nearDirs[dir] = true
 	}
-	type classRef struct{ name, ns string }
-	level := []classRef{{name, ns}}
-	seen := map[classRef]bool{}
+	level := []cppClassRef{{name, ns}}
+	seen := map[cppClassRef]bool{}
 	for hops := 0; hops < 8 && len(level) > 0; hops++ {
 		var found []*graph.Node
-		var bases []classRef
+		var bases []cppClassRef
 		for _, class := range level {
 			if class.name == "" || seen[class] {
 				continue
@@ -383,13 +382,7 @@ func (r *Resolver) cppClassMethods(e *graph.Edge, name, ns string, candidates []
 			classes, methods := r.cppClass(e, class.name, class.ns, candidates, nearDirs)
 			found = append(found, methods...)
 			for _, n := range classes {
-				for _, base := range strings.Split(scopeMetaString(n.Meta, MetaScopeBases), ",") {
-					ns, name := splitQualifiedFunctionName(base)
-					if ns == "" {
-						ns = scopeMetaString(n.Meta, MetaScopeNamespace)
-					}
-					bases = append(bases, classRef{name, ns})
-				}
+				bases = append(bases, cppBases(n)...)
 			}
 		}
 		if len(found) > 0 {
@@ -398,6 +391,22 @@ func (r *Resolver) cppClassMethods(e *graph.Edge, name, ns string, candidates []
 		level = bases
 	}
 	return nil
+}
+
+// cppClassRef is the name of a class and the namespace where it is looked for.
+type cppClassRef struct{ name, ns string }
+
+// cppBases returns the direct bases of a class.
+func cppBases(class *graph.Node) []cppClassRef {
+	var bases []cppClassRef
+	for _, base := range strings.Split(scopeMetaString(class.Meta, MetaScopeBases), ",") {
+		ns, name := splitQualifiedFunctionName(base)
+		if ns == "" {
+			ns = scopeMetaString(class.Meta, MetaScopeNamespace)
+		}
+		bases = append(bases, cppClassRef{name, ns})
+	}
+	return bases
 }
 
 // cppClass returns the definitions of the class that name means in the file of

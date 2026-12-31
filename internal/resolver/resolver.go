@@ -7886,6 +7886,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		return
 	}
 
+	if r.resolveCppMemberCall(e, rawCandidates, stats) {
+		return
+	}
+
 	// Pass 0: import-reachability filter. Drop candidates whose package
 	// the caller's file does not import (or sit in). This collapses
 	// most cross-package name collisions before any later pass has to

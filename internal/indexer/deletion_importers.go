@@ -769,17 +769,17 @@ func phpThisPropertyCalls(line, method string) []string {
 	return props
 }
 
-// dispatchDeletionImporterPHP re-runs PHP override dispatch for deletion
-// importers. Incremental resolve skips that whole-graph tail, so an untyped
+// dispatchDeletionImporterPHP re-runs PHP override dispatch for the importers
+// of deleted and added files. Incremental resolve skips that whole-graph tail, so an untyped
 // call the reparse left unresolved would otherwise stay unresolved while a
 // fresh index fans it out.
 func (idx *Indexer) dispatchDeletionImporterPHP(stages []*incrementalBatchStage) {
-	if idx == nil || idx.resolver == nil || len(idx.deletionImporterKeys) == 0 {
+	if idx == nil || idx.resolver == nil || len(idx.deletionImporterKeys)+len(idx.addedImporters) == 0 {
 		return
 	}
 	var files []string
 	for _, stage := range stages {
-		if stage == nil || !languages.IsPHPSourcePath(stage.graphPath) || !idx.isDeletionImporter(stage.absPath) {
+		if stage == nil || !languages.IsPHPSourcePath(stage.graphPath) || !idx.isDeletionImporter(stage.absPath) && !idx.isAddedImporter(stage.absPath) {
 			continue
 		}
 		files = append(files, stage.graphPath)
@@ -819,7 +819,7 @@ func (idx *Indexer) finishPHPDeletionDispatch() {
 	idx.persistRefFactsForFiles(files)
 }
 
-// noteDeletionImporterPHP remembers PHP deletion importers until the deferred
+// noteDeletionImporterPHP remembers PHP importers of deleted and added files until the deferred
 // resolver catch-up. The batch clears deletionImporters before that catch-up,
 // and the catch-up is what actually resolves the reparsed calls.
 func (idx *Indexer) noteDeletionImporterPHP(batch *reparsePendingEnrichmentBatch, importers []string) {

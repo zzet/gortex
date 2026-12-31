@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -270,5 +271,80 @@ func indexIncludes(t *testing.T, root, prefix string) (graph.Store, func(...stri
 	return store, func(paths ...string) {
 		_, err := mi.IncrementalReindexRepo(prefix, paths)
 		require.NoError(t, err)
+	}
+}
+
+// A member call in C++ goes to the class that its object is declared with, whatever class with such
+// a method the file includes. Without a declared class it stays open if several have the method. A
+// class behind a macro, which the parser loses, is known by its constructor. An untyped PHP call
+// keeps all the overrides that it can mean. That is so in a new index, after a save, and when an
+// included file has been away.
+func TestMemberCallsGoByTheDeclaredClass(t *testing.T) {
+	files := map[string]string{
+		"include/batch.h":   "namespace db {\nclass Batch {\n public:\n  void Put(int key);\n};\n}\n",
+		"db/batch.cc":       "#include \"batch.h\"\nnamespace db {\nvoid Batch::Put(int key) {}\nclass Inserter {\n public:\n  void Put(int key) {}\n};\n}\n",
+		"db/inserter.h":     "namespace db {\nclass Table {\n public:\n  void Put(int key) {}\n};\n}\n",
+		"db/writer.h":       "#include \"batch.h\"\nnamespace db {\nclass Base {\n protected:\n  Batch* shared_;\n};\nclass Writer : public Base {\n public:\n  void Run();\n private:\n  Batch own_;\n};\n}\n",
+		"db/writer.cc":      "#include \"writer.h\"\n#include \"inserter.h\"\nnamespace db {\nvoid Writer::Run() {\n  own_.Put(1);\n  shared_->Put(1);\n}\n}\n",
+		"db/batch_test.cc":  "#include \"inserter.h\"\nnamespace db {\nclass Batch;\nvoid Build(Batch& batch, std::string& text) {\n  batch.Put(1);\n  Find()->Put(1);\n  text.Put(1);\n}\n}\n",
+		"include/queue.h":   "namespace db {\nDB_NAMESPACE_BEGIN\n\ntemplate <typename T, int Low = 0>\nclass Queue {\n public:\n  static constexpr int kLow = 1;\n  Queue() : Queue(Low) {}\n  void Put(int key) { ++size_; }\n};\n}\n",
+		"db/queue_test.cc":  "#include \"queue.h\"\n#include \"inserter.h\"\nvoid Fill(db::Queue<int>& queue) {\n  queue.Put(1);\n}\n",
+		"admin/screen.php":  "<?php\nrequire 'admin/boot.php';\n$table = make_table();\n$table->action();\n",
+		"admin/boot.php":    "<?php\nfunction boot() {}\n",
+		"admin/tables.php":  "<?php\nclass Table { function action() {} }\nclass Terms extends Table { function action() {} }\n",
+		"admin/screens.php": "<?php\nclass Posts extends Table { function action() {} }\n",
+	}
+	want := map[string][]string{
+		"db/writer.cc:5":     {"db/batch.cc::Batch.Put"},
+		"db/writer.cc:6":     {"db/batch.cc::Batch.Put"},
+		"db/batch_test.cc:5": {"db/batch.cc::Batch.Put"},
+		"db/batch_test.cc:6": {"unresolved::*.Put"},
+		"db/batch_test.cc:7": {"unresolved::*.Put"},
+		"db/queue_test.cc:4": {"include/queue.h::Put"},
+		"admin/screen.php:4": {"admin/screens.php::Posts.action", "admin/tables.php::Table.action", "admin/tables.php::Terms.action"},
+	}
+	for _, prefix := range []string{"", "repo"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			root := includeTree(t, files)
+			store, read := indexIncludes(t, root, prefix)
+			check := func(when string) {
+				t.Helper()
+				got := map[string][]string{}
+				for file := range files {
+					for _, n := range store.GetFileNodes(builderGraphPath(prefix, file)) {
+						for _, e := range store.GetOutEdges(n.ID) {
+							site := file + ":" + strconv.Itoa(e.Line)
+							if e.Kind == graph.EdgeCalls && want[site] != nil && !strings.HasSuffix(e.To, "Find") {
+								to := strings.TrimPrefix(e.To, builderGraphPath(prefix, ""))
+								got[site] = append(got[site], to[max(0, strings.Index(to, "unresolved::")):])
+							}
+						}
+					}
+				}
+				for _, targets := range got {
+					slices.Sort(targets)
+				}
+				require.Equal(t, want, got, when)
+			}
+			check("a new index")
+			for file := range files {
+				if !strings.HasPrefix(file, "db/") {
+					continue
+				}
+				abs := filepath.Join(root, filepath.FromSlash(file))
+				writeFileMk(t, abs, files[file]+"// saved\n")
+				read(abs)
+				check("a save of " + file)
+			}
+			for _, file := range []string{"db/inserter.h", "admin/boot.php"} {
+				abs := filepath.Join(root, filepath.FromSlash(file))
+				require.NoError(t, os.Remove(abs))
+				read(abs)
+				check(file + " deleted")
+				writeFileMk(t, abs, files[file])
+				read(abs)
+				check(file + " restored")
+			}
+		})
 	}
 }

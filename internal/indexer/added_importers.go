@@ -345,9 +345,6 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		}
 		return "", means
 	}
-	if idx.resolver.IsPathInclude(importer, specifier) {
-		return "", false // pathIncluders has it
-	}
 	ext := path.Ext(importer)
 	if ext == ".rs" {
 		// The method can predate the save that restores its receiver's field.
@@ -366,6 +363,9 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 			}
 		}
 		return "", false
+	}
+	if idx.resolver.IsPathInclude(importer, specifier) {
+		return "", false // pathIncluders has it
 	}
 	if ext == ".py" && strings.Contains(specifier, "/") {
 		// A relative import: the resolver has made it the path of the module in the repository.

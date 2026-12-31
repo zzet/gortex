@@ -3016,6 +3016,12 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		}
 		candidates = named
 	}
+	if caller := cr.cachedGetNode(e.From); caller != nil && caller.Language == "cpp" &&
+		slices.ContainsFunc(candidates, func(c *graph.Node) bool { return c.Kind == graph.KindMethod && c.RepoPrefix == callerRepo }) {
+		// The main resolver has left the call open: see resolveCppMemberCall.
+		stats.Unresolved++
+		return
+	}
 	callerWS := cr.callerWorkspaceID(e)
 	receiverType := edgeReceiverType(e)
 	reachable := cr.reachabilityChecker(e)
