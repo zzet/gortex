@@ -35,7 +35,13 @@ var goFieldReadForms = []string{
 	"p := &b.Size; _ = p",
 	"print(b.Size)",
 	"_ = []int{b.Size}",
+	"if c != nil { return b.Size }",
+	"_ = int64(b.Size)",
+	"_ = struct{ N int }{N: b.Size}",
 }
+
+// goFieldWriteForms are the places a field is changed at.
+var goFieldWriteForms = []string{"b.Size = 1", "b.Size++", "b.Size += 2"}
 
 // goFieldReadSources returns the files of a project that reads the fields in
 // every form, in a function, in a method of the type, in a method of another
@@ -45,10 +51,10 @@ func goFieldReadSources() (files map[string]string, size, crate []string) {
 	shapes.WriteString("package shapes\n\ntype Box struct {\n\tSize int\n\tName string\n}\n\ntype Crate struct{ Size int }\n\ntype Shelf struct{}\n")
 	other.WriteString("package store\n\nimport \"example.com/p/shapes\"\n")
 	for i, form := range goFieldReadForms {
-		fmt.Fprintf(&shapes, "\nfunc Func%d(b *Box, c *Crate) {\n\t%s\n}\n", i, form)
-		fmt.Fprintf(&shapes, "\nfunc (b *Box) Own%d(c *Crate) {\n\t%s\n}\n", i, form)
-		fmt.Fprintf(&shapes, "\nfunc (s *Shelf) Other%d(b *Box, c *Crate) {\n\t%s\n}\n", i, form)
-		fmt.Fprintf(&other, "\nfunc Far%d(b *shapes.Box, c *shapes.Crate) {\n\t%s\n}\n", i, form)
+		fmt.Fprintf(&shapes, "\nfunc Func%d(b *Box, c *Crate) int {\n\t%s\n\treturn 0\n}\n", i, form)
+		fmt.Fprintf(&shapes, "\nfunc (b *Box) Own%d(c *Crate) int {\n\t%s\n\treturn 0\n}\n", i, form)
+		fmt.Fprintf(&shapes, "\nfunc (s *Shelf) Other%d(b *Box, c *Crate) int {\n\t%s\n\treturn 0\n}\n", i, form)
+		fmt.Fprintf(&other, "\nfunc Far%d(b *shapes.Box, c *shapes.Crate) int {\n\t%s\n\treturn 0\n}\n", i, form)
 		callers := []string{
 			fmt.Sprintf("repo/shapes/shapes.go::Func%d", i), fmt.Sprintf("repo/shapes/shapes.go::Box.Own%d", i),
 			fmt.Sprintf("repo/shapes/shapes.go::Shelf.Other%d", i), fmt.Sprintf("repo/store/store.go::Far%d", i),
@@ -156,6 +162,48 @@ func TestGoFieldReadIsNoGuessAtAMethod(t *testing.T) {
 	_, err := mi.IncrementalReindexRepo("repo", []string{path})
 	require.NoError(t, err)
 	require.Empty(t, links(), "after a save")
+}
+
+// A change of a Go field is listed once as a write, and not as a read, with and
+// without the type check.
+func TestGoFieldWritesStayWrites(t *testing.T) {
+	const field = "repo/box.go::Box.Size"
+	var body strings.Builder
+	body.WriteString("package p\n\ntype Box struct{ Size int }\n")
+	want := make([]string, 0, len(goFieldWriteForms))
+	for i, form := range goFieldWriteForms {
+		fmt.Fprintf(&body, "\nfunc set%d(b *Box) {\n\t%s\n}\n", i, form)
+		want = append(want, fmt.Sprintf("repo/box.go::set%d", i))
+	}
+	for name, managers := range map[string]func() []*semantic.Manager{
+		"without types": func() []*semantic.Manager { return nil },
+		"with types":    func() []*semantic.Manager { return []*semantic.Manager{goTypesManager(t)} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "box.go")
+			writeFile(t, filepath.Join(root, "go.mod"), "module example.com/p\n\ngo 1.22\n")
+			writeFile(t, path, body.String())
+			mi, store := fnValueSQLiteMultiIndexer(t, root, managers()...)
+			check := func(when string) {
+				t.Helper()
+				var writers []string
+				for _, edge := range store.GetInEdges(field) {
+					if edge.Kind == graph.EdgeWrites {
+						writers = append(writers, edge.From)
+					}
+				}
+				slices.Sort(writers)
+				require.Equal(t, want, writers, "writes: %s", when)
+				require.Empty(t, goFieldReaders(store, field), "reads: %s", when)
+			}
+			check("new index")
+			writeFile(t, path, "// saved\n"+body.String())
+			_, err := mi.IncrementalReindexRepo("repo", []string{path})
+			require.NoError(t, err)
+			check("after a save")
+		})
+	}
 }
 
 // goFieldReaders returns the caller of every read of the field, one entry a link.
