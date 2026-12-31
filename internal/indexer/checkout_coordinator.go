@@ -1968,9 +1968,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		defer c.gate.letLaneGo(attemptFrom(ctx))
 		// A cycle promoted by a selection or a save has no armed yield.
 		// Its route flip starts a new turn on the same cancellation lineage.
+		// Without a lane there is no turn to give up or to queue for.
 		selectionServed = c.gate.heldInteractive()
 		var unarmed *backgroundLaneYield
-		if laneYield == nil {
+		if laneYield == nil && c.gate != nil {
 			ctx, unarmed = privateImportLaneContext(ctx)
 			defer unarmed.close()
 		}
