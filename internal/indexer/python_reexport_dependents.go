@@ -707,3 +707,60 @@ func (b *reparsePendingEnrichmentBatch) readsBody(absPath string) bool {
 func (idx *Indexer) endPythonReexportRereads() {
 	idx.pythonReexportReaders, idx.pythonReexportRereads = nil, nil
 }
+
+// restoreUnchangedReaderStubs puts back the builtin and library targets of a
+// reader of a changed re-export read with the bytes it was indexed with. Reuse
+// carries only links into the graph, so the resolver would decide these calls
+// again, now with the reader's imports bound: that reaches more same-named
+// methods than the whole index did, and `argv.index(...)` turned into an open
+// call once other `index` methods came into reach. Only a call alone with its
+// name on its line, off the lines that spell a parked or woken name, takes its
+// target back; any other call is resolved as before.
+func restoreUnchangedReaderStubs(stage *incrementalBatchStage, outByNode map[string][]*graph.Edge) {
+	type site struct {
+		from string
+		line int
+		name string
+	}
+	siteOf := func(e *graph.Edge) (site, bool) {
+		if e == nil || e.Kind != graph.EdgeCalls || e.Line <= 0 {
+			return site{}, false
+		}
+		if _, reread := stage.pythonReexportLines[pythonReexportSite{e.From, e.Line}]; reread {
+			return site{}, false
+		}
+		name := lineReuseName(e, nil)
+		return site{e.From, e.Line, name}, name != ""
+	}
+	priorAt := make(map[site][]*graph.Edge)
+	for _, node := range stage.priorNodes {
+		if node == nil {
+			continue
+		}
+		for _, e := range outByNode[node.ID] {
+			if k, ok := siteOf(e); ok {
+				priorAt[k] = append(priorAt[k], e)
+			}
+		}
+	}
+	if len(priorAt) == 0 {
+		return
+	}
+	freshAt := make(map[site][]*graph.Edge)
+	for _, e := range stage.result.Edges {
+		if k, ok := siteOf(e); ok {
+			freshAt[k] = append(freshAt[k], e)
+		}
+	}
+	for k, fresh := range freshAt {
+		prior := priorAt[k]
+		if len(fresh) != 1 || len(prior) != 1 {
+			continue
+		}
+		e, p := fresh[0], prior[0]
+		if !graph.IsUnresolvedTarget(e.To) || !graph.IsStub(p.To) || graph.IsUnresolvedTarget(p.To) {
+			continue
+		}
+		e.To, e.Origin, e.Confidence, e.ConfidenceLabel, e.Tier = p.To, p.Origin, p.Confidence, p.ConfidenceLabel, p.Tier
+	}
+}

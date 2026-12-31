@@ -1232,6 +1232,9 @@ func (idx *Indexer) commitIncrementalStages(
 		if drop := idx.pythonReexportRereadDropFor(stage.absPath, extractionEdges(stage.result)); drop != nil {
 			stage.pythonReexportLines = drop.lines
 			stage.pythonReexportUnchanged = idx.IndexedContentMatches(stage.relPath, stage.src)
+			if stage.pythonReexportUnchanged {
+				restoreUnchangedReaderStubs(stage, view.outByNode)
+			}
 			drop.apply(stage.reuse)
 			stage.priorPending = pendingWithoutAddedNames(stage.priorPending, drop.pendingNames())
 		}
