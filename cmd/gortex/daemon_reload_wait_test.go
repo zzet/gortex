@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"path/filepath"
 	"testing"
 	"time"
@@ -89,6 +91,87 @@ func TestDaemonReloadWaitRespectsReloadErrorsByScope(t *testing.T) {
 	// Errors for unrelated repositories stay outside a named wait.
 	err = runReloadWaitTest(t, ctrl, time.Second, "lib")
 	require.NoError(t, err)
+
+	// Errors for the selected repository still fail even when the previous graph is ready.
+	const appReason = "read tracking intents of app: temporary catalog error"
+	appCtrl := &reloadStatusTestController{
+		reloadResult: json.RawMessage(`{"errors":["` + appReason + `"]}`),
+		status: daemon.StatusResponse{
+			TrackedRepos: []daemon.TrackedRepoStatus{
+				{Prefix: "app", Name: "app", Path: "/work/app"},
+				{Prefix: "lib", Name: "lib", Path: "/work/lib"},
+			},
+		},
+	}
+	err = runReloadWaitTest(t, appCtrl, time.Second, "app")
+	require.ErrorContains(t, err, appReason)
+
+	err = runReloadWaitTest(t, appCtrl, time.Second, "/work/app")
+	require.ErrorContains(t, err, appReason)
+
+	err = runReloadWaitTest(t, appCtrl, time.Second, "lib")
+	require.NoError(t, err)
+}
+
+func TestDaemonReloadWaitBoundsDelayedStatusHandshake(t *testing.T) {
+	prevWait, prevScope := daemonReloadWait, daemonReloadScope
+	daemonReloadWait, daemonReloadScope = 40*time.Millisecond, ""
+	t.Cleanup(func() {
+		daemonReloadWait, daemonReloadScope = prevWait, prevScope
+	})
+
+	dir := testenv.ShortTempDir(t)
+	socket := filepath.Join(dir, "s")
+	t.Setenv("GORTEX_DAEMON_SOCKET", socket)
+	t.Setenv("GORTEX_DAEMON_PIDFILE", filepath.Join(dir, "p"))
+	t.Setenv("GORTEX_DAEMON_STATEFILE", filepath.Join(dir, "state.json"))
+
+	ln, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	statusDone := make(chan struct{})
+	go func() {
+		defer close(statusDone)
+		// First connection: complete reload cleanly.
+		reloadConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		reader := bufio.NewReader(reloadConn)
+		if _, err := reader.ReadBytes('\n'); err != nil {
+			_ = reloadConn.Close()
+			return
+		}
+		_ = daemon.WriteJSONLine(reloadConn, daemon.HandshakeAck{OK: true})
+		if _, err := reader.ReadBytes('\n'); err != nil {
+			_ = reloadConn.Close()
+			return
+		}
+		_ = daemon.WriteJSONLine(reloadConn, daemon.ControlResponse{
+			OK:     true,
+			Result: json.RawMessage(`{}`),
+		})
+		_ = reloadConn.Close()
+
+		// Second connection: accept status socket, then delay handshake past the wait deadline.
+		statusConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer statusConn.Close()
+		time.Sleep(200 * time.Millisecond)
+	}()
+
+	var stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetErr(&stderr)
+	start := time.Now()
+	err = runDaemonReload(cmd, nil)
+	elapsed := time.Since(start)
+	require.ErrorContains(t, err, "was not ready")
+	require.Less(t, elapsed, 150*time.Millisecond)
+	<-statusDone
 }
 
 func runReloadWaitTest(t *testing.T, ctrl daemon.Controller, wait time.Duration, scope string) error {

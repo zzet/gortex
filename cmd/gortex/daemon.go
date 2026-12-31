@@ -1953,10 +1953,13 @@ func runDaemonReload(cmd *cobra.Command, _ []string) error {
 	if daemonReloadScope == "" && len(result.Errors) > 0 {
 		return fmt.Errorf("reload applied, but repository errors occurred: %s", strings.Join(result.Errors, "; "))
 	}
-	return waitForReloadReady(cmd.ErrOrStderr(), daemonReloadWait, daemonReloadScope)
+	if matched := matchingReloadErrors(result.Errors, daemonReloadScope, nil); len(matched) > 0 {
+		return fmt.Errorf("reload applied, but repository errors occurred for %s: %s", daemonReloadScope, strings.Join(matched, "; "))
+	}
+	return waitForReloadReady(cmd.ErrOrStderr(), daemonReloadWait, daemonReloadScope, result.Errors)
 }
 
-type reloadResult struct {
+type daemonReloadResult struct {
 	Added     int      `json:"added"`
 	Removed   int      `json:"removed"`
 	Pending   int      `json:"pending"`
@@ -1964,8 +1967,8 @@ type reloadResult struct {
 	Errors    []string `json:"errors"`
 }
 
-func decodeReloadResult(raw json.RawMessage) (reloadResult, error) {
-	var result reloadResult
+func decodeReloadResult(raw json.RawMessage) (daemonReloadResult, error) {
+	var result daemonReloadResult
 	if len(raw) != 0 {
 		if err := json.Unmarshal(raw, &result); err != nil {
 			return result, fmt.Errorf("decode reload result: %w", err)
@@ -1983,7 +1986,7 @@ func writeReloadResult(out io.Writer, raw json.RawMessage) error {
 	return nil
 }
 
-func writeReloadSummary(out io.Writer, result reloadResult) {
+func writeReloadSummary(out io.Writer, result daemonReloadResult) {
 	if result.Pending == 0 && len(result.Errors) == 0 {
 		fmt.Fprintln(out, "[gortex daemon] reloaded")
 		return
@@ -2091,9 +2094,26 @@ func fetchDaemonStatusWithTimeout(timeout time.Duration) (daemon.StatusResponse,
 
 func fetchDaemonStatusCall(params daemon.StatusParams, timeout time.Duration) (daemon.StatusResponse, error) {
 	var st daemon.StatusResponse
-	c, err := daemonControlClient()
-	if err != nil {
-		return st, err
+	var (
+		c   *daemon.Client
+		err error
+	)
+	if timeout > 0 {
+		deadline := time.Now().Add(timeout)
+		c, err = daemon.DialToWithDeadline(daemon.SocketPath(), daemon.Handshake{Mode: daemon.ModeControl, ClientName: "cli"}, deadline)
+		if err != nil {
+			return st, fmt.Errorf("daemon not reachable (%v) — is it running? Try `gortex daemon start`", err)
+		}
+		timeout = time.Until(deadline)
+		if timeout <= 0 {
+			c.Close()
+			return st, fmt.Errorf("status deadline exceeded during connect")
+		}
+	} else {
+		c, err = daemonControlClient()
+		if err != nil {
+			return st, err
+		}
 	}
 	defer c.Close()
 	resp, err := c.ControlWithTimeout(daemon.ControlStatus, params, timeout)

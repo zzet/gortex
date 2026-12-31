@@ -104,11 +104,51 @@ func repoNotReady(repo daemon.TrackedRepoStatus) *reloadNotReady {
 	return nil
 }
 
+// matchingReloadErrors returns reload error messages that pertain to scope
+// (or to any repository already matched for scope). Reload errors are formatted
+// like "read tracking intents of <prefix>: <reason>", "read checkout of <prefix>: ...",
+// "retire <prefix>: ...", or "<prefix>: <reason>".
+func matchingReloadErrors(reloadErrors []string, scope string, repos []daemon.TrackedRepoStatus) []string {
+	if scope == "" || len(reloadErrors) == 0 {
+		return nil
+	}
+	var matched []string
+	for _, msg := range reloadErrors {
+		target := reloadErrorTarget(msg)
+		if target == "" {
+			continue
+		}
+		if target == scope {
+			matched = append(matched, msg)
+			continue
+		}
+		for _, repo := range repos {
+			if reloadRepoMatches(repo, target) {
+				matched = append(matched, msg)
+				break
+			}
+		}
+	}
+	return matched
+}
+
+func reloadErrorTarget(msg string) string {
+	head, _, ok := strings.Cut(msg, ":")
+	if !ok {
+		return ""
+	}
+	fields := strings.Fields(head)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[len(fields)-1]
+}
+
 // waitForReloadReady polls the daemon until the graph for scope is ready or
 // the wait runs out. It returns only once the graph is ready; a timeout or an
 // indexing failure is returned as an error, which the command turns into a
 // nonzero exit.
-func waitForReloadReady(out io.Writer, wait time.Duration, scope string) error {
+func waitForReloadReady(out io.Writer, wait time.Duration, scope string, reloadErrors []string) error {
 	what := "every tracked repository"
 	if scope != "" {
 		what = scope
@@ -132,6 +172,9 @@ func waitForReloadReady(out io.Writer, wait time.Duration, scope string) error {
 				break
 			}
 			return fmt.Errorf("reload applied, but status failed: %w", err)
+		}
+		if matched := matchingReloadErrors(reloadErrors, scope, reloadScopeRepos(st, scope)); len(matched) > 0 {
+			return fmt.Errorf("reload applied, but repository errors occurred for %s: %s", scope, strings.Join(matched, "; "))
 		}
 		pending := reloadScopeReady(st, scope)
 		if !time.Now().Before(deadline) {
