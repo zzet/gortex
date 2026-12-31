@@ -143,6 +143,36 @@ type jstsModule struct {
 	semicolons    bool
 	quote         byte
 	lastImportEnd int // end of the last import statement, -1 when none
+	// Top-level statements, other than imports and re-exports, that run
+	// code when the module loads.
+	effects []jstsEffect
+}
+
+// jstsEffect is a top-level statement that runs code when its module loads.
+type jstsEffect struct {
+	start, line int
+}
+
+// effectOutside returns the line of the first statement outside
+// [start, end) that runs code at load time, or 0.
+func (m *jstsModule) effectOutside(start, end int) int {
+	for _, e := range m.effects {
+		if e.start < start || e.start >= end {
+			return e.line
+		}
+	}
+	return 0
+}
+
+// effectWithin returns the line of the first statement inside [start, end)
+// that runs code at load time, or 0.
+func (m *jstsModule) effectWithin(start, end int) int {
+	for _, e := range m.effects {
+		if e.start >= start && e.start < end {
+			return e.line
+		}
+	}
+	return 0
 }
 
 var jstsDeclTypes = map[string]bool{
@@ -180,6 +210,157 @@ func jstsHasChild(n *sitter.Node, typ string) bool {
 		}
 	}
 	return false
+}
+
+// jstsInertStatement reports whether a top-level statement only declares
+// things, so that evaluating it runs no code. Anything it cannot show to be
+// inert counts as running code.
+func jstsInertStatement(src []byte, n *sitter.Node) bool {
+	switch n.Type() {
+	case "comment", "empty_statement", "function_declaration", "generator_function_declaration",
+		"function_signature", "interface_declaration", "type_alias_declaration", "ambient_declaration":
+		return true
+	case "export_statement":
+		if n.ChildByFieldName("decorator") != nil || jstsHasChild(n, "decorator") {
+			return false
+		}
+		if d := n.ChildByFieldName("declaration"); d != nil {
+			return jstsInertStatement(src, d)
+		}
+		if v := n.ChildByFieldName("value"); v != nil {
+			return jstsPure(v)
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			if c := n.NamedChild(i); c.Type() != "export_clause" && c.Type() != "comment" {
+				return false
+			}
+		}
+		return true
+	case "class_declaration", "abstract_class_declaration":
+		return jstsInertClass(n)
+	case "enum_declaration":
+		body := n.ChildByFieldName("body")
+		if body == nil {
+			return true
+		}
+		for i := 0; i < int(body.NamedChildCount()); i++ {
+			if c := body.NamedChild(i); c.Type() == "enum_assignment" {
+				if v := c.ChildByFieldName("value"); v != nil && !jstsPure(v) {
+					return false
+				}
+			}
+		}
+		return true
+	case "lexical_declaration", "variable_declaration":
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			c := n.NamedChild(i)
+			if c.Type() != "variable_declarator" {
+				continue
+			}
+			if v := c.ChildByFieldName("value"); v != nil && !jstsPure(v) {
+				return false
+			}
+		}
+		return true
+	case "expression_statement":
+		return n.NamedChildCount() == 1 && n.NamedChild(0).Type() == "string"
+	}
+	return false
+}
+
+// jstsPure reports whether evaluating an expression runs no code: literals,
+// names, functions, and literals built only from those.
+func jstsPure(n *sitter.Node) bool {
+	switch n.Type() {
+	case "number", "string", "true", "false", "null", "undefined", "regex", "identifier",
+		"arrow_function", "function_expression", "function", "generator_function", "comment":
+		return true
+	case "template_string":
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			if n.NamedChild(i).Type() == "template_substitution" {
+				return false
+			}
+		}
+		return true
+	case "class":
+		return jstsInertClass(n)
+	case "parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression", "type_assertion":
+		return n.NamedChildCount() > 0 && jstsPure(n.NamedChild(0))
+	case "unary_expression":
+		if op := n.ChildByFieldName("operator"); op != nil && op.Type() == "delete" {
+			return false
+		}
+		arg := n.ChildByFieldName("argument")
+		return arg != nil && jstsPure(arg)
+	case "array":
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			if !jstsPure(n.NamedChild(i)) {
+				return false
+			}
+		}
+		return true
+	case "object":
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			c := n.NamedChild(i)
+			switch c.Type() {
+			case "shorthand_property_identifier", "method_definition", "comment":
+			case "pair":
+				k, v := c.ChildByFieldName("key"), c.ChildByFieldName("value")
+				if k == nil || k.Type() == "computed_property_name" || v == nil || !jstsPure(v) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// jstsInertClass reports whether defining a class runs no code: no
+// decorators, no static blocks or static field initializers that run code,
+// and a plain name in its extends clause.
+func jstsInertClass(n *sitter.Node) bool {
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		c := n.NamedChild(i)
+		switch c.Type() {
+		case "decorator":
+			return false
+		case "class_heritage":
+			ok := true
+			jstsWalk(c, func(h *sitter.Node) bool {
+				if h.Type() == "extends_clause" {
+					if v := h.ChildByFieldName("value"); v != nil && v.Type() != "identifier" {
+						ok = false
+					}
+					return false
+				}
+				return true
+			})
+			if !ok {
+				return false
+			}
+		case "class_body":
+			for j := 0; j < int(c.NamedChildCount()); j++ {
+				mem := c.NamedChild(j)
+				switch mem.Type() {
+				case "class_static_block", "static_block", "decorator":
+					return false
+				case "public_field_definition", "field_definition":
+					if jstsHasChild(mem, "decorator") {
+						return false
+					}
+					if jstsHasChild(mem, "static") {
+						if v := mem.ChildByFieldName("value"); v != nil && !jstsPure(v) {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 func jstsUnquote(lit string) (string, byte) {
@@ -263,6 +444,9 @@ func parseJSTSModule(ack *editAcknowledgement, abs string, src []byte, focus str
 			continue
 		}
 		inPrologue = false
+		if typ != "import_statement" && (typ != "export_statement" || n.ChildByFieldName("source") == nil) && !jstsInertStatement(src, n) {
+			m.effects = append(m.effects, jstsEffect{start: int(n.StartByte()), line: bytes.Count(src[:n.StartByte()], []byte("\n")) + 1})
+		}
 
 		switch typ {
 		case "import_statement":
@@ -849,6 +1033,44 @@ func tidyBlankLines(before, after []byte) []byte {
 	return after
 }
 
+// targetLoadEffect says what loading the target runs beyond what loading the
+// source already runs, or "" when it runs nothing more: its top-level
+// statements only declare things, and its imports load only the source or
+// modules that the source loads too.
+func targetLoadEffect(tgt, src *jstsModule, srcAbs, tgtAbs string) string {
+	if line := tgt.effectOutside(0, 0); line != 0 {
+		return fmt.Sprintf("runs code when it loads (line %d)", line)
+	}
+	sourceLoads := func(spec, res string) bool {
+		for _, r := range src.refs {
+			if r.typeOnly {
+				continue
+			}
+			sres := resolveJSTSSpec(srcAbs, r.spec)
+			if res != "" && sres != "" && sameJSTSPath(res, sres) {
+				return true
+			}
+			if res == "" && sres == "" && !isRelativeSpec(spec) && r.spec == spec {
+				return true
+			}
+		}
+		return false
+	}
+	for _, r := range tgt.refs {
+		if r.typeOnly {
+			continue
+		}
+		res := resolveJSTSSpec(tgtAbs, r.spec)
+		if res != "" && sameJSTSPath(res, srcAbs) {
+			continue
+		}
+		if !sourceLoads(r.spec, res) {
+			return fmt.Sprintf("loads %q, which %s does not load", r.spec, filepath.Base(srcAbs))
+		}
+	}
+	return ""
+}
+
 // sourceImportsTargetBefore reports whether src imports or re-exports
 // from tgtAbs before the move.
 func sourceImportsTargetBefore(src *jstsModule, srcAbs, tgtAbs string) bool {
@@ -1028,6 +1250,12 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 	refersToSource := func(fromAbs, spec string) bool {
 		res := resolveJSTSSpec(fromAbs, spec)
 		return res != "" && sameJSTSPath(res, srcAbs)
+	}
+
+	// A declaration that runs code when its module loads would run it for
+	// different files once it moves.
+	if line := src.effectWithin(decl.start, decl.end); line != 0 {
+		return moveRefusal("%s runs code when %s loads (line %d), so moving it would change which files run that code; move_symbol moves declarations that only define things", name, srcRel, line), nil
 	}
 
 	// What the moved code uses from the source file.
@@ -1299,6 +1527,12 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 	}
 	newTgtContent = matchLineEndings(eolRef, newTgtContent)
 
+	// The first file that would load the target for the first time.
+	newTargetLoadBy := ""
+	if sourceStillUses && !decl.typeOnly && !sourceImportsTargetBefore(src, srcAbs, tgtAbs) {
+		newTargetLoadBy = srcRel
+	}
+
 	// Files that import the name from the source.
 	candidates := map[string]bool{}
 	graphImporters := map[string]bool{}
@@ -1380,9 +1614,12 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 				return moveRefusal("%s loads %s with import() or require(); move_symbol does not rewrite those yet", rel, srcRel), nil
 			}
 		}
-		edits, rewritten, handled, refusal := rewriteJSTSImporter(m, rel, srcAbs, tgtAbs, srcRel, name, decl.typeOnly)
+		edits, rewritten, handled, newLoad, refusal := rewriteJSTSImporter(m, rel, srcAbs, tgtAbs, srcRel, name, decl.typeOnly)
 		if refusal != "" {
 			return moveRefusal("%s", refusal), nil
+		}
+		if newLoad && newTargetLoadBy == "" {
+			newTargetLoadBy = rel
 		}
 		if graphImporters[abs] && !handled {
 			return moveRefusal("%s imports %s through a path alias or a package name; move_symbol rewrites relative imports only", rel, name), nil
@@ -1403,6 +1640,14 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 			role:          roleForMode(callerThirdPartyRewrite),
 		})
 		totalRewritten += rewritten
+	}
+
+	// A file that did not load the target before runs its top-level code
+	// after the move. Allow that only when the target is shown to run none.
+	if newTargetLoadBy != "" && tgtExists {
+		if why := targetLoadEffect(tgt, src, srcAbs, tgtAbs); why != "" {
+			return moveRefusal("%s would start loading %s, which %s; move_symbol refuses rather than change which code runs for %s", newTargetLoadBy, targetFileArg, why, newTargetLoadBy), nil
+		}
 	}
 
 	linksPending := s.multiIndexer.StartupLinksPending()
@@ -1493,7 +1738,7 @@ func addImport(m *jstsModule, spec, toAbs string, typeOnly bool, name string, pe
 // rewriteJSTSImporter points the imports and re-exports of name in m from
 // the source file to the target file. handled reports whether m refers to the
 // source at all; a non-empty refusal stops the move.
-func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string, typeDecl bool) (edits []jstsEdit, rewritten int, handled bool, refusal string) {
+func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string, typeDecl bool) (edits []jstsEdit, rewritten int, handled bool, newTargetLoad bool, refusal string) {
 	type move struct {
 		ref  *jstsRef
 		text string
@@ -1528,6 +1773,15 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 		}
 	}
 	keepLoad = keepLoad && !otherLoad
+	// Whether the file already loads the target at runtime; if not, a
+	// value import of the moved name starts loading it.
+	loadsTarget := false
+	for ri := range m.refs {
+		r := &m.refs[ri]
+		if res := resolveJSTSSpec(m.abs, r.spec); res != "" && sameJSTSPath(res, tgtAbs) && !r.typeOnly {
+			loadsTarget = true
+		}
+	}
 	for ri := range m.refs {
 		r := &m.refs[ri]
 		res := resolveJSTSSpec(m.abs, r.spec)
@@ -1536,13 +1790,13 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 		}
 		handled = true
 		if r.requireForm {
-			return nil, 0, true, fmt.Sprintf("%s loads %s with require; move_symbol supports ES module imports only", rel, srcRel)
+			return nil, 0, true, false, fmt.Sprintf("%s loads %s with require; move_symbol supports ES module imports only", rel, srcRel)
 		}
 		if r.star {
-			return nil, 0, true, fmt.Sprintf("%s re-exports every name of %s with `export *`; move_symbol does not rewrite those yet", rel, srcRel)
+			return nil, 0, true, false, fmt.Sprintf("%s re-exports every name of %s with `export *`; move_symbol does not rewrite those yet", rel, srcRel)
 		}
 		if r.nsLocal != "" && m.qualified[r.nsLocal+"."+name] {
-			return nil, 0, true, fmt.Sprintf("%s uses %s through the namespace import %s; move_symbol does not rewrite namespace imports yet", rel, name, r.nsLocal)
+			return nil, 0, true, false, fmt.Sprintf("%s uses %s through the namespace import %s; move_symbol does not rewrite namespace imports yet", rel, name, r.nsLocal)
 		}
 		drop := map[int]bool{}
 		for k, sp := range r.named {
@@ -1567,7 +1821,7 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 					// TypeScript drops an import used only as a type unless
 					// verbatimModuleSyntax is set, so whether this file
 					// loads the source depends on the project's settings.
-					return nil, 0, true, fmt.Sprintf("%s imports %s from %s but uses it only as a type, so whether it loads %s depends on the TypeScript settings; use `import type` or move it by hand", rel, name, srcRel, srcRel)
+					return nil, 0, true, false, fmt.Sprintf("%s imports %s from %s but uses it only as a type, so whether it loads %s depends on the TypeScript settings; use `import type` or move it by hand", rel, name, srcRel, srcRel)
 				}
 				q := string(m.src[r.specStart])
 				bare = "import " + q + r.spec + q
@@ -1589,6 +1843,7 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 					edits = append(edits, addSpec(m.src, into, mv.text))
 				}
 			} else {
+				newTargetLoad = newTargetLoad || (!typeDecl && !r.typeOnly && !loadsTarget)
 				q := string(m.src[r.specStart])
 				if bare != "" {
 					stmt := string(m.src[r.start:r.specStart]) + q + newSpec + q + string(m.src[r.specEnd:r.end])
@@ -1613,6 +1868,7 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 			}
 			continue
 		}
+		newTargetLoad = newTargetLoad || (!typeDecl && !r.typeOnly && !loadsTarget)
 		q := m.quote
 		m.quote = m.src[r.specStart]
 		line := m.importLine(r.isExport, r.typeOnly, "{ "+strings.Join(texts, ", ")+" }", newSpec)
@@ -1627,7 +1883,7 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 			edits = append(edits, jstsEdit{start: at, end: at, text: "\n" + line})
 		}
 	}
-	return edits, rewritten, handled, ""
+	return edits, rewritten, handled, newTargetLoad, ""
 }
 
 // mergeTarget returns a statement of m that already refers to the target in

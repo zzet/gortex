@@ -288,7 +288,7 @@ func TestMoveSymbolJSTS_ImportersKeepEvaluatingTheSource(t *testing.T) {
 		"src/log.js":      "export const log = [];\n",
 		"src/register.js": "import { log } from './log.js';\n\nlog.push('register');\n",
 		"src/a.js":        "import './register.js';\nimport { log } from './log.js';\n\nlog.push('a');\n\nexport function answer() { return 42; }\nexport const other = 1;\n",
-		"src/b.js":        "export const B = 1;\n",
+		"src/b.js":        "export const B = 1;\n\nexport function helper() { return B; }\n",
 		"src/c.js":        "import { answer } from './a.js';\nimport { log } from './log.js';\n\nexport const run = () => [answer(), ...log].join(',');\n",
 		"src/index.js":    "export { answer } from './a.js';\n",
 		"src/d.js":        "import { answer } from './index.js';\nimport { log } from './log.js';\n\nexport const run = () => [answer(), ...log].join(',');\n",
@@ -341,6 +341,54 @@ func TestMoveSymbolJSTS_AddsNoSourceImportWhenNotNeeded(t *testing.T) {
 			assert.Equal(t, tc.want, readRel(t, dir, "src/c.ts"))
 		})
 	}
+}
+
+func TestMoveSymbolJSTS_RefusesNewLoadOfATargetThatRunsCode(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	files := map[string]string{
+		"package.json": "{ \"type\": \"module\" }\n",
+		"src/log.js":   "export const log = [];\n",
+		"src/a.js":     "import { log } from './log.js';\n\nexport function answer() { return 42; }\nexport const other = log;\n",
+		"src/b.js":     "import { log } from './log.js';\n\nlog.push('b');\n\nexport const B = 1;\n",
+		"src/c.js":     "import { answer } from './a.js';\nimport { log } from './log.js';\n\nexport const run = () => [answer(), ...log].join(',');\n",
+		"direct.js":    "import { run } from './src/c.js';\n\nconsole.log(run());\n",
+	}
+	srv, dir := setupMoveInlineRepo(t, copyFiles(files))
+	before := runNode(t, node, dir, "direct.js")
+	require.Equal(t, []string{"42"}, before)
+
+	msg := refuseJSTS(t, srv, dir, files, map[string]any{"id": "src/a.js::answer", "target_file": "src/b.js"})
+	assert.Contains(t, msg, "src/c.js would start loading src/b.js, which runs code when it loads (line 3)")
+	assert.Equal(t, before, runNode(t, node, dir, "direct.js"))
+}
+
+func TestMoveSymbolJSTS_AllowsTargetThatLoadsWhatTheSourceLoads(t *testing.T) {
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"src/x.ts": "export const x = 1;\n",
+		"src/a.ts": "import { x } from './x';\n\nexport const Foo = 1;\nexport const A = x;\n",
+		"src/b.ts": "import { x } from './x';\n\nexport const B = x;\n",
+		"src/c.ts": "import { Foo } from './a';\n\nexport const c = Foo;\n",
+	})
+
+	moveJSTS(t, srv, map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"})
+
+	assert.Equal(t, "import './a';\nimport { Foo } from './b';\n\nexport const c = Foo;\n", readRel(t, dir, "src/c.ts"))
+	assertMatchesFreshIndex(t, srv, dir)
+}
+
+func TestMoveSymbolJSTS_AllowsTargetTheImporterAlreadyLoads(t *testing.T) {
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"src/a.ts": "export const Foo = 1;\nexport const A = 1;\n",
+		"src/b.ts": "console.log('b');\n\nexport const B = 2;\n",
+		"src/c.ts": "import './b';\nimport { Foo } from './a';\n\nexport const c = Foo;\n",
+	})
+
+	moveJSTS(t, srv, map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"})
+
+	assert.Equal(t, "import './b';\nimport './a';\nimport { Foo } from './b';\n\nexport const c = Foo;\n", readRel(t, dir, "src/c.ts"))
 }
 
 func TestMoveSymbolJSTS_DryRunWritesNothing(t *testing.T) {
@@ -434,7 +482,7 @@ func TestMoveSymbolJSTS_Refusals(t *testing.T) {
 		{
 			name: "target uses the name and the name uses the target",
 			files: map[string]string{
-				"src/a.ts": "import { B } from './b';\n\nexport const Foo = B + 1;\nexport const A = 1;\n",
+				"src/a.ts": "import { B } from './b';\n\nexport const Foo = () => B + 1;\nexport const A = 1;\n",
 				"src/b.ts": "import { Foo } from './a';\n\nexport const C = Foo;\nexport const B = 2;\n",
 			},
 			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
@@ -460,6 +508,36 @@ func TestMoveSymbolJSTS_Refusals(t *testing.T) {
 			reason: "only as a type",
 		},
 		{
+			name: "declaration runs code at load",
+			files: map[string]string{
+				"src/a.ts":    "import { make } from './make';\n\nexport const Foo = make();\nexport const A = 1;\n",
+				"src/make.ts": "export function make() { return 1; }\n",
+				"src/b.ts":    "export const B = 1;\n",
+			},
+			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
+			reason: "Foo runs code when src/a.ts loads (line 3)",
+		},
+		{
+			name: "target loads a module the source does not",
+			files: map[string]string{
+				"src/a.ts": "export const Foo = 1;\nexport const A = 1;\n",
+				"src/x.ts": "export const x = 1;\n",
+				"src/b.ts": "import { x } from './x';\n\nexport const B = x;\n",
+				"src/c.ts": "import { Foo } from './a';\n\nexport const c = Foo;\n",
+			},
+			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
+			reason: "src/c.ts would start loading src/b.ts, which loads \"./x\"",
+		},
+		{
+			name: "source starts loading a target that runs code",
+			files: map[string]string{
+				"src/a.ts": "export const Foo = () => 1;\nexport const A = () => Foo();\n",
+				"src/b.ts": "console.log('b');\n\nexport const B = 1;\n",
+			},
+			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
+			reason: "src/a.ts would start loading src/b.ts, which runs code when it loads (line 1)",
+		},
+		{
 			name: "require",
 			files: map[string]string{
 				"src/a.js":  "export const Foo = 1;\n",
@@ -472,7 +550,7 @@ func TestMoveSymbolJSTS_Refusals(t *testing.T) {
 		{
 			name: "cycle",
 			files: map[string]string{
-				"src/a.ts": "export const base = 1;\nexport const Foo = base + 1;\nexport const twice = Foo * 2;\n",
+				"src/a.ts": "export const base = 1;\nexport const Foo = () => base + 1;\nexport const twice = () => Foo() * 2;\n",
 				"src/b.ts": "export const B = 1;\n",
 			},
 			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
