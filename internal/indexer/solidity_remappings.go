@@ -1,13 +1,19 @@
 package indexer
 
 import (
+	"maps"
+	"os"
 	"path"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/pelletier/go-toml/v2"
 
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -182,4 +188,112 @@ func (x *solidityRemapIndex) Resolve(callerFile, specifier string) string {
 		dir = parent
 	}
 	return ""
+}
+
+// solidityRemapConfig reports a file that declares Solidity remappings.
+func solidityRemapConfig(file string) bool {
+	base := path.Base(filepath.ToSlash(file))
+	return base == "remappings.txt" || base == "foundry.toml"
+}
+
+// solidityConfigDirs returns the directories (repository-relative, "." for the root) below which
+// the remappings can have changed when a pass is asked for paths: those of the configs among them
+// and the directories. A pass over a directory gets no word of a changed config in it that has no
+// extractor.
+func (idx *Indexer) solidityConfigDirs(paths []string) []string {
+	var dirs []string
+	for _, p := range paths {
+		rel := path.Clean(idx.relKey(p))
+		if solidityRemapConfig(p) {
+			dirs = append(dirs, path.Dir(rel))
+		} else if info, err := os.Stat(p); err == nil && info.IsDir() {
+			dirs = append(dirs, rel)
+		}
+	}
+	return dirs
+}
+
+// retargetedSolidityFiles returns the absolute paths of the Solidity files with an import that
+// leads to another file than the stored one, and of all files that import them, directly or
+// through others: the calls of those can have another target too. It looks at the saved files and
+// at all below solidityConfigDirs. The stored graph has to be the one before the batch.
+func (idx *Indexer) retargetedSolidityFiles(changed []string) (retargeted, importers []string) {
+	var check []string
+	for _, file := range changed {
+		if strings.HasSuffix(file, ".sol") {
+			check = append(check, idx.prefixPath(idx.relKey(file)))
+		}
+	}
+	if len(idx.solidityDirs) > 0 {
+		for _, file := range graph.ReadRepoFilePaths(idx.graph, idx.repoPrefix, "", nil, []string{".sol"}) {
+			rel := strings.TrimPrefix(file, idx.prefixPath(""))
+			if slices.ContainsFunc(idx.solidityDirs, func(dir string) bool { return dir == "." || strings.HasPrefix(rel, dir+"/") }) {
+				check = append(check, file)
+			}
+		}
+	}
+	if len(check) == 0 {
+		return nil, nil
+	}
+	idx.resetSolidityRemapCache()
+	moved := idx.movedSolidityImports(appendUniqueSorted(nil, check...))
+	for _, file := range moved {
+		abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(strings.TrimPrefix(file, idx.prefixPath("")))))
+		if idx.importerOnDisk(abs) {
+			retargeted = append(retargeted, abs)
+		}
+	}
+	for _, abs := range slices.Sorted(maps.Keys(idx.solidityImporters(moved))) {
+		if idx.importerOnDisk(abs) {
+			importers = append(importers, abs)
+		}
+	}
+	return retargeted, importers
+}
+
+// movedSolidityImports returns those of the Solidity files (graph paths) whose imports lead to
+// other files of the graph now than their stored links do. A file that is not in the graph is not
+// among them.
+func (idx *Indexer) movedSolidityImports(files []string) []string {
+	targets := map[string][]string{}
+	ids := slices.Clone(files)
+	tree := idx.manifestTree()
+	for _, file := range files {
+		src, ok := tree.readFile(strings.TrimPrefix(file, idx.prefixPath("")))
+		if !ok {
+			continue
+		}
+		targets[file] = nil
+		for _, specifier := range languages.SolidityImports(src) {
+			if target := resolver.SolidityImportPath(idx.resolveSolidityRemapping, file, idx.repoPrefix, specifier); target != "" {
+				targets[file] = append(targets[file], target)
+				ids = append(ids, target)
+			}
+		}
+	}
+	nodes := idx.graph.GetNodesByIDs(appendUniqueSorted(nil, ids...))
+	edges := idx.graph.GetOutEdgesByNodeIDs(files)
+	var moved []string
+	for _, file := range files {
+		specifiers, read := targets[file]
+		if !read || nodes[file] == nil {
+			continue
+		}
+		stored, current := map[string]struct{}{}, map[string]struct{}{}
+		for _, e := range edges[file] {
+			if e != nil && e.Kind == graph.EdgeImports && strings.HasSuffix(e.To, ".sol") &&
+				!graph.IsUnresolvedTarget(e.To) && !strings.HasPrefix(e.To, "external::") {
+				stored[e.To] = struct{}{}
+			}
+		}
+		for _, target := range specifiers {
+			if n := nodes[target]; n != nil && n.Kind == graph.KindFile {
+				current[target] = struct{}{}
+			}
+		}
+		if !maps.Equal(stored, current) {
+			moved = append(moved, file)
+		}
+	}
+	return moved
 }

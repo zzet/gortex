@@ -4,9 +4,12 @@ package indexer
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -405,4 +408,149 @@ contract IsolatedTest {
 		require.NoError(t, err)
 		require.Equal(t, want, collect(g), "after saving Bytes.t.sol")
 	})
+}
+
+// A changed remapping config moves the imports below it, and with them the calls of every file that
+// sees the library through one of those. After each step the links are those of a fresh index.
+func TestSolidityRemappingChangeMovesLinks(t *testing.T) {
+	const library = "pragma solidity ^0.8.20;\n\nlibrary Bytes {\n    function lastIndexOf(bytes memory b, bytes1 s) internal pure returns (uint256) {\n        return b.length;\n    }\n}\n"
+	const alternate = "@openzeppelin/contracts/=lib/alternate/\n"
+	user := func(name, specifier string) string {
+		return "pragma solidity ^0.8.20;\n\nimport \"" + specifier + "\";\n\ncontract " + name + " {\n    function run" + name +
+			"(bytes memory b) public pure returns (uint256) {\n        return Bytes.lastIndexOf(b, 0x00);\n    }\n}\n"
+	}
+	files := map[string]string{
+		"remappings.txt":                "@openzeppelin/contracts/=contracts/\n",
+		"contracts/utils/Bytes.sol":     library,
+		"lib/alternate/utils/Bytes.sol": library,
+		"test/Direct.sol":               user("Direct", "@openzeppelin/contracts/utils/Bytes.sol"),
+		"test/Through.sol":              user("Through", "./Direct.sol"),
+		"test/AThroughTwo.sol":          user("AThroughTwo", "./Through.sol"),
+		"other/Fixed.sol":               user("Fixed", "../contracts/utils/Bytes.sol"),
+		"sub/contracts/utils/Bytes.sol": library,
+		"sub/src/Nested.sol":            user("Nested", "@openzeppelin/contracts/utils/Bytes.sol"),
+	}
+	many := maps.Clone(files)
+	for i := range 2 * incrementalBatchFiles {
+		name := fmt.Sprintf("Many%02d", i)
+		many["test/many/"+name+".sol"] = user(name, "@openzeppelin/contracts/utils/Bytes.sol")
+		many["a/"+name+"User.sol"] = user(name+"User", "../test/many/"+name+".sol")
+	}
+	foundry := func(target string) string {
+		return "[profile.default]\nremappings = [\"@openzeppelin/contracts/=" + target + "/\"]\n"
+	}
+	type change struct {
+		name  string
+		write map[string]string // "" deletes the file
+		scope []string          // what the pass is asked for, the written files by default
+	}
+	configs := []change{
+		{name: "retarget", write: map[string]string{"remappings.txt": alternate}},
+		{name: "retarget back", write: map[string]string{"remappings.txt": files["remappings.txt"]}},
+		{name: "delete the config", write: map[string]string{"remappings.txt": ""}},
+		{name: "foundry.toml", write: map[string]string{"foundry.toml": foundry("lib/alternate")}},
+		{name: "foundry.toml retarget", write: map[string]string{"foundry.toml": foundry("contracts")}},
+		{name: "remappings.txt wins", write: map[string]string{"remappings.txt": alternate}},
+		{name: "nested config", write: map[string]string{"sub/remappings.txt": files["remappings.txt"]}},
+		{name: "delete the nested config", write: map[string]string{"sub/remappings.txt": ""}},
+		{name: "whole repository", write: map[string]string{"remappings.txt": files["remappings.txt"]}, scope: []string{""}},
+		{name: "target that is missing", write: map[string]string{"remappings.txt": "@openzeppelin/contracts/=nowhere/\n"}},
+		{name: "add the target", write: map[string]string{"nowhere/utils/Bytes.sol": library}},
+		{name: "with a new target", write: map[string]string{"remappings.txt": "@openzeppelin/contracts/=later/\n", "later/utils/Bytes.sol": library}},
+		{name: "without the old target", write: map[string]string{"remappings.txt": files["remappings.txt"], "later/utils/Bytes.sol": ""}},
+		{name: "with the importer", write: map[string]string{"remappings.txt": alternate, "test/Direct.sol": files["test/Direct.sol"] + "\n// saved\n"}},
+	}
+	importerOnly := []change{
+		{name: "importer only", write: map[string]string{"remappings.txt": alternate, "test/Direct.sol": files["test/Direct.sol"] + "\n// saved\n"}, scope: []string{"test/Direct.sol"}},
+	}
+	links := func(g graph.Store) []string {
+		var out []string
+		for _, e := range g.AllEdges() {
+			if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeImports {
+				out = append(out, fmt.Sprintf("%s -[%s (%s)]-> %s", e.From, e.Kind, e.Origin, e.To))
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	put := func(t *testing.T, dir, rel, content string) {
+		t.Helper()
+		path := filepath.Join(dir, filepath.FromSlash(rel))
+		if content == "" {
+			require.NoError(t, os.Remove(path))
+			return
+		}
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		writeFile(t, path, content)
+	}
+	type indexed struct {
+		graph graph.Store
+		save  func([]string) error
+	}
+	open := map[string]func(*testing.T, string) indexed{
+		"indexer": func(t *testing.T, dir string) indexed {
+			idx, _ := newSQLiteIndexer(t)
+			idx.SetRootPath(dir)
+			_, err := idx.Index(dir)
+			require.NoError(t, err)
+			return indexed{idx.Graph(), func(paths []string) error {
+				_, err := idx.IncrementalReindexPaths(dir, paths)
+				return err
+			}}
+		},
+		"multi indexer": func(t *testing.T, dir string) indexed {
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: dir, Name: "oz"}}}
+			gc.SetConfigPath(cfgPath)
+			require.NoError(t, gc.Save())
+			cm, err := config.NewConfigManager(cfgPath)
+			require.NoError(t, err)
+			reg := parser.NewRegistry()
+			reg.Register(languages.NewSolidityExtractor())
+			g := graph.New()
+			mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+			_, err = mi.IndexAll()
+			require.NoError(t, err)
+			return indexed{g, func(paths []string) error {
+				_, err := mi.IncrementalReindexRepo("oz", paths)
+				return err
+			}}
+		},
+	}
+	for name, tc := range map[string]struct {
+		files   map[string]string
+		changes []change
+	}{"configs": {files, configs}, "importer": {files, importerOnly}, "several chunks": {many, configs[:2]}} {
+		for kind, index := range open {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "oz")
+				for rel, content := range tc.files {
+					put(t, dir, rel, content)
+				}
+				saved := index(t, dir)
+				for _, c := range tc.changes {
+					scope := c.scope
+					for rel, content := range c.write {
+						put(t, dir, rel, content)
+						if c.scope == nil {
+							scope = append(scope, rel)
+						}
+					}
+					var paths []string
+					for _, rel := range scope {
+						paths = append(paths, filepath.Join(dir, filepath.FromSlash(rel)))
+					}
+					require.NoError(t, saved.save(paths), c.name)
+					fresh := links(index(t, dir).graph)
+					got := links(saved.graph)
+					if c.scope != nil && c.scope[0] != "" {
+						// Only the saved file and those that see through it are read.
+						only := func(l string) bool { return !strings.Contains(l, "Direct.sol") && !strings.Contains(l, "Through") }
+						fresh, got = slices.DeleteFunc(fresh, only), slices.DeleteFunc(got, only)
+					}
+					require.Equal(t, fresh, got, c.name)
+				}
+			})
+		}
+	}
 }

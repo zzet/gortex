@@ -201,3 +201,12 @@ func isSolidityType(s string) bool {
 }
 
 var _ parser.Extractor = (*SolidityExtractor)(nil)
+
+// SolidityImports returns the import specifiers of a Solidity file as they are written.
+func SolidityImports(src []byte) []string {
+	var specifiers []string
+	for _, m := range solImportRe.FindAllSubmatch(src, -1) {
+		specifiers = append(specifiers, string(m[1]))
+	}
+	return specifiers
+}

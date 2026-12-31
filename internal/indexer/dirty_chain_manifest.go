@@ -482,6 +482,7 @@ func dependencyManifestPath(p string) bool {
 	switch base {
 	case "go.mod", "go.sum", "go.work", "go.work.sum",
 		"composer.lock", "compile_commands.json",
+		"remappings.txt", "foundry.toml",
 		".gitignore", ".gitattributes", ".gitmodules",
 		".gortex.yaml": // the only name Gortex reads as repository config
 		return true

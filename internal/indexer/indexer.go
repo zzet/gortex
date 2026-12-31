@@ -587,6 +587,9 @@ type Indexer struct {
 	solidityRemapRoot   string
 	solidityRemapPrefix string
 	solidityRemap       *solidityRemapIndex
+	// solidityDirs are the directories below which this pass compares the
+	// Solidity imports with the remappings (solidityConfigDirs).
+	solidityDirs []string
 
 	// Immutable aliases and generated bindings belong to the installed source,
 	// never to another snapshot of the same checkout.
@@ -754,6 +757,9 @@ type Indexer struct {
 	// of those added files by graph path (added_importers.go).
 	addedImporters map[string]struct{}
 	addedNodes     map[string][]*graph.Node
+	// solidityFollowers are the files (absolute, cleaned) that see another file through
+	// an import that moves in this batch (retargetedSolidityFiles).
+	solidityFollowers map[string]struct{}
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -8899,6 +8905,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			return nil, err
 		}
 	}
+	idx.solidityDirs = idx.solidityConfigDirs(paths)
+	defer func() { idx.solidityDirs = nil }()
 	invalidation, reparsedFiles, failedFiles, versionChangedFiles := idx.reindexIncrementalFilesBatched(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
 	)

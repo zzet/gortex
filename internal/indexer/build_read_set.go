@@ -25,6 +25,7 @@ const prepublishFullResampleEnv = "GORTEX_PREPUBLISH_FULL_RESAMPLE"
 var buildReadSetManifests = []string{
 	"go.mod", "go.sum", "go.work", "go.work.sum",
 	"package.json", "tsconfig.json", "jsconfig.json",
+	"remappings.txt", "foundry.toml",
 }
 
 type buildReadSetKey struct{}

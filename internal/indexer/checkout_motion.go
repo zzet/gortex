@@ -153,6 +153,7 @@ type treeMoveCommitKey struct{}
 var buildInputManifests = map[string]struct{}{
 	"go.mod": {}, "go.sum": {}, "go.work": {}, "go.work.sum": {},
 	"package.json": {}, "tsconfig.json": {}, "jsconfig.json": {},
+	"remappings.txt": {}, "foundry.toml": {},
 }
 
 // touches reports whether a change at rel (root-relative, slash-separated)
