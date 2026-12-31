@@ -72,9 +72,8 @@ const HOOK_TIMEOUT_MS = 5000;
 // only cost of a clear is that an in-flight call loses its parked tip.
 const DECISION_CACHE_MAX = 256;
 
-// Same wholesale-clear cap for the set of sessions that already received
-// the briefing. Clearing it only means a long-lived host re-briefs a
-// session it has seen before.
+// OpenCode 1 has no keyed instruction API; its fallback tracks sessions
+// in memory and may re-brief them after a host reload or cache clear.
 const ORIENTED_CACHE_MAX = 256;
 
 // OpenCode's built-in tool vocabulary, mapped onto the Claude names the
@@ -242,17 +241,13 @@ function appendToToolContent(content, output, text) {
 // two host generations share. The entrypoints below only translate each
 // host's event shape into these calls, so V1 and V2 cannot drift apart on
 // what is sent to Go or what a decision means.
-function createBridge(cwd, keepBatchArgs = false) {
+function createBridge(cwd, keepBatchArgs = false, legacyOrientation = false) {
   // Some 1.x releases omit args from the after-hook. Only that bridge
   // retains the armed input by reference, until delivery or eviction.
   // Presence of a key also records "this call was already
   // decided", which is what keeps the permission hook from asking the
   // same question twice for one tool call.
   const decided = new Map();
-
-  // Sessions that already received the once-per-session briefing.
-  // OpenCode has no session-start hook in the stable set, so the first
-  // user turn of each session is where it goes.
   const oriented = new Set();
 
   function remember(callID, tip, batch = false) {
@@ -332,12 +327,16 @@ function createBridge(cwd, keepBatchArgs = false) {
       return decision.block ? decision.reason || DEFAULT_BLOCK_REASON : "";
     },
 
-    // promptContext returns the text to inject into a user turn: the
-    // session briefing on the session's first turn, plus the per-turn
-    // symbol context — the equivalent of Claude's UserPromptSubmit.
+    orientation(sessionID) {
+      const briefing = callHook({ event: "session", cwd, session_id: sessionID });
+      return typeof briefing.orientation === "string" ? briefing.orientation : "";
+    },
+
+    // OpenCode 1 uses the legacy briefing fallback; OpenCode 2 stores
+    // orientation separately as a keyed instruction.
     promptContext(sessionID, promptText) {
       const injected = [];
-      if (!oriented.has(sessionID)) {
+      if (legacyOrientation && !oriented.has(sessionID)) {
         if (oriented.size >= ORIENTED_CACHE_MAX) oriented.clear();
         oriented.add(sessionID);
         const briefing = callHook({ event: "session", cwd, session_id: sessionID });
@@ -357,7 +356,7 @@ async function server({ directory, worktree } = {}) {
   // `worktree` is the git root and `directory` the CWD OpenCode started
   // in; prefer the former so a session opened in a subdirectory is still
   // recognised as covered.
-  const bridge = createBridge(worktree || directory || process.cwd(), true);
+  const bridge = createBridge(worktree || directory || process.cwd(), true, true);
 
   return {
     // Throwing from tool.execute.before is OpenCode's documented way to
@@ -499,10 +498,26 @@ async function setup(ctx) {
 
   // The prompt hook sees the user's turn before admission, with mutable
   // text — OpenCode 2's replacement for chat.message.
-  await register(ctx?.session, "prompt", (event) => {
+  await register(ctx?.session, "prompt", async (event) => {
     const prompt = event?.prompt;
     if (!prompt || typeof prompt.text !== "string") return;
-    const text = bridge.promptContext(String(event.sessionID ?? ""), prompt.text);
+    const sessionID = String(event.sessionID ?? "");
+    if (sessionID) {
+      try {
+        const entries = await ctx.session.instructions.entry.list({ sessionID });
+        if (!Array.isArray(entries)) throw new TypeError("session instruction list is not an array");
+        const alreadyPresent = entries.some((entry) => entry?.key === "gortex-orientation");
+        if (!alreadyPresent) {
+          const orientation = bridge.orientation(sessionID);
+          if (orientation) {
+            await ctx.session.instructions.entry.put({ sessionID, key: "gortex-orientation", value: orientation });
+          }
+        }
+      } catch (error) {
+        console.warn("[Gortex] could not store session orientation instruction:", error);
+      }
+    }
+    const text = bridge.promptContext(sessionID, prompt.text);
     if (text) prompt.text = prompt.text + "\n\n" + text;
   });
 }
