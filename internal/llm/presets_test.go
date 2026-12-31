@@ -63,6 +63,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("cheaperinference preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ci))
 	}
 
+	aan := Config{Provider: "aiapi-network"}
+	cp, ok = aan.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.aiapi.network/v1" || cp.Model != "deepseek-v4.1-flash" || cp.APIKeyEnv != "AI_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(aan) != ProfileFrontier {
+		t.Errorf("aiapi-network preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(aan))
+	}
+
 	ag := Config{Provider: "aigrow"}
 	cp, ok = ag.ActiveCustom()
 	if !ok || cp.BaseURL != "https://aigrow.gg/v1" || cp.Model != "gpt-6.1-sol" || cp.APIKeyEnv != "AIGROW_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "low" || ProfileFor(ag) != ProfileFrontier {
