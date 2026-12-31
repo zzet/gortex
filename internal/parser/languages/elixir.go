@@ -374,7 +374,7 @@ func (e *ElixirExtractor) emitCallEdge(callNode *sitter.Node, src []byte, filePa
 			})
 		case "identifier":
 			name := child.Content(src)
-			if name == "do" || name == "end" || elixirKeywords[name] && !(elixirReplaceable[name] && e.replacesKernel(callNode, name, src)) {
+			if name == "do" || name == "end" || elixirKeywords[name] && (!elixirReplaceable[name] || !e.replacesKernel(callNode, name, src)) {
 				return
 			}
 			result.Edges = append(result.Edges, &graph.Edge{
