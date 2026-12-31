@@ -110,6 +110,10 @@ func resolveEndpointValue(arg *sitter.Node, src []byte, filePath, repoPrefix str
 		}
 		return "", false, false
 	case "identifier":
+		// A parameter or local variable is not the const that shares its name.
+		if _, local := goLocalBinding(arg, arg.Content(src), src); local {
+			return "", false, false
+		}
 		v, ok := resolveConstIdentifier(arg.Content(src), filePath, repoPrefix, store)
 		return v, true, ok
 	case "selector_expression":

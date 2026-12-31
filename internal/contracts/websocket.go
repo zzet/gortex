@@ -24,6 +24,12 @@ var (
 	}
 
 	// Listen patterns (consumers).
+	// `.emit(` is a common method name in Python (loggers, signal buses), so
+	// there it needs evidence of a socket: an import that names one, or a
+	// receiver that does.
+	wsPyImportRe   = regexp.MustCompile(`(?im)^[ \t]*(?:from|import)[ \t].*(?:socket|\bsio\b)`)
+	wsPyReceiverRe = regexp.MustCompile(`(?i)(?:socket\w*|\bsio|_sio|\bws)$`)
+
 	wsListenPatterns = []*regexp.Regexp{
 		// socket.on("event"
 		regexp.MustCompile(`\.on\(\s*"([^"]+)"`),
@@ -71,8 +77,14 @@ func (e *WebSocketExtractor) Extract(filePath string, src []byte, nodes []*graph
 		return fileNodes[i].StartLine < fileNodes[j].StartLine
 	})
 
+	pyWithoutSocket := strings.HasSuffix(filePath, ".py") && !wsPyImportRe.MatchString(text)
+
 	for _, re := range wsEmitPatterns {
 		for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+			if pyWithoutSocket && strings.HasPrefix(text[m[0]:], ".emit(") &&
+				!wsPyReceiverRe.MatchString(text[strings.LastIndexByte(text[:m[0]], '\n')+1:m[0]]) {
+				continue
+			}
 			event := text[m[2]:m[3]]
 			ln := lineNumber(lines, m[0])
 			contracts = append(contracts, Contract{
