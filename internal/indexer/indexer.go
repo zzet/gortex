@@ -5568,6 +5568,16 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					zap.Int("edges", spec),
 				)
 			}
+			// Content->code why-links: mint EdgeMotivates from content
+			// documents (pdf / office / text) to the symbols they name.
+			// Batch callers defer this block wholesale and the
+			// MultiIndexer global pass runs it instead, before the
+			// cross-repo edges layer.
+			reporter.Report("content-code linking", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			idx.linkContentToCode()
 			// Reachability index — used to be precomputed for every
 			// impact seed here. The eager pass was retired because the
 			// breakeven was untenable on monorepo graphs (k8s:

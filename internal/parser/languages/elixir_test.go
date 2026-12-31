@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -212,4 +214,98 @@ end
 		children = append(children, e.Meta["child_name"].(string))
 	}
 	require.Equal(t, []string{".alpha", ".button", "MyApp.UI.Card", "MyApp.UI.Zed"}, children)
+}
+
+func TestExExtractor_ControlFlowFormsAreNoCalls(t *testing.T) {
+	src := []byte("defmodule M do\n" +
+		"  def run(x) do\n" +
+		"    if x, do: first(x)\n" +
+		"    unless ready?(x) do\n" +
+		"      raise ArgumentError, message: build(x)\n" +
+		"    end\n" +
+		"    case lookup(x) do\n" +
+		"      {:ok, v} -> with {:ok, w} <- fetch(v), do: for(i <- w, do: step(i))\n" +
+		"      _ -> cond do\n" +
+		"        x > 1 -> try do: risky(x), rescue: (_ -> :bad)\n" +
+		"        true -> receive do: (m -> handle(m))\n" +
+		"      end\n" +
+		"    end\n" +
+		"  end\n" +
+		"\n" +
+		"  def wrap(a) do\n" +
+		"    quote do: unquote(a) + unquote_splicing([inner(a)])\n" +
+		"  end\n" +
+		"\n" +
+		"  def text do\n" +
+		"    \"if nothing() then case\" # if commented()\n" +
+		"    format_if(1); Kernel.if(true, do: 2); iffy(3)\n" +
+		"  end\n" +
+		"end\n")
+	res, err := NewElixirExtractor().Extract("m.ex", src)
+	require.NoError(t, err)
+
+	var got []string
+	for _, ed := range edgesOfKind(res.Edges, graph.EdgeCalls) {
+		got = append(got, strings.TrimPrefix(ed.To, "unresolved::"))
+	}
+	assert.ElementsMatch(t, []string{
+		"first", "ready?", "build", "lookup", "fetch", "step", "risky", "handle",
+		"inner", "format_if", "*.if", "iffy",
+	}, got)
+}
+
+// A module may have its own raise or if. A call that means it stays a call, and
+// one that means the Kernel macro, by its arity, does not.
+func TestElixirExtractor_ReplacedKernelMacros(t *testing.T) {
+	src := []byte(`defmodule Shadow do
+  import Kernel, except: [raise: 1, if: 2]
+  import Other, only: [if: 2]
+
+  def raise(message), do: {:local_raise, message}
+
+  def run(x) do
+    raise("text")
+    "piped" |> raise()
+    raise(ArgumentError, "text")
+    if x, do: first(x)
+    if x do
+      second(x)
+    end
+    unless x, do: third(x)
+    case x do
+      _ -> x
+    end
+  end
+end
+
+defmodule Defaults do
+  defp reraise(error, trace \\\\ [], opts \\\\ []) when is_list(trace), do: {error, trace, opts}
+  def run(e), do: reraise(e)
+end
+
+defmodule Plain do
+  def run(x) do
+    raise("text")
+    if x, do: first(x)
+    reraise(x, [])
+  end
+end
+`)
+	res, err := NewElixirExtractor().Extract("shadow.ex", src)
+	require.NoError(t, err)
+	var got []string
+	for _, e := range edgesOfKind(res.Edges, graph.EdgeCalls) {
+		got = append(got, strings.TrimPrefix(e.From, "shadow.ex::")+" -> "+strings.TrimPrefix(e.To, "unresolved::")+" L"+strconv.Itoa(e.Line))
+	}
+	assert.ElementsMatch(t, []string{
+		"Shadow.run -> raise L8",
+		"Shadow.run -> raise L9",
+		"Shadow.run -> if L11",
+		"Shadow.run -> first L11",
+		"Shadow.run -> if L12",
+		"Shadow.run -> second L13",
+		"Shadow.run -> third L15",
+		"Defaults.run -> reraise L24",
+		"Plain.run -> first L30",
+	}, got)
 }
