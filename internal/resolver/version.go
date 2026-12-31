@@ -190,7 +190,7 @@ import (
 // own repository.
 // A C++ call through a namespace alias, or on a temporary such as `T(1).c()`, binds inside the
 // namespace or class that it names.
-const ResolutionSemanticsVersion = 51
+const ResolutionSemanticsVersion = 52
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
