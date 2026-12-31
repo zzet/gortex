@@ -29,8 +29,8 @@ func (e *MojoExtractor) Extensions() []string { return []string{".mojo", ".🔥"
 
 func (e *MojoExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
 	// Docstrings, strings and comments hold no code, and a docstring at a lower
-	// indent does not end a block. Mojo writes them as GDScript does.
-	src = gdMaskLiterals(src)
+	// indent does not end a block. The braces of a t-string hold calls only.
+	src, code := mojoBlankText(src)
 	lines := strings.Split(string(src), "\n")
 	result := &parser.ExtractionResult{}
 
@@ -119,8 +119,8 @@ func (e *MojoExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 
 	funcRanges := buildFuncRanges(result)
-	for _, m := range mojoCallRe.FindAllSubmatchIndex(src, -1) {
-		name := string(src[m[2]:m[3]])
+	for _, m := range mojoCallRe.FindAllSubmatchIndex(code, -1) {
+		name := string(code[m[2]:m[3]])
 		if isMojoKeyword(name) {
 			continue
 		}
@@ -133,13 +133,123 @@ func (e *MojoExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			From: callerID, To: "unresolved::" + name,
 			Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
 		}
-		if receiver := mojoReceiver(src, m[2]); receiver != "" {
+		if receiver := mojoReceiver(code, m[2]); receiver != "" {
 			edge.Meta = map[string]any{"receiver_type": receiver}
 		}
 		result.Edges = append(result.Edges, edge)
 	}
 
 	return result, nil
+}
+
+// mojoBlankText returns src with strings and comments replaced by spaces, line
+// breaks kept. code is the same text, but with the expressions that a t-string
+// has in braces: `repr(x)` in `t"SIMD[{repr(x)}]"`. They can hold strings and
+// t-strings with the same quotes. `{{` is a brace of the text.
+func mojoBlankText(src []byte) (out, code []byte) {
+	out = append(out, src...)
+	code = append(code, src...)
+	blank := func(from, to int) {
+		for i := from; i < to && i < len(src); i++ {
+			if src[i] != '\n' && src[i] != '\r' {
+				out[i], code[i] = ' ', ' '
+			}
+		}
+	}
+	quotes := func(i int) int {
+		if i+2 < len(src) && src[i+1] == src[i] && src[i+2] == src[i] {
+			return 3
+		}
+		return 1
+	}
+	var text func(i int) int
+
+	// expression blanks an expression in out only. It returns the offset of
+	// its `}`, or of the line break that ends an unfinished one.
+	expression := func(i int, oneLine bool) int {
+		for depth := 0; i < len(src); {
+			switch c := src[i]; {
+			case c == '"' || c == '\'':
+				i = text(i)
+				continue
+			case c == '\n' && oneLine, c == '}' && depth == 0:
+				return i
+			case c == '{':
+				depth++
+			case c == '}':
+				depth--
+			}
+			if src[i] != '\n' && src[i] != '\r' {
+				out[i] = ' '
+			}
+			i++
+		}
+		return i
+	}
+
+	// text blanks the string that opens at i and returns the offset after it.
+	// Without a closing quote, a string of one line ends with its line.
+	text = func(i int) int {
+		quote, n, template := src[i], quotes(i), isMojoTemplate(src, i)
+		blank(i, i+n)
+		for i += n; i < len(src); {
+			switch c := src[i]; {
+			case c == '\\' && !(template && i+1 < len(src) && src[i+1] == '{'):
+				blank(i, i+2)
+				i += 2
+			case c == '\n' && n == 1:
+				return i
+			case c == quote && (n == 1 || quotes(i) == 3):
+				blank(i, i+n)
+				return i + n
+			case c == '{' && template && (i+1 == len(src) || src[i+1] != '{'):
+				out[i] = ' '
+				i = expression(i+1, n == 1)
+				if i < len(src) && src[i] == '}' {
+					out[i] = ' '
+					i++
+				}
+			case c == '{' && template:
+				blank(i, i+2)
+				i += 2
+			default:
+				blank(i, i+1)
+				i++
+			}
+		}
+		return len(src)
+	}
+
+	for i := 0; i < len(src); {
+		switch src[i] {
+		case '#':
+			start := i
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			blank(start, i)
+		case '"', '\'':
+			i = text(i)
+		default:
+			i++
+		}
+	}
+	return out, code
+}
+
+// isMojoTemplate reports whether the quote at offset at opens a t-string: its
+// prefix is a t, with an r before or after it in a raw one, in any case.
+func isMojoTemplate(src []byte, at int) bool {
+	start := at
+	for start > 0 && at-start < 3 && (src[start-1] == '_' || src[start-1] >= '0' && src[start-1] <= '9' ||
+		src[start-1] >= 'A' && src[start-1] <= 'Z' || src[start-1] >= 'a' && src[start-1] <= 'z') {
+		start--
+	}
+	switch strings.ToLower(string(src[start:at])) {
+	case "t", "rt", "tr":
+		return true
+	}
+	return false
 }
 
 // mojoFuncEnd returns the last line of the function declared on line start. Its

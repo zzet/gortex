@@ -178,6 +178,38 @@ func TestMojoExtractor_FunctionsOfOneName(t *testing.T) {
 `))
 }
 
+func TestMojoExtractor_TemplateStrings(t *testing.T) {
+	assert.Equal(t, []string{
+		"name 1-19", "after 21-22",
+		"name -> String@2", "name -> repr@2", "name -> repr@2", "name -> Int@2",
+		"name -> outer@3", "name -> inner@3", "name -> quoted@3",
+		"name -> raw@4", "name -> raw@5", "name -> set@6",
+		"name -> several@9", "name -> last@19", "after -> done@22",
+	}, mojoFacts(t, `def name():
+    a = String(t"text(1) [{repr(Self.dtype)}, {repr(Int(Self.length))}] text(2)")
+    b = t"{outer(t"text(3) {inner("text(4) }")}", 'text(5)')} text(6) {x} ({quoted(1)})"
+    c = rt"text(7)\{raw(1)}"
+    d = Tr'text(8) {raw(2)}'
+    e = t"{{text(9)}} {set({1, 2})} \" {{{x}}} text(10)"
+    f = t"""
+text(11)
+{several(
+1)}
+def text():
+"""
+    g = "{text(12)}"
+    h = r"{text(13)}"
+    i = list"{text(14)}"
+    j = t"{x
+    k = t"{"
+    l = t"{text
+    last(1)
+
+def after():
+    done(1)
+`))
+}
+
 func TestMojoExtractor_LocalFunctions(t *testing.T) {
 	res, err := NewMojoExtractor().Extract("a.mojo", []byte(`def outer():
     def inner[n: Int]():
