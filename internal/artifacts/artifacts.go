@@ -472,11 +472,13 @@ func scanReferences(data []byte, nameIndex map[string][]SymbolInfo) []string {
 			cand := cands[0]
 			// A short ordinary word needs evidence tying the mention to
 			// its sole candidate; bare backticks are not enough.
-			if isOrdinaryWord(name) && len(name) <= shortOrdinaryNameMaxLen &&
-				!qualified[name] && !called[name] &&
-				!(cand.Owner != "" && present[cand.Owner]) &&
-				!mentionsFile(text, cand.FilePath) {
-				continue
+			if isOrdinaryWord(name) && len(name) <= shortOrdinaryNameMaxLen {
+				evidenced := qualified[name] || called[name] ||
+					(cand.Owner != "" && present[cand.Owner]) ||
+					mentionsFile(text, cand.FilePath)
+				if !evidenced {
+					continue
+				}
 			}
 			hits[cand.ID] = true
 			continue
