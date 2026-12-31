@@ -146,6 +146,76 @@ func TestFailedRepoRetryRecoversPanicAndStopsRetrying(t *testing.T) {
 	assert.NotContains(t, gortexmcp.RepoUnavailableSuggestion(load), "will retry")
 }
 
+// A transient failure that never clears stops after maxTransientRepoRetries
+// attempts instead of retrying for the rest of the process, and guidance stops
+// promising another background retry. One that clears resets the count, so a
+// later run of failures gets the full budget again.
+func TestFailedRepoRetryBoundsTransientFailures(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "repo")
+	var mu sync.Mutex
+	calls := 0
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		mu.Lock()
+		calls = call
+		mu.Unlock()
+		return "reconcile", walRefusal(entry)
+	})
+
+	runWarmup(t, context.Background(), f)
+	repoPath := f.repos["repo"]
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, nil, zap.NewNop(), []time.Duration{time.Millisecond})
+	require.NoError(t, ctx.Err(), "the loop must exit after bounding transient failures")
+
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	assert.Equal(t, 2+maxTransientRepoRetries, gotCalls, "two warmup attempts plus the bounded background retries")
+	load, ok := f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadFailed, load.State)
+	assert.True(t, load.RetryStopped)
+	assert.NotContains(t, gortexmcp.RepoUnavailableSuggestion(load), "will retry")
+}
+
+// A transient failure that recovers resets its attempt count, so the next run
+// of failures gets the full budget rather than the attempts already spent.
+func TestFailedRepoRetryResetsTransientCountAfterRecovery(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "repo")
+	var mu sync.Mutex
+	calls := 0
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		mu.Lock()
+		calls = call
+		n := calls
+		mu.Unlock()
+		// The fourth background attempt (call 6: two warmup, then four retries)
+		// recovers; everything after it fails again.
+		if n == 6 {
+			return real(ctx)
+		}
+		return "reconcile", walRefusal(entry)
+	})
+
+	runWarmup(t, context.Background(), f)
+	repoPath := f.repos["repo"]
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, nil, zap.NewNop(), []time.Duration{time.Millisecond})
+	require.NoError(t, ctx.Err(), "the loop must exit after the second run of failures is bounded")
+
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	assert.Equal(t, 6+maxTransientRepoRetries, gotCalls, "recovery resets the count, so the next run gets the full budget")
+	load, ok := f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadFailed, load.State)
+	assert.True(t, load.RetryStopped)
+}
+
 // Non-transient failures (e.g. parse/permission errors) stop after
 // maxNonTransientRepoRetries attempts instead of retrying every minute forever,
 // and guidance stops promising another background retry.
