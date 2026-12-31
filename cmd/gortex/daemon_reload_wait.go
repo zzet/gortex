@@ -71,6 +71,16 @@ func repoNotReady(repo daemon.TrackedRepoStatus) *reloadNotReady {
 	if name == "" {
 		name = repo.Prefix
 	}
+	if repo.Missing {
+		reason := repo.LoadReason
+		if reason == "" {
+			reason = repo.StateReason
+		}
+		if reason == "" {
+			reason = "checkout is missing on disk"
+		}
+		return &reloadNotReady{failed: true, reason: fmt.Sprintf("%s: %s", name, reason)}
+	}
 	if repo.LoadState == daemon.RepoStateFailed || repo.State == daemon.RepoStateFailed || repo.IndexDegraded {
 		reason := repo.LoadReason
 		if reason == "" {
@@ -107,11 +117,34 @@ func waitForReloadReady(out io.Writer, wait time.Duration, scope string) error {
 	deadline := time.Now().Add(wait)
 	var last *reloadNotReady
 	for {
-		st, err := fetchDaemonStatusForCLI()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		timeout := remaining
+		if controlTimeout := daemon.ControlTimeoutFor(daemon.ControlStatus); controlTimeout > 0 && timeout > controlTimeout {
+			timeout = controlTimeout
+		}
+		st, err := fetchDaemonStatusWithTimeout(timeout)
 		if err != nil {
+			if !time.Now().Before(deadline) {
+				last = &reloadNotReady{reason: err.Error()}
+				break
+			}
 			return fmt.Errorf("reload applied, but status failed: %w", err)
 		}
 		pending := reloadScopeReady(st, scope)
+		if !time.Now().Before(deadline) {
+			if pending != nil {
+				if pending.failed {
+					return fmt.Errorf("reload applied, but indexing failed: %s", pending.reason)
+				}
+				last = pending
+			} else {
+				last = &reloadNotReady{reason: "status returned after wait deadline"}
+			}
+			break
+		}
 		if pending == nil {
 			fmt.Fprintln(out, "[gortex daemon] ready")
 			return nil
@@ -125,5 +158,9 @@ func waitForReloadReady(out io.Writer, wait time.Duration, scope string) error {
 		}
 		time.Sleep(min(loadingWaitPoll, time.Until(deadline)))
 	}
-	return fmt.Errorf("reload applied, but %s was not ready after %s: %s", what, wait.Round(time.Second), last.reason)
+	reason := "deadline exceeded"
+	if last != nil {
+		reason = last.reason
+	}
+	return fmt.Errorf("reload applied, but %s was not ready after %s: %s", what, wait.Round(time.Second), reason)
 }

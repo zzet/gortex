@@ -1942,37 +1942,56 @@ func runDaemonReload(cmd *cobra.Command, _ []string) error {
 	if !resp.OK {
 		return fmt.Errorf("reload rejected: %s %s", resp.ErrorCode, resp.ErrorMsg)
 	}
-	if err := writeReloadResult(cmd.ErrOrStderr(), resp.Result); err != nil {
+	result, err := decodeReloadResult(resp.Result)
+	if err != nil {
 		return err
 	}
+	writeReloadSummary(cmd.ErrOrStderr(), result)
 	if daemonReloadWait <= 0 {
 		return nil
+	}
+	if daemonReloadScope == "" && len(result.Errors) > 0 {
+		return fmt.Errorf("reload applied, but repository errors occurred: %s", strings.Join(result.Errors, "; "))
 	}
 	return waitForReloadReady(cmd.ErrOrStderr(), daemonReloadWait, daemonReloadScope)
 }
 
-func writeReloadResult(out io.Writer, raw json.RawMessage) error {
-	var result struct {
-		Added     int      `json:"added"`
-		Removed   int      `json:"removed"`
-		Pending   int      `json:"pending"`
-		Refreshed int      `json:"refreshed"`
-		Errors    []string `json:"errors"`
-	}
+type reloadResult struct {
+	Added     int      `json:"added"`
+	Removed   int      `json:"removed"`
+	Pending   int      `json:"pending"`
+	Refreshed int      `json:"refreshed"`
+	Errors    []string `json:"errors"`
+}
+
+func decodeReloadResult(raw json.RawMessage) (reloadResult, error) {
+	var result reloadResult
 	if len(raw) != 0 {
 		if err := json.Unmarshal(raw, &result); err != nil {
-			return fmt.Errorf("decode reload result: %w", err)
+			return result, fmt.Errorf("decode reload result: %w", err)
 		}
 	}
+	return result, nil
+}
+
+func writeReloadResult(out io.Writer, raw json.RawMessage) error {
+	result, err := decodeReloadResult(raw)
+	if err != nil {
+		return err
+	}
+	writeReloadSummary(out, result)
+	return nil
+}
+
+func writeReloadSummary(out io.Writer, result reloadResult) {
 	if result.Pending == 0 && len(result.Errors) == 0 {
 		fmt.Fprintln(out, "[gortex daemon] reloaded")
-		return nil
+		return
 	}
 	fmt.Fprintf(out, "[gortex daemon] reload applied but needs attention (pending: %d, repository errors: %d). Check `gortex status`.\n", result.Pending, len(result.Errors))
 	for _, message := range result.Errors {
 		fmt.Fprintln(out, "[gortex daemon]", message)
 	}
-	return nil
 }
 
 func runDaemonStatus(cmd *cobra.Command, _ []string) error {
@@ -2059,16 +2078,24 @@ func fetchDaemonStatusForCLI() (daemon.StatusResponse, error) {
 // by a wide margin on a large store, so that request waits without a bound —
 // the user asked for the scan and is watching it happen.
 func fetchDaemonStatusWithOptions(params daemon.StatusParams) (daemon.StatusResponse, error) {
+	timeout := daemon.ControlTimeoutFor(daemon.ControlStatus)
+	if params.Exact {
+		timeout = 0
+	}
+	return fetchDaemonStatusCall(params, timeout)
+}
+
+func fetchDaemonStatusWithTimeout(timeout time.Duration) (daemon.StatusResponse, error) {
+	return fetchDaemonStatusCall(daemon.StatusParams{}, timeout)
+}
+
+func fetchDaemonStatusCall(params daemon.StatusParams, timeout time.Duration) (daemon.StatusResponse, error) {
 	var st daemon.StatusResponse
 	c, err := daemonControlClient()
 	if err != nil {
 		return st, err
 	}
 	defer c.Close()
-	timeout := daemon.ControlTimeoutFor(daemon.ControlStatus)
-	if params.Exact {
-		timeout = 0
-	}
 	resp, err := c.ControlWithTimeout(daemon.ControlStatus, params, timeout)
 	if err != nil {
 		return st, err
