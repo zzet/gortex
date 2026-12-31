@@ -473,3 +473,101 @@ func TestFnValueSaveReadsImportsOnce(t *testing.T) {
 		})
 	}
 }
+
+// An unexported declaration in another Go package is neither a target nor a
+// competing definition for a method in the caller's own package.
+func TestCallbackGateGoUnexportedNamesStayInPackage(t *testing.T) {
+	const file = "r/shop/shop.go"
+	const from = file + "::show"
+	for _, tc := range []struct {
+		name, other, imported string
+		local                 bool
+	}{
+		{"label", "r/store/store.go", "r/store/store.go", false},
+		{"étiquette", "s/store/store.go", "s/store/store.go", false},
+		{"_label", "", "external::time", false},
+		{"label", "r/store/store.go", "r/store/store.go", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			other := tc.other + "::Box." + tc.name
+			if tc.other == "" {
+				other = "r::stdlib::time::" + tc.name
+			}
+			local := "r/shop/item.go::Item." + tc.name
+			g.AddNode(&graph.Node{ID: other, Name: tc.name, Kind: graph.KindMethod, Language: "go", FilePath: tc.other})
+			if tc.local {
+				g.AddNode(&graph.Node{ID: local, Name: tc.name, Kind: graph.KindMethod, Language: "go", FilePath: "r/shop/item.go"})
+			}
+			g.AddEdge(&graph.Edge{From: file, To: tc.imported, Kind: graph.EdgeImports, FilePath: file, Line: 3})
+			g.AddEdge(ungatedFnValueCandidateEdge(from, tc.name, file, 7))
+			ResolveFnValueCallbacks(g)
+			assert.Nil(t, boundCallbackEdge(g, from, other))
+			assert.Equal(t, tc.local, boundCallbackEdge(g, from, local) != nil)
+		})
+	}
+}
+
+// A compiler-bound candidate is no longer a placeholder, including on paths
+// which read all outgoing references instead of FnValuePlaceholderEdges.
+func TestCallbackGateGoFieldAlreadyResolved(t *testing.T) {
+	const file = "r/shop/shop.go"
+	const from, fn = file + "::show", file + "::label"
+	for name, g := range map[string]graph.Store{"memory": graph.New(), "sqlite": openFnValueProjectionSQLite(t, "field")} {
+		t.Run(name, func(t *testing.T) {
+			field := fnValueCandidateEdge(from, "label", file, 7)
+			field.To, field.Origin, field.Confidence = file+"::Item.label", graph.OriginLSPResolved, 1
+			field.Meta["semantic_source"] = "go-types"
+			g.AddBatch([]*graph.Node{
+				{ID: from, Name: "show", Kind: graph.KindFunction, FilePath: file, RepoPrefix: "r"},
+				{ID: fn, Name: "label", Kind: graph.KindFunction, FilePath: file, RepoPrefix: "r"},
+				{ID: field.To, Name: "label", Kind: graph.KindField, FilePath: file, RepoPrefix: "r"},
+			}, []*graph.Edge{field})
+			assert.Zero(t, ResolveFnValueCallbacksScoped(g, map[string]bool{"r": true}))
+			assert.Zero(t, ResolveFnValueCallbacksForFiles(g, []string{file}, nil))
+			assert.Zero(t, ResolveFnValuesAgain(g, map[string]map[string]struct{}{from: {"label": {}}}))
+			assert.Empty(t, g.GetInEdges(fn))
+		})
+	}
+}
+
+// An external Go test imports the package next to it. Sharing a directory
+// still does not give it access to private methods.
+func TestCallbackGateGoPrivateMethodNextToExternalTest(t *testing.T) {
+	const file = "r/p/export_test.go"
+	const target = "r/p/p.go::Box.label"
+	for _, pkg := range []string{"p", "p_test"} {
+		t.Run(pkg, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: file, Name: "export_test.go", Kind: graph.KindFile, FilePath: file, Meta: map[string]any{graph.MetaGoPackage: pkg}})
+			g.AddNode(&graph.Node{ID: target, Name: "label", Kind: graph.KindMethod, FilePath: "r/p/p.go", Meta: map[string]any{graph.MetaGoPackage: "p"}})
+			g.AddEdge(&graph.Edge{From: file, To: "r/p/p.go", Kind: graph.EdgeImports, FilePath: file, Line: 3})
+			g.AddEdge(ungatedFnValueCandidateEdge(file+"::show", "label", file, 7))
+			ResolveFnValueCallbacks(g)
+			assert.Equal(t, pkg == "p", boundCallbackEdge(g, file+"::show", target) != nil)
+		})
+	}
+}
+
+// A checkout indexed before the visibility check may still have a private
+// registration. A save must not republish it from the prior.
+func TestCallbackGateGoPrivateImportPrior(t *testing.T) {
+	const file, dep = "r/p/p.go", "r/q/q.go"
+	const from, target = file + "::use", dep + "::Box.label"
+	g := graph.New()
+	caller := &graph.Node{ID: from, Name: "use", Kind: graph.KindFunction, FilePath: file}
+	g.AddNode(caller)
+	g.AddNode(&graph.Node{ID: file, Name: "p.go", Kind: graph.KindFile, FilePath: file})
+	g.AddNode(&graph.Node{ID: target, Name: "label", Kind: graph.KindMethod, FilePath: dep})
+	g.AddEdge(&graph.Edge{From: file, To: dep, Kind: graph.EdgeImports, FilePath: file, Line: 3})
+	g.AddEdge(ungatedFnValueCandidateEdge(from, "label", file, 7))
+	rows := g.GetOutEdgesByNodeIDs([]string{file, from})
+	rows[from] = append(rows[from], &graph.Edge{
+		From: from, To: target, Kind: graph.EdgeReferences, FilePath: file, Line: 7,
+		Meta: map[string]any{"via": "callback_registration", "fn_value_name": "label"},
+	})
+	prior := NewFnValuePrior()
+	prior.AddFile(file, []*graph.Node{caller}, rows)
+	require.Zero(t, ResolveFnValueCallbacksForFiles(g, []string{file}, prior))
+	require.Empty(t, g.GetInEdges(target))
+}

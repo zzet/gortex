@@ -8,6 +8,45 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+// Only an unchanged file can rely on the distance from field to method.
+func TestFnValuePriorMethodValueOffset(t *testing.T) {
+	const file, from, method = "p.go", "p.go::show", "p.go::Box.Weight"
+	nodes := []*graph.Node{
+		{ID: from, Kind: graph.KindFunction, Name: "show", FilePath: file},
+		{ID: method, Kind: graph.KindMethod, Name: "Weight", FilePath: file},
+	}
+	candidate := func() *graph.Edge {
+		return &graph.Edge{
+			From: from, To: graph.FnValuePlaceholderMarker + "Weight", Kind: graph.EdgeReferences, FilePath: file, Line: 5,
+			Meta: map[string]any{"via": fnValueCandidateVia, metaFnValueName: "Weight"},
+		}
+	}
+	g := graph.New()
+	checked := candidate()
+	checked.Meta["fn_value_offset"] = int64(2)
+	g.AddBatch(nodes, []*graph.Edge{checked})
+	require.Equal(t, 1, ResolveFnValueCallbacks(g))
+	t.Run("standing", func(t *testing.T) {
+		prior := NewFnValuePrior()
+		prior.AddFile("other.go", nil, nil)
+		require.Zero(t, resolveFnValueCallbacksWithPrior(g, nil, prior))
+		refs := g.GetInEdges(method)
+		require.Len(t, refs, 1)
+		require.Equal(t, 7, refs[0].Line)
+	})
+	t.Run("reparsed", func(t *testing.T) {
+		prior := NewFnValuePrior()
+		prior.AddFile(file, nodes, g.GetOutEdgesByNodeIDs([]string{from}))
+		fresh := graph.New()
+		fresh.AddBatch(nodes, []*graph.Edge{candidate()})
+		require.Equal(t, 1, ResolveFnValueCallbacksForFiles(fresh, []string{file}, prior))
+		refs := fresh.GetInEdges(method)
+		require.Len(t, refs, 1)
+		require.Equal(t, 5, refs[0].Line)
+		require.NotContains(t, refs[0].Meta, "fn_value_offset")
+	})
+}
+
 // A candidate whose registration gave way to a promoted read in the prior is
 // reused while the read is there, and resolved once it is gone.
 func TestFnValuePriorResolvesOnceThePromotedReadIsGone(t *testing.T) {

@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"go/token"
 	"slices"
 	"strings"
 
@@ -45,9 +46,10 @@ func goImportFoldersKey(folders []string) string { return strings.Join(folders, 
 // save hands over the rows it has read (goPackagesFromRows); otherwise the rows
 // of all files that need it are read together, on first use.
 type fnValueGoPackages struct {
-	g       graph.Store
-	files   []string
-	folders map[string][]string
+	g        graph.Store
+	files    []string
+	folders  map[string][]string
+	packages map[string]string
 }
 
 func newFnValueGoPackages(g graph.Store, candidates []*graph.Edge) *fnValueGoPackages {
@@ -105,16 +107,45 @@ func (p *fnValueGoPackages) importsPackageOf(file string, n *graph.Node) bool {
 	})
 }
 
+// An external test package can share its directory with the package it
+// imports. Consult the package clauses only for that case, once per file.
+func (p *fnValueGoPackages) samePackage(file string, n *graph.Node) bool {
+	if n.FilePath == "" || filePathDir(n.FilePath) != filePathDir(file) {
+		return false
+	}
+	if !strings.HasSuffix(file, "_test.go") && !strings.HasSuffix(n.FilePath, "_test.go") {
+		return true
+	}
+	pkg, ok := p.packages[file]
+	if !ok {
+		if p.packages == nil {
+			p.packages = make(map[string]string)
+		}
+		pkg = nodeGoPackage(p.g.GetNode(file))
+		p.packages[file] = pkg
+	}
+	return !goPackagesConflict(pkg, nodeGoPackage(n))
+}
+
 // resolve returns the function or method called name that a selector in the
 // capturing file can mean: the only one of the file's repository and of the
 // packages the file imports, if its package is the file's own or an imported
 // one. A name in another repository that isn't imported decides nothing; one in
 // a dependency does, or more field reads would pass for the only method left.
 func (p *fnValueGoPackages) resolve(edge *graph.Edge, name string, memo map[string][]*graph.Node) string {
+	exported := token.IsExported(name)
+	dir := filePathDir(edge.FilePath)
+	local := func(n *graph.Node) bool {
+		return n.FilePath != "" && filePathDir(n.FilePath) == dir
+	}
 	reachable := func(n *graph.Node) bool {
-		return n.FilePath != "" && filePathDir(n.FilePath) == filePathDir(edge.FilePath) || p.importsPackageOf(edge.FilePath, n)
+		return local(n) || exported && p.importsPackageOf(edge.FilePath, n)
 	}
 	only, overloaded := onlyDeclaration(findNodesByNameMemo(p.g, name, memo), func(n *graph.Node) bool {
+		// An inaccessible declaration cannot even make a local one ambiguous.
+		if !exported && !p.samePackage(edge.FilePath, n) {
+			return true
+		}
 		foreign := n.RepoPrefix != "" && !strings.HasPrefix(edge.FilePath, n.RepoPrefix+"/")
 		return isFileLocalLinkage(n) || foreign && (n.FilePath == "" || !reachable(n))
 	})

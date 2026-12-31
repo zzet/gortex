@@ -72,6 +72,20 @@ func resolveFnValueCallbacks(g graph.Store, scope map[string]bool) int {
 	return resolveFnValueCallbacksWithPrior(g, scope, nil)
 }
 
+// A compiler use can claim the placeholder, retaining its capture metadata
+// for FnValuePrior. Only a still-unresolved candidate is ours to bind.
+func pendingFnValueName(edge *graph.Edge) string {
+	if edge == nil || edge.Kind != graph.EdgeReferences || edge.Meta["via"] != fnValueCandidateVia ||
+		!graph.IsFnValuePlaceholder(edge.To) || edge.Meta["fn_value_field"] == true {
+		return ""
+	}
+	name, _ := edge.Meta[metaFnValueName].(string)
+	if isFnValueNonTarget(name) {
+		return ""
+	}
+	return name
+}
+
 // resolveFnValueCallbacksWithPrior is resolveFnValueCallbacks that republishes
 // the prior registrations of every candidate a save cannot have moved
 // (FnValuePrior) instead of resolving it again.
@@ -85,17 +99,9 @@ func resolveFnValueCallbacksWithPrior(g graph.Store, scope map[string]bool, prio
 	// same candidate order feed both the compact and compatibility paths.
 	var candidates []*graph.Edge
 	collect := func(edge *graph.Edge) {
-		if edge == nil || edge.Meta == nil {
-			return
+		if pendingFnValueName(edge) != "" {
+			candidates = append(candidates, edge)
 		}
-		if via, _ := edge.Meta["via"].(string); via != fnValueCandidateVia {
-			return
-		}
-		name, _ := edge.Meta[metaFnValueName].(string)
-		if name == "" || isFnValueNonTarget(name) {
-			return
-		}
-		candidates = append(candidates, edge)
 	}
 	if scope == nil {
 		// The gate needs only the placeholders parked in the fn-value namespace,
@@ -115,9 +121,7 @@ func resolveFnValueCallbacksWithPrior(g graph.Store, scope map[string]bool, prio
 				continue
 			}
 			for _, edge := range g.GetRepoEdges(prefix) {
-				if edge != nil && edge.Kind == graph.EdgeReferences {
-					collect(edge)
-				}
+				collect(edge)
 			}
 		}
 	}
@@ -229,6 +233,10 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				MetaSynthesizedBy: SynthFnValueCallback,
 				MetaProvenance:    ProvenanceHeuristic,
 			}
+			offset, _ := metaIntValue(edge.Meta["fn_value_offset"])
+			if offset > 0 {
+				meta["fn_value_offset"] = offset
+			}
 			if form != "" {
 				meta["fn_ref_form"] = form
 			}
@@ -240,7 +248,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				To:              target,
 				Kind:            graph.EdgeReferences,
 				FilePath:        edge.FilePath,
-				Line:            edge.Line,
+				Line:            edge.Line + offset,
 				Confidence:      conf,
 				ConfidenceLabel: graph.ConfidenceLabelFor(graph.EdgeReferences, conf),
 				Origin:          origin,
