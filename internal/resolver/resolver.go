@@ -5307,7 +5307,8 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 	// just their entries (identical to the whole-graph build's).
 	callerFiles := make([]string, 0, len(jobs))
 	for i := range jobs {
-		if file := r.edgeCallerFile(jobs[i].edge); file != "" {
+		// targetImportReachable needs no closure for a Solidity file.
+		if file := r.edgeCallerFile(jobs[i].edge); file != "" && !strings.HasSuffix(file, ".sol") {
 			callerFiles = append(callerFiles, file)
 		}
 	}

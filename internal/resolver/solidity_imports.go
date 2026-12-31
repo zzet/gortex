@@ -242,25 +242,6 @@ func (cr *CrossRepoResolver) solidityFileHasUnresolvedImport(filePath string) bo
 	return hasUnresolved
 }
 
-// resolveSolidityExternalImport resolves a stored `external::<path>` import
-// edge target from a `.sol` file to its in-repo file node ID when that file
-// now exists in the graph (e.g. upgraded stores or files added after an
-// importer was first indexed).
-func (r *Resolver) resolveSolidityExternalImport(from, to string) string {
-	if !strings.HasSuffix(from, ".sol") {
-		return ""
-	}
-	ext, ok := strings.CutPrefix(to, "external::")
-	if !ok {
-		return ""
-	}
-	repo := ""
-	if n := r.requireGetNode(from); n != nil {
-		repo = n.RepoPrefix
-	}
-	return r.resolveSolidityImport(from, repo, ext)
-}
-
 func (r *Resolver) resolveSolidityImportTarget(fromFile, repo, target string) string {
 	if target == "" {
 		return ""
