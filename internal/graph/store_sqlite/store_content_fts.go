@@ -138,6 +138,48 @@ func (s *Store) ContentRepoHasRows(repoPrefix string) (bool, error) {
 	return exists, err
 }
 
+// ContentBodies implements graph.ContentBodyReader: full stored bodies
+// for the given chunk node IDs in the current generation, read point-wise
+// instead of streaming the whole content index. Unknown IDs are absent.
+func (s *Store) ContentBodies(nodeIDs []string) (map[string]string, error) {
+	out := make(map[string]string, len(nodeIDs))
+	if len(nodeIDs) == 0 || s.db == nil {
+		return out, nil
+	}
+	const chunkSize = 500
+	for i := 0; i < len(nodeIDs); i += chunkSize {
+		chunk := nodeIDs[i:min(i+chunkSize, len(nodeIDs))]
+		query := `SELECT content_fts.node_id, content_fts.body
+FROM content_fts
+JOIN content_fts_rowid
+  ON content_fts_rowid.fts_rowid = content_fts.rowid AND content_fts_rowid.view_gen = ?
+WHERE content_fts.node_id IN (` + inPlaceholders(len(chunk)) + `)`
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, s.viewGen)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, body string
+			if err := rows.Scan(&id, &body); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = body
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // WipeContentFileInRepo removes ONE file's content rows scoped to a repo —
 // the crash-safe full-index sibling of WipeContentFile (which keys on
 // file_path alone and so would clobber a same-named file in another repo).
