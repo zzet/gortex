@@ -1,0 +1,129 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/pathkey"
+)
+
+// reloadNotReady is why a scope is not ready yet, or why it never will be.
+type reloadNotReady struct {
+	// failed is an indexing failure: waiting longer cannot clear it.
+	failed bool
+	reason string
+}
+
+func (r reloadNotReady) Error() string { return r.reason }
+
+// reloadScopeReady reports whether the graph for scope is ready. An empty
+// scope is the whole workspace: every tracked repository. A scope that names
+// nothing is a failure, not something to keep waiting for.
+func reloadScopeReady(st daemon.StatusResponse, scope string) *reloadNotReady {
+	repos := reloadScopeRepos(st, scope)
+	if scope != "" && len(repos) == 0 {
+		return &reloadNotReady{failed: true, reason: fmt.Sprintf("no tracked repository matches %q", scope)}
+	}
+	var pending []string
+	for _, repo := range repos {
+		if reason := repoNotReady(repo); reason != nil {
+			if reason.failed {
+				return reason
+			}
+			pending = append(pending, reason.reason)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return &reloadNotReady{reason: strings.Join(pending, "; ")}
+}
+
+// reloadScopeRepos is the status rows the wait applies to: every tracked
+// repository, or the ones scope names by path or by name.
+func reloadScopeRepos(st daemon.StatusResponse, scope string) []daemon.TrackedRepoStatus {
+	if scope == "" {
+		return st.TrackedRepos
+	}
+	var matched []daemon.TrackedRepoStatus
+	for _, repo := range st.TrackedRepos {
+		if reloadRepoMatches(repo, scope) {
+			matched = append(matched, repo)
+		}
+	}
+	return matched
+}
+
+func reloadRepoMatches(repo daemon.TrackedRepoStatus, scope string) bool {
+	if repo.Path != "" && (pathkey.EqualPaths(repo.Path, scope) || pathkey.CanonicalHasPathPrefix(scope, repo.Path)) {
+		return true
+	}
+	return scope == repo.Name || scope == repo.Prefix
+}
+
+// repoNotReady says why one repository's graph is not ready to trust. A load
+// that ended in failure, or a degraded index, will not clear by waiting.
+func repoNotReady(repo daemon.TrackedRepoStatus) *reloadNotReady {
+	name := repo.Name
+	if name == "" {
+		name = repo.Prefix
+	}
+	if repo.LoadState == daemon.RepoStateFailed || repo.State == daemon.RepoStateFailed || repo.IndexDegraded {
+		reason := repo.LoadReason
+		if reason == "" {
+			reason = repo.StateReason
+		}
+		if reason == "" {
+			reason = repo.IndexHealthError
+		}
+		if reason == "" {
+			reason = "indexing failed"
+		}
+		return &reloadNotReady{failed: true, reason: fmt.Sprintf("%s: %s", name, reason)}
+	}
+	if repo.Loading || repo.Rebuilding || repo.Unloaded {
+		phase := repo.RebuildPhase
+		if phase == "" {
+			phase = "loading"
+		}
+		return &reloadNotReady{reason: fmt.Sprintf("%s: %s", name, phase)}
+	}
+	return nil
+}
+
+// waitForReloadReady polls the daemon until the graph for scope is ready or
+// the wait runs out. It returns only once the graph is ready; a timeout or an
+// indexing failure is returned as an error, which the command turns into a
+// nonzero exit.
+func waitForReloadReady(out io.Writer, wait time.Duration, scope string) error {
+	what := "every tracked repository"
+	if scope != "" {
+		what = scope
+	}
+	fmt.Fprintf(out, "[gortex daemon] waiting up to %s for %s to be ready\n", wait.Round(time.Second), what)
+	deadline := time.Now().Add(wait)
+	var last *reloadNotReady
+	for {
+		st, err := fetchDaemonStatusForCLI()
+		if err != nil {
+			return fmt.Errorf("reload applied, but status failed: %w", err)
+		}
+		pending := reloadScopeReady(st, scope)
+		if pending == nil {
+			fmt.Fprintln(out, "[gortex daemon] ready")
+			return nil
+		}
+		if pending.failed {
+			return fmt.Errorf("reload applied, but indexing failed: %s", pending.reason)
+		}
+		last = pending
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(min(loadingWaitPoll, time.Until(deadline)))
+	}
+	return fmt.Errorf("reload applied, but %s was not ready after %s: %s", what, wait.Round(time.Second), last.reason)
+}

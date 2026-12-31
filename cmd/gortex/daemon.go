@@ -111,6 +111,15 @@ var daemonReloadCmd = &cobra.Command{
 	RunE:  runDaemonReload,
 }
 
+// daemonReloadWait is how long `daemon reload` keeps asking after the reload
+// is applied, until the graph for the requested scope is ready. Zero, the
+// default, keeps the old behaviour: report and return at once.
+var daemonReloadWait time.Duration
+
+// daemonReloadScope limits that wait to one repository. Empty waits for every
+// tracked repository.
+var daemonReloadScope string
+
 // daemonStatusExact opts `daemon status` out of the maintained per-repo
 // counters and into a full recount. See the flag help for the cost.
 var daemonStatusExact bool
@@ -195,6 +204,12 @@ func init() {
 	daemonStatusCmd.Flags().StringVar(&daemonStatusFormat, "format", "text",
 		"output format: text (human tables) or json (the raw status payload, including the "+
 			"view-lifecycle counters). Not available with --watch")
+
+	daemonReloadCmd.Flags().DurationVar(&daemonReloadWait, "wait", 0,
+		"after applying the reload, wait up to this long for the graph to be ready "+
+			"(0 returns at once, as before). Exits 0 only once it is; a timeout or an indexing failure exits nonzero")
+	daemonReloadCmd.Flags().StringVar(&daemonReloadScope, "repo", "",
+		"with --wait, wait only for this repository (a path or a tracked name). Empty waits for every tracked repository")
 
 	daemonCmd.AddCommand(daemonStartCmd)
 	daemonCmd.AddCommand(daemonStopCmd)
@@ -1927,7 +1942,13 @@ func runDaemonReload(cmd *cobra.Command, _ []string) error {
 	if !resp.OK {
 		return fmt.Errorf("reload rejected: %s %s", resp.ErrorCode, resp.ErrorMsg)
 	}
-	return writeReloadResult(cmd.ErrOrStderr(), resp.Result)
+	if err := writeReloadResult(cmd.ErrOrStderr(), resp.Result); err != nil {
+		return err
+	}
+	if daemonReloadWait <= 0 {
+		return nil
+	}
+	return waitForReloadReady(cmd.ErrOrStderr(), daemonReloadWait, daemonReloadScope)
 }
 
 func writeReloadResult(out io.Writer, raw json.RawMessage) error {
