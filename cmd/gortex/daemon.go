@@ -1953,18 +1953,24 @@ func runDaemonReload(cmd *cobra.Command, _ []string) error {
 	if daemonReloadScope == "" && len(result.Errors) > 0 {
 		return fmt.Errorf("reload applied, but repository errors occurred: %s", strings.Join(result.Errors, "; "))
 	}
-	if matched := matchingReloadErrors(result.Errors, daemonReloadScope, nil); len(matched) > 0 {
+	if matched := matchingStructuredReloadErrors(result.ErrorDetails, daemonReloadScope, nil); len(matched) > 0 {
 		return fmt.Errorf("reload applied, but repository errors occurred for %s: %s", daemonReloadScope, strings.Join(matched, "; "))
 	}
-	return waitForReloadReady(cmd.ErrOrStderr(), daemonReloadWait, daemonReloadScope, result.Errors)
+	return waitForReloadReady(cmd.ErrOrStderr(), daemonReloadWait, daemonReloadScope, result)
+}
+
+type daemonReloadError struct {
+	Repo    string `json:"repo,omitempty"`
+	Message string `json:"message"`
 }
 
 type daemonReloadResult struct {
-	Added     int      `json:"added"`
-	Removed   int      `json:"removed"`
-	Pending   int      `json:"pending"`
-	Refreshed int      `json:"refreshed"`
-	Errors    []string `json:"errors"`
+	Added        int                 `json:"added"`
+	Removed      int                 `json:"removed"`
+	Pending      int                 `json:"pending"`
+	Refreshed    int                 `json:"refreshed"`
+	Errors       []string            `json:"errors"`
+	ErrorDetails []daemonReloadError `json:"error_details,omitempty"`
 }
 
 func decodeReloadResult(raw json.RawMessage) (daemonReloadResult, error) {

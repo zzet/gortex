@@ -136,6 +136,46 @@ func TestDaemonReloadWaitRespectsReloadErrorsByScope(t *testing.T) {
 
 	err = runReloadWaitTest(t, spacedCtrl, time.Second, "/work/app")
 	require.NoError(t, err)
+
+	// Admitted repository names containing colons keep their full identity both
+	// for legacy error strings (matched against known repos) and for structured
+	// error_details responses.
+	const colonReason = "read tracking intents of team:app: temporary catalog error"
+	colonRepos := []daemon.TrackedRepoStatus{
+		{Prefix: "team:app", Name: "team:app", Path: "/work/team:app"},
+		{Prefix: "team", Name: "team", Path: "/work/team"},
+	}
+	legacyColonCtrl := &reloadStatusTestController{
+		reloadResult: json.RawMessage(`{"errors":["` + colonReason + `"]}`),
+		status:       daemon.StatusResponse{TrackedRepos: colonRepos},
+	}
+	err = runReloadWaitTest(t, legacyColonCtrl, time.Second, "team:app")
+	require.ErrorContains(t, err, colonReason)
+
+	err = runReloadWaitTest(t, legacyColonCtrl, time.Second, "/work/team:app")
+	require.ErrorContains(t, err, colonReason)
+
+	err = runReloadWaitTest(t, legacyColonCtrl, time.Second, "team")
+	require.NoError(t, err)
+
+	err = runReloadWaitTest(t, legacyColonCtrl, time.Second, "/work/team")
+	require.NoError(t, err)
+
+	structuredColonCtrl := &reloadStatusTestController{
+		reloadResult: json.RawMessage(`{"errors":["` + colonReason + `"],"error_details":[{"repo":"team:app","message":"` + colonReason + `"}]}`),
+		status:       daemon.StatusResponse{TrackedRepos: colonRepos},
+	}
+	err = runReloadWaitTest(t, structuredColonCtrl, time.Second, "team:app")
+	require.ErrorContains(t, err, colonReason)
+
+	err = runReloadWaitTest(t, structuredColonCtrl, time.Second, "/work/team:app")
+	require.ErrorContains(t, err, colonReason)
+
+	err = runReloadWaitTest(t, structuredColonCtrl, time.Second, "team")
+	require.NoError(t, err)
+
+	err = runReloadWaitTest(t, structuredColonCtrl, time.Second, "/work/team")
+	require.NoError(t, err)
 }
 
 func TestDaemonReloadWaitBoundsDelayedStatusHandshake(t *testing.T) {

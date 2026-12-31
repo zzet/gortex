@@ -104,32 +104,80 @@ func repoNotReady(repo daemon.TrackedRepoStatus) *reloadNotReady {
 	return nil
 }
 
-// matchingReloadErrors returns reload error messages that pertain to scope
-// (or to any repository already matched for scope). Reload errors are formatted
-// like "read tracking intents of <prefix>: <reason>", "read checkout of <prefix>: ...",
-// "retire <prefix>: ...", or "<prefix>: <reason>".
-func matchingReloadErrors(reloadErrors []string, scope string, repos []daemon.TrackedRepoStatus) []string {
-	if scope == "" || len(reloadErrors) == 0 {
+// matchingStructuredReloadErrors returns error messages whose structured Repo
+// identifier matches scope or one of repos.
+func matchingStructuredReloadErrors(details []daemonReloadError, scope string, repos []daemon.TrackedRepoStatus) []string {
+	if scope == "" || len(details) == 0 {
 		return nil
 	}
 	var matched []string
-	for _, msg := range reloadErrors {
-		target := reloadErrorTarget(msg)
-		if target == "" {
+	for _, detail := range details {
+		if detail.Repo == "" {
 			continue
 		}
-		if target == scope {
-			matched = append(matched, msg)
+		if detail.Repo == scope {
+			matched = append(matched, detail.Message)
 			continue
 		}
 		for _, repo := range repos {
-			if reloadRepoMatches(repo, target) {
-				matched = append(matched, msg)
+			if reloadRepoMatches(repo, detail.Repo) {
+				matched = append(matched, detail.Message)
 				break
 			}
 		}
 	}
 	return matched
+}
+
+// matchingReloadErrors returns reload error messages that pertain to scope
+// (or to any repository already matched for scope). It prefers structured
+// ErrorDetails when present and falls back to matching the full admitted
+// repository identity inside legacy Errors strings.
+func matchingReloadErrors(result daemonReloadResult, scope string, repos []daemon.TrackedRepoStatus, allRepos []daemon.TrackedRepoStatus) []string {
+	if scope == "" {
+		return result.Errors
+	}
+	if len(result.ErrorDetails) > 0 {
+		var matched []string
+		for _, detail := range result.ErrorDetails {
+			if detail.Repo != "" {
+				if reloadErrorTargetMatches(detail.Repo, scope, repos) {
+					matched = append(matched, detail.Message)
+				}
+				continue
+			}
+			if target := reloadErrorTarget(detail.Message, allRepos); target != "" && reloadErrorTargetMatches(target, scope, repos) {
+				matched = append(matched, detail.Message)
+			}
+		}
+		return matched
+	}
+	if len(result.Errors) == 0 {
+		return nil
+	}
+	var matched []string
+	for _, msg := range result.Errors {
+		target := reloadErrorTarget(msg, allRepos)
+		if target == "" {
+			continue
+		}
+		if reloadErrorTargetMatches(target, scope, repos) {
+			matched = append(matched, msg)
+		}
+	}
+	return matched
+}
+
+func reloadErrorTargetMatches(target, scope string, repos []daemon.TrackedRepoStatus) bool {
+	if target == scope {
+		return true
+	}
+	for _, repo := range repos {
+		if reloadRepoMatches(repo, target) {
+			return true
+		}
+	}
+	return false
 }
 
 var reloadErrorPrefixes = []string{
@@ -142,25 +190,42 @@ var reloadErrorPrefixes = []string{
 	"recover ",
 }
 
-func reloadErrorTarget(msg string) string {
-	head, _, ok := strings.Cut(msg, ":")
+func reloadErrorTarget(msg string, knownRepos []daemon.TrackedRepoStatus) string {
+	trimmed := strings.TrimSpace(msg)
+	for _, verb := range reloadErrorPrefixes {
+		if rest, found := strings.CutPrefix(trimmed, verb); found {
+			trimmed = strings.TrimSpace(rest)
+			break
+		}
+	}
+	// Match the longest admitted repository identity first so names containing
+	// colons (e.g. "team:app") are not truncated at the first colon.
+	best := ""
+	for _, repo := range knownRepos {
+		for _, id := range []string{repo.Prefix, repo.Name} {
+			if id == "" || len(id) <= len(best) {
+				continue
+			}
+			if trimmed == id || strings.HasPrefix(trimmed, id+":") {
+				best = id
+			}
+		}
+	}
+	if best != "" {
+		return best
+	}
+	head, _, ok := strings.Cut(trimmed, ":")
 	if !ok {
 		return ""
 	}
-	head = strings.TrimSpace(head)
-	for _, verb := range reloadErrorPrefixes {
-		if target, found := strings.CutPrefix(head, verb); found {
-			return strings.TrimSpace(target)
-		}
-	}
-	return head
+	return strings.TrimSpace(head)
 }
 
 // waitForReloadReady polls the daemon until the graph for scope is ready or
 // the wait runs out. It returns only once the graph is ready; a timeout or an
 // indexing failure is returned as an error, which the command turns into a
 // nonzero exit.
-func waitForReloadReady(out io.Writer, wait time.Duration, scope string, reloadErrors []string) error {
+func waitForReloadReady(out io.Writer, wait time.Duration, scope string, result daemonReloadResult) error {
 	what := "every tracked repository"
 	if scope != "" {
 		what = scope
@@ -185,7 +250,7 @@ func waitForReloadReady(out io.Writer, wait time.Duration, scope string, reloadE
 			}
 			return fmt.Errorf("reload applied, but status failed: %w", err)
 		}
-		if matched := matchingReloadErrors(reloadErrors, scope, reloadScopeRepos(st, scope)); len(matched) > 0 {
+		if matched := matchingReloadErrors(result, scope, reloadScopeRepos(st, scope), st.TrackedRepos); len(matched) > 0 {
 			return fmt.Errorf("reload applied, but repository errors occurred for %s: %s", scope, strings.Join(matched, "; "))
 		}
 		pending := reloadScopeReady(st, scope)
