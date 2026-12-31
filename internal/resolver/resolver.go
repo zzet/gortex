@@ -969,6 +969,11 @@ type Resolver struct {
 	// contract. Set via SetPathAliasResolver before ResolveAll runs.
 	pathAlias PathAliasResolver
 
+	// solidityRemap, when non-nil, rewrites a non-relative Solidity import
+	// specifier using `remappings.txt` and `foundry.toml`. See
+	// solidity_imports.go for the contract.
+	solidityRemap SolidityRemappingResolver
+
 	nuxtAutoImport NuxtAutoImportResolver
 
 	// workspaceMembers, when non-nil, maps a file path to the

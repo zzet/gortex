@@ -582,6 +582,12 @@ type Indexer struct {
 	npmAliasOnce sync.Once
 	npmAlias     *npmAliasIndex
 
+	solidityRemapMu     sync.Mutex
+	solidityRemapRef    *contentSourceRef
+	solidityRemapRoot   string
+	solidityRemapPrefix string
+	solidityRemap       *solidityRemapIndex
+
 	// Immutable aliases and generated bindings belong to the installed source,
 	// never to another snapshot of the same checkout.
 	resolutionMu     sync.Mutex
@@ -939,6 +945,7 @@ func New(g graph.Store, reg *parser.Registry, cfg config.IndexConfig, logger *za
 	// against the local index so cross-directory alias imports resolve
 	// to their real file. Same lazy-build rationale.
 	idx.resolver.SetPathAliasResolver(idx.resolvePathAliasImport)
+	idx.resolver.SetSolidityRemappingResolver(idx.resolveSolidityRemapping)
 	idx.resolver.SetNuxtAutoImportResolver(idx.resolveNuxtAutoImport)
 	// Break same-named import collisions in favour of the importer's
 	// own package-manager workspace member. Same lazy-build rationale.
@@ -1056,6 +1063,35 @@ func (idx *Indexer) declaresExternalNpmDep(callerFile, specifier string) bool {
 		idx.npmAlias = idx.newIndexerNpmAliasIndex()
 	})
 	return idx.npmAlias.DeclaresExternalDependency(callerFile, specifier)
+}
+
+func (idx *Indexer) resolveSolidityRemapping(callerFile, specifier string) string {
+	tree, ref := idx.manifestTreeWithRef()
+	root := idx.rootPath
+	prefix := idx.repoPrefix
+	if root == "" {
+		return ""
+	}
+	idx.solidityRemapMu.Lock()
+	remaps := idx.solidityRemap
+	if remaps == nil || idx.solidityRemapRef != ref || idx.solidityRemapRoot != root || idx.solidityRemapPrefix != prefix {
+		remaps = newSolidityRemapIndexWithTrees(
+			map[string]string{prefix: root},
+			func(string) manifestTree { return tree },
+		)
+		idx.solidityRemap = remaps
+		idx.solidityRemapRef = ref
+		idx.solidityRemapRoot = root
+		idx.solidityRemapPrefix = prefix
+	}
+	idx.solidityRemapMu.Unlock()
+	return remaps.Resolve(callerFile, specifier)
+}
+
+func (idx *Indexer) resetSolidityRemapCache() {
+	idx.solidityRemapMu.Lock()
+	idx.solidityRemap = nil
+	idx.solidityRemapMu.Unlock()
 }
 
 // swappable returns the search backend cast to *search.Swappable. Panics
@@ -3140,6 +3176,7 @@ func (idx *Indexer) IndexCtx(ctx context.Context, root string) (*IndexResult, er
 		finishTopologyMutation := reach.BeginTopologyMutation(current.graph)
 		defer finishTopologyMutation(true)
 		current.finishParkedCatchup() // the rebuild replaces the rows it was planned for
+		current.resetSolidityRemapCache()
 
 		var rawErr error
 		result, rawErr = current.indexCtxRaw(ctx, root)

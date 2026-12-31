@@ -201,3 +201,208 @@ contract Unrelated {
 		require.Equal(t, want, collect(idx.Graph()), "after adding AccessControl.sol")
 	})
 }
+
+func TestSolidityRemappedImportFreshAndSave(t *testing.T) {
+	const bytesLib = `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+library Bytes {
+    function lastIndexOf(bytes memory buffer, bytes1 s) internal pure returns (uint256) {
+        return buffer.length;
+    }
+}
+`
+	const wrongBytesLib = `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+library WrongBytes {
+    function lastIndexOf(bytes memory buffer, bytes1 s) internal pure returns (uint256) {
+        return 0;
+    }
+}
+`
+	const customUtil = `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+library CustomMath {
+    function mulDivCustom(uint256 x, uint256 y) internal pure returns (uint256) {
+        return x * y;
+    }
+}
+`
+	const bytesTest = `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
+import {CustomMath} from "@openzeppelin/contracts/custom/CustomMath.sol";
+
+contract BytesTest {
+    function testSymbolicLastIndexOf(bytes memory buf) public pure returns (uint256) {
+        uint256 idx = Bytes.lastIndexOf(buf, bytes1(0));
+        return CustomMath.mulDivCustom(idx, 2);
+    }
+}
+`
+	const remappingsTxt = `# OpenZeppelin-style remapping
+@openzeppelin/contracts/=contracts/
+`
+	const foundryToml = `[profile.default]
+src = "contracts"
+remappings = [
+  "@openzeppelin/=lib/wrong/",
+  "@openzeppelin/contracts/custom/=custom/",
+]
+`
+	collect := func(g graph.Store) []string {
+		var out []string
+		for _, e := range g.AllEdges() {
+			if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeImports {
+				out = append(out, fmt.Sprintf("%s -[%s (%s)]-> %s", e.From, e.Kind, e.Origin, e.To))
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	writeRemappedFixture := func(t *testing.T, root string) (string, string) {
+		t.Helper()
+		bytesPath := filepath.Join(root, "contracts", "utils", "Bytes.sol")
+		wrongPath := filepath.Join(root, "lib", "wrong", "contracts", "utils", "Bytes.sol")
+		customPath := filepath.Join(root, "custom", "CustomMath.sol")
+		testPath := filepath.Join(root, "test", "utils", "Bytes.t.sol")
+		for _, p := range []string{bytesPath, wrongPath, customPath, testPath} {
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		}
+		writeFile(t, filepath.Join(root, "remappings.txt"), remappingsTxt)
+		writeFile(t, filepath.Join(root, "foundry.toml"), foundryToml)
+		writeFile(t, bytesPath, bytesLib)
+		writeFile(t, wrongPath, wrongBytesLib)
+		writeFile(t, customPath, customUtil)
+		writeFile(t, testPath, bytesTest)
+		return bytesPath, testPath
+	}
+
+	t.Run("multi_indexer_fresh_and_save", func(t *testing.T) {
+		repoDir := filepath.Join(t.TempDir(), "oz")
+		bytesPath, testPath := writeRemappedFixture(t, repoDir)
+
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: repoDir, Name: "oz"}}}
+		gc.SetConfigPath(cfgPath)
+		require.NoError(t, gc.Save())
+		cm, err := config.NewConfigManager(cfgPath)
+		require.NoError(t, err)
+
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewSolidityExtractor())
+		g := graph.New()
+		mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+		_, err = mi.IndexAll()
+		require.NoError(t, err)
+
+		want := []string{
+			"oz/test/utils/Bytes.t.sol -[imports (ast_resolved)]-> oz/contracts/utils/Bytes.sol",
+			"oz/test/utils/Bytes.t.sol -[imports (ast_resolved)]-> oz/custom/CustomMath.sol",
+			"oz/test/utils/Bytes.t.sol::testSymbolicLastIndexOf -[calls (ast_inferred)]-> oz/contracts/utils/Bytes.sol::lastIndexOf",
+			"oz/test/utils/Bytes.t.sol::testSymbolicLastIndexOf -[calls (ast_inferred)]-> oz/custom/CustomMath.sol::mulDivCustom",
+		}
+		require.Equal(t, want, collect(g), "fresh IndexAll")
+
+		writeFile(t, bytesPath, bytesLib+"\n// saved\n")
+		_, err = mi.IncrementalReindexRepo("oz", []string{bytesPath})
+		require.NoError(t, err)
+		require.Equal(t, want, collect(g), "after saving Bytes.sol")
+
+		writeFile(t, testPath, bytesTest+"\n// saved\n")
+		_, err = mi.IncrementalReindexRepo("oz", []string{testPath})
+		require.NoError(t, err)
+		require.Equal(t, want, collect(g), "after saving Bytes.t.sol")
+	})
+
+	t.Run("sqlite_indexer_fresh_and_save", func(t *testing.T) {
+		dir := t.TempDir()
+		bytesPath, testPath := writeRemappedFixture(t, dir)
+
+		idx, _ := newSQLiteIndexer(t)
+		idx.SetRootPath(dir)
+		_, err := idx.Index(dir)
+		require.NoError(t, err)
+
+		want := []string{
+			"test/utils/Bytes.t.sol -[imports (ast_resolved)]-> contracts/utils/Bytes.sol",
+			"test/utils/Bytes.t.sol -[imports (ast_resolved)]-> custom/CustomMath.sol",
+			"test/utils/Bytes.t.sol::testSymbolicLastIndexOf -[calls (ast_inferred)]-> contracts/utils/Bytes.sol::lastIndexOf",
+			"test/utils/Bytes.t.sol::testSymbolicLastIndexOf -[calls (ast_inferred)]-> custom/CustomMath.sol::mulDivCustom",
+		}
+		require.Equal(t, want, collect(idx.Graph()), "fresh SQLite Index")
+
+		writeFile(t, bytesPath, bytesLib+"\n// saved\n")
+		_, err = idx.IncrementalReindexPaths(dir, []string{bytesPath})
+		require.NoError(t, err)
+		require.Equal(t, want, collect(idx.Graph()), "after saving Bytes.sol")
+
+		writeFile(t, testPath, bytesTest+"\n// saved\n")
+		_, err = idx.IncrementalReindexPaths(dir, []string{testPath})
+		require.NoError(t, err)
+		require.Equal(t, want, collect(idx.Graph()), "after saving Bytes.t.sol")
+	})
+
+	t.Run("unresolved_import_unique_fallback_fresh_and_save", func(t *testing.T) {
+		const unmappedTest = `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Bytes} from "unmapped/utils/Bytes.sol";
+
+contract UnmappedBytesTest {
+    function testSymbolicLastIndexOf(bytes memory buf) public pure returns (uint256) {
+        return Bytes.lastIndexOf(buf, bytes1(0));
+    }
+}
+`
+		const isolatedTest = `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+contract IsolatedTest {
+    function testIsolated(bytes memory buf) public pure returns (uint256) {
+        return Bytes.lastIndexOf(buf, bytes1(0));
+    }
+}
+`
+		repoDir := filepath.Join(t.TempDir(), "oz")
+		bytesPath := filepath.Join(repoDir, "contracts", "utils", "Bytes.sol")
+		testPath := filepath.Join(repoDir, "test", "utils", "Bytes.t.sol")
+		isolatedPath := filepath.Join(repoDir, "test", "other", "Isolated.t.sol")
+		for _, p := range []string{bytesPath, testPath, isolatedPath} {
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		}
+		writeFile(t, bytesPath, bytesLib)
+		writeFile(t, testPath, unmappedTest)
+		writeFile(t, isolatedPath, isolatedTest)
+
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: repoDir, Name: "oz"}}}
+		gc.SetConfigPath(cfgPath)
+		require.NoError(t, gc.Save())
+		cm, err := config.NewConfigManager(cfgPath)
+		require.NoError(t, err)
+
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewSolidityExtractor())
+		g := graph.New()
+		mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+		_, err = mi.IndexAll()
+		require.NoError(t, err)
+
+		want := []string{
+			"oz/test/other/Isolated.t.sol::testIsolated -[calls ()]-> unresolved::lastIndexOf",
+			"oz/test/utils/Bytes.t.sol -[imports ()]-> external::unmapped/utils/Bytes.sol",
+			"oz/test/utils/Bytes.t.sol::testSymbolicLastIndexOf -[calls ()]-> oz/contracts/utils/Bytes.sol::lastIndexOf",
+		}
+		require.Equal(t, want, collect(g), "fresh IndexAll")
+
+		writeFile(t, testPath, unmappedTest+"\n// saved\n")
+		_, err = mi.IncrementalReindexRepo("oz", []string{testPath})
+		require.NoError(t, err)
+		require.Equal(t, want, collect(g), "after saving Bytes.t.sol")
+	})
+}

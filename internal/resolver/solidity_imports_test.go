@@ -107,3 +107,112 @@ func TestSolidityStoredExternalImportAfterFileAdded(t *testing.T) {
 	require.Equal(t, onlyRole.ID, govCall.To, "transitive caller through stored external:: import resolves cleanly")
 	require.Equal(t, graph.OriginASTInferred, govCall.Origin)
 }
+
+func TestSolidityRemappingsParseAndApply(t *testing.T) {
+	rules := ParseSolidityRemappingsTxt([]byte(`
+# comment line
+// another comment
+@openzeppelin/=lib/oz/
+@openzeppelin/contracts/=contracts/
+@openzeppelin/contracts/utils/=custom/utils
+test/special/:@openzeppelin/contracts/=mocks/
+`))
+	require.Len(t, rules, 4)
+
+	// Longest matching prefix wins.
+	require.Equal(t, "custom/utils/Bytes.sol",
+		ApplySolidityRemappings(rules, "test/utils/Bytes.t.sol", "@openzeppelin/contracts/utils/Bytes.sol"))
+	require.Equal(t, "contracts/access/AccessControl.sol",
+		ApplySolidityRemappings(rules, "test/utils/Bytes.t.sol", "@openzeppelin/contracts/access/AccessControl.sol"))
+	require.Equal(t, "lib/oz/other/Foo.sol",
+		ApplySolidityRemappings(rules, "test/utils/Bytes.t.sol", "@openzeppelin/other/Foo.sol"))
+
+	// Context tie-breaker on equal prefix length.
+	require.Equal(t, "mocks/access/AccessControl.sol",
+		ApplySolidityRemappings(rules, "test/special/Foo.t.sol", "@openzeppelin/contracts/access/AccessControl.sol"))
+
+	// Relative imports are never remapped.
+	require.Empty(t, ApplySolidityRemappings(rules, "test/utils/Bytes.t.sol", "./Bytes.sol"))
+	require.Empty(t, ApplySolidityRemappings(rules, "test/utils/Bytes.t.sol", "../Bytes.sol"))
+
+	// Resolver applies installed remapping before falling back to external::.
+	g := graph.New()
+	bytesFile := &graph.Node{ID: "oz/contracts/utils/Bytes.sol", Kind: graph.KindFile, Name: "Bytes.sol", FilePath: "oz/contracts/utils/Bytes.sol", RepoPrefix: "oz", Language: "solidity"}
+	lastIndexOf := &graph.Node{ID: bytesFile.ID + "::lastIndexOf", Kind: graph.KindMethod, Name: "lastIndexOf", FilePath: bytesFile.FilePath, RepoPrefix: "oz", Language: "solidity"}
+	testFile := &graph.Node{ID: "oz/test/utils/Bytes.t.sol", Kind: graph.KindFile, Name: "Bytes.t.sol", FilePath: "oz/test/utils/Bytes.t.sol", RepoPrefix: "oz", Language: "solidity"}
+	testFn := &graph.Node{ID: testFile.ID + "::testSymbolicLastIndexOf", Kind: graph.KindMethod, Name: "testSymbolicLastIndexOf", FilePath: testFile.FilePath, RepoPrefix: "oz", Language: "solidity"}
+
+	g.AddBatch(
+		[]*graph.Node{bytesFile, lastIndexOf, testFile, testFn},
+		[]*graph.Edge{
+			{From: testFile.ID, To: "unresolved::import::@openzeppelin/contracts/utils/Bytes.sol", Kind: graph.EdgeImports, FilePath: testFile.FilePath, Line: 3},
+			{From: testFn.ID, To: "unresolved::lastIndexOf", Kind: graph.EdgeCalls, FilePath: testFile.FilePath, Line: 8},
+		},
+	)
+
+	ozRules := ParseSolidityRemappingsTxt([]byte("@openzeppelin/contracts/=contracts/\n"))
+	r := New(g)
+	r.SetSolidityRemappingResolver(func(callerFile, spec string) string {
+		return ApplySolidityRemappings(ozRules, callerFile, spec)
+	})
+	r.ResolveAll()
+
+	imp := storedOutEdge(t, g, testFile.ID, graph.EdgeImports)
+	require.Equal(t, bytesFile.ID, imp.To)
+	require.Equal(t, graph.OriginASTResolved, imp.Origin)
+
+	call := storedOutEdge(t, g, testFn.ID, graph.EdgeCalls)
+	require.Equal(t, lastIndexOf.ID, call.To)
+	require.Equal(t, graph.OriginASTInferred, call.Origin)
+}
+
+func TestSolidityUnresolvedImportAllowsUniqueDeclaration(t *testing.T) {
+	g := graph.New()
+	bytesFile := &graph.Node{ID: "oz/contracts/utils/Bytes.sol", Kind: graph.KindFile, Name: "Bytes.sol", FilePath: "oz/contracts/utils/Bytes.sol", RepoPrefix: "oz", Language: "solidity"}
+	lastIndexOf := &graph.Node{ID: bytesFile.ID + "::lastIndexOf", Kind: graph.KindMethod, Name: "lastIndexOf", FilePath: bytesFile.FilePath, RepoPrefix: "oz", Language: "solidity"}
+	ambigA := &graph.Node{ID: bytesFile.ID + "::helper", Kind: graph.KindMethod, Name: "helper", FilePath: bytesFile.FilePath, RepoPrefix: "oz", Language: "solidity"}
+	otherLib := &graph.Node{ID: "oz/contracts/other/Other.sol", Kind: graph.KindFile, Name: "Other.sol", FilePath: "oz/contracts/other/Other.sol", RepoPrefix: "oz", Language: "solidity"}
+	ambigB := &graph.Node{ID: otherLib.ID + "::helper", Kind: graph.KindMethod, Name: "helper", FilePath: otherLib.FilePath, RepoPrefix: "oz", Language: "solidity"}
+
+	// File with an unresolved import calling a unique-by-name declaration and an ambiguous declaration.
+	unresolvedImpFile := &graph.Node{ID: "oz/test/utils/Bytes.t.sol", Kind: graph.KindFile, Name: "Bytes.t.sol", FilePath: "oz/test/utils/Bytes.t.sol", RepoPrefix: "oz", Language: "solidity"}
+	unresolvedImpFn := &graph.Node{ID: unresolvedImpFile.ID + "::testSymbolicLastIndexOf", Kind: graph.KindMethod, Name: "testSymbolicLastIndexOf", FilePath: unresolvedImpFile.FilePath, RepoPrefix: "oz", Language: "solidity"}
+	unresolvedImpAmbigFn := &graph.Node{ID: unresolvedImpFile.ID + "::testAmbig", Kind: graph.KindMethod, Name: "testAmbig", FilePath: unresolvedImpFile.FilePath, RepoPrefix: "oz", Language: "solidity"}
+
+	// File with no imports (all 0 imports resolved) calling the same unique declaration.
+	noImpFile := &graph.Node{ID: "oz/test/other/Isolated.t.sol", Kind: graph.KindFile, Name: "Isolated.t.sol", FilePath: "oz/test/other/Isolated.t.sol", RepoPrefix: "oz", Language: "solidity"}
+	noImpFn := &graph.Node{ID: noImpFile.ID + "::testIsolated", Kind: graph.KindMethod, Name: "testIsolated", FilePath: noImpFile.FilePath, RepoPrefix: "oz", Language: "solidity"}
+
+	// File with only resolved imports (not importing Bytes.sol) calling the same unique declaration.
+	resolvedImpFile := &graph.Node{ID: "oz/test/other/ResolvedOnly.t.sol", Kind: graph.KindFile, Name: "ResolvedOnly.t.sol", FilePath: "oz/test/other/ResolvedOnly.t.sol", RepoPrefix: "oz", Language: "solidity"}
+	resolvedImpFn := &graph.Node{ID: resolvedImpFile.ID + "::testResolvedOnly", Kind: graph.KindMethod, Name: "testResolvedOnly", FilePath: resolvedImpFile.FilePath, RepoPrefix: "oz", Language: "solidity"}
+
+	g.AddBatch(
+		[]*graph.Node{
+			bytesFile, lastIndexOf, ambigA, otherLib, ambigB,
+			unresolvedImpFile, unresolvedImpFn, unresolvedImpAmbigFn,
+			noImpFile, noImpFn,
+			resolvedImpFile, resolvedImpFn,
+		},
+		[]*graph.Edge{
+			{From: unresolvedImpFile.ID, To: "unresolved::import::unmapped/utils/Bytes.sol", Kind: graph.EdgeImports, FilePath: unresolvedImpFile.FilePath, Line: 3},
+			{From: unresolvedImpFn.ID, To: "unresolved::lastIndexOf", Kind: graph.EdgeCalls, FilePath: unresolvedImpFile.FilePath, Line: 8},
+			{From: unresolvedImpAmbigFn.ID, To: "unresolved::helper", Kind: graph.EdgeCalls, FilePath: unresolvedImpFile.FilePath, Line: 12},
+			{From: noImpFn.ID, To: "unresolved::lastIndexOf", Kind: graph.EdgeCalls, FilePath: noImpFile.FilePath, Line: 5},
+			{From: resolvedImpFile.ID, To: "unresolved::import::../../contracts/other/Other.sol", Kind: graph.EdgeImports, FilePath: resolvedImpFile.FilePath, Line: 3},
+			{From: resolvedImpFn.ID, To: "unresolved::lastIndexOf", Kind: graph.EdgeCalls, FilePath: resolvedImpFile.FilePath, Line: 8},
+		},
+	)
+
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+
+	require.Equal(t, lastIndexOf.ID, storedOutEdge(t, g, unresolvedImpFn.ID, graph.EdgeCalls).To,
+		"file with unresolved import must not refuse a unique-by-name declaration")
+	require.Equal(t, "unresolved::helper", storedOutEdge(t, g, unresolvedImpAmbigFn.ID, graph.EdgeCalls).To,
+		"ambiguous declaration stays unresolved even when file has an unresolved import")
+	require.Equal(t, "unresolved::lastIndexOf", storedOutEdge(t, g, noImpFn.ID, graph.EdgeCalls).To,
+		"file with no unresolved imports still refuses unimported unique declaration")
+	require.Equal(t, "unresolved::lastIndexOf", storedOutEdge(t, g, resolvedImpFn.ID, graph.EdgeCalls).To,
+		"file whose imports all resolved still refuses unimported unique declaration")
+}
