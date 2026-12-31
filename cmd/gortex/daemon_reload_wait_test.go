@@ -283,3 +283,38 @@ func (c *reloadStatusTestController) Status(context.Context) (daemon.StatusRespo
 	}
 	return c.status, nil
 }
+
+func TestDaemonReloadWaitNestedCheckouts(t *testing.T) {
+	// When a nested checkout is ready and its parent failed, waiting for the
+	// nested checkout by name or by full path both succeed, while waiting for
+	// the parent fails either way.
+	nestedCtrl := &reloadStatusTestController{
+		status: daemon.StatusResponse{
+			TrackedRepos: []daemon.TrackedRepoStatus{
+				{Prefix: "parent", Name: "parent", Path: "/work/parent", LoadState: daemon.RepoStateFailed, LoadReason: "parent index failed"},
+				{Prefix: "component", Name: "component", Path: "/work/parent/component"},
+			},
+		},
+	}
+	require.NoError(t, runReloadWaitTest(t, nestedCtrl, time.Second, "component"))
+	require.NoError(t, runReloadWaitTest(t, nestedCtrl, time.Second, "/work/parent/component"))
+	require.ErrorContains(t, runReloadWaitTest(t, nestedCtrl, time.Second, "parent"), "parent index failed")
+	require.ErrorContains(t, runReloadWaitTest(t, nestedCtrl, time.Second, "/work/parent"), "parent index failed")
+
+	// When a configured child checkout failed registration and has no status
+	// row, waiting by name or by its full path both report the error instead of
+	// accepting the ready parent ancestor.
+	const childReason = "missing-child: checkout does not exist"
+	missingChildCtrl := &reloadStatusTestController{
+		reloadResult: json.RawMessage(`{"errors":["` + childReason + `"],"error_details":[{"repo":"missing-child","path":"/work/parent/missing-child","message":"` + childReason + `"}]}`),
+		status: daemon.StatusResponse{
+			TrackedRepos: []daemon.TrackedRepoStatus{
+				{Prefix: "parent", Name: "parent", Path: "/work/parent"},
+			},
+		},
+	}
+	require.ErrorContains(t, runReloadWaitTest(t, missingChildCtrl, time.Second, "missing-child"), childReason)
+	require.ErrorContains(t, runReloadWaitTest(t, missingChildCtrl, time.Second, "/work/parent/missing-child"), childReason)
+	require.NoError(t, runReloadWaitTest(t, missingChildCtrl, time.Second, "parent"))
+	require.NoError(t, runReloadWaitTest(t, missingChildCtrl, time.Second, "/work/parent"))
+}

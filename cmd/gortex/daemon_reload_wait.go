@@ -43,18 +43,43 @@ func reloadScopeReady(st daemon.StatusResponse, scope string) *reloadNotReady {
 }
 
 // reloadScopeRepos is the status rows the wait applies to: every tracked
-// repository, or the ones scope names by path or by name.
+// repository, or the ones scope names by path or by name. When scope is a
+// path inside nested checkouts, only the most specific matching checkout is
+// returned.
 func reloadScopeRepos(st daemon.StatusResponse, scope string) []daemon.TrackedRepoStatus {
 	if scope == "" {
 		return st.TrackedRepos
 	}
-	var matched []daemon.TrackedRepoStatus
+	var byName []daemon.TrackedRepoStatus
+	var byPath []daemon.TrackedRepoStatus
 	for _, repo := range st.TrackedRepos {
-		if reloadRepoMatches(repo, scope) {
-			matched = append(matched, repo)
+		if repo.Path != "" && (pathkey.EqualPaths(repo.Path, scope) || pathkey.CanonicalHasPathPrefix(scope, repo.Path)) {
+			byPath = append(byPath, repo)
+			continue
+		}
+		if scope == repo.Name || scope == repo.Prefix {
+			byName = append(byName, repo)
 		}
 	}
-	return matched
+	if len(byPath) > 1 {
+		var specific []daemon.TrackedRepoStatus
+		for _, candidate := range byPath {
+			shadowed := false
+			for _, other := range byPath {
+				if other.Path != candidate.Path &&
+					pathkey.CanonicalHasPathPrefix(other.Path, candidate.Path) &&
+					!pathkey.EqualPaths(other.Path, candidate.Path) {
+					shadowed = true
+					break
+				}
+			}
+			if !shadowed {
+				specific = append(specific, candidate)
+			}
+		}
+		byPath = specific
+	}
+	return append(byName, byPath...)
 }
 
 func reloadRepoMatches(repo daemon.TrackedRepoStatus, scope string) bool {
@@ -104,14 +129,38 @@ func repoNotReady(repo daemon.TrackedRepoStatus) *reloadNotReady {
 	return nil
 }
 
+func reloadDetailMatchesPath(detail daemonReloadError, scope string, repos []daemon.TrackedRepoStatus) bool {
+	if detail.Path == "" {
+		return false
+	}
+	if pathkey.EqualPaths(detail.Path, scope) {
+		return true
+	}
+	if len(repos) == 0 || !pathkey.CanonicalHasPathPrefix(scope, detail.Path) {
+		return false
+	}
+	for _, repo := range repos {
+		if repo.Path != "" &&
+			pathkey.CanonicalHasPathPrefix(repo.Path, detail.Path) &&
+			!pathkey.EqualPaths(repo.Path, detail.Path) {
+			return false
+		}
+	}
+	return true
+}
+
 // matchingStructuredReloadErrors returns error messages whose structured Repo
-// identifier matches scope or one of repos.
+// or Path identifier matches scope or one of repos.
 func matchingStructuredReloadErrors(details []daemonReloadError, scope string, repos []daemon.TrackedRepoStatus) []string {
 	if scope == "" || len(details) == 0 {
 		return nil
 	}
 	var matched []string
 	for _, detail := range details {
+		if reloadDetailMatchesPath(detail, scope, repos) {
+			matched = append(matched, detail.Message)
+			continue
+		}
 		if detail.Repo == "" {
 			continue
 		}
@@ -140,6 +189,10 @@ func matchingReloadErrors(result daemonReloadResult, scope string, repos []daemo
 	if len(result.ErrorDetails) > 0 {
 		var matched []string
 		for _, detail := range result.ErrorDetails {
+			if reloadDetailMatchesPath(detail, scope, repos) {
+				matched = append(matched, detail.Message)
+				continue
+			}
 			if detail.Repo != "" {
 				if reloadErrorTargetMatches(detail.Repo, scope, repos) {
 					matched = append(matched, detail.Message)

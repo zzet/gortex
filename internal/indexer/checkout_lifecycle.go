@@ -1867,6 +1867,7 @@ func demotableNow(
 // ReloadError describes one repository-scoped failure from ApplyReload.
 type ReloadError struct {
 	Repo    string `json:"repo,omitempty"`
+	Path    string `json:"path,omitempty"`
 	Message string `json:"message"`
 }
 
@@ -1933,15 +1934,16 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 	}
 	var reloadErrs []error
 	var reloadDetails []ReloadError
-	addReloadErr := func(repo string, err error) {
+	addReloadErr := func(repo, path string, err error) {
 		reloadErrs = append(reloadErrs, err)
 		reloadDetails = append(reloadDetails, ReloadError{
 			Repo:    repo,
+			Path:    path,
 			Message: err.Error(),
 		})
 	}
 	if migrationErr != nil {
-		addReloadErr("", migrationErr)
+		addReloadErr("", "", migrationErr)
 	}
 	pending := make(map[string]bool, len(wanted))
 	for prefix := range wanted {
@@ -1987,7 +1989,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			if repoID == "" {
 				repoID = config.ResolvePrefix(entry)
 			}
-			addReloadErr(repoID, err)
+			addReloadErr(repoID, abs, err)
 			l.logger.Warn("reload: track failed",
 				zap.String("path", entry.Path), zap.Error(err))
 			continue
@@ -2016,7 +2018,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		// after reload is not a removal request, so do not mint a retirement.
 		checkout, err := l.checkoutForPrefix(ctx, prefix)
 		if err != nil {
-			addReloadErr(prefix, fmt.Errorf("read checkout of %s: %w", prefix, err))
+			addReloadErr(prefix, "", fmt.Errorf("read checkout of %s: %w", prefix, err))
 			l.logger.Warn("reload: read checkout failed",
 				zap.String("prefix", prefix), zap.Error(err))
 			continue
@@ -2024,7 +2026,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		if checkout != nil {
 			intents, err := l.catalog.ListTrackingIntents(ctx, checkout.CheckoutID)
 			if err != nil {
-				addReloadErr(prefix, fmt.Errorf("read tracking intents of %s: %w", prefix, err))
+				addReloadErr(prefix, "", fmt.Errorf("read tracking intents of %s: %w", prefix, err))
 				l.logger.Warn("reload: read tracking intents failed",
 					zap.String("prefix", prefix), zap.Error(err))
 				continue
@@ -2044,7 +2046,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			continue
 		}
 		if err != nil {
-			addReloadErr(prefix, fmt.Errorf("retire %s: %w", prefix, err))
+			addReloadErr(prefix, "", fmt.Errorf("retire %s: %w", prefix, err))
 			l.logger.Warn("reload: retire failed",
 				zap.String("prefix", prefix), zap.Error(err))
 			continue

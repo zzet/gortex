@@ -1961,6 +1961,7 @@ func runDaemonReload(cmd *cobra.Command, _ []string) error {
 
 type daemonReloadError struct {
 	Repo    string `json:"repo,omitempty"`
+	Path    string `json:"path,omitempty"`
 	Message string `json:"message"`
 }
 
