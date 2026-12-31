@@ -316,7 +316,6 @@ func TestMoveSymbolJSTS_SourceKeepsLoadingWhatOnlyTheMovedCodeUsed(t *testing.T)
 		"src/log.js":    "export const log = [];\n",
 		"src/plugin.js": "import { log } from './log.js';\n\nlog.push('plugin');\n\nexport function register() { return 1; }\n",
 		"src/a.js":      "import { register } from './plugin.js';\nimport { log } from './log.js';\n\nexport function answer() { return register() + 41; }\nexport const other = () => log.join(',');\n",
-		"src/b.js":      "export const B = 1;\n",
 		"consumer.js":   "import { other } from './src/a.js';\n\nconsole.log(other());\n",
 	})
 	before := runNode(t, node, dir, "consumer.js")
@@ -341,7 +340,6 @@ func TestMoveSymbolJSTS_SourceImportsTheMovedCodeOnlyUsed(t *testing.T) {
 			files: map[string]string{
 				"src/a.ts": "import React from 'react';\nimport { x } from './x';\n\nexport function Foo() { return React.createElement('div'); }\nexport const A = x;\n",
 				"src/x.ts": "export const x = 1;\n",
-				"src/b.ts": "export const B = 1;\n",
 			},
 			id:   "src/a.ts::Foo",
 			want: "import 'react';\nimport { x } from './x';\nexport const A = x;\n",
@@ -429,6 +427,75 @@ func TestMoveSymbolJSTS_KeepsFirstSourceLoadWhenTheNextLoadIsRewrittenToo(t *tes
 	assert.Equal(t, before, runNode(t, node, dir, "consumer.js"))
 	assert.Equal(t, "import './src/source.js';\nimport { answer as a } from './src/target.js';\nimport { answer as b } from './src/target.js';\nimport './src/between.js';\nexport { retained } from './src/source.js';\nconsole.log(a() + b());\n", readRel(t, dir, "consumer.js"))
 	assertMatchesFreshIndex(t, srv, dir)
+}
+
+func TestMoveSymbolJSTS_KeepsTargetsFirstLoadInPlace(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"package.json":   "{ \"type\": \"module\" }\n",
+		"src/source.js":  "console.log('source');\n\nexport function answer() { return 42; }\n",
+		"src/between.js": "console.log('between');\n",
+		"src/target.js":  "console.log('target');\n\nexport const T = 1;\n",
+		"consumer.js":    "import { answer } from './src/source.js';\nimport './src/between.js';\nimport './src/target.js';\nconsole.log(answer());\n",
+	})
+	before := runNode(t, node, dir, "consumer.js")
+	require.Equal(t, []string{"source\nbetween\ntarget\n42"}, before)
+
+	moveJSTS(t, srv, map[string]any{"id": "src/source.js::answer", "target_file": "src/target.js"})
+
+	assert.Equal(t, before, runNode(t, node, dir, "consumer.js"))
+	assert.Equal(t, "import './src/source.js';\nimport './src/between.js';\nimport './src/target.js';\nimport { answer } from './src/target.js';\nconsole.log(answer());\n", readRel(t, dir, "consumer.js"))
+	assertMatchesFreshIndex(t, srv, dir)
+}
+
+func TestMoveSymbolJSTS_KeepsTargetsFirstLoadWhenSplittingAnImport(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"package.json":   "{ \"type\": \"module\" }\n",
+		"src/source.js":  "console.log('source');\n\nexport function answer() { return 42; }\nexport const retained = 1;\n",
+		"src/between.js": "console.log('between');\n",
+		"src/target.js":  "console.log('target');\n\nexport const T = 1;\n",
+		"consumer.js":    "import { answer, retained } from './src/source.js';\nimport './src/between.js';\nimport './src/target.js';\nconsole.log(answer() + retained);\n",
+	})
+	before := runNode(t, node, dir, "consumer.js")
+	require.Equal(t, []string{"source\nbetween\ntarget\n43"}, before)
+
+	moveJSTS(t, srv, map[string]any{"id": "src/source.js::answer", "target_file": "src/target.js"})
+
+	assert.Equal(t, before, runNode(t, node, dir, "consumer.js"))
+	assert.Equal(t, "import { retained } from './src/source.js';\nimport './src/between.js';\nimport './src/target.js';\nimport { answer } from './src/target.js';\nconsole.log(answer() + retained);\n", readRel(t, dir, "consumer.js"))
+}
+
+func TestMoveSymbolJSTS_DoesNotMergeIntoABareImport(t *testing.T) {
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"src/util.ts": "export function helper(): number { return 1; }\n",
+		"src/a.ts":    "import { helper } from './util';\n\nexport function Foo(): number { return helper(); }\nexport const A = 1;\n",
+		"src/b.ts":    "import './util';\n\nexport const B = 2;\n",
+	})
+
+	moveJSTS(t, srv, map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"})
+
+	assert.Equal(t, "import './util';\nimport { helper } from './util';\n\nexport const B = 2;\n\nexport function Foo(): number { return helper(); }\n", readRel(t, dir, "src/b.ts"))
+	assertMatchesFreshIndex(t, srv, dir)
+}
+
+func TestMoveSymbolJSTS_KeepsSourceFirstWhenTheTargetLoadsModules(t *testing.T) {
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"src/x.js": "export const x = 1;\n",
+		"src/a.js": "import { x } from './x.js';\n\nexport function Foo() { return 1; }\nexport const Bar = x;\n",
+		"src/b.js": "import { x } from './x.js';\n\nexport const B = x;\n",
+		"src/c.js": "import { Foo } from './a.js';\nimport { Bar } from './a.js';\n\nexport const c = Foo() + Bar;\n",
+	})
+
+	moveJSTS(t, srv, map[string]any{"id": "src/a.js::Foo", "target_file": "src/b.js"})
+
+	assert.Equal(t, "import './a.js';\nimport { Foo } from './b.js';\nimport { Bar } from './a.js';\n\nexport const c = Foo() + Bar;\n", readRel(t, dir, "src/c.js"))
 }
 
 func TestMoveSymbolJSTS_AddsNoSourceImportWhenNotNeeded(t *testing.T) {
@@ -691,6 +758,25 @@ func TestMoveSymbolJSTS_Refusals(t *testing.T) {
 			},
 			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
 			reason: "src/a.ts imports \"./props\" only for Foo, and whether TypeScript keeps that import at runtime depends on compiler settings",
+		},
+		{
+			name: "existing target would start loading a module that runs code",
+			files: map[string]string{
+				"src/a.js":      "import { register } from './plugin.js';\n\nexport function Foo() { return register(); }\nexport const A = 1;\n",
+				"src/plugin.js": "console.log('plugin');\n\nexport function register() { return 1; }\n",
+				"src/b.js":      "export const B = 1;\n",
+			},
+			args:   map[string]any{"id": "src/a.js::Foo", "target_file": "src/b.js"},
+			reason: "would make src/b.js load \"./plugin.js\", which runs code when it loads",
+		},
+		{
+			name: "existing target would start loading a package",
+			files: map[string]string{
+				"src/a.ts": "import React from 'react';\n\nexport function Foo() { return React.createElement('div'); }\nexport const A = 1;\n",
+				"src/b.ts": "export const B = 1;\n",
+			},
+			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
+			reason: "would make src/b.ts load \"react\", which runs code when it loads or which move_symbol cannot check",
 		},
 		{
 			name: "require",

@@ -1095,6 +1095,101 @@ func (m *jstsModule) loadsAtRuntime(r *jstsRef) bool {
 	return false
 }
 
+// jstsLoadOrder lists the modules m loads at runtime, each once, in the
+// order of their first load. With elide, a TypeScript import whose bindings
+// are used only as types does not count, as the compiler drops it by
+// default; without, it counts, as under verbatimModuleSyntax.
+func jstsLoadOrder(m *jstsModule, elide bool) []string {
+	var order []string
+	seen := map[string]bool{}
+	for ri := range m.refs {
+		r := &m.refs[ri]
+		if r.typeOnly || r.requireForm {
+			continue
+		}
+		if elide && !r.isExport && !m.loadsAtRuntime(r) {
+			continue
+		}
+		key := jstsModuleKey(m.abs, r.spec)
+		if !seen[key] {
+			seen[key] = true
+			order = append(order, key)
+		}
+	}
+	return order
+}
+
+// loadOrderChange compares the modules a file loads before and after a
+// move, under both readings of TypeScript import elision. The order of the
+// modules it loaded before must stay the same. The target may be loaded
+// for the first time only after the source, unless free says loading it
+// runs nothing and loads nothing. It returns a description of the first
+// difference, or "".
+func loadOrderChange(before, after *jstsModule, srcAbs, tgtAbs string, free bool) string {
+	srcKey, tgtKey := jstsFileKey(srcAbs), jstsFileKey(tgtAbs)
+	for _, elide := range []bool{false, true} {
+		old, cur := jstsLoadOrder(before, elide), jstsLoadOrder(after, elide)
+		oldHas := slices.Contains(old, tgtKey)
+		kept := cur
+		if !oldHas {
+			kept = slices.DeleteFunc(slices.Clone(cur), func(k string) bool { return k == tgtKey })
+			if ti := slices.Index(cur, tgtKey); ti >= 0 && !free {
+				si := slices.Index(cur, srcKey)
+				if si < 0 || si > ti {
+					return "it would load the target before the source"
+				}
+			}
+		}
+		if !slices.Equal(old, kept) {
+			return fmt.Sprintf("its modules would load in a different order (%s, then %s)", describeLoadOrder(old), describeLoadOrder(cur))
+		}
+	}
+	return ""
+}
+
+func describeLoadOrder(keys []string) string {
+	names := make([]string, len(keys))
+	for i, k := range keys {
+		k = strings.TrimPrefix(strings.TrimPrefix(k, "pkg:"), "file:")
+		names[i] = filepath.Base(k)
+	}
+	return strings.Join(names, ", ")
+}
+
+// jstsInertModule reports whether loading the file at abs runs no code:
+// its top-level statements only declare things, and every module it loads
+// is a relative file that is inert too. A package, a file that cannot be
+// read or parsed, or a path back to avoid counts as running code.
+func jstsInertModule(ack *editAcknowledgement, abs string, avoid map[string]bool, seen map[string]bool) bool {
+	key := jstsFileKey(abs)
+	if avoid[key] {
+		return false
+	}
+	if seen[key] {
+		return true
+	}
+	seen[key] = true
+	content, err := os.ReadFile(abs)
+	if err != nil {
+		return false
+	}
+	m, err := parseJSTSModule(ack, abs, content, "")
+	if err != nil || m.hasError || m.effectOutside(0, 0) != 0 {
+		return false
+	}
+	for ri := range m.refs {
+		r := &m.refs[ri]
+		if r.typeOnly {
+			continue
+		}
+		res := resolveJSTSSpec(abs, r.spec)
+		if res == "" || !jstsInertModule(ack, res, avoid, seen) {
+			return false
+		}
+	}
+	return true
+}
+
 // jstsModuleKey names the module a specifier in fromAbs loads: its file
 // for a relative specifier, else the specifier itself.
 func jstsModuleKey(fromAbs, spec string) string {
@@ -1499,7 +1594,7 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 		if specText != "" {
 			for ri := range tgt.refs {
 				r := &tgt.refs[ri]
-				if busy[r] || r.isExport || r.typeOnly != typeOnly || r.nsLocal != "" {
+				if busy[r] || r.isExport || r.typeOnly != typeOnly || r.nsLocal != "" || (!r.hasClause && r.defaultLocal == "") {
 					continue
 				}
 				res := resolveJSTSSpec(tgtAbs, r.spec)
@@ -1615,6 +1710,48 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 	}
 	newTgtContent = matchLineEndings(eolRef, newTgtContent)
 
+	// Whether loading the target after the move runs nothing and loads
+	// nothing, so that where a file loads it cannot matter.
+	tgtFree := false
+	var tgtAfter *jstsModule
+	if !decl.typeOnly {
+		tgtAfter, err = parseJSTSModule(ack, tgtAbs, newTgtContent, "")
+		if err != nil {
+			return moveRefusal("%v", err), nil
+		}
+		tgtFree = tgtAfter.effectOutside(0, 0) == 0 && len(jstsLoadOrder(tgtAfter, false)) == 0
+	}
+	// An existing target that starts loading a module runs that module for
+	// every file that loads the target, maybe before the source would have.
+	// Allow it only for a module shown to run nothing.
+	if tgtExists && tgtAfter != nil {
+		had := map[string]bool{}
+		for _, k := range jstsLoadOrder(tgt, false) {
+			had[k] = true
+		}
+		avoid := map[string]bool{jstsFileKey(srcAbs): true, jstsFileKey(tgtAbs): true}
+		for ri := range tgtAfter.refs {
+			r := &tgtAfter.refs[ri]
+			if r.typeOnly || had[jstsModuleKey(tgtAbs, r.spec)] {
+				continue
+			}
+			res := resolveJSTSSpec(tgtAbs, r.spec)
+			if res == "" || !jstsInertModule(ack, res, avoid, map[string]bool{}) {
+				return moveRefusal("moving %s would make %s load %q, which runs code when it loads or which move_symbol cannot check, so files that load %s would run it earlier; import it in %s first", name, targetFileArg, r.spec, targetFileArg, targetFileArg), nil
+			}
+		}
+	}
+	// The source's own load order: it may gain an import of the target.
+	if !decl.typeOnly {
+		srcAfter, err := parseJSTSModule(ack, srcAbs, newSrcContent, "")
+		if err != nil {
+			return moveRefusal("%v", err), nil
+		}
+		if why := loadOrderChange(src, srcAfter, srcAbs, tgtAbs, true); why != "" {
+			return moveRefusal("moving %s would change how %s loads its modules: %s", name, srcRel, why), nil
+		}
+	}
+
 	// The first file that would load the target for the first time.
 	newTargetLoadBy := ""
 	if sourceStillUses && !decl.typeOnly && !sourceImportsTargetBefore(src, srcAbs, tgtAbs) {
@@ -1702,7 +1839,7 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 				return moveRefusal("%s loads %s with import() or require(); move_symbol does not rewrite those yet", rel, srcRel), nil
 			}
 		}
-		edits, rewritten, handled, newLoad, refusal := rewriteJSTSImporter(m, rel, srcAbs, tgtAbs, srcRel, name, decl.typeOnly)
+		edits, rewritten, handled, newLoad, refusal := rewriteJSTSImporter(m, rel, srcAbs, tgtAbs, srcRel, name, decl.typeOnly, tgtFree)
 		if refusal != "" {
 			return moveRefusal("%s", refusal), nil
 		}
@@ -1720,6 +1857,15 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 			return moveRefusal("%v", aerr), nil
 		}
 		newContent = tidyBlankLines(content, newContent)
+		if !decl.typeOnly {
+			after, perr := parseJSTSModule(ack, abs, newContent, "")
+			if perr != nil {
+				return moveRefusal("%v", perr), nil
+			}
+			if why := loadOrderChange(m, after, srcAbs, tgtAbs, tgtFree); why != "" {
+				return moveRefusal("moving %s would change how %s loads its modules: %s; move_symbol refuses rather than change which code runs first", name, rel, why), nil
+			}
+		}
 		callerEdits = append(callerEdits, moveCallerEdit{
 			absPath:       abs,
 			origContent:   content,
@@ -1804,7 +1950,7 @@ func addImport(m *jstsModule, spec, toAbs string, typeOnly bool, name string, pe
 	}
 	for ri := range m.refs {
 		r := &m.refs[ri]
-		if r.isExport || r.typeOnly != typeOnly || r.nsLocal != "" || touched(r) {
+		if r.isExport || r.typeOnly != typeOnly || r.nsLocal != "" || (!r.hasClause && r.defaultLocal == "") || touched(r) {
 			continue
 		}
 		if res := resolveJSTSSpec(m.abs, r.spec); res != "" && sameJSTSPath(res, toAbs) {
@@ -1826,7 +1972,7 @@ func addImport(m *jstsModule, spec, toAbs string, typeOnly bool, name string, pe
 // rewriteJSTSImporter points the imports and re-exports of name in m from
 // the source file to the target file. handled reports whether m refers to the
 // source at all; a non-empty refusal stops the move.
-func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string, typeDecl bool) (edits []jstsEdit, rewritten int, handled bool, newTargetLoad bool, refusal string) {
+func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string, typeDecl, tgtFree bool) (edits []jstsEdit, rewritten int, handled bool, newTargetLoad bool, refusal string) {
 	type move struct {
 		ref  *jstsRef
 		text string
@@ -1854,6 +2000,16 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 	// the source that survives the move follows with no other module
 	// loaded in between. A statement that also carries only the moved name
 	// is rewritten to load the target instead, so it does not count.
+	// The file's first runtime load of the target. The moved name joins
+	// or follows it, so the target keeps loading where it did.
+	var firstTarget *jstsRef
+	for ri := range m.refs {
+		r := &m.refs[ri]
+		if res := resolveJSTSSpec(m.abs, r.spec); res != "" && sameJSTSPath(res, tgtAbs) && !r.typeOnly {
+			firstTarget = r
+			break
+		}
+	}
 	keepLoad := false
 	loadsSource := func(r *jstsRef) bool {
 		res := resolveJSTSSpec(m.abs, r.spec)
@@ -1870,7 +2026,10 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 		keepLoad = true
 		for rj := ri + 1; rj < len(m.refs); rj++ {
 			o := &m.refs[rj]
-			if loadsSource(o) && !onlyName(o) {
+			// Dropping the bare import is safe only if loading the target
+			// first changes nothing: the file already loads it, or it
+			// loads and runs nothing of its own.
+			if loadsSource(o) && !onlyName(o) && (tgtFree || firstTarget != nil) {
 				keepLoad = false
 				break
 			}
@@ -1952,10 +2111,19 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 			} else {
 				newTargetLoad = newTargetLoad || (!typeDecl && !r.typeOnly && !loadsTarget)
 				q := string(m.src[r.specStart])
-				if bare != "" {
-					stmt := string(m.src[r.start:r.specStart]) + q + newSpec + q + string(m.src[r.specEnd:r.end])
+				stmt := string(m.src[r.start:r.specStart]) + q + newSpec + q + string(m.src[r.specEnd:r.end])
+				switch {
+				case firstTarget != nil && firstTarget.start > r.start:
+					// The target first loads further down; load it there.
+					if bare != "" {
+						edits = append(edits, jstsEdit{start: r.start, end: r.end, text: bare})
+					} else {
+						edits = append(edits, removeStatement(m.src, r.start, r.end))
+					}
+					edits = append(edits, insertAfterStatement(m.src, firstTarget.end, stmt))
+				case bare != "":
 					edits = append(edits, jstsEdit{start: r.start, end: r.end, text: bare + "\n" + stmt})
-				} else {
+				default:
 					edits = append(edits, jstsEdit{start: r.specStart, end: r.specEnd, text: q + newSpec + q})
 				}
 			}
@@ -1980,17 +2148,26 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 		m.quote = m.src[r.specStart]
 		line := m.importLine(r.isExport, r.typeOnly, "{ "+strings.Join(texts, ", ")+" }", newSpec)
 		m.quote = q
-		at := r.end
-		for at < len(m.src) && m.src[at] != '\n' {
-			at++
+		after := r.end
+		if firstTarget != nil && firstTarget.start > r.start && !r.typeOnly {
+			after = firstTarget.end // the target first loads further down
 		}
-		if at < len(m.src) {
-			edits = append(edits, jstsEdit{start: at + 1, end: at + 1, text: line + "\n"})
-		} else {
-			edits = append(edits, jstsEdit{start: at, end: at, text: "\n" + line})
-		}
+		edits = append(edits, insertAfterStatement(m.src, after, line))
 	}
 	return edits, rewritten, handled, newTargetLoad, ""
+}
+
+// insertAfterStatement inserts line on its own line after the statement
+// that ends at end.
+func insertAfterStatement(src []byte, end int, line string) jstsEdit {
+	at := end
+	for at < len(src) && src[at] != '\n' {
+		at++
+	}
+	if at < len(src) {
+		return jstsEdit{start: at + 1, end: at + 1, text: line + "\n"}
+	}
+	return jstsEdit{start: at, end: at, text: "\n" + line}
 }
 
 // mergeTarget returns a statement of m that already refers to the target in
