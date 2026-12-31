@@ -1847,20 +1847,37 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 		}
 		return n > 0 && n == r.bindings() && n == len(r.named)
 	}
-	keepLoad, otherLoad := false, false
+	// The file's first runtime load of the source decides when the source
+	// evaluates, since modules load in the order of their import and
+	// re-export statements. If that statement carries only the moved name,
+	// a bare import keeps the load in its place, unless the next load of
+	// the source follows with no other module loaded in between.
+	keepLoad := false
+	loadsSource := func(r *jstsRef) bool {
+		res := resolveJSTSSpec(m.abs, r.spec)
+		return res != "" && sameJSTSPath(res, srcAbs) && !r.typeOnly
+	}
 	for ri := range m.refs {
 		r := &m.refs[ri]
-		res := resolveJSTSSpec(m.abs, r.spec)
-		if res == "" || !sameJSTSPath(res, srcAbs) || r.typeOnly {
+		if !loadsSource(r) {
 			continue
 		}
-		if onlyName(r) {
-			keepLoad = keepLoad || !typeDecl
-		} else {
-			otherLoad = true
+		if !onlyName(r) || typeDecl {
+			break
 		}
+		keepLoad = true
+		for rj := ri + 1; rj < len(m.refs); rj++ {
+			o := &m.refs[rj]
+			if loadsSource(o) {
+				keepLoad = false
+				break
+			}
+			if !o.typeOnly {
+				break // another module loads first
+			}
+		}
+		break
 	}
-	keepLoad = keepLoad && !otherLoad
 	// Whether the file already loads the target at runtime; if not, a
 	// value import of the moved name starts loading it.
 	loadsTarget := false

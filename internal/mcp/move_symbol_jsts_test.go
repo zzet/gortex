@@ -387,6 +387,28 @@ func TestMoveSymbolJSTS_SourceImportsTheMovedCodeOnlyUsed(t *testing.T) {
 	}
 }
 
+func TestMoveSymbolJSTS_KeepsFirstSourceLoadBeforeAnInterveningImport(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"package.json":   "{ \"type\": \"module\" }\n",
+		"src/source.js":  "console.log('source');\n\nexport function answer() { return 42; }\nexport const retained = 1;\n",
+		"src/between.js": "console.log('between');\n",
+		"src/target.js":  "export const T = 1;\n",
+		"consumer.js":    "import { answer } from './src/source.js';\nimport './src/between.js';\nexport { retained } from './src/source.js';\nconsole.log(answer());\n",
+	})
+	before := runNode(t, node, dir, "consumer.js")
+	require.Equal(t, []string{"source\nbetween\n42"}, before)
+
+	moveJSTS(t, srv, map[string]any{"id": "src/source.js::answer", "target_file": "src/target.js"})
+
+	assert.Equal(t, before, runNode(t, node, dir, "consumer.js"))
+	assert.Equal(t, "import './src/source.js';\nimport { answer } from './src/target.js';\nimport './src/between.js';\nexport { retained } from './src/source.js';\nconsole.log(answer());\n", readRel(t, dir, "consumer.js"))
+	assertMatchesFreshIndex(t, srv, dir)
+}
+
 func TestMoveSymbolJSTS_AddsNoSourceImportWhenNotNeeded(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -394,6 +416,26 @@ func TestMoveSymbolJSTS_AddsNoSourceImportWhenNotNeeded(t *testing.T) {
 		id    string
 		want  string
 	}{
+		{
+			name: "an earlier import already loads the source first",
+			files: map[string]string{
+				"src/a.ts": "export const Foo = 1;\nexport const Bar = 2;\n",
+				"src/x.ts": "export const x = 1;\n",
+				"src/c.ts": "import { Bar } from './a';\nimport { x } from './x';\nimport { Foo } from './a';\n\nexport const c = Foo + Bar + x;\n",
+			},
+			id:   "src/a.ts::Foo",
+			want: "import { Bar } from './a';\nimport { x } from './x';\nimport { Foo } from './b';\n\nexport const c = Foo + Bar + x;\n",
+		},
+		{
+			name: "a type-only import in between loads nothing",
+			files: map[string]string{
+				"src/a.ts": "export const Foo = 1;\nexport const Bar = 2;\n",
+				"src/t.ts": "export interface T { n: number }\n",
+				"src/c.ts": "import { Foo } from './a';\nimport type { T } from './t';\nimport { Bar } from './a';\n\nexport const c: T = { n: Foo + Bar };\n",
+			},
+			id:   "src/a.ts::Foo",
+			want: "import { Foo } from './b';\nimport type { T } from './t';\nimport { Bar } from './a';\n\nexport const c: T = { n: Foo + Bar };\n",
+		},
 		{
 			name: "another import still loads the source",
 			files: map[string]string{
