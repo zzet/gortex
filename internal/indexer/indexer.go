@@ -11579,6 +11579,10 @@ func applyManifestMetadata(file *graph.Node, relPath string, src []byte) {
 			delete(file.Meta, key)
 		}
 		modules.ApplyCargoTargets(file, src)
+		if file.Meta == nil {
+			file.Meta = make(map[string]any)
+		}
+		file.Meta[cargoManifestInputs] = cargoManifestDigest(src)
 	}
 }
 

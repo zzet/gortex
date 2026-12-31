@@ -367,6 +367,43 @@ func (idx *Indexer) publishNPM(n *npmInput) {
 	idx.npmInputs[n.path] = &snapshot
 }
 
+// Cargo's TOML extractor can emit identical keys for different versions or
+// workspace globs. Bind the extra inputs used by the module and membership
+// passes to the file row so the proof also survives a restart.
+const cargoManifestInputs = "cargo_manifest_inputs"
+
+func cargoManifestDigest(src []byte) string {
+	members, exclude := modules.ParseCargoWorkspace(src)
+	b, err := json.Marshal([]any{readCargoTomlOwnName(src), modules.ParseCargoToml(src), members, exclude})
+	if err != nil {
+		return ""
+	}
+	return contentHashForSource(b)
+}
+
+func (idx *Indexer) unchangedCargoManifest(filePath string, prior []*graph.Node) bool {
+	idx.preparedMu.Lock()
+	p := idx.prepared[filePath]
+	idx.preparedMu.Unlock()
+	if p == nil || p.relPath != "Cargo.toml" {
+		return false
+	}
+	for _, n := range prior {
+		if n != nil && n.Kind == graph.KindFile && n.ID == idx.prefixPath(p.relPath) {
+			old, _ := n.Meta[cargoManifestInputs].(string)
+			return old != "" && old == cargoManifestDigest(p.src)
+		}
+	}
+	return false
+}
+
+func (batch *reparsePendingEnrichmentBatch) keepManifest(rel string) {
+	if batch.manifests == nil {
+		batch.manifests = make(map[string]*manifestSave)
+	}
+	batch.manifests[rel] = &manifestSave{reused: true}
+}
+
 func (idx *Indexer) inertManifest(filePath, graphPath string) (*npmInput, bool) {
 	reader, ok := idx.graph.(graph.FileMetaPathReader)
 	if !ok {

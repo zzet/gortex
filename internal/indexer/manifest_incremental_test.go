@@ -617,3 +617,51 @@ func TestManifestPnpmReorderedProviders(t *testing.T) {
 	next := &npmInput{specs: []modules.Spec{b, a, {Path: "c", Version: "1", Ecosystem: "npm"}}}
 	require.False(t, (&Indexer{}).planNPMChange(old, next))
 }
+
+func TestManifestCargoWorkspaceSaveAndRestore(t *testing.T) {
+	const manifest = "Cargo.toml"
+	const member = "crates/a/Cargo.toml"
+	const rootSrc = "[workspace]\nmembers = ['crates/*']\nexclude = ['crates/b']\n[dependencies]\nserde = '1'\n"
+	const crate = "[package]\nname = 'a'\nversion = '0.1.0'\n"
+	root := t.TempDir()
+	writeManifestTree(t, root, map[string]string{
+		manifest: rootSrc, member: crate,
+		"crates/b/Cargo.toml": "[package]\nname = 'b'\n",
+	}, time.Time{})
+	cfg := config.Default().Index
+	cfg.Workers = 1
+	idx, db := openManifestTestIndexer(t, root, "", cfg)
+	for i, edit := range []struct{ file, src string }{
+		{manifest, rootSrc + "# comment\n"},
+		{manifest, "\n" + rootSrc},
+		{member, crate + "[dependencies]\nserde = '1'\n"},
+		{"crates/b/Cargo.toml", "[package]\nname = 'b'\n[dependencies]\nanyhow = '1'\n"},
+		{member, crate + "[lib]\nname = 'renamed'\n"},
+		{manifest, strings.Replace(rootSrc, "'1'", "'2'", 1)},
+		{manifest, strings.Replace(rootSrc, "crates/b", "crates/a", 1)},
+		{manifest, rootSrc},
+		{member, ""}, {member, crate},
+		{manifest, ""}, {manifest, rootSrc},
+	} {
+		if i == 1 {
+			idx = New(db, manifestTestRegistry(), cfg, zap.NewNop())
+			idx.SetRootPath(root)
+		}
+		abs := filepath.Join(root, edit.file)
+		if edit.src == "" {
+			require.NoError(t, os.Remove(abs))
+			idx.EvictFile(abs)
+		} else {
+			writeManifestTree(t, root, map[string]string{edit.file: edit.src}, time.Now().Add(time.Duration(i+1)*time.Second))
+			require.NoError(t, idx.IndexFile(abs))
+		}
+		_, fresh := openManifestTestIndexer(t, root, "", cfg)
+		assertGraphMatchesFreshManifestState(t, db, fresh, edit.file+" "+edit.src)
+		if edit.src != "" {
+			got, want := db.GetNode(edit.file), fresh.GetNode(edit.file)
+			require.NotNil(t, got)
+			require.Equal(t, want.EndLine, got.EndLine)
+			require.Equal(t, want.Meta["cargo_library_name"], got.Meta["cargo_library_name"])
+		}
+	}
+}

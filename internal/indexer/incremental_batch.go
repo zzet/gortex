@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -55,6 +56,8 @@ type incrementalBatchStage struct {
 	bindingCallers         []string
 	metadataOnly           bool
 	npm                    *npmInput
+	cargoRoot              bool
+	keepCargoMember        bool
 	priorRawEdgesCompleted bool
 	edgeRefreshes          []graph.EdgeReindex
 	abSnap                 *affectedBySnapshot
@@ -542,11 +545,12 @@ func (idx *Indexer) reindexIncrementalChunk(
 		graphPaths[i] = idx.prefixPath(idx.relKey(filePath))
 	}
 	legacyByFile := idx.legacyNodesByPath(graphPaths)
-	// A single lockfile may own thousands of modules. An inert decision
+	// A root manifest can own thousands of rows. An inert decision
 	// reads only the file stamps. Load the whole frontier before any
 	// structural work, including fallbacks and forced reparses.
 	var priorByFile map[string][]*graph.Node
-	if len(files) == 1 && graphPaths[0] == idx.prefixPath("package-lock.json") && len(legacyByFile) == 0 && idx.priorFingerprints == nil && idx.config.Coverage.IsEnabled("modules") {
+	if len(files) == 1 && len(legacyByFile) == 0 && idx.priorFingerprints == nil && idx.config.Coverage.IsEnabled("modules") &&
+		(graphPaths[0] == idx.prefixPath("package-lock.json") || graphPaths[0] == idx.prefixPath("Cargo.toml")) {
 		if file := idx.graph.GetNode(graphPaths[0]); file != nil && file.Kind == graph.KindFile {
 			priorByFile = map[string][]*graph.Node{graphPaths[0]: {file}}
 		}
@@ -656,7 +660,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 		var npm *npmInput
 		manifestReuse := false
 		if rootManifest && !forced && probeOK && !resolutionStale {
-			if inert || npmManifest(idx.relKey(filePath)) {
+			if len(files) == 1 && graphPath == idx.prefixPath("Cargo.toml") {
+				manifestReuse = idx.unchangedCargoManifest(filePath, priorNodes)
+			} else if inert || npmManifest(idx.relKey(filePath)) {
 				npm, manifestReuse = idx.inertManifest(filePath, graphPath)
 			}
 			inert = inert && manifestReuse
@@ -772,8 +778,10 @@ func (idx *Indexer) reindexIncrementalChunk(
 				probe.fingerprints.semantic == storedGraph.semantic &&
 				unchangedProbeContractInputs(priorNodes, probe),
 		}
-		if manifestReuse && npm != nil && len(files) == 1 && markerBatch != nil && storedGraph.semantic != "" && unchangedProbeContractInputs(priorNodes, probe) {
+		if manifestReuse && len(files) == 1 && markerBatch != nil && (npm != nil || prepared.relPath == "Cargo.toml") &&
+			storedGraph.semantic != "" && unchangedProbeContractInputs(priorNodes, probe) {
 			stage.npm = npm
+			stage.cargoRoot = prepared.relPath == "Cargo.toml"
 			stage.metadataOnly = probe.fingerprints.semantic == storedGraph.semantic ||
 				prepared.relPath == "package.json" && onlyPackageSearchChanged(stage)
 		}
@@ -1143,6 +1151,9 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	idx.startApplyLaps()
 	view := loadIncrementalPriorView(idx.graph, stages)
+	if len(stages) == 1 && markerBatch != nil && idx.config.Coverage.IsEnabled("modules") {
+		stages[0].keepCargoMember = stages[0].existingCargoMemberPath()
+	}
 	idx.applyLap("prior_view")
 	defer func() {
 		in, out := 0, 0
@@ -1681,6 +1692,18 @@ func applyResolvedOutEdgesFromView(
 	return reused
 }
 
+// Membership is determined by root patterns and file existence, not by
+// dependencies in the crate. Preserve absence too: a path dependency
+// need not be listed in workspace.members. Discovery still runs for a
+// new manifest, an eviction, or a batch that replaces the workspace.
+func (stage *incrementalBatchStage) existingCargoMemberPath() bool {
+	if !strings.HasSuffix(stage.relPath, "/Cargo.toml") || len(stage.legacyIDs) != 0 {
+		return false
+	}
+	isFile := func(n *graph.Node) bool { return n != nil && n.Kind == graph.KindFile && n.ID == stage.graphPath }
+	return slices.ContainsFunc(stage.priorNodes, isFile) && slices.ContainsFunc(stage.result.Nodes, isFile)
+}
+
 // The JSON extractor indexes each top-level key's line for search. Recheck
 // the full semantic fingerprint with the prior display text before treating
 // a value edit as metadata-only. The actual write keeps the new display text.
@@ -1717,12 +1740,16 @@ func prepareMetadataRefreshFromView(
 ) bool {
 	priorByID := make(map[string]*graph.Node, len(stage.priorNodes))
 	for _, node := range stage.priorNodes {
-		if node != nil && node.Kind == graph.KindModule && stage.npm != nil {
+		if node == nil {
 			continue
 		}
-		if node != nil {
-			priorByID[node.ID] = node
+		if node.Kind == graph.KindModule && (stage.npm != nil || stage.cargoRoot) {
+			continue
 		}
+		if stage.cargoRoot && node.Kind == graph.KindPackage && node.Meta["package_workspace"] == true {
+			continue
+		}
+		priorByID[node.ID] = node
 	}
 	if len(priorByID) != len(stage.result.Nodes) {
 		return false
@@ -1788,7 +1815,11 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	for _, stage := range stages {
 		paths = append(paths, stage.graphPath)
 		legacyIDs = append(legacyIDs, stage.legacyIDs...)
-		legacyIDs = append(legacyIDs, idx.workspaceReplacementIDs(stage.relPath)...)
+		if stage.keepCargoMember {
+			markerBatch.keepManifest(stage.relPath)
+		} else {
+			legacyIDs = append(legacyIDs, idx.workspaceReplacementIDs(stage.relPath)...)
+		}
 		// Include file-owned module rows in the same replacement as the
 		// parse. SQLite can then retain unchanged lockfile rows in place.
 		if markerBatch != nil && idx.config.Coverage.IsEnabled("modules") {
@@ -2062,12 +2093,30 @@ func (idx *Indexer) commitMetadataIncrementalBatch(stages []*incrementalBatchSta
 	var nodes []*graph.Node
 	var updates []graph.EdgeReindex
 	for _, stage := range stages {
-		nodes = append(nodes, stage.result.Nodes...)
+		if stage.cargoRoot {
+			// Updating an end line need not restate every dependency key.
+			prior := make(map[string]*graph.Node, len(stage.priorNodes))
+			for _, n := range stage.priorNodes {
+				if n != nil {
+					prior[n.ID] = n
+				}
+			}
+			for _, n := range stage.result.Nodes {
+				if !reflect.DeepEqual(prior[n.ID], n) {
+					nodes = append(nodes, n)
+				}
+			}
+		} else {
+			nodes = append(nodes, stage.result.Nodes...)
+		}
 		updates = append(updates, stage.edgeRefreshes...)
 	}
 	idx.addIncrementalNodes(nodes, nil, markerBatch)
 	idx.graph.ReindexEdges(updates)
 	for _, stage := range stages {
+		if stage.cargoRoot || stage.keepCargoMember {
+			markerBatch.keepManifest(stage.relPath)
+		}
 		if stage.npm == nil {
 			continue
 		}
@@ -2075,10 +2124,7 @@ func (idx *Indexer) commitMetadataIncrementalBatch(stages []*incrementalBatchSta
 			idx.bindingWriteErr = err
 			return
 		}
-		if markerBatch.manifests == nil {
-			markerBatch.manifests = make(map[string]*manifestSave)
-		}
-		markerBatch.manifests[stage.relPath] = &manifestSave{reused: true}
+		markerBatch.keepManifest(stage.relPath)
 	}
 }
 
@@ -2761,7 +2807,11 @@ func planIncomingRestub(
 				// reindexed to external:: by restubTrackedNpmImportsFromView.
 				if _, survives := frontier.survivingIDs[node.ID]; survives {
 					for _, edge := range view.inByNode[node.ID] {
-						if edge == nil || (edge.Kind != graph.EdgeImports && edge.Kind != graph.EdgeReExports) || edge.To != node.ID {
+						if edge == nil || edge.To != node.ID {
+							continue
+						}
+						membership := stage.keepCargoMember && edge.Kind == graph.EdgePackageWorkspaceMember
+						if !membership && edge.Kind != graph.EdgeImports && edge.Kind != graph.EdgeReExports {
 							continue
 						}
 						if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
