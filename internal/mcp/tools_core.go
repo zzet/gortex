@@ -538,7 +538,11 @@ func (s *Server) respondJSONOrTOON(ctx context.Context, req mcp.CallToolRequest,
 		decorate := reserve == 0 || reserve < fitCap
 		if listKey := offsetCursorListKey(ctx, req, payload); listKey != "" {
 			payload = shedTopLevelPendingFiles(payload, fitCap, asTOON)
+			whole := payload
 			payload, _ = fitOffsetPaginatedPayload(ctx, payload, req, listKey, decodeCursor(req.GetString("cursor", "")), fitCap, degradeShapes[req.Params.Name].MetaStrip, decorate, asTOON)
+			if needed, empty := emptiedRoutesPage(whole, payload, asTOON); empty {
+				return responseBudgetError(needed+fullBudget-fitCap, fullBudget), nil
+			}
 		} else {
 			innerBudget := fitCap
 			if reserve > 0 && decorate {

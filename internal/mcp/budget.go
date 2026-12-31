@@ -912,6 +912,28 @@ func fitOffsetPaginatedPayload(ctx context.Context, payload any, req mcp.CallToo
 	return generic, true
 }
 
+// emptiedRoutesPage reports that the byte budget left a page of routes without
+// a row, and about how many bytes the page needs to hold its first one. Its
+// cursor would lead back to the same empty page.
+func emptiedRoutesPage(whole, fitted any, asTOON bool) (needed int, empty bool) {
+	page, _ := fitted.(map[string]any)
+	if page["_max_returned_routes"] != 0 {
+		return 0, false
+	}
+	var rows struct {
+		Routes []any `json:"routes"`
+	}
+	raw, err := json.Marshal(whole)
+	if err != nil || json.Unmarshal(raw, &rows) != nil || len(rows.Routes) == 0 {
+		return 0, false
+	}
+	page = maps.Clone(page)
+	page["routes"] = rows.Routes[:1]
+	needed, err = payloadWireSize(page, asTOON)
+	// The cursor of the second row may be longer than that of the first.
+	return needed + 4, err == nil
+}
+
 // applyOffsetLimit slices a generic []any according to offset/limit
 // and returns the windowed slice plus the next-cursor (empty when no
 // more rows). Defensive: an offset past the end yields an empty slice

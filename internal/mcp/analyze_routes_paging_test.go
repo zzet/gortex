@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -56,6 +57,7 @@ func TestAnalyzeRoutes_PagesHoldEveryRouteOnce(t *testing.T) {
 			require.NoError(t, err)
 			rows, err := dec.All()
 			require.NoError(t, err)
+			require.Equal(t, fmt.Sprint(len(rows)), header.Meta["rows"], "rows counts this page")
 			for _, r := range rows {
 				paths = append(paths, r["Path"])
 			}
@@ -89,7 +91,12 @@ func TestAnalyzeRoutes_PagesHoldEveryRouteOnce(t *testing.T) {
 		{"gcx limit", "gcx", map[string]any{"limit": 25}, 3},
 		{"gcx budget", "gcx", map[string]any{"max_bytes": 1000}, 0},
 		{"gcx budget under limit", "gcx", map[string]any{"max_bytes": 1000, "limit": 25}, 0},
+		{"compact whole", "compact", map[string]any{"max_bytes": 1 << 20}, 1},
 		{"compact limit", "compact", map[string]any{"limit": 25}, 3},
+		{"compact budget", "compact", map[string]any{"max_bytes": 900}, 0},
+		{"compact budget under limit", "compact", map[string]any{"max_bytes": 900, "limit": 25}, 0},
+		{"compact token budget", "compact", map[string]any{"max_tokens": 200}, 0},
+		{"gcx token budget", "gcx", map[string]any{"max_tokens": 200}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := map[string]any{"kind": "routes", "format": tc.format}
@@ -128,6 +135,43 @@ func TestAnalyzeRoutes_PagesHoldEveryRouteOnce(t *testing.T) {
 			} else {
 				require.Greater(t, pages, 1)
 			}
+		})
+	}
+}
+
+// A budget too small for one row is refused with the size that is enough: an
+// empty page would name the cursor it was read from.
+func TestAnalyzeRoutes_BudgetUnderOneRowIsAnError(t *testing.T) {
+	srv := newContractTierServer(t, graph.New())
+	for i := range 20 {
+		id := fmt.Sprintf("http::GET::/v1/items/%03d", i)
+		addContractNode(srv.graph, id, "http", map[string]any{"method": "GET", "path": fmt.Sprintf("/v1/items/%03d", i)})
+		addHandlesRouteEdge(srv.graph, fmt.Sprintf("handlers/items.go::Item%03d", i), id, "handlers/items.go", i+1)
+	}
+	needs := regexp.MustCompile(`max_bytes of at least (\d+)`)
+	for _, args := range []map[string]any{
+		{"format": "json"}, {"format": "toon"}, {"format": "gcx"}, {"compact": true},
+	} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			call := func(maxBytes int) *mcplib.CallToolResult {
+				args["kind"], args["max_bytes"] = "routes", maxBytes
+				req := mcplib.CallToolRequest{}
+				req.Params.Name = "analyze"
+				req.Params.Arguments = args
+				res, err := srv.handleAnalyze(t.Context(), req)
+				require.NoError(t, err)
+				return res
+			}
+			res := call(70)
+			require.True(t, res.IsError, "%s", resultText(res))
+			found := needs.FindStringSubmatch(resultText(res))
+			require.NotNil(t, found, "%s", resultText(res))
+			enough, err := strconv.Atoi(found[1])
+			require.NoError(t, err)
+			res = call(enough)
+			require.False(t, res.IsError, "%s", resultText(res))
+			require.Contains(t, resultText(res), "/v1/items/000")
+			require.LessOrEqual(t, len(resultText(res)), enough)
 		})
 	}
 }

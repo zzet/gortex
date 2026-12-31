@@ -144,27 +144,36 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 		for _, r := range rows {
 			items = append(items, routeItem(*r))
 		}
-		res, err := s.gcxRoutesPage(req, items, offset, total)
+		res, err := fitRoutesPage(req, len(items), func(kept int) ([]byte, error) {
+			page, err := encodeAnalyze("routes", items[:kept])
+			if next := offset + kept; err == nil && next < total {
+				paged, _ := injectGCXHeaderMeta(string(page), map[string]any{"total": total, "next_cursor": encodeCursor(next)})
+				page = []byte(paged)
+			}
+			return page, err
+		})
 		if err == nil {
 			stampContractTierCaveat(res, unbuilt)
 		}
 		return res, err
 	}
 	if isCompact(req) {
-		var b strings.Builder
-		for _, r := range rows {
-			fmt.Fprintf(&b, "%s %-6s %s  →  %s  (%s:%d)\n", r.Kind, r.Method, r.Path, r.Handler, r.File, r.Line)
-		}
-		if total == 0 {
-			b.WriteString("no routes\n")
-		}
-		if nextCursor != "" {
-			fmt.Fprintf(&b, "... truncated (%d total, next_cursor=%s)\n", total, nextCursor)
-		}
-		if len(unbuilt) > 0 {
-			b.WriteString(contractTierCaveatLine(unbuilt))
-		}
-		return mcp.NewToolResultText(b.String()), nil
+		return fitRoutesPage(req, len(rows), func(kept int) ([]byte, error) {
+			var b bytes.Buffer
+			for _, r := range rows[:kept] {
+				fmt.Fprintf(&b, "%s %-6s %s  →  %s  (%s:%d)\n", r.Kind, r.Method, r.Path, r.Handler, r.File, r.Line)
+			}
+			if total == 0 {
+				b.WriteString("no routes\n")
+			}
+			if next := offset + kept; next < total {
+				fmt.Fprintf(&b, "... truncated (%d total, next_cursor=%s)\n", total, encodeCursor(next))
+			}
+			if len(unbuilt) > 0 {
+				b.WriteString(contractTierCaveatLine(unbuilt))
+			}
+			return b.Bytes(), nil
+		})
 	}
 	payload := map[string]any{
 		"routes":    rows,
@@ -182,36 +191,32 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
-// gcxRoutesPage encodes routes offset onwards. When rows are left, by the page
-// or by the byte budget, the header carries the total and the cursor of the
-// first of them.
-func (s *Server) gcxRoutesPage(req mcp.CallToolRequest, items []routeItem, offset, total int) (*mcp.CallToolResult, error) {
-	payload, err := encodeAnalyze("routes", items)
-	if err != nil {
-		return s.gcxResponseWithBudget(req)(nil, err)
-	}
-	// Room in the header for " next_cursor=… total=…".
-	const metaReserve = 64
-	budget, _ := gcxPayloadBudget(req)
-	size := len(payload)
-	if offset+len(items) < total {
-		size += metaReserve
-	}
-	kept := len(items)
-	if budget > 0 && size > budget {
-		payload, _ = trimGCXBytes(payload, max(1, budget-metaReserve))
-		kept = -1 // the header
-		for line := range bytes.Lines(payload) {
-			if line[0] != '#' {
-				kept++
+// fitRoutesPage renders the most of the n rows that fit the byte budget. A
+// budget that cannot hold one row is an error: an empty page would name the
+// cursor it was read from, and lead nowhere.
+func fitRoutesPage(req mcp.CallToolRequest, n int, render func(kept int) ([]byte, error)) (*mcp.CallToolResult, error) {
+	budget := effectiveBudget(req)
+	page, err := render(n)
+	if err == nil && budget > 0 && len(page) > budget {
+		// The first count that is too long; every shorter page is smaller.
+		kept := sort.Search(n, func(k int) bool {
+			var shorter []byte
+			shorter, err = render(k)
+			return err != nil || len(shorter) > budget
+		}) - 1
+		if err == nil && kept < 1 {
+			if page, err = render(min(1, n)); err == nil {
+				return responseBudgetError(len(page), budget), nil
 			}
 		}
+		if err == nil {
+			page, err = render(kept)
+		}
 	}
-	if next := offset + kept; next < total {
-		paged, _ := injectGCXHeaderMeta(string(payload), map[string]any{"total": total, "next_cursor": encodeCursor(next)})
-		payload = []byte(paged)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("routes page encode failed: %v", err)), nil
 	}
-	return s.gcxResponseWithBudget(req)(payload, nil)
+	return mcp.NewToolResultText(string(page)), nil
 }
 
 // handleAnalyzeRouteFrameworks lists the registered structural route passes

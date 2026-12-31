@@ -1851,6 +1851,9 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 			reserve := tokenBudgetDecorationReserve(req)
 			decorate := reserve == 0 || reserve < budget
 			fitted, _ := fitOffsetPaginatedPayload(ctx, fields, req, key, decodeCursor(req.GetString("cursor", "")), budget, nil, decorate, false)
+			if needed, empty := emptiedRoutesPage(fields, fitted, false); empty {
+				return responseBudgetError(needed, budget)
+			}
 			if encoded, err := json.Marshal(fitted); err == nil && len(encoded) <= budget {
 				return rebuildTextResult(res, string(encoded))
 			}
