@@ -7888,6 +7888,25 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		}
 	}
 
+	// Java `Type.method()` states the class of the method. If that is not known
+	// to be a class outside the repository, the passes below may still guess
+	// from the name, but not a method of the classes around the call.
+	qualifier := javaCallQualifier(e)
+	if qualifier != "" {
+		if pick := r.javaQualifiedMethod(e, qualifier, rawCandidates); pick != nil {
+			e.To = pick.ID
+			e.Confidence = 0.95
+			e.Origin = graph.OriginASTResolved
+			stats.Resolved++
+			return
+		}
+		if r.javaTypeOutside(e, qualifier) {
+			stats.Unresolved++
+			return
+		}
+		candidates = r.withoutJavaEnclosingMethods(e, candidates)
+	}
+
 	callerDir := r.dirFor(e.FilePath)
 	receiverType := edgeReceiverType(e)
 	typeHasMethod := false
@@ -8062,8 +8081,11 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	// semantic enrichment.
 	memberCall, _ := e.Meta["member_call"].(bool)
 	callerNode := r.cachedGetNode(e.From)
-	if callerNode != nil && callerNode.Kind == graph.KindMethod && !memberCall {
+	if callerNode != nil && callerNode.Kind == graph.KindMethod && !memberCall && qualifier == "" {
 		callerRecv := nodeReceiverType(callerNode)
+		if on := scopeMetaString(e.Meta, graph.JavaReceiverMeta); on != "" && on != "this" && isJavaAnonymousTypeName(callerRecv) {
+			callerRecv = "" // only `this` can have the type of an anonymous class
+		}
 		if callerRecv != "" {
 			// Same receiver type + same directory = very high confidence.
 			for _, c := range candidates {

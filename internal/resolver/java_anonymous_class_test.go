@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -471,5 +472,116 @@ public final class LinkedHashTreeMap<K, V> extends AbstractMap<K, V> {
 					compareEdges[0].To, compareEdges[0].Origin, compareEdges[0].IsSpeculative())
 			}
 		})
+	}
+}
+
+func TestJavaScope_ReceiverDecidesTheClass(t *testing.T) {
+	const hostSrc = `package app;
+
+import java.util.Objects;
+import lib.Codec;
+
+class Host extends Parent {
+  static Host open(String name) { return null; }
+  static boolean equals(Object a, Object b) { return a == b; }
+  void close() {}
+  void remove() {}
+  void decode() {}
+
+  static class Inner {
+    void run(Stream s) {
+      close();
+      s.close();
+      wrap(s).close();
+      this.close();
+      Registry.open("a");
+      Host.open("b");
+      Sub.make();
+      Objects.equals(s, s);
+      Codec.decode();
+    }
+  }
+
+  Iterator iterator() {
+    return new Iterator() {
+      public void remove() {
+        Host.this.remove();
+        Host.this.inherited();
+        delegate().remove();
+        decode();
+      }
+    };
+  }
+}
+`
+	const otherSrc = `package app;
+
+class Registry {
+  static Registry open(String name) { return null; }
+  void close() {}
+  void remove() {}
+}
+
+class Factory { static void make() {} }
+
+class Sub extends Factory {}
+
+class Parent { void inherited() {} }
+
+class Unrelated { static void make() {} void inherited() {} }
+`
+	// The Host file imports lib.Codec, which is not in the repository.
+	const codecSrc = `package other;
+
+class Codec { static void decode() {} }
+`
+	ext := languages.NewJavaExtractor()
+	g := graph.New()
+	for file, src := range map[string]string{
+		"app/Host.java":    hostSrc,
+		"app/Other.java":   otherSrc,
+		"other/Codec.java": codecSrc,
+	} {
+		res, err := ext.Extract(file, []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range res.Nodes {
+			g.AddNode(n)
+		}
+		for _, e := range res.Edges {
+			g.AddEdge(e)
+		}
+	}
+	New(g).ResolveAll()
+
+	const host = "app/Host.java::Host."
+	want := map[int]string{
+		15: host + "close",
+		16: "unresolved::*.close",
+		17: "unresolved::*.close",
+		18: "unresolved::*.close",
+		19: "app/Other.java::Registry.open",
+		20: host + "open",
+		21: "app/Other.java::Factory.make",
+		22: "unresolved::*.equals",
+		23: "unresolved::*.decode",
+		30: host + "remove",
+		31: "app/Other.java::Parent.inherited",
+		32: "unresolved::*.remove",
+		33: host + "decode",
+	}
+	got := map[int]string{}
+	for _, e := range g.AllEdges() {
+		if _, checked := want[e.Line]; checked && e.Kind == graph.EdgeCalls && e.FilePath == "app/Host.java" {
+			if name := e.To[max(strings.LastIndexAny(e.To, ".:"), 0)+1:]; name != "wrap" && name != "delegate" {
+				got[e.Line] = e.To
+			}
+		}
+	}
+	for line, to := range want {
+		if got[line] != to {
+			t.Errorf("line %d: call resolved to %q, want %q", line, got[line], to)
+		}
 	}
 }

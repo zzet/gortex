@@ -2409,7 +2409,7 @@ func (r *Resolver) methodOfVisibleType(e *graph.Edge, methods []*graph.Node) *gr
 }
 
 // javaImportsOf returns the paths that a Java file imports, as org/acme/Type. It reads
-// them from the graph once in a pass.
+// them from the graph once in a pass, which may resolve the imports after the calls.
 func (r *Resolver) javaImportsOf(file string) []string {
 	if !strings.HasSuffix(file, ".java") {
 		return nil
@@ -2418,7 +2418,12 @@ func (r *Resolver) javaImportsOf(file string) []string {
 	if !ok {
 		get, _ = r.javaImports.LoadOrStore(file, sync.OnceValue(func() (imports []string) {
 			for _, e := range r.graph.GetOutEdges(file) {
-				if imported, external := strings.CutPrefix(e.To, "external::"); external && e.Kind == graph.EdgeImports {
+				if e.Kind != graph.EdgeImports {
+					continue
+				}
+				if imported, external := strings.CutPrefix(e.To, "external::"); external {
+					imports = append(imports, imported)
+				} else if imported, open := strings.CutPrefix(graph.UnresolvedName(e.To), "import::"); open {
 					imports = append(imports, imported)
 				}
 			}
@@ -2462,10 +2467,15 @@ func methodSeenFrom(caller *graph.Node, file string, methods []*graph.Node, dirs
 // type of m. The path of the import ends in the type; the part before it is the package,
 // or the class that the type is nested in.
 func importsJavaType(imports []string, m *graph.Node) bool {
-	declared := "/" + strings.TrimSuffix(m.FilePath, ".java")
+	return importsJavaTypeIn(imports, m.FilePath, nodeReceiverType(m))
+}
+
+// importsJavaTypeIn is importsJavaType for the type that file declares.
+func importsJavaTypeIn(imports []string, file, typeName string) bool {
+	declared := "/" + strings.TrimSuffix(file, ".java")
 	for _, imported := range imports {
 		outer, name := path.Split(imported)
-		if name == nodeReceiverType(m) && (strings.HasSuffix(declared, "/"+imported) || strings.HasSuffix(declared, "/"+strings.TrimSuffix(outer, "/"))) {
+		if name == typeName && (strings.HasSuffix(declared, "/"+imported) || strings.HasSuffix(declared, "/"+strings.TrimSuffix(outer, "/"))) {
 			return true
 		}
 	}
@@ -2551,6 +2561,9 @@ func (cr *CrossRepoResolver) onlyOwnDeclaration(e *graph.Edge, candidates []*gra
 	}
 	if only.Kind == graph.KindMethod && memberCall && loneMemberLang(caller.Language) {
 		receiver := edgeReceiverType(e)
+		if qualifier := javaCallQualifier(e); javaNamesType(qualifier) {
+			receiver = qualifier // `Type.method()` states the type as clearly
+		}
 		if !overloaded || receiver != "" && !cr.declaresType(caller.RepoPrefix, receiver) {
 			return ""
 		}

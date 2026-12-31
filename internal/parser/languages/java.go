@@ -473,6 +473,12 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			} else if c.receiver != "" && isUpperASCII(c.receiver[0]) && !strings.Contains(c.receiver, "[") {
 				edge.Meta = map[string]any{"receiver_name": c.receiver}
 			}
+			if edge.Meta["receiver_type"] == nil && edge.Meta["receiver_name"] == nil {
+				if edge.Meta == nil {
+					edge.Meta = map[string]any{}
+				}
+				edge.Meta[graph.JavaReceiverMeta] = javaReceiverForm(c.receiver)
+			}
 		}
 		stampReturnUsage(edge, c.returnUsage)
 		result.Edges = append(result.Edges, edge)
@@ -1361,6 +1367,18 @@ func javaContainerName(node *sitter.Node, src []byte) string {
 		return javaAnonymousClassName(node, src)
 	}
 	return javaIdentifierName(node, src)
+}
+
+// javaReceiverForm returns the graph.JavaReceiverMeta of a receiver.
+func javaReceiverForm(receiver string) string {
+	switch {
+	case receiver == "this", receiver == "super":
+		return receiver
+	case strings.HasSuffix(receiver, ".this"):
+		outer := strings.TrimSuffix(receiver, ".this")
+		return outer[strings.LastIndexByte(outer, '.')+1:] + ".this"
+	}
+	return graph.JavaReceiverExpr
 }
 
 // javaIdentifierName returns the source text of the `name` field

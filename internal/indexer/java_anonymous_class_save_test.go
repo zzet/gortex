@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -206,5 +207,145 @@ public final class LinkedHashTreeMap<K, V> extends AbstractMap<K, V> {
 		_, err = mi.IncrementalReindexRepo("gson", []string{lhtmPath})
 		require.NoError(t, err)
 		require.Equal(t, want, collectCompareCalls(g), "after saving LinkedHashTreeMap.java")
+	})
+}
+
+// TestJavaQualifiedStaticCallFreshAndSave models jsoup's
+// HttpConnection.Response.execute, which calls RequestDispatch.get(req, prevRes)
+// while the enclosing HttpConnection declares its own get(). The class written
+// in front of the call decides its target, not the enclosing classes, from a
+// nested and from an anonymous class alike, on a fresh index and after a save.
+func TestJavaQualifiedStaticCallFreshAndSave(t *testing.T) {
+	const httpConnection = `package org.jsoup.helper;
+
+import java.util.Objects;
+
+public class HttpConnection {
+  public Document get() { return null; }
+  static HttpConnection connect(String url) { return null; }
+  static boolean equals(Object a, Object b) { return a == b; }
+
+  public static class Response {
+    static Response execute(Request req, Response prevRes) {
+      RequestExecutor executor = RequestDispatch.get(req, prevRes);
+      HttpConnection.connect("a");
+      connect("b");
+      Objects.equals(req, prevRes);
+      return null;
+    }
+  }
+
+  Runnable task(Request req) {
+    return new Runnable() {
+      @Override public void run() {
+        RequestDispatch.get(req, null);
+        get();
+      }
+    };
+  }
+}
+`
+	const requestDispatch = `package org.jsoup.helper;
+
+class RequestDispatch {
+  static RequestExecutor get(Request request, Response previousResponse) { return null; }
+}
+`
+	const dir = "org/jsoup/helper/"
+	collect := func(g graph.Store, prefix string) []string {
+		var out []string
+		for _, e := range g.AllEdges() {
+			if e.Kind != graph.EdgeCalls {
+				continue
+			}
+			from, inFile := strings.CutPrefix(e.From, prefix+dir+"HttpConnection.java::")
+			if inFile && !strings.HasSuffix(e.To, ".<init>") {
+				out = append(out, fmt.Sprintf("%d %s -> %s", e.Line, from, strings.TrimPrefix(e.To, prefix)))
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	want := []string{
+		"12 Response.execute -> " + dir + "RequestDispatch.java::RequestDispatch.get",
+		"13 Response.execute -> " + dir + "HttpConnection.java::HttpConnection.connect",
+		"14 Response.execute -> " + dir + "HttpConnection.java::HttpConnection.connect",
+		"23 Runnable$anon@21.run -> " + dir + "RequestDispatch.java::RequestDispatch.get",
+		"24 Runnable$anon@21.run -> " + dir + "HttpConnection.java::HttpConnection.get",
+	}
+	// java.util.Objects is not in the repository, so its call stays open.
+	const external = "15 Response.execute -> unresolved::*.equals"
+
+	writeFixture := func(t *testing.T, root string) (string, string) {
+		t.Helper()
+		pkg := filepath.Join(root, filepath.FromSlash(dir))
+		require.NoError(t, os.MkdirAll(pkg, 0o755))
+		connPath, dispatchPath := filepath.Join(pkg, "HttpConnection.java"), filepath.Join(pkg, "RequestDispatch.java")
+		writeFile(t, connPath, httpConnection)
+		writeFile(t, dispatchPath, requestDispatch)
+		return connPath, dispatchPath
+	}
+	check := func(t *testing.T, g graph.Store, prefix, when string) {
+		t.Helper()
+		all := append([]string{external}, want...)
+		sort.Strings(all)
+		require.Equal(t, all, collect(g, prefix), when)
+	}
+
+	t.Run("multi_indexer_fresh_and_save", func(t *testing.T) {
+		repoDir := filepath.Join(t.TempDir(), "jsoup")
+		connPath, dispatchPath := writeFixture(t, repoDir)
+
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: repoDir, Name: "jsoup"}}}
+		gc.SetConfigPath(cfgPath)
+		require.NoError(t, gc.Save())
+		cm, err := config.NewConfigManager(cfgPath)
+		require.NoError(t, err)
+
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewJavaExtractor())
+		g := graph.New()
+		mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+		_, err = mi.IndexAll()
+		require.NoError(t, err)
+		check(t, g, "jsoup/", "fresh IndexAll")
+
+		writeFile(t, connPath, httpConnection+"\n// saved\n")
+		_, err = mi.IncrementalReindexRepo("jsoup", []string{connPath})
+		require.NoError(t, err)
+		check(t, g, "jsoup/", "after saving HttpConnection.java")
+
+		writeFile(t, dispatchPath, requestDispatch+"\n// saved\n")
+		_, err = mi.IncrementalReindexRepo("jsoup", []string{dispatchPath})
+		require.NoError(t, err)
+		check(t, g, "jsoup/", "after saving RequestDispatch.java")
+	})
+
+	t.Run("sqlite_indexer_fresh_and_save", func(t *testing.T) {
+		root := t.TempDir()
+		connPath, dispatchPath := writeFixture(t, root)
+
+		idx, _ := newSQLiteIndexer(t)
+		idx.SetRootPath(root)
+		_, err := idx.Index(root)
+		require.NoError(t, err)
+		check(t, idx.Graph(), "", "fresh SQLite Index")
+
+		writeFile(t, connPath, httpConnection+"\n// saved\n")
+		_, err = idx.IncrementalReindexPaths(root, []string{connPath})
+		require.NoError(t, err)
+		check(t, idx.Graph(), "", "after saving HttpConnection.java")
+
+		require.NoError(t, os.Remove(dispatchPath))
+		_, err = idx.IncrementalReindexPaths(root, []string{dispatchPath})
+		require.NoError(t, err)
+		require.NotContains(t, strings.Join(collect(idx.Graph(), ""), "\n"), "12 Response.execute -> "+dir,
+			"without RequestDispatch.java its call must not fall back to HttpConnection.get")
+
+		writeFile(t, dispatchPath, requestDispatch)
+		_, err = idx.IncrementalReindexPaths(root, []string{dispatchPath})
+		require.NoError(t, err)
+		check(t, idx.Graph(), "", "after restoring RequestDispatch.java")
 	})
 }

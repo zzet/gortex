@@ -1237,8 +1237,11 @@ type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
 	rustChainRoot                                     string
 	storeBinding, refContext, staticReceiver          string
-	swiftImports                                      string
-	rustParentGlob                                    bool
+	// javaReceiver separates `x.close()` from a bare `close()`, which alone can
+	// mean a method of an outer class.
+	javaReceiver   string
+	swiftImports   string
+	rustParentGlob bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
 	// import path so a different module's same-named symbol gets a fresh lookup.
 	pythonImport string
@@ -1263,6 +1266,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		staticReceiver:   staticReceiver(e),
+		javaReceiver:     stringMeta(e.Meta, graph.JavaReceiverMeta),
 		swiftImports:     stringMeta(e.Meta, "swift_imports"),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
 		parentImport:     stringMeta(e.Meta, graph.ParentImportMeta),
@@ -1305,7 +1309,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.javaReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

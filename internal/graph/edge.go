@@ -4,6 +4,15 @@ import "slices"
 
 type EdgeKind string
 
+// JavaReceiverMeta records what a Java call is made on where its extractor knows
+// no type for that: "this", "Outer.this" for a qualified this, "super", or
+// JavaReceiverExpr for any other expression. A bare call has no such mark, since
+// only it may mean a method of a class around its own.
+const (
+	JavaReceiverMeta = "java_receiver"
+	JavaReceiverExpr = "expr"
+)
+
 // ParentImportMeta records the module named by a parent type's binding. The
 // module of a relative Python import is written as in PyReexportsMeta, and
 // ParentInOwnFile says that a Python class of the same file has the name there.

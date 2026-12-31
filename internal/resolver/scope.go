@@ -488,6 +488,16 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 	if rt := edgeReceiverType(e); rt != "" && rt != enclosing {
 		return nil
 	}
+	// Nor is a call that names another class in front of the method, such as
+	// `RequestDispatch.get(req)`; see javaQualifiedMethod.
+	if qualifier := javaCallQualifier(e); qualifier != "" && qualifier != enclosing {
+		return nil
+	}
+	receiver := scopeMetaString(e.Meta, graph.JavaReceiverMeta)
+	// Only `this` can have the type of an anonymous class, which has no name.
+	if receiver == graph.JavaReceiverExpr && isJavaAnonymousTypeName(enclosing) {
+		return nil
+	}
 	matchClass := func(cls string, sameFileOnly bool) *graph.Node {
 		var fallback *graph.Node
 		for _, c := range candidates {
@@ -528,6 +538,9 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 		}
 		return nil
 	}
+	if outer, qualified := strings.CutSuffix(receiver, ".this"); qualified {
+		return matchHierarchy(outer, true)
+	}
 	// Pass 1 & 2: enclosing class and its super-class chain.
 	// An enclosing class (including an anonymous class whose `T$anon@L` name
 	// is only unique within one file) lives in the caller's file, so never
@@ -537,7 +550,11 @@ func (r *Resolver) preferJavaScopeCandidate(e *graph.Edge, caller *graph.Node, n
 	}
 	// Pass 3: lexically enclosing outer classes (for anonymous and nested
 	// classes) and their super-class chains. Lexically enclosing classes are
-	// always in the caller's file.
+	// always in the caller's file. A call on anything, even on `this`, is no
+	// call on them.
+	if receiver != "" || edgeReceiverType(e) != "" || javaCallQualifier(e) != "" {
+		return nil
+	}
 	visitedOuter := map[string]struct{}{enclosing: {}}
 	current := enclosing
 	for hops := 0; hops < 8; hops++ {
