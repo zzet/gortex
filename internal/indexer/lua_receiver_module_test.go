@@ -4,8 +4,10 @@ package indexer
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -131,6 +133,9 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 		"library member moves":     {"spec/env.lua", "\n" + files["spec/env.lua"]},
 		"library member goes":      {"spec/env.lua", "return {}\n"},
 		"library member file goes": {"spec/env.lua", ""},
+		"library member doubles":   {"spec/other.lua", files["spec/env.lua"]},
+		"member of other library":  {"spec/env.lua", strings.Replace(files["spec/env.lua"], "(\"lfs\")", "(\"posix\")", 1)},
+		"competing method appears": {"app/three.lua", "local Three = {}\nfunction Three.only() end\nreturn Three\n"},
 		"library member caller":    {"spec/fs_spec.lua", "\n" + files["spec/fs_spec.lua"]},
 		"competing method goes":    {"app/two.lua", "return {}\n"},
 		"declaring file goes":      {"app/text.lua", ""},
@@ -138,16 +143,17 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			at := func(rel string) string { return builderGraphPath("repo", rel) }
 			store, write := index(t, "repo", files)
-			write(save[0], save[1])
-			after := map[string]string{}
-			for name, body := range files {
-				after[name] = body
+			before := files[save[0]]
+			// Then the save is taken back.
+			for _, body := range []string{save[1], before} {
+				write(save[0], body)
+				after := maps.Clone(files)
+				if after[save[0]] = body; body == "" {
+					delete(after, save[0])
+				}
+				fresh, _ := index(t, "repo", after)
+				require.Equal(t, calls(fresh, at), calls(store, at))
 			}
-			if after[save[0]] = save[1]; save[1] == "" {
-				delete(after, save[0])
-			}
-			fresh, _ := index(t, "repo", after)
-			require.Equal(t, calls(fresh, at), calls(store, at))
 		})
 	}
 }

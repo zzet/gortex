@@ -2059,13 +2059,14 @@ func (f restubFrontier) requiresRestub(node *graph.Node) bool {
 // bind here at all is a separate question, and `Meta["visibility"]` is the
 // extraction-time stamp that answers it (Java, Dart, PHP, … ). A
 // public→private edit changes no shape, so without this the frontier would
-// keep a binding a whole index would refuse.
+// keep a binding a whole index would refuse. The library that a Lua function is
+// put into decides that for the callers that require it.
 func visibilityByStableKey(nodes []*graph.Node) map[string]string {
 	out := make(map[string]string, len(nodes))
 	for _, node := range semanticShapeNodes(nodes) {
 		visibility, _ := node.Meta["visibility"].(string)
 		key := stableSymbolKey(node)
-		out[key] = out[key] + visibility + "\n"
+		out[key] = out[key] + visibility + "\x1f" + stringMeta(node.Meta, graph.LuaModuleMeta) + "\n"
 	}
 	return out
 }
@@ -2600,6 +2601,7 @@ func planIncomingRestub(
 	}
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	reindexes = append(reindexes, typeOwners.membersOfNamesakes()...)
+	reindexes = append(reindexes, luaCallsOfNamesakes(g, evicted, priorNodes, freshNodes, callerSurvives)...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
 	rustRenames := resolver.RustRenames(saved)
 	frontiers := make([]restubFrontier, len(stages))
