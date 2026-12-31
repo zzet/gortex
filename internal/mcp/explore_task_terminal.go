@@ -145,6 +145,7 @@ type exploreTaskEnvelope struct {
 	Terminal    bool                       `json:"terminal"`
 	Truncated   bool                       `json:"truncated"`
 	Message     string                     `json:"message,omitempty"`
+	Navigator   *navigatorEvidencePlan     `json:"navigator,omitempty"`
 }
 
 type exploreTaskDraftRow struct {
@@ -163,11 +164,13 @@ type exploreTaskTargetRow struct {
 	File          string   `json:"file"`
 	Line          int      `json:"line"`
 	EndLine       int      `json:"end_line,omitempty"`
-	Location      string   `json:"location"`
+	Location      string   `json:"location,omitempty"`
 	Callers       []string `json:"callers,omitempty"`
 	Callees       []string `json:"callees,omitempty"`
 	Source        string   `json:"source,omitempty"`
 	SignatureOnly bool     `json:"signature_only,omitempty"`
+
+	SourceWindows []navigatorSourceWindow `json:"source_windows,omitempty"`
 }
 
 func compressExploreTargetSignature(t exploreTarget) string {

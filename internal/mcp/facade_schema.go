@@ -248,6 +248,9 @@ func facadePublicCapabilitySchema(
 		if _, fixed := spec.Fixed[field]; fixed {
 			continue
 		}
+		if field == "navigator" && spec.Facade == "explore" && spec.Operation == "localize" {
+			continue
+		}
 		if len(legacyPaths[field]) > 0 {
 			continue
 		}
