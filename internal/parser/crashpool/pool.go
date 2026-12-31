@@ -217,6 +217,7 @@ func (p *Pool) SubmitWithOptions(relPath, language string, content []byte, tempo
 		return Result{
 			Nodes:        resp.Nodes,
 			Edges:        resp.Edges,
+			ConstValues:  resp.ConstValues,
 			ParseErrors:  resp.ParseErrors,
 			ParseChecked: resp.Err == "" && resp.ParseChecked && resp.ParseErrors >= 0,
 			HasParseErr:  resp.HasParseErr,

@@ -63,6 +63,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("cheaperinference preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ci))
 	}
 
+	aan := Config{Provider: "aiapi-network"}
+	cp, ok = aan.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.aiapi.network/v1" || cp.Model != "deepseek-v4.1-flash" || cp.APIKeyEnv != "AI_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(aan) != ProfileFrontier {
+		t.Errorf("aiapi-network preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(aan))
+	}
+
 	ag := Config{Provider: "aigrow"}
 	cp, ok = ag.ActiveCustom()
 	if !ok || cp.BaseURL != "https://aigrow.gg/v1" || cp.Model != "gpt-6.1-sol" || cp.APIKeyEnv != "AIGROW_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "low" || ProfileFor(ag) != ProfileFrontier {
@@ -85,6 +91,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = atl.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.atlara.ai/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "ATLARA_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "" || ProfileFor(atl) != ProfileFrontier {
 		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
+	}
+
+	atmo := Config{Provider: "atmorouter"}
+	cp, ok = atmo.ActiveCustom()
+	if !ok || cp.BaseURL != "https://atmorouter.dev/v1" || cp.Model != "ds/deepseek-flash" || cp.APIKeyEnv != "ATMOROUTER_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(atmo) != ProfileFrontier {
+		t.Errorf("atmorouter preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atmo))
 	}
 
 	fk := Config{Provider: "flatkey"}
@@ -211,6 +223,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = ml.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.martllm.com/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "MARTLLM_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(ml) != ProfileFrontier {
 		t.Errorf("martllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ml))
+	}
+
+	vo := Config{Provider: "voight"}
+	cp, ok = vo.ActiveCustom()
+	if !ok || cp.BaseURL != "https://gateway.voight.xyz/v1" || cp.Model != "qwen/qwen3.8-27b" || cp.APIKeyEnv != "VOIGHT_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(vo) != ProfileFrontier {
+		t.Errorf("voight preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(vo))
 	}
 
 	wr := Config{Provider: "worldrouter"}

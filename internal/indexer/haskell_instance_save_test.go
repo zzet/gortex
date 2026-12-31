@@ -82,7 +82,7 @@ func TestIncrementalSaveKeepsHaskellInstancesApart(t *testing.T) {
 func TestHaskellExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for _, file := range []string{"src/Types.hs", "src/Types.lhs"} {
 		require.Equal(t, "haskell", ExtractorLangForFile(file))
-		require.Contains(t, merkleSaltFor(file), "|haskell@2")
+		require.Contains(t, merkleSaltFor(file), "|haskell@4")
 	}
 	require.Contains(t, ExtractorVersionStaleLangs(snapshotJSON(t, nil, "haskell")), "haskell")
 }

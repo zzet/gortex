@@ -97,7 +97,7 @@ func TestComputeClassifiesReachedNodesFromTheKindProjection(t *testing.T) {
 		ids[1]: graph.KindImport,
 	}}
 
-	tiers, status := compute(context.Background(), store, ids[2], nil)
+	tiers, status := compute(context.Background(), store, ids[2])
 	if status.Incomplete() {
 		t.Fatal("compute truncated an unbounded three-node chain")
 	}
@@ -132,7 +132,7 @@ func TestComputeCancellationBoundsNodeHydration(t *testing.T) {
 	defer cancel()
 
 	started := time.Now()
-	_, status := compute(ctx, store, ids[1], nil)
+	_, status := compute(ctx, store, ids[1])
 	elapsed := time.Since(started)
 	if !status.Truncated {
 		t.Fatal("compute must mark a cancelled node hydration as truncated")

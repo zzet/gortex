@@ -221,19 +221,46 @@ func (s *Server) excludeBareOwnerRepos(ctx context.Context, resolved ResolvedSco
 	return resolved
 }
 
-// attachBareOwnerExclusionNote tells the caller which pending repositories a successful answer left out.
-func attachBareOwnerExclusionNote(ctx context.Context, res *mcp.CallToolResult) *mcp.CallToolResult {
-	excluded := bareOwnerExclusions(ctx)
-	if res == nil || res.IsError || len(excluded) == 0 {
-		return res
-	}
+// bareOwnerExclusionNote renders the visible exclusion note and its prefixes
+// — the single source for both the attacher and budget reservers.
+func bareOwnerExclusionNote(excluded []store_sqlite.BareOwnerTransition) (string, []string) {
 	prefixes := make([]string, 0, len(excluded))
 	reasons := make([]string, 0, len(excluded))
 	for _, fence := range excluded {
 		prefixes = append(prefixes, fence.Graph.RepoPrefix)
 		reasons = append(reasons, bareOwnerPending(fence).Error())
 	}
-	res.Content = append(res.Content, mcp.NewTextContent("Incomplete: this answer leaves out "+strings.Join(prefixes, ", ")+". "+strings.Join(reasons, "; ")))
+	return "Incomplete: this answer leaves out " + strings.Join(prefixes, ", ") + ". " + strings.Join(reasons, "; "), prefixes
+}
+
+// applyBareOwnerExclusionsJSON sets incomplete/excluded_repositories on obj
+// without overriding existing keys. Shared by the JSON attacher and the
+// budget reserver (which marshals an empty object through it for the exact
+// byte count); prefixes only — never bareOwnerPending.
+func applyBareOwnerExclusionsJSON(obj map[string]any, excluded []store_sqlite.BareOwnerTransition) {
+	if len(excluded) == 0 {
+		return
+	}
+	prefixes := make([]string, 0, len(excluded))
+	for _, fence := range excluded {
+		prefixes = append(prefixes, fence.Graph.RepoPrefix)
+	}
+	if _, taken := obj["incomplete"]; !taken {
+		obj["incomplete"] = true
+	}
+	if _, taken := obj["excluded_repositories"]; !taken {
+		obj["excluded_repositories"] = prefixes
+	}
+}
+
+// attachBareOwnerExclusionNote tells the caller which pending repositories a successful answer left out.
+func attachBareOwnerExclusionNote(ctx context.Context, res *mcp.CallToolResult) *mcp.CallToolResult {
+	excluded := bareOwnerExclusions(ctx)
+	if res == nil || res.IsError || len(excluded) == 0 {
+		return res
+	}
+	note, prefixes := bareOwnerExclusionNote(excluded)
+	res.Content = append(res.Content, mcp.NewTextContent(note))
 	if sc, ok := res.StructuredContent.(map[string]any); ok {
 		if _, taken := sc["_excluded_repositories"]; !taken {
 			sc["_excluded_repositories"] = prefixes

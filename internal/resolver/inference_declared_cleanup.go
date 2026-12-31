@@ -130,7 +130,7 @@ func (r *Resolver) dropOutdatedGuesses(rows []*graph.Edge) int {
 			repos[n.RepoPrefix] = struct{}{}
 		}
 	}
-	methods := r.frontierMemberMethodSets(typeIDs, repos, implementsByMethodSet)
+	methods := r.frontierMemberMethodSets(typeIDs, repos, ImplementsByMethodSet)
 	ifaces := r.graph.GetNodesByIDs(sortedIDSet(ifaceSet))
 	missesOne := func(typeID string, required []string) bool {
 		owned := methods[typeID]
@@ -151,7 +151,7 @@ func (r *Resolver) dropOutdatedGuesses(rows []*graph.Edge) int {
 			continue
 		}
 		// The guess links only within one repository.
-		if typ.RepoPrefix != iface.RepoPrefix || !missesOne(e.From, interfaceMethodNames(iface.Meta)) {
+		if typ.RepoPrefix != iface.RepoPrefix || !missesOne(e.From, InterfaceMethodNames(iface.Meta)) {
 			continue
 		}
 		if isRemovableMethodSetGuess(e) {

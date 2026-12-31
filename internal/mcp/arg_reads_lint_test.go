@@ -1285,7 +1285,9 @@ const (
 	// exercise nested options, override precedence and irrelevant fields.
 	// runAcknowledgedEdit passes the map to localizationauth.TakeBatch to
 	// remove the private hook key before validating the public arguments.
-	argReadMaxOnward = 49
+	// facadeArgGuardVerdict passes the map to facadeIgnoredOptions, which
+	// compares its key names with the operation's options.
+	argReadMaxOnward = 50
 	// argReadBaselineRows is len(argReadBaseline), pinned.
 	argReadBaselineRows = 19
 	// argReadMinScanned is the fewest closed tools the walk may cover.
