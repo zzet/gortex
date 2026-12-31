@@ -16,6 +16,7 @@ import (
 // Production always uses the defaults returned by batchDurability.
 type batchDurabilityOps struct {
 	writeFile     func(string, []byte, os.FileMode) error
+	createFile    func(string, []byte, os.FileMode) error
 	syncDirectory func(string) error
 	removeFile    func(string) error
 	physicalStep  func(step, path string)
@@ -24,6 +25,7 @@ type batchDurabilityOps struct {
 func (s *Server) batchDurability() batchDurabilityOps {
 	ops := batchDurabilityOps{
 		writeFile:     durableAtomicWriteFile,
+		createFile:    durableAtomicCreateFile,
 		syncDirectory: syncBatchDirectory,
 		removeFile:    platform.RemoveFile,
 	}
@@ -32,6 +34,9 @@ func (s *Server) batchDurability() batchDurabilityOps {
 	}
 	if override := s.batchDurabilityOverride; override.writeFile != nil {
 		ops.writeFile = override.writeFile
+	}
+	if override := s.batchDurabilityOverride; override.createFile != nil {
+		ops.createFile = override.createFile
 	}
 	if override := s.batchDurabilityOverride; override.syncDirectory != nil {
 		ops.syncDirectory = override.syncDirectory
@@ -46,6 +51,31 @@ func (s *Server) batchDurability() batchDurabilityOps {
 // rename. The containing directory is deliberately synced by the transaction
 // coordinator, which deduplicates directory syncs across every file in a batch.
 func durableAtomicWriteFile(path string, content []byte, mode os.FileMode) error {
+	return publishDurableFile(path, content, mode, func(tmpPath string) error {
+		if err := platform.ReplaceFile(tmpPath, path); err != nil {
+			return fmt.Errorf("replace target file: %w", err)
+		}
+		return nil
+	})
+}
+
+// durableAtomicCreateFile is durableAtomicWriteFile for a path the batch creates.
+// It never replaces a file: when another writer has taken the path, even after
+// the batch last looked, it reports errBatchDestinationExists.
+func durableAtomicCreateFile(path string, content []byte, mode os.FileMode) error {
+	return publishDurableFile(path, content, mode, func(tmpPath string) error {
+		err := platform.MoveToNewFile(tmpPath, path)
+		switch {
+		case errors.Is(err, os.ErrExist):
+			return errBatchDestinationExists
+		case err != nil:
+			return fmt.Errorf("publish new file: %w", err)
+		}
+		return nil
+	})
+}
+
+func publishDurableFile(path string, content []byte, mode os.FileMode, publish func(tmpPath string) error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create parent directory: %w", err)
@@ -79,10 +109,7 @@ func durableAtomicWriteFile(path string, content []byte, mode os.FileMode) error
 		return fmt.Errorf("close temporary file: %w", err)
 	}
 	closed = true
-	if err := platform.ReplaceFile(tmpPath, path); err != nil {
-		return fmt.Errorf("replace target file: %w", err)
-	}
-	return nil
+	return publish(tmpPath)
 }
 
 // syncBatchDirectories preserves first-seen order while syncing each distinct

@@ -737,9 +737,9 @@ func (s *Server) guardBatchLifecycleDestination(ctx context.Context, role, absPa
 }
 
 // errBatchDestinationExists is the single wording for a lifecycle destination
-// that is already taken. Three sites raise it — the dry-run preflight, the
-// pre-write create guard, and the plan application — and a dry run only
-// predicts the abort it names if all three spell it the same way.
+// that is already taken. Four sites raise it — the dry-run preflight, the
+// pre-write create guard, the create itself, and the plan application — and a
+// dry run only predicts the abort it names if all four spell it the same way.
 var errBatchDestinationExists = errors.New("destination already exists")
 
 func (s *Server) validateBatchCreateTarget(ctx context.Context, role, absPath, relPath string) error {
@@ -1449,17 +1449,18 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		if err := guardCheckoutMutationPath(ctx, path); err != nil {
 			return finishCommitFailure(buffer.relPath, err), nil
 		}
+		kind := batchForwardWrite
 		if !buffer.existsBefore {
-			if targetErr := s.validateBatchCreateTarget(ctx, buffer.createdAs, path, buffer.relPath); targetErr != nil {
-				commitErr = targetErr
-				if errors.Is(targetErr, errBatchDestinationExists) {
-					s.recordTakenBatchDestination(&receipt, path)
-				}
-			} else {
-				_, commitErr = s.commitFileMutation(ctx, "batch_edit", "", "", buffer.relPath, path, buffer.content, buffer.mode, sourceMutationOperation{kind: batchForwardWrite, observation: fileObservations[path]})
-			}
-		} else {
-			_, commitErr = s.commitFileMutation(ctx, "batch_edit", "", "", buffer.relPath, path, buffer.content, buffer.mode, sourceMutationOperation{kind: batchForwardWrite, observation: fileObservations[path]})
+			// This look refuses a link in the way and spares the write when the
+			// path is taken. The create itself refuses a file that appears later.
+			kind = batchForwardCreate
+			commitErr = s.validateBatchCreateTarget(ctx, buffer.createdAs, path, buffer.relPath)
+		}
+		if commitErr == nil {
+			_, commitErr = s.commitFileMutation(ctx, "batch_edit", "", "", buffer.relPath, path, buffer.content, buffer.mode, sourceMutationOperation{kind: kind, observation: fileObservations[path]})
+		}
+		if errors.Is(commitErr, errBatchDestinationExists) {
+			s.recordTakenBatchDestination(&receipt, path)
 		}
 		if commitErr != nil {
 			return finishCommitFailure(buffer.relPath, fmt.Errorf("could not commit %s: %w", buffer.relPath, commitErr)), nil

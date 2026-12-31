@@ -284,6 +284,80 @@ func TestAtomicBatchKeepsAFileThatAppearsAndRestoresTheRest(t *testing.T) {
 	}
 }
 
+// The path is still free when the batch looks at it, and the other writer wins
+// the moment before the file is published. The publication itself has to refuse.
+func TestAtomicBatchNeverReplacesAFileThatAppearsAtPublication(t *testing.T) {
+	for name, tc := range map[string]struct {
+		racer string
+		move  bool
+	}{
+		"create":                     {racer: "racer\n"},
+		"create of the same content": {racer: "planned\n"},
+		"create of an empty file":    {racer: ""},
+		"destination of a move":      {racer: "racer\n", move: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newAtomicBatchTestServer(t, mutationTestWatcher{})
+			dir := t.TempDir()
+			first := writeAtomicBatchFixture(t, dir, "aaa.txt", "before\n")
+			taken := filepath.Join(dir, "taken.txt")
+			edits := []batchEditItem{
+				atomicFileEdit(first, "before", "after"),
+				atomicFileCreate(filepath.Join(dir, "bbb.txt"), "created\n"),
+				atomicFileCreate(taken, "planned\n"),
+			}
+			if tc.move {
+				source := writeAtomicBatchFixture(t, dir, "zzz.txt", "planned\n")
+				edits[2] = batchEditItem{Op: "move_file", SourcePath: source, DestinationPath: taken}
+			}
+			var raced atomic.Bool
+			var publishErr error
+			s.batchDurabilityOverride = &batchDurabilityOps{createFile: func(path string, content []byte, mode os.FileMode) error {
+				if filepath.Base(path) != "taken.txt" {
+					return durableAtomicCreateFile(path, content, mode)
+				}
+				if got := readAtomicBatchFixture(t, first); got != "after\n" {
+					t.Errorf("the earlier edit was not on disk yet: %q", got)
+				}
+				requireAbsentPath(t, taken)
+				raced.Store(true)
+				writeAtomicBatchFixture(t, dir, "taken.txt", tc.racer)
+				publishErr = durableAtomicCreateFile(path, content, mode)
+				return publishErr
+			}}
+
+			receipt, err := s.runBatchTransaction(context.Background(), edits, "taken-at-publication")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !raced.Load() || !errors.Is(publishErr, errBatchDestinationExists) {
+				t.Fatalf("raced = %v, publication = %v", raced.Load(), publishErr)
+			}
+			if receipt.Status != "aborted" || receipt.DiskStatus != "rolled_back" || !strings.Contains(receipt.Error, errBatchDestinationExists.Error()) {
+				t.Fatalf("receipt = %+v", receipt)
+			}
+			if got := readAtomicBatchFixture(t, taken); got != tc.racer {
+				t.Errorf("the other writer's file = %q, want %q", got, tc.racer)
+			}
+			if got := readAtomicBatchFixture(t, first); got != "before\n" {
+				t.Errorf("the earlier edit was not undone: %q", got)
+			}
+			requireAbsentPath(t, filepath.Join(dir, "bbb.txt"))
+			if tc.move && readAtomicBatchFixture(t, filepath.Join(dir, "zzz.txt")) != "planned\n" {
+				t.Error("the source of the move is gone")
+			}
+			for _, file := range receipt.Files {
+				if want := filepath.Base(file.Path) == "taken.txt"; file.DestinationTaken != want {
+					t.Errorf("%s: destination_taken = %v", file.RelativePath, file.DestinationTaken)
+				}
+			}
+			if left, err := filepath.Glob(filepath.Join(dir, ".gortex-batch-*")); err != nil || len(left) != 0 {
+				t.Errorf("temporary files left: %v, %v", left, err)
+			}
+		})
+	}
+}
+
 // A restart in the middle of that rollback finishes it, because the journal
 // says that the file at the destination is not the batch's own.
 func TestAtomicBatchRestartFinishesTheRollbackAroundATakenDestination(t *testing.T) {
