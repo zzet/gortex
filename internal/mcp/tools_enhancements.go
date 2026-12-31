@@ -2776,11 +2776,14 @@ func (s *Server) handleFindHotspots(ctx context.Context, req mcp.CallToolRequest
 		entries = kept
 	}
 
-	// Truncate to top 20
+	limit := 20
+	if v, ok := req.GetArguments()["limit"].(float64); ok && v > 0 {
+		limit = int(v)
+	}
 	totalCount := len(entries)
 	truncated := false
-	if len(entries) > 20 {
-		entries = entries[:20]
+	if len(entries) > limit {
+		entries = entries[:limit]
 		truncated = true
 	}
 

@@ -199,3 +199,38 @@ func TestHotspotsScopeSingleRepoKeepsUnprefixedReads(t *testing.T) {
 		})
 	}
 }
+
+// The CLI documents `gortex analyze --kind hotspots --limit 5` (#3679).
+func TestHotspotsHonoursLimit(t *testing.T) {
+	t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
+	s, ranked := hotspotScopeFixture(t, false)
+	for _, tc := range []struct {
+		name  string
+		limit any
+		rows  int
+	}{
+		{"omitted", nil, 20},
+		{"below the default", float64(5), 5},
+		{"above the default", float64(30), 30},
+		{"above the total", float64(1000), len(ranked)},
+		{"zero", float64(0), 20},
+		{"negative", float64(-1), 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{"kind": "hotspots", "format": "json", "max_bytes": float64(0)}
+			if tc.limit != nil {
+				args["limit"] = tc.limit
+			}
+			result, err := s.handleAnalyze(context.Background(), makeReq("analyze", args))
+			require.NoError(t, err)
+			out := unmarshalResult(t, result)
+			rows := out["hotspots"].([]any)
+			require.Len(t, rows, tc.rows)
+			for i, row := range rows {
+				require.Equal(t, ranked[i].ID, row.(map[string]any)["id"], "the cap must keep the ranking")
+			}
+			require.EqualValues(t, len(ranked), out["total"], "total counts the rows before the cap")
+			require.Equal(t, tc.rows < len(ranked), out["truncated"])
+		})
+	}
+}
