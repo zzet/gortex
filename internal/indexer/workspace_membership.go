@@ -1,11 +1,41 @@
 package indexer
 
 import (
+	"path"
 	"path/filepath"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/modules"
 )
+
+func isRootWorkspaceManifestRelPath(relPath string) bool {
+	rel := filepath.ToSlash(relPath)
+	return rel == "package.json" || rel == "Cargo.toml" || rel == "pnpm-workspace.yaml"
+}
+
+func isWorkspaceManifestRelPath(relPath string) bool {
+	rel := filepath.ToSlash(relPath)
+	return isRootWorkspaceManifestRelPath(rel) || path.Base(rel) == "package.json" || path.Base(rel) == "Cargo.toml"
+}
+
+// Workspace roots have a real manifest FilePath. Retire their exact IDs
+// alongside the member being replaced, never the root file's other rows.
+func (idx *Indexer) workspaceReplacementIDs(rel string) []string {
+	if !isWorkspaceManifestRelPath(rel) || !idx.config.Coverage.IsEnabled("modules") {
+		return nil
+	}
+	if _, ok := idx.graph.(graph.FileIdentityBatchEvicter); !ok {
+		return nil
+	}
+	var ids []string
+	for _, eco := range []modules.WorkspaceEcosystem{modules.WorkspaceNPM, modules.WorkspacePnpm, modules.WorkspaceCargo} {
+		id := idx.prefixPath(modules.WorkspaceRootNodeID(eco, "."))
+		if n := idx.graph.GetNode(id); n != nil && n.RepoPrefix == idx.repoPrefix && n.FilePath != idx.prefixPath(rel) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
 
 // extractPackageWorkspace detects whether this repo's root is a
 // package-manager workspace (npm/yarn, pnpm, or Cargo), resolves its
@@ -21,7 +51,7 @@ import (
 // Run from extractExternalModules, after the per-manifest module
 // extraction, so member manifest file nodes the module pass may have
 // created already exist and may carry target metadata.
-func (idx *Indexer) extractPackageWorkspace() {
+func (idx *Indexer) extractPackageWorkspace(excluded ...string) {
 	if !idx.config.Coverage.IsEnabled("modules") {
 		return
 	}
@@ -29,7 +59,26 @@ func (idx *Indexer) extractPackageWorkspace() {
 	if manifest == nil {
 		return
 	}
+	var skip map[string]struct{}
+	if len(excluded) > 0 {
+		skip = make(map[string]struct{}, len(excluded))
+		for _, p := range excluded {
+			skip[filepath.ToSlash(p)] = struct{}{}
+		}
+		if _, gone := skip[filepath.ToSlash(manifest.ManifestPath)]; gone {
+			return
+		}
+	}
 	members := modules.ResolveWorkspaceMembers(idx.rootPath, manifest)
+	if len(skip) > 0 {
+		kept := members[:0]
+		for _, mem := range members {
+			if _, gone := skip[filepath.ToSlash(mem.ManifestPath)]; !gone {
+				kept = append(kept, mem)
+			}
+		}
+		members = kept
+	}
 	root, edges := modules.BuildWorkspaceArtifacts(manifest, members)
 	if root == nil || len(edges) == 0 {
 		return
