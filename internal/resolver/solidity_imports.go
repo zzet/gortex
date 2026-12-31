@@ -321,35 +321,28 @@ func (r *Resolver) solidityImportHops(callerFile, repo string) map[string]int {
 // solidityImportedCallee resolves a bare Solidity call or modifier use to a
 // callable declared in a file imported directly or transitively by e.FilePath.
 // The nearest import hop wins. If several declarations are equally near, it
-// returns none of them and open is true: the call means one of them, so a
-// declaration that the file imports from farther away, or not at all, is wrong.
-func (r *Resolver) solidityImportedCallee(e *graph.Edge, candidates []*graph.Node) (pick *graph.Node, open bool) {
-	if e == nil || !strings.HasSuffix(e.FilePath, ".sol") || len(candidates) == 0 {
-		return nil, false
-	}
+// returns none of them.
+func (r *Resolver) solidityImportedCallee(e *graph.Edge, candidates []*graph.Node) *graph.Node {
 	hops := r.solidityImportHops(e.FilePath, r.callerRepoPrefix(e))
-	if len(hops) == 0 {
-		return nil, false
-	}
-	bestHop := 0
+	var pick *graph.Node
+	bestHop, tied := 0, false
 	for _, c := range candidates {
 		if (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) || c.FilePath == "" {
 			continue
 		}
-		d, ok := hops[c.FilePath]
-		if !ok {
-			continue
-		}
-		if pick == nil || d < bestHop {
-			pick, bestHop, open = c, d, false
-		} else if d == bestHop && c.ID != pick.ID {
-			open = true
+		hop, imported := hops[c.FilePath]
+		switch {
+		case !imported:
+		case pick == nil || hop < bestHop:
+			pick, bestHop, tied = c, hop, false
+		case hop == bestHop && c.ID != pick.ID:
+			tied = true
 		}
 	}
-	if open {
-		return nil, true
+	if tied {
+		return nil
 	}
-	return pick, false
+	return pick
 }
 
 // solidityNamedCallee resolves `Owner.method(...)`, where the call names the

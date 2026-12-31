@@ -463,12 +463,46 @@ func TestSolidityRemappingChangeMovesLinks(t *testing.T) {
 	importerOnly := []change{
 		{name: "importer only", write: map[string]string{"remappings.txt": alternate, "test/Direct.sol": files["test/Direct.sol"] + "\n// saved\n"}, scope: []string{"test/Direct.sol"}},
 	}
+	// Two mappings that change places leave the set of imported files as it was.
+	sides := map[string]string{
+		"remappings.txt": "@first/=left/\n@second/=right/\n",
+		"src/Both.sol": "pragma solidity ^0.8.20;\n\nimport {Math as Left} from \"@first/Math.sol\";\nimport {Math as Right} from \"@second/Math.sol\";\n" +
+			"\ncontract Both {\n    function both() public returns (uint256) {\n        return Left.half(1) + Right.half(2) + Math.half(3);\n    }\n}\n",
+		"src/Guard.sol": "pragma solidity ^0.8.20;\n\nimport \"@first/Guarded.sol\";\n",
+		"src/User.sol":  "pragma solidity ^0.8.20;\n\nimport \"./Both.sol\";\nimport \"./Guard.sol\";\n\ncontract User is Guarded {\n    function use() public guard returns (uint256) {\n        return Math.half(4);\n    }\n}\n",
+	}
+	for _, side := range []string{"left", "right"} {
+		sides[side+"/Math.sol"] = "pragma solidity ^0.8.20;\n\nlibrary Math {\n    function half(uint256 x) internal pure returns (uint256) {\n        return x / 2;\n    }\n}\n"
+		sides[side+"/Guarded.sol"] = "pragma solidity ^0.8.20;\n\nabstract contract Guarded {\n    modifier guard() {\n        _;\n    }\n}\n"
+	}
+	swaps := []change{
+		{name: "swap", write: map[string]string{"remappings.txt": "@first/=right/\n@second/=left/\n"}},
+		{name: "swap back below new lines", write: map[string]string{"remappings.txt": sides["remappings.txt"], "src/Both.sol": "// one\n// two\n" + sides["src/Both.sol"]}},
+		{name: "only the second", write: map[string]string{"remappings.txt": "@second/=left/\n"}},
+		{name: "only the first", write: map[string]string{"remappings.txt": "@first/=left/\n"}},
+		{name: "swap the import lines", write: map[string]string{"src/Both.sol": strings.NewReplacer("@first/Math", "@second/Math", "@second/Math", "@first/Math").Replace(sides["src/Both.sol"])}},
+	}
+	// Files that declare the called name, but that the caller does not import. They
+	// come and go below its import directory and beside it.
+	function := func(owner, name string) string {
+		return "pragma solidity ^0.8.20;\n\nabstract contract " + owner + " {\n    function " + name + "() internal {\n    }\n}\n"
+	}
+	namesakes := map[string]string{
+		"lib/Used.sol":  function("Used", "used"),
+		"lib/Other.sol": function("Other", "missing"),
+		"src/User.sol":  "pragma solidity ^0.8.20;\n\nimport \"../lib/Used.sol\";\n\ncontract User is Used {\n    function run() public {\n        used();\n        missing();\n    }\n}\n",
+	}
+	comeAndGo := []change{
+		{name: "add a second", write: map[string]string{"aaa/Other.sol": function("Other", "missing")}},
+		{name: "delete the second", write: map[string]string{"aaa/Other.sol": ""}},
+		{name: "add one beside the caller", write: map[string]string{"src/Other.sol": function("Other", "missing")}},
+		{name: "delete the imported file", write: map[string]string{"lib/Used.sol": "", "src/Used.sol": function("Used", "used")}},
+		{name: "restore it", write: map[string]string{"lib/Used.sol": namesakes["lib/Used.sol"], "aaa/Other.sol": function("Other", "missing"), "src/Other.sol": ""}},
+	}
 	links := func(g graph.Store) []string {
 		var out []string
 		for _, e := range g.AllEdges() {
-			if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeImports {
-				out = append(out, fmt.Sprintf("%s -[%s (%s)]-> %s", e.From, e.Kind, e.Origin, e.To))
-			}
+			out = append(out, fmt.Sprintf("%s:%d -[%s (%s)]-> %s", e.From, e.Line, e.Kind, e.Origin, e.To))
 		}
 		sort.Strings(out)
 		return out
@@ -520,7 +554,7 @@ func TestSolidityRemappingChangeMovesLinks(t *testing.T) {
 	for name, tc := range map[string]struct {
 		files   map[string]string
 		changes []change
-	}{"configs": {files, configs}, "importer": {files, importerOnly}, "several chunks": {many, configs[:2]}} {
+	}{"configs": {files, configs}, "importer": {files, importerOnly}, "swap": {sides, swaps}, "namesakes": {namesakes, comeAndGo}, "several chunks": {many, configs[:2]}} {
 		for kind, index := range open {
 			t.Run(name+"/"+kind, func(t *testing.T) {
 				dir := filepath.Join(t.TempDir(), "oz")

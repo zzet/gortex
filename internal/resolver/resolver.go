@@ -7134,11 +7134,15 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		bindImportCall(e, pick, resolutionImportClosure, stats)
 		return
 	}
-	if pick, open := r.solidityImportedCallee(e, candidates); open {
-		stats.Unresolved++
-		return
-	} else if pick != nil {
-		bindSolidityCallee(e, pick, stats)
+	if strings.HasSuffix(e.FilePath, ".sol") {
+		// A Solidity file sees only what it declares or imports. The tiers below
+		// go by directory and name alone, so all that they could add is a file
+		// that this one does not import.
+		if pick := r.solidityImportedCallee(e, candidates); pick != nil {
+			bindSolidityCallee(e, pick, stats)
+		} else {
+			stats.Unresolved++
+		}
 		return
 	}
 

@@ -251,9 +251,10 @@ func (idx *Indexer) retargetedSolidityFiles(changed []string) (retargeted, impor
 	return retargeted, importers
 }
 
-// movedSolidityImports returns those of the Solidity files (graph paths) whose imports lead to
-// other files of the graph now than their stored links do. A file that is not in the graph is not
-// among them.
+// movedSolidityImports returns those of the Solidity files (graph paths) with an import that leads
+// to another file of the graph now than its stored link does. A file that is not in the graph is not
+// among them. The imports are compared one by one in their order, so two that change places count,
+// and lines added above them do not. "" is an import that leads to no file of the repository.
 func (idx *Indexer) movedSolidityImports(files []string) []string {
 	targets := map[string][]string{}
 	ids := slices.Clone(files)
@@ -265,8 +266,9 @@ func (idx *Indexer) movedSolidityImports(files []string) []string {
 		}
 		targets[file] = nil
 		for _, specifier := range languages.SolidityImports(src) {
-			if target := resolver.SolidityImportPath(idx.resolveSolidityRemapping, file, idx.repoPrefix, specifier); target != "" {
-				targets[file] = append(targets[file], target)
+			target := resolver.SolidityImportPath(idx.resolveSolidityRemapping, file, idx.repoPrefix, specifier)
+			targets[file] = append(targets[file], target)
+			if target != "" {
 				ids = append(ids, target)
 			}
 		}
@@ -275,23 +277,26 @@ func (idx *Indexer) movedSolidityImports(files []string) []string {
 	edges := idx.graph.GetOutEdgesByNodeIDs(files)
 	var moved []string
 	for _, file := range files {
-		specifiers, read := targets[file]
-		if !read || nodes[file] == nil {
-			continue
+		current, read := targets[file]
+		if !read || nodes[file] == nil || nodes[file].Meta["skip_reason"] != nil {
+			continue // a file over the size limit has no links
 		}
-		stored, current := map[string]struct{}{}, map[string]struct{}{}
-		for _, e := range edges[file] {
-			if e != nil && e.Kind == graph.EdgeImports && strings.HasSuffix(e.To, ".sol") &&
-				!graph.IsUnresolvedTarget(e.To) && !strings.HasPrefix(e.To, "external::") {
-				stored[e.To] = struct{}{}
+		for i, target := range current {
+			if n := nodes[target]; n == nil || n.Kind != graph.KindFile {
+				current[i] = ""
 			}
 		}
-		for _, target := range specifiers {
-			if n := nodes[target]; n != nil && n.Kind == graph.KindFile {
-				current[target] = struct{}{}
+		imports := slices.DeleteFunc(slices.Clone(edges[file]), func(e *graph.Edge) bool { return e == nil || e.Kind != graph.EdgeImports })
+		slices.SortFunc(imports, func(a, b *graph.Edge) int { return a.Line - b.Line })
+		var stored []string
+		for _, e := range imports {
+			target := e.To
+			if !strings.HasSuffix(target, ".sol") || graph.IsUnresolvedTarget(target) || strings.HasPrefix(target, "external::") {
+				target = ""
 			}
+			stored = append(stored, target)
 		}
-		if !maps.Equal(stored, current) {
+		if !slices.Equal(stored, current) {
 			moved = append(moved, file)
 		}
 	}
