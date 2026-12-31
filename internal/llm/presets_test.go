@@ -183,6 +183,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("opper preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(opper))
 	}
 
+	qsp := Config{Provider: "quicksilverpro"}
+	cp, ok = qsp.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.quicksilverpro.io/v1" || cp.Model != "deepseek-v4.1-flash-1214" || cp.APIKeyEnv != "QUICKSILVERPRO_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(qsp) != ProfileFrontier {
+		t.Errorf("quicksilverpro preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(qsp))
+	}
+
 	cg := Config{Provider: "cloudgpu"}
 	cp, ok = cg.ActiveCustom()
 	if !ok || cp.BaseURL != "https://cloudgpu.app/v1" || cp.Model != "deepseek-v4.1-flash" || cp.APIKeyEnv != "CLOUDGPU_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(cg) != ProfileFrontier {
