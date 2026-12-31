@@ -78,6 +78,11 @@ func TestFnValueCaptureLeavesOutOtherMeanings(t *testing.T) {
 		{"function over a variable", "def use():\n    cb = None\n    def cb(): pass\n    run(cb)\n", []int{6, 8}},
 		{"decorated again", "def cb(): pass\ncb = wrap(cb)\ndef use():\n    run(cb)\n", []int{8}},
 		{"member", "def use(cb, x):\n    run(x.cb)\n", []int{6}},
+		{"member of a class", "def use():\n    run(Group.cb)\n", []int{6}},
+		{"member of the class above", "class Sub(Group):\n    def use(self):\n        run(super().cb)\n", []int{7}},
+		{"member at the end of a chain", "class Context:\n    def use(self):\n        run(self.parent.cb)\n", nil},
+		{"member of what a call returns", "def use(x):\n    run(x.context().cb)\n", nil},
+		{"member read further", "def use(x):\n    ctx = x.context()\n    run(ctx.cb.name)\n    ctx.cb.invoke(ctx)\n", nil},
 	} {
 		t.Run("python "+tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, lines(t, NewPythonExtractor(), "a.py", group+tc.src, "cb"))

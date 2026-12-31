@@ -105,8 +105,12 @@ func (p *pyScopes) around(name *sitter.Node) *pyScope {
 
 // meansNoFunction reports whether an identifier can't mean a function: the name of
 // a keyword argument or of a parameter, or a name that the innermost scope binding
-// it gives only to something else, such as a parameter or a variable.
+// it gives only to something else, such as a parameter or a variable. A member can't
+// either where it is an object of the program (isPyObjectMember).
 func (p *pyScopes) meansNoFunction(n *sitter.Node, src []byte) bool {
+	if n.Type() == "attribute" {
+		return isPyObjectMember(n, src)
+	}
 	if n.Type() != "identifier" {
 		return false
 	}
@@ -118,7 +122,7 @@ func (p *pyScopes) meansNoFunction(n *sitter.Node, src []byte) bool {
 		switch up.Type() {
 		case "attribute":
 			if is("attribute") {
-				return false // `x.cb`: whose cb is unknown here
+				return isPyObjectMember(up, src)
 			}
 		case "keyword_argument", "default_parameter", "typed_default_parameter":
 			if is("name") {
@@ -130,6 +134,20 @@ func (p *pyScopes) meansNoFunction(n *sitter.Node, src []byte) bool {
 	}
 	bound := p.around(n).lookup(n.Content(src))
 	return bound != nil && !slices.ContainsFunc(bound.values, func(v pyValue) bool { return v.function })
+}
+
+// isPyObjectMember reports whether a member is read off an object that another
+// expression gives, as in `self.parent.command`, or is itself read further, as in
+// `ctx.command.name`. Such a member is data of the object, not a method of that name
+// in this file. For `x.cb` alone, whose cb it is stays unknown.
+func isPyObjectMember(member *sitter.Node, src []byte) bool {
+	if up := member.Parent(); up != nil && up.Type() == "attribute" {
+		if object := up.ChildByFieldName("object"); object != nil && object.Equal(member) {
+			return true
+		}
+	}
+	object := member.ChildByFieldName("object")
+	return object != nil && object.Type() != "identifier" && object.Content(src) != "super()"
 }
 
 // isModuleClass reports whether name, where scope s runs, can only be a class
