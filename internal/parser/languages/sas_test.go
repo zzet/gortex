@@ -153,6 +153,31 @@ run;
 `))
 }
 
+func TestSASExtractor_CallsInExecutedStrings(t *testing.T) {
+	assert.Equal(t, []string{
+		"print 1-17",
+		"print -> mkdir@2", "print -> tree@4", "print -> made@6",
+		"print -> grouped@7", "print -> chosen@8", "print -> sub@9", "print -> value@10",
+	}, sasFacts(t, `proc print data=a;
+  if x='%text(1)' then call execute('%mkdir('!!path!!')');
+  title '%text(2)';
+  CALL  EXECUTE ('%tree(root='
+    !!cats(path,"/",name)!!",depth=1)");
+  call execute(cats('%nrstr(%made(', name, '))'));
+  call execute(('%grouped(' || x) || ')');
+  call execute(ifc(x > 1, '%chosen(1)', ''));
+  rc=%sysfunc(dosubl('%sub(1)'));
+  y=resolve('%value(1)');
+  call execute(put(index(code, '%text(3)'), 8.) || ')'); put '%text(4)';
+  call execute(code); y='%text(5)';
+  call symputx('a', '%text(6)');
+  put 'call execute(' '%text(7)';
+  /* call execute( */ put '%text(8)';
+  z=execute('%text(9)') + my_execute('%text(10)');
+run;
+`))
+}
+
 func TestSASExtractor_UnfinishedText(t *testing.T) {
 	for _, tail := range []string{"/*", "/* x", "* x", "%* x", "'x", `"`, "/", "%", "*"} {
 		assert.Equal(t, []string{"a 1-2"}, sasFacts(t, "data a;\nrun; "+tail), tail)

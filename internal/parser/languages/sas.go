@@ -17,12 +17,13 @@ import (
 //
 // Imports arrive through `%INCLUDE 'file';` and `LIBNAME ref '/path';`.
 var (
-	sasDataRe    = regexp.MustCompile(`(?im)^[ \t]*data\s+([\w.]+)`)
-	sasProcRe    = regexp.MustCompile(`(?im)^[ \t]*proc\s+(\w+)`)
-	sasMacroRe   = regexp.MustCompile(`(?im)^[ \t]*%macro\s+(\w+)`)
-	sasIncludeRe = regexp.MustCompile(`(?im)^[ \t]*%include\s+['"]?([^'";\s]+)`)
-	sasLibnameRe = regexp.MustCompile(`(?im)^[ \t]*libname\s+(\w+)`)
-	sasCallRe    = regexp.MustCompile(`%(\w+)\s*[(;]`)
+	sasDataRe     = regexp.MustCompile(`(?im)^[ \t]*data\s+([\w.]+)`)
+	sasProcRe     = regexp.MustCompile(`(?im)^[ \t]*proc\s+(\w+)`)
+	sasMacroRe    = regexp.MustCompile(`(?im)^[ \t]*%macro\s+(\w+)`)
+	sasIncludeRe  = regexp.MustCompile(`(?im)^[ \t]*%include\s+['"]?([^'";\s]+)`)
+	sasLibnameRe  = regexp.MustCompile(`(?im)^[ \t]*libname\s+(\w+)`)
+	sasFunctionRe = regexp.MustCompile(`(?i)(\bcall\s+)?\b(\w+)\s*$`)
+	sasCallRe     = regexp.MustCompile(`%(\w+)\s*[(;]`)
 )
 
 // SASExtractor extracts SAS source using regex.
@@ -128,7 +129,8 @@ func (e *SASExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 // that a lone apostrophe in data lines does not swallow the rest of the file.
 //
 // code is the same text without the content of single-quoted strings, where SAS
-// calls no macro. A quote marked as text, as in `%str(%'%name%')`, opens none.
+// calls no macro, unless it runs the string: `call execute('%name(' || x || ')')`.
+// A quote marked as text, as in `%str(%'%name%')`, opens none.
 func sasBlankText(src []byte) (out, code []byte) {
 	out = append(out, src...)
 	var literals [][2]int
@@ -145,6 +147,7 @@ func sasBlankText(src []byte) (out, code []byte) {
 		return stop
 	}
 	statementStart := true
+	var runs []bool // for every open `(`: is a string in it run as code?
 	for i := 0; i < len(src); {
 		switch c := src[i]; {
 		case bytes.HasPrefix(src[i:], []byte("/*")):
@@ -162,11 +165,20 @@ func sasBlankText(src []byte) (out, code []byte) {
 			open := i
 			for i++; i < len(src) && src[i] != c && src[i] != '\n'; i++ {
 			}
-			if c == '\'' && i < len(src) && src[i] == c {
+			if c == '\'' && i < len(src) && src[i] == c && (len(runs) == 0 || !runs[len(runs)-1]) {
 				literals = append(literals, [2]int{open + 1, i})
 			}
 			statementStart = false
+		case c == '(':
+			runs = append(runs, sasRunsText(out[:i], len(runs) > 0 && runs[len(runs)-1]))
+			statementStart = false
+		case c == ')':
+			if len(runs) > 0 {
+				runs = runs[:len(runs)-1]
+			}
+			statementStart = false
 		case c == ';':
+			runs = runs[:0]
 			statementStart = true
 		case c != ' ' && c != '\t' && c != '\r' && c != '\n':
 			statementStart = false
@@ -180,6 +192,26 @@ func sasBlankText(src []byte) (out, code []byte) {
 		}
 	}
 	return out, code
+}
+
+// sasRunsText reports whether SAS runs the strings in a `(` that follows before,
+// macro calls included: those of CALL EXECUTE, DOSUBL and RESOLVE. inside tells
+// that of the `(` around it, whose string can be built in parentheses or with
+// the functions that join and trim text.
+func sasRunsText(before []byte, inside bool) bool {
+	m := sasFunctionRe.FindSubmatch(before[max(0, len(before)-200):])
+	if m == nil {
+		return inside
+	}
+	switch strings.ToLower(string(m[2])) {
+	case "execute":
+		return len(m[1]) > 0
+	case "dosubl", "resolve":
+		return true
+	case "cat", "cats", "catt", "catx", "compbl", "ifc", "left", "strip", "trim", "trimn", "nrstr", "str":
+		return inside
+	}
+	return false
 }
 
 // isSASMacroKeyword reports whether %name is a statement or function of the
