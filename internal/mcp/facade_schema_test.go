@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -31,6 +32,29 @@ func TestFacadeCapabilityRequestShapeIsDirectCallerInput(t *testing.T) {
 			require.NotContains(t, requestShape, "arguments")
 			require.NoError(t, validateFacadeSchema(publicSchema, requestShape, "$"))
 			require.Contains(t, capability["request_shape_note"], "directly")
+		})
+	}
+}
+
+func TestFacadeExploreTaskCapabilitySchemaAdvertisesSupportedOutputControls(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	spec, ok := srv.capabilityOperation("explore", "task")
+	require.True(t, ok)
+	args := map[string]any{
+		"operation": "task",
+		"task":      "<task>",
+		"options":   map[string]any{"max_symbols": 4},
+		"output":    map[string]any{"format": "json", "max_bytes": 4096, "max_tokens": 512, "fields": "id,line"},
+	}
+	for _, detail := range []string{"schema", capabilityFullSchema} {
+		t.Run(detail, func(t *testing.T) {
+			schema := facadeSchemaMapForTest(t, srv.facadeCapability(spec, detail)["input_schema"])
+			require.NoError(t, validateFacadeSchema(schema, args, "$"))
+			properties := schema["properties"].(map[string]any)
+			output := properties["output"].(map[string]any)["properties"].(map[string]any)
+			require.ElementsMatch(t, []any{"text", "json"}, output["format"].(map[string]any)["enum"])
+			options := properties["options"].(map[string]any)["properties"].(map[string]any)
+			require.Contains(t, options["max_symbols"].(map[string]any)["description"], fmt.Sprintf("(default %d)", exploreDefaultMaxSymbols))
 		})
 	}
 }

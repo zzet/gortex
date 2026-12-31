@@ -233,11 +233,19 @@ func TestChangeToolChangesNoOtherSessionState(t *testing.T) {
 
 	// A record changes nothing about the stateless operations, and naming one
 	// there selects nothing.
-	detect := func(options map[string]any) map[string]any {
+	detect := func(options map[string]any, wantIgnored string) map[string]any {
 		result := c.call("change", map[string]any{"operation": "detect", "options": options})
 		require.False(t, result.IsError, toolResultText(result))
+		text := toolResultText(result)
 		var body map[string]any
-		require.NoError(t, json.Unmarshal([]byte(toolResultText(result)), &body))
+		decoder := json.NewDecoder(strings.NewReader(text))
+		require.NoError(t, decoder.Decode(&body))
+		rider := text[decoder.InputOffset():]
+		if wantIgnored == "" {
+			require.Empty(t, strings.TrimSpace(rider))
+		} else {
+			require.Contains(t, rider, "_ignored_options: "+wantIgnored+" ")
+		}
 		require.NotContains(t, body, "change_id")
 		delete(body, "timings_ms")
 		delete(body, "barrier_wait_ms")
@@ -245,7 +253,7 @@ func TestChangeToolChangesNoOtherSessionState(t *testing.T) {
 	}
 	f.write("target.go", "package p\n\nfunc Target(a int) int { return a + 1 }\n")
 	f.publish("target.go")
-	require.Equal(t, detect(map[string]any{}), detect(map[string]any{"change_id": id}))
+	require.Equal(t, detect(map[string]any{}, ""), detect(map[string]any{"change_id": id}, "options.change_id"))
 }
 
 func TestChangeToolRefusesConflictingArguments(t *testing.T) {
