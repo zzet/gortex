@@ -782,6 +782,7 @@ func (s *Server) resolveRequestView(
 	}
 	view, err := s.selectRequestView(selectCtx, selector, policy)
 	view, err = s.awaitMutationRoute(selectCtx, selector, policy, view, err)
+	view, err = s.awaitReadRoute(selectCtx, selector, policy, view, err)
 	if policy.freshness.requested() {
 		view, err = s.settleRequestFreshness(ctx, selector, policy, view, err)
 		if err != nil {

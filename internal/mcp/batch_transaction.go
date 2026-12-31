@@ -2105,6 +2105,9 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 	if batchStatusRequest(args) {
 		s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
 		receipt, err := s.batchTransactionStatus(ctx, transactionID)
+		if err == nil && s.awaitPendingBatchStatus(ctx, receipt) {
+			receipt, err = s.batchTransactionStatus(ctx, transactionID)
+		}
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}

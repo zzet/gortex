@@ -85,3 +85,19 @@ func (c *CheckoutCoordinator) laneRank() int64 {
 	}
 	return c.ticketDemand.Load()
 }
+
+// RouteBuildContended reports whether the checkout is live and its route
+// competes with other builds: one holds the build lane and more are queued.
+func (l *CheckoutLifecycle) RouteBuildContended(checkoutID string) bool {
+	return l != nil && l.hasCoordinator(checkoutID) && l.buildGate().contended()
+}
+
+// contended reports whether the lane is held while other builds wait for it.
+func (g *ViewBuildGate) contended() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.active && len(g.interactive)+len(g.background) > 0
+}

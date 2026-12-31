@@ -411,6 +411,55 @@ func ReleaseMCPDispatchSlot(ctx context.Context) bool {
 	return true
 }
 
+// PauseMCPDispatch returns the calling request's dispatch slot for a passive
+// wait after which the handler still has work to do. resume takes a new slot
+// in the request's own lane, under the ordinary queue rules, and must succeed
+// before that work starts. A handler that only returns a refusal does not call
+// it. Without a daemon dispatch in progress both steps are no-ops.
+func PauseMCPDispatch(ctx context.Context) (resume func() error) {
+	nothing := func() error { return nil }
+	lease := mcpDispatchSlotLeaseForContext(ctx)
+	if lease == nil {
+		return nothing
+	}
+	lease.mu.Lock()
+	grant := lease.grant
+	if grant == nil || grant.scheduled == nil {
+		lease.mu.Unlock()
+		return nothing
+	}
+	old := grant.scheduled
+	released := old.releaseEarly()
+	lease.mu.Unlock()
+	if !released {
+		return ctx.Err // a cancelled dispatch keeps its accounting
+	}
+	return func() error {
+		next, err := old.pool.acquire(ctx, old.class, old.session)
+		if err != nil {
+			return err
+		}
+		return lease.adopt(ctx, grant, next)
+	}
+}
+
+// adopt makes next the capacity of the dispatch that owns grant. The dispatch
+// may have ended while next was queued; its slot then goes back.
+func (l *mcpDispatchSlotLease) adopt(ctx context.Context, grant *mcpDispatchSlotGrant, next *mcpScheduledGrant) error {
+	l.mu.Lock()
+	if l.grant != grant {
+		l.mu.Unlock()
+		next.complete()
+		return fmt.Errorf("%w: dispatch lease changed during admission", errMCPDispatchNotStarted)
+	}
+	grant.scheduled = next
+	l.mu.Unlock()
+	if ctx.Err() != nil {
+		next.cancel()
+	}
+	return nil
+}
+
 // MoveMCPDispatchToSlowLane returns mutation capacity before joining the
 // bounded slow lane for a passive post-commit freshness wait. done closes when
 // that wait is over, and a wait that is over needs no slow slot: one already
@@ -462,18 +511,7 @@ func MoveMCPDispatchToSlowLane(ctx context.Context, done <-chan struct{}) error 
 		}
 		return err
 	}
-	lease.mu.Lock()
-	if lease.grant != grant {
-		lease.mu.Unlock()
-		next.complete()
-		return fmt.Errorf("%w: dispatch lease changed during slow admission", errMCPDispatchNotStarted)
-	}
-	grant.scheduled = next
-	lease.mu.Unlock()
-	if ctx.Err() != nil {
-		next.cancel()
-	}
-	return nil
+	return lease.adopt(ctx, grant, next)
 }
 
 // closedMCPSignal reports whether signal has closed; a nil signal never does.

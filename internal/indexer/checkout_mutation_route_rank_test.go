@@ -107,3 +107,33 @@ func TestMutationRouteWaitRanksTheLifecyclesCoordinator(t *testing.T) {
 	endSecond()
 	require.NotEqual(t, int64(math.MaxInt64), c.laneRank())
 }
+
+// A read holds its refusal back only for a live checkout whose build competes
+// with others: a held lane alone, or a checkout nothing builds, is not that.
+func TestRouteBuildContendedNeedsAQueueAndALiveCheckout(t *testing.T) {
+	gate := NewViewBuildGate()
+	gate.Open()
+	lifecycle := &CheckoutLifecycle{gate: gate, coordinators: map[string]*CheckoutCoordinator{"live": {}}}
+	require.False(t, lifecycle.RouteBuildContended("live"), "idle lane")
+
+	release, err := gate.Acquire(t.Context(), ViewBuildInteractive)
+	require.NoError(t, err)
+	require.False(t, lifecycle.RouteBuildContended("live"), "nothing queued")
+
+	granted := make(chan func(), 1)
+	go func() {
+		next, err := gate.Acquire(t.Context(), ViewBuildInteractive)
+		if err != nil {
+			next = func() {}
+		}
+		granted <- next
+	}()
+	awaitCheckoutSelectionQueues(t, gate, 1, 0)
+	require.True(t, lifecycle.RouteBuildContended("live"))
+	require.False(t, lifecycle.RouteBuildContended("dormant"))
+	require.False(t, (*CheckoutLifecycle)(nil).RouteBuildContended("live"))
+
+	release()
+	(<-granted)()
+	require.False(t, lifecycle.RouteBuildContended("live"), "queue drained")
+}
