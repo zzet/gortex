@@ -7065,6 +7065,11 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// exempt from the ordinary window.
 	candidates = csharpNarrowMethodByApplicability(e, candidates)
 
+	if pick := r.solidityNamedCallee(e, candidates); pick != nil {
+		bindSolidityCallee(e, pick, stats)
+		return
+	}
+
 	// File-local candidates outrank everything below: a symbol defined in
 	// the caller's own file is strictly more local than a same-directory
 	// neighbour in every language (in Go both are package scope, so the
@@ -7129,16 +7134,11 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		bindImportCall(e, pick, resolutionImportClosure, stats)
 		return
 	}
-	if pick := r.solidityImportedCallee(e, candidates); pick != nil {
-		// Bare-name Solidity calls include member calls (`token.transfer(...)`)
-		// and `emit` expressions, so bind via import hops at ast_inferred
-		// rather than ast_resolved.
-		e.To, e.Origin, e.Confidence = pick.ID, graph.OriginASTInferred, 0.7
-		if e.Meta == nil {
-			e.Meta = make(map[string]any)
-		}
-		e.Meta["resolution"] = resolutionImportClosure
-		stats.Resolved++
+	if pick, open := r.solidityImportedCallee(e, candidates); open {
+		stats.Unresolved++
+		return
+	} else if pick != nil {
+		bindSolidityCallee(e, pick, stats)
 		return
 	}
 

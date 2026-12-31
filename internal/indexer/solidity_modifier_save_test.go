@@ -190,7 +190,7 @@ contract Unrelated {
 		want := []string{
 			"contracts/access/AccessControl.sol::grantRole -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::onlyRole",
 			"contracts/access/AccessControl.sol::onlyRole -[calls (ast_resolved)]-> contracts/access/AccessControl.sol::_checkRole",
-			"contracts/access/extensions/AccessControlEnumerable.sol -[imports ()]-> external::../AccessControl.sol",
+			"contracts/access/extensions/AccessControlEnumerable.sol -[imports (ast_resolved)]-> contracts/access/AccessControl.sol",
 			"contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::_checkRole",
 			"contracts/access/extensions/AccessControlEnumerable.sol::revokeAll -[calls (ast_inferred)]-> contracts/access/AccessControl.sol::onlyRole",
 			"contracts/governance/Governor.sol -[imports (ast_resolved)]-> contracts/access/extensions/AccessControlEnumerable.sol",

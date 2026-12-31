@@ -216,3 +216,50 @@ func TestSolidityUnresolvedImportAllowsUniqueDeclaration(t *testing.T) {
 	require.Equal(t, "unresolved::lastIndexOf", storedOutEdge(t, g, resolvedImpFn.ID, graph.EdgeCalls).To,
 		"file whose imports all resolved still refuses unimported unique declaration")
 }
+
+// Two imported files that declare one name leave a bare call of it open. It
+// means one of them, so neither a file that is imported from farther away, nor
+// one of the same folder, nor any other file may take it. A call that names the
+// library is not open.
+func TestSolidityCallWithEquallyNearImports(t *testing.T) {
+	g := graph.New()
+	var nodes []*graph.Node
+	add := func(path string, declared map[string]graph.NodeKind) string {
+		id := "repo/" + path
+		nodes = append(nodes, &graph.Node{ID: id, Kind: graph.KindFile, Name: path, FilePath: id, RepoPrefix: "repo", Language: "solidity"})
+		for name, kind := range declared {
+			nodes = append(nodes, &graph.Node{ID: id + "::" + name, Kind: kind, Name: name, FilePath: id, RepoPrefix: "repo", Language: "solidity"})
+		}
+		return id
+	}
+	library := func(name string) map[string]graph.NodeKind {
+		return map[string]graph.NodeKind{name: graph.KindType, "slice": graph.KindMethod}
+	}
+	add("contracts/Arrays.sol", library("Arrays"))
+	add("test/Neighbour.sol", library("Neighbour"))
+	bytesLib := add("contracts/Bytes.sol", library("Bytes"))
+	memory := add("contracts/Memory.sol", library("Memory"))
+	caller := add("test/Memory.t.sol", map[string]graph.NodeKind{"open": graph.KindMethod, "named": graph.KindMethod, "far": graph.KindMethod})
+	call := func(from string, meta map[string]any) *graph.Edge {
+		return &graph.Edge{From: caller + "::" + from, To: "unresolved::slice", Kind: graph.EdgeCalls, FilePath: caller, Line: 9, Meta: meta}
+	}
+	g.AddBatch(nodes, []*graph.Edge{
+		{From: caller, To: "unresolved::import::../contracts/Bytes.sol", Kind: graph.EdgeImports, FilePath: caller, Line: 1},
+		{From: caller, To: "unresolved::import::../contracts/Memory.sol", Kind: graph.EdgeImports, FilePath: caller, Line: 2},
+		{From: bytesLib, To: "unresolved::import::./Arrays.sol", Kind: graph.EdgeImports, FilePath: bytesLib, Line: 1},
+		call("open", nil),
+		call("named", map[string]any{"receiver_name": "Memory"}),
+		call("far", map[string]any{"receiver_name": "Arrays"}),
+	})
+
+	New(g).ResolveAll()
+
+	require.Equal(t, "unresolved::slice", storedOutEdge(t, g, caller+"::open", graph.EdgeCalls).To)
+	named := storedOutEdge(t, g, caller+"::named", graph.EdgeCalls)
+	require.Equal(t, memory+"::slice", named.To)
+	require.Equal(t, graph.OriginASTInferred, named.Origin)
+	require.Equal(t, "repo/contracts/Arrays.sol::slice", storedOutEdge(t, g, caller+"::far", graph.EdgeCalls).To)
+
+	NewCrossRepo(g).ResolveAll()
+	require.Equal(t, "unresolved::slice", storedOutEdge(t, g, caller+"::open", graph.EdgeCalls).To)
+}

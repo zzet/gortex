@@ -31,7 +31,8 @@ import (
 // which no longer hold the links the eviction removed.
 
 // deletionImporterFiles returns the absolute paths of the files that record an
-// edge into a node of the deleted files (repository-relative paths), minus the
+// edge into a node of the deleted files (repository-relative paths), and of the
+// Solidity files that import a deleted one through others, minus the
 // deleted files and paths no longer on disk, along with the reuse keys those
 // importers must not reuse and the line bindings an unchanged importer may
 // keep when the plain key cannot tell two same-named calls apart. Recording
@@ -90,6 +91,25 @@ func (idx *Indexer) deletionImporterFiles(deleted, batch []string) ([]string, ma
 		prefix = idx.repoPrefix + "/"
 	}
 	importerGraph := map[string]string{}
+	// addImporter reports whether the importer is still on disk.
+	addImporter := func(abs, graphPath string) bool {
+		present, checked := presentByAbs[abs]
+		if checked {
+			return present
+		}
+		info, err := os.Stat(abs)
+		present = err == nil && !info.IsDir()
+		// A build that proves its reads records the answer: an importer
+		// skipped as gone is a payload that holds none of its rows.
+		idx.contentProof.probe(abs, present, true)
+		presentByAbs[abs] = present
+		if present {
+			out = append(out, abs)
+			poisoned[abs] = make(map[reuseKey]struct{})
+			importerGraph[abs] = graphPath
+		}
+		return present
+	}
 	for id, edges := range idx.graph.GetInEdgesByNodeIDs(ids) {
 		keepsLinks := map[string]struct{}{}
 		if _, ok := shared[id]; ok {
@@ -117,25 +137,15 @@ func (idx *Indexer) deletionImporterFiles(deleted, batch []string) ([]string, ma
 			}
 			rel := strings.TrimPrefix(edge.FilePath, prefix)
 			abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(rel)))
-			present, checked := presentByAbs[abs]
-			if !checked {
-				info, err := os.Stat(abs)
-				present = err == nil && !info.IsDir()
-				// A build that proves its reads records the answer: an importer
-				// skipped as gone is a payload that holds none of its rows.
-				idx.contentProof.probe(abs, present, true)
-				presentByAbs[abs] = present
-				if present {
-					out = append(out, abs)
-					poisoned[abs] = make(map[reuseKey]struct{})
-					importerGraph[abs] = edge.FilePath
-				}
-			}
-			if !present {
+			if !addImporter(abs, edge.FilePath) {
 				continue
 			}
 			incoming[abs] = append(incoming[abs], edge)
 		}
+	}
+	solidity := slices.DeleteFunc(slices.Clone(graphPaths), func(file string) bool { return !strings.HasSuffix(file, ".sol") })
+	for abs, file := range idx.solidityImporters(solidity) {
+		addImporter(abs, file)
 	}
 	if len(out) == 0 {
 		return nil, nil, nil
@@ -841,6 +851,25 @@ func (idx *Indexer) poisonDeletionImporterReuse(filePath string, reuse map[reuse
 	for k := range idx.deletedImporterReuseKeys(filePath) {
 		poisonReuse(reuse, k)
 	}
+	if !strings.HasSuffix(filePath, ".sol") {
+		return
+	}
+	// A Solidity call is a bare name, and the nearest import that declares it
+	// decides. Without the deleted file, another one can be the nearest or the
+	// only one left, also for a call that the deleted file was not the target of.
+	for key, val := range reuse {
+		if val != nil && namedOnly(val.origin) {
+			poisonReuse(reuse, key)
+		}
+	}
+	maps.DeleteFunc(idx.deletionImporterLines[filepath.Clean(filePath)], func(_ lineReuseKey, val *reuseVal) bool {
+		return val != nil && namedOnly(val.origin)
+	})
+}
+
+// namedOnly reports a link that rests on a rule for names and not on proof.
+func namedOnly(origin string) bool {
+	return graph.OriginRank(origin) < graph.OriginRank(graph.OriginASTResolved)
 }
 
 // importsDeleted reports that filePath must be re-derived because a file it uses

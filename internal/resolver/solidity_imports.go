@@ -145,11 +145,11 @@ func isSolidityImport(e *graph.Edge) bool {
 	return e != nil && strings.HasSuffix(e.FilePath, ".sol")
 }
 
-func resolveSolidityImportWith(
-	getNode func(string) *graph.Node,
-	remap SolidityRemappingResolver,
-	from, repo, spec string,
-) string {
+// SolidityImportPath returns the graph path of the file that the import
+// specifier spec means in the Solidity file from: a relative (`./`, `../`),
+// remapped, or repository-root `.sol` path. It returns "" for a specifier that
+// leads out of the repository. Whether the file exists is up to the caller.
+func SolidityImportPath(remap SolidityRemappingResolver, from, repo, spec string) string {
 	spec = strings.ReplaceAll(strings.TrimSpace(spec), "\\", "/")
 	if spec == "" || path.IsAbs(spec) || (len(spec) > 1 && spec[1] == ':') {
 		return ""
@@ -168,17 +168,27 @@ func resolveSolidityImportWith(
 				spec = strings.ReplaceAll(strings.TrimSpace(remapped), "\\", "/")
 			}
 		}
-		if strings.HasSuffix(spec, ".sol") {
-			candidate = path.Clean(spec)
-		} else {
+		if !strings.HasSuffix(spec, ".sol") {
 			return ""
 		}
+		candidate = path.Clean(spec)
 	}
-	if candidate == "" || candidate == "." || candidate == ".." || strings.HasPrefix(candidate, "../") {
+	if candidate == "." || candidate == ".." || strings.HasPrefix(candidate, "../") {
 		return ""
 	}
-	targetID := prefix + candidate
-	if n := getNode(targetID); n != nil && n.Kind == graph.KindFile {
+	return prefix + candidate
+}
+
+func resolveSolidityImportWith(
+	getNode func(string) *graph.Node,
+	remap SolidityRemappingResolver,
+	from, repo, spec string,
+) string {
+	target := SolidityImportPath(remap, from, repo, spec)
+	if target == "" {
+		return ""
+	}
+	if n := getNode(target); n != nil && n.Kind == graph.KindFile {
 		return n.ID
 	}
 	return ""
@@ -310,18 +320,18 @@ func (r *Resolver) solidityImportHops(callerFile, repo string) map[string]int {
 
 // solidityImportedCallee resolves a bare Solidity call or modifier use to a
 // callable declared in a file imported directly or transitively by e.FilePath.
-// Nearest import hop wins; distinct declarations at the same hop stay unresolved.
-func (r *Resolver) solidityImportedCallee(e *graph.Edge, candidates []*graph.Node) *graph.Node {
+// The nearest import hop wins. If several declarations are equally near, it
+// returns none of them and open is true: the call means one of them, so a
+// declaration that the file imports from farther away, or not at all, is wrong.
+func (r *Resolver) solidityImportedCallee(e *graph.Edge, candidates []*graph.Node) (pick *graph.Node, open bool) {
 	if e == nil || !strings.HasSuffix(e.FilePath, ".sol") || len(candidates) == 0 {
-		return nil
+		return nil, false
 	}
 	hops := r.solidityImportHops(e.FilePath, r.callerRepoPrefix(e))
 	if len(hops) == 0 {
-		return nil
+		return nil, false
 	}
-	var pick *graph.Node
 	bestHop := 0
-	ambiguous := false
 	for _, c := range candidates {
 		if (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) || c.FilePath == "" {
 			continue
@@ -331,15 +341,67 @@ func (r *Resolver) solidityImportedCallee(e *graph.Edge, candidates []*graph.Nod
 			continue
 		}
 		if pick == nil || d < bestHop {
-			pick = c
-			bestHop = d
-			ambiguous = false
+			pick, bestHop, open = c, d, false
 		} else if d == bestHop && c.ID != pick.ID {
-			ambiguous = true
+			open = true
 		}
 	}
-	if ambiguous {
+	if open {
+		return nil, true
+	}
+	return pick, false
+}
+
+// solidityNamedCallee resolves `Owner.method(...)`, where the call names the
+// library or contract itself. Of the files that the caller's file imports, and
+// that file, the nearest one that declares both names wins. It returns nil if
+// none does, or if two are equally near.
+func (r *Resolver) solidityNamedCallee(e *graph.Edge, candidates []*graph.Node) *graph.Node {
+	if e == nil || !strings.HasSuffix(e.FilePath, ".sol") {
+		return nil
+	}
+	owner := scopeMetaString(e.Meta, "receiver_name")
+	if owner == "" {
+		return nil
+	}
+	var pick *graph.Node
+	bestHop, tied := 0, false
+	for _, c := range candidates {
+		if (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) || c.FilePath == "" {
+			continue
+		}
+		hop := 0
+		if c.FilePath != e.FilePath {
+			imported := false
+			if hop, imported = r.solidityImportHops(e.FilePath, r.callerRepoPrefix(e))[c.FilePath]; !imported {
+				continue
+			}
+		}
+		declared := r.cachedGetNode(c.FilePath + "::" + owner)
+		if declared == nil || declared.Kind != graph.KindType && declared.Kind != graph.KindInterface {
+			continue
+		}
+		switch {
+		case pick == nil || hop < bestHop:
+			pick, bestHop, tied = c, hop, false
+		case hop == bestHop && c.ID != pick.ID:
+			tied = true
+		}
+	}
+	if tied {
 		return nil
 	}
 	return pick
+}
+
+// bindSolidityCallee links e to the callee that the imports of its file lead to.
+// Solidity calls are bare names here, also member calls (`token.transfer(...)`)
+// and `emit` expressions, so the link is ast_inferred and not ast_resolved.
+func bindSolidityCallee(e *graph.Edge, callee *graph.Node, stats *ResolveStats) {
+	e.To, e.Origin, e.Confidence = callee.ID, graph.OriginASTInferred, 0.7
+	if e.Meta == nil {
+		e.Meta = make(map[string]any)
+	}
+	e.Meta["resolution"] = resolutionImportClosure
+	stats.Resolved++
 }

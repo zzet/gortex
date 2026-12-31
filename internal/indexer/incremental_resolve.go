@@ -1294,7 +1294,7 @@ func staticReceiver(e *graph.Edge) string {
 		return ""
 	}
 	switch ExtractorLangForFile(e.FilePath) {
-	case "csharp", "java", "kotlin", "python":
+	case "csharp", "java", "kotlin", "python", "solidity":
 		return stringMeta(e.Meta, "receiver_name")
 	case "ruby":
 		return stringMeta(e.Meta, "recv_const")
