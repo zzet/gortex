@@ -866,6 +866,8 @@ func lifecycleDryRunArgs(edit batchEditItem) map[string]any {
 	case "edit_file":
 		args["path"] = edit.Path
 		args["old_string"], args["new_string"] = edit.OldString, edit.NewString
+	case "create_file":
+		args["path"], args["content"] = edit.Path, *edit.Content
 	default:
 		args["path"] = edit.Path
 	}

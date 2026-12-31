@@ -114,12 +114,13 @@ func facadeEditChangeItemSchema() map[string]any {
 		"properties": map[string]any{
 			"op": map[string]any{
 				"type": "string",
-				"enum": []string{"edit_file", "edit_symbol", "move_file", "delete_file"},
+				"enum": []string{"edit_file", "edit_symbol", "create_file", "move_file", "delete_file"},
 			},
 			"path":            map[string]any{"type": "string"},
 			"old_string":      map[string]any{"type": "string"},
 			"new_string":      map[string]any{"type": "string"},
 			"replace_all":     map[string]any{"type": "boolean"},
+			"content":         map[string]any{"type": "string"},
 			"id":              map[string]any{"type": "string"},
 			"old_source":      map[string]any{"type": "string"},
 			"new_source":      map[string]any{"type": "string"},
@@ -203,7 +204,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			// (e.g. Antigravity/Gemini) preserve object fields instead of
 			// dropping them to null, while keeping the per-op field combinations
 			// concise in the description instead of a kilobyte-heavy oneOf union.
-			mcpgo.WithArray("changes", mcpgo.Description("By op: edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. Whole files: move_file{source,destination,expected_sha256?}, delete_file{path,expected_sha256?}."), mcpgo.Items(facadeEditChangeItemSchema())),
+			mcpgo.WithArray("changes", mcpgo.Description("edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}, create_file{path,content}, move_file{source,destination,expected_sha256?}, delete_file{path,expected_sha256?}."), mcpgo.Items(facadeEditChangeItemSchema())),
 			mcpgo.WithBoolean("dry_run"), batchEvidenceOption(), options, output,
 		}
 	case "refactor":
@@ -3906,6 +3907,7 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 					"op": "edit_symbol", "id": "<symbol>",
 					"old_source": "<existing source>", "new_source": "<replacement source>",
 				},
+				{"op": "create_file", "path": "<new file>", "content": "<file content>"},
 				{
 					"op": "move_file", "source": "<file>",
 					"destination": "<destination file>", "expected_sha256": "<sha256>",

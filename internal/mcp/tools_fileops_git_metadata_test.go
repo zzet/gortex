@@ -125,6 +125,7 @@ func TestAgentMutationsRefuseGitMetadata(t *testing.T) {
 		fromWorktree(edit("edit worktree common config from the worktree", "commonmeta/config")),
 		batch("batch edit config", map[string]any{"op": "edit_file", "path": ".git/config", "old_string": "bare = false", "new_string": "bare = true"}),
 		batch("batch move into hooks", map[string]any{"op": "move_file", "source": "main.go", "destination": ".git/hooks/pre-commit"}),
+		batch("batch create hook", map[string]any{"op": "create_file", "path": ".git/hooks/pre-commit", "content": "#!/bin/sh\n"}),
 		batch("batch delete HEAD", map[string]any{"op": "delete_file", "path": ".git/HEAD"}),
 		batch("batch mixed with ordinary file", map[string]any{"op": "edit_file", "path": "main.go", "old_string": "Hello", "new_string": "Hi"}, map[string]any{"op": "edit_file", "path": "sepmeta/config", "old_string": "bare = false", "new_string": "bare = true"}),
 	}
@@ -720,6 +721,14 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 	}})
 	txt, _ := singleTextContent(res)
 	require.True(t, res.IsError || strings.Contains(txt, `"disk_status":"unchanged"`), "move onto cargo config: %s", txt)
+	require.NoFileExists(t, filepath.Join(root, "rs", ".cargo", "config.toml"))
+
+	// So is creating one in a batch.
+	res = callFileTool(t, ctx, "batch_edit", srv.handleBatchEdit, map[string]any{"edits": []any{
+		map[string]any{"op": "create_file", "path": "rs/.cargo/config.toml", "content": "[build]\n"},
+	}})
+	txt, _ = singleTextContent(res)
+	require.True(t, res.IsError || strings.Contains(txt, `"disk_status":"unchanged"`), "create cargo config: %s", txt)
 	require.NoFileExists(t, filepath.Join(root, "rs", ".cargo", "config.toml"))
 
 	for _, path := range []string{

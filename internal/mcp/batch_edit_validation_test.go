@@ -45,7 +45,7 @@ func TestParseBatchEditsInfersCompleteLegacyShapes(t *testing.T) {
 func TestParseBatchEditsAcceptsExplicitLifecycleShapes(t *testing.T) {
 	const digest = "0000000000000000000000000000000000000000000000000000000000000000"
 	branches := batchEditItemsSchema()["oneOf"].([]any)
-	for _, index := range []int{2, 3} {
+	for _, index := range []int{2, 3, 4} {
 		required := branches[index].(map[string]any)["required"].([]any)
 		require.Contains(t, required, "op", "lifecycle operations must be explicitly discriminated")
 	}
@@ -149,8 +149,8 @@ func TestBatchEditUnknownDiscriminatorIsStructuredAndWritesNothing(t *testing.T)
 	require.Contains(t, payload["message"], `unknown op "replace_file"`)
 	data := payload["data"].(map[string]any)
 	require.Equal(t, float64(1), data["item_index"])
-	require.ElementsMatch(t, []any{"edit_file", "edit_symbol", "move_file", "delete_file"}, data["accepted_values"])
-	require.Len(t, data["accepted_shapes"], 4)
+	require.ElementsMatch(t, []any{"edit_file", "edit_symbol", "create_file", "move_file", "delete_file"}, data["accepted_values"])
+	require.Len(t, data["accepted_shapes"], 5)
 
 	content, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -205,6 +205,7 @@ func TestFacadeEditChangesItemsSchemaHasTypedProperties(t *testing.T) {
 		"old_string":      "string",
 		"new_string":      "string",
 		"replace_all":     "boolean",
+		"content":         "string",
 		"id":              "string",
 		"old_source":      "string",
 		"new_source":      "string",
@@ -222,7 +223,7 @@ func TestFacadeEditChangesItemsSchemaHasTypedProperties(t *testing.T) {
 	}
 
 	opSchema := props["op"].(map[string]any)
-	require.ElementsMatch(t, []string{"edit_file", "edit_symbol", "move_file", "delete_file"}, opSchema["enum"])
+	require.ElementsMatch(t, []string{"edit_file", "edit_symbol", "create_file", "move_file", "delete_file"}, opSchema["enum"])
 
 	// Union of legacy batchEditItemsSchema oneOf branches must match props 1:1.
 	legacyProps := map[string]bool{}

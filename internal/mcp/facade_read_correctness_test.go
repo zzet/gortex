@@ -515,13 +515,14 @@ func TestFacadeCompactDescriptionsAndOperationSchemasAdvertiseTextAndControls(t 
 	// 1. Verify compact tools/list surfaces key windowing/scoping/output controls
 	// on read and search within the compact ceiling (re-based 14950 → 15350
 	// alongside the 15400 ceiling when edit.changes.items gained flat typed
-	// properties in #2601; measured 15325 bytes).
+	// properties in #2601; → 15400, the ceiling itself, when they gained
+	// create_file and its content field in #578; measured 15393 bytes).
 	reply := srv.MCPServer().HandleMessage(context.Background(),
 		[]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
 	require.NotNil(t, reply)
 	raw, err := json.Marshal(reply)
 	require.NoError(t, err)
-	require.LessOrEqual(t, len(raw), 15350, "compact tools/list should leave headroom below the 15400 byte ceiling")
+	require.LessOrEqual(t, len(raw), 15400, "compact tools/list should stay within the 15400 byte ceiling")
 
 	var listed struct {
 		Result struct {

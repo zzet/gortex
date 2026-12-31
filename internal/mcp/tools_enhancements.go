@@ -241,7 +241,7 @@ func (s *Server) registerEnhancementTools() {
 	// batch_edit
 	s.addTool(
 		mcp.NewTool("batch_edit",
-			mcp.WithDescription("Atomically applies a dependency-ordered edit set. Every guard and replacement is evaluated against one locked snapshot before any file is written; a commit failure restores all touched files. The durable transaction receipt survives response loss and daemon restart. Set transaction_id to recover if no reply arrives (else use the returned ID). Omit edits to query status; replay the same ID and edits only to recover. Each edit is one of four operations selected by `op`:\n  • edit_symbol (default): {id, old_source, new_source} — replace a fragment inside a symbol's body.\n  • edit_file: {op:\"edit_file\", path, old_string, new_string, replace_all?} — replace a string in any file (imports, config, comments).\n  • move_file: {op:\"move_file\", source, destination, expected_sha256?} — move one regular file without overwriting the destination.\n  • delete_file: {op:\"delete_file\", path, expected_sha256?} — delete one regular file.\nPass `edits` as a JSON array of objects (a JSON-encoded string is accepted for compatibility)."),
+			mcp.WithDescription("Atomically applies a dependency-ordered edit set. Every guard and replacement is evaluated against one locked snapshot before any file is written; a commit failure restores all touched files. The durable transaction receipt survives response loss and daemon restart. Set transaction_id to recover if no reply arrives (else use the returned ID). Omit edits to query status; replay the same ID and edits only to recover. Each edit is one of five operations selected by `op`:\n  • edit_symbol (default): {id, old_source, new_source} — replace a fragment inside a symbol's body.\n  • edit_file: {op:\"edit_file\", path, old_string, new_string, replace_all?} — replace a string in any file (imports, config, comments).\n  • create_file: {op:\"create_file\", path, content} — create one file; refused if the path exists.\n  • move_file: {op:\"move_file\", source, destination, expected_sha256?} — move one regular file without overwriting the destination.\n  • delete_file: {op:\"delete_file\", path, expected_sha256?} — delete one regular file.\nPass `edits` as a JSON array of objects (a JSON-encoded string is accepted for compatibility)."),
 			mcp.WithArray("edits",
 				mcp.Description("Required for execution; omit to query transaction status."),
 				mcp.Items(batchEditItemsSchema()),
@@ -5194,19 +5194,22 @@ func (s *Server) handleGetSymbolHistory(ctx context.Context, req mcp.CallToolReq
 // edit_file op carries {path, old_string, new_string, replace_all?}. When `op`
 // is omitted it is inferred only from one complete, unambiguous field set, so
 // both legacy item shapes remain supported without silently misclassifying
-// malformed payloads. move_file and delete_file require an explicit op and may
-// pin source bytes with expected_sha256 under the transaction lock.
+// malformed payloads. create_file, move_file and delete_file require an explicit
+// op; the last two may pin source bytes with expected_sha256 under the
+// transaction lock.
 type batchEditItem struct {
 	Op string `json:"op,omitempty"`
 	// edit_symbol
 	SymbolID  string `json:"id,omitempty"`
 	OldSource string `json:"old_source,omitempty"`
 	NewSource string `json:"new_source,omitempty"`
-	// edit_file and delete_file
+	// edit_file, create_file and delete_file
 	Path       string `json:"path,omitempty"`
 	OldString  string `json:"old_string,omitempty"`
 	NewString  string `json:"new_string,omitempty"`
 	ReplaceAll bool   `json:"replace_all,omitempty"`
+	// create_file. A pointer, because an empty file and absent content differ.
+	Content *string `json:"content,omitempty"`
 	// move_file
 	SourcePath      string `json:"source,omitempty"`
 	DestinationPath string `json:"destination,omitempty"`
@@ -5284,6 +5287,16 @@ func batchEditItemsSchema() map[string]any {
 			},
 			map[string]any{
 				"type":        "object",
+				"description": "Create a file.",
+				"properties": map[string]any{
+					"op":      map[string]any{"const": "create_file"},
+					"path":    map[string]any{"type": "string", "description": "Path that does not exist yet."},
+					"content": map[string]any{"type": "string", "description": "Complete file content; may be empty."},
+				},
+				"required": []any{"op", "path", "content"},
+			},
+			map[string]any{
+				"type":        "object",
 				"description": "Move a whole file atomically within an indexed repository.",
 				"properties": map[string]any{
 					"op":              map[string]any{"const": "move_file"},
@@ -5310,6 +5323,7 @@ func batchEditItemsSchema() map[string]any {
 var batchEditAcceptedShapes = [...]string{
 	`{"op":"edit_file","path":"<file>","old_string":"<text>","new_string":"<text>"}`,
 	`{"op":"edit_symbol","id":"<symbol_id>","old_source":"<source>","new_source":"<source>"}`,
+	`{"op":"create_file","path":"<file>","content":"<text>"}`,
 	`{"op":"move_file","source":"<file>","destination":"<file>"}`,
 	`{"op":"delete_file","path":"<file>"}`,
 }
@@ -5370,12 +5384,13 @@ func classifyBatchEditItem(fields map[string]json.RawMessage, op string) (string
 	hasSymbolFields := batchEditHasAny(fields, "id", "old_source", "new_source")
 	hasMoveFields := batchEditHasAny(fields, "source", "destination")
 	hasDigest := batchEditHasAny(fields, "expected_sha256")
+	hasContent := batchEditHasAny(fields, "content")
 
 	if _, explicit := fields["op"]; explicit {
 		switch op {
-		case "edit_file", "edit_symbol", "move_file", "delete_file":
+		case "edit_file", "edit_symbol", "create_file", "move_file", "delete_file":
 		default:
-			return "", fmt.Errorf("unknown op %q (accepted values: edit_file, edit_symbol, move_file, delete_file)", op)
+			return "", fmt.Errorf("unknown op %q (accepted values: edit_file, edit_symbol, create_file, move_file, delete_file)", op)
 		}
 	}
 
@@ -5384,6 +5399,8 @@ func classifyBatchEditItem(fields map[string]json.RawMessage, op string) (string
 		switch {
 		case hasMoveFields || hasDigest:
 			return "", fmt.Errorf("move_file and delete_file require an explicit op")
+		case hasContent && !hasFileFields && !hasSymbolFields:
+			return "", fmt.Errorf("create_file requires an explicit op")
 		case (hasPath || hasFileFields) && hasSymbolFields:
 			return "", fmt.Errorf("item mixes edit_file and edit_symbol fields")
 		case hasPath || hasFileFields:
@@ -5407,6 +5424,14 @@ func classifyBatchEditItem(fields map[string]json.RawMessage, op string) (string
 			return "", fmt.Errorf("item mixes edit_file and edit_symbol fields")
 		}
 		missing = missingBatchEditFields(fields, "id", "old_source", "new_source")
+	case "create_file":
+		if hasFileFields || hasSymbolFields || hasMoveFields || hasDigest {
+			return "", fmt.Errorf("item mixes fields from multiple batch edit operations")
+		}
+		missing = missingBatchEditFields(fields, "path", "content")
+		if hasContent && isJSONNull(fields["content"]) {
+			return "", fmt.Errorf("create_file content must be a string")
+		}
 	case "move_file":
 		if hasPath || hasFileFields || hasSymbolFields {
 			return "", fmt.Errorf("item mixes fields from multiple batch edit operations")
@@ -5481,6 +5506,11 @@ func parseBatchEdits(raw any) ([]batchEditItem, error) {
 			return nil, &batchEditArgumentError{index: i, reason: err.Error()}
 		}
 		edit.Op = kind
+		if kind != "create_file" {
+			// Other operations ignore a stray content field, as they always
+			// have, and it stays out of the fingerprint a replay is matched by.
+			edit.Content = nil
+		}
 		edits = append(edits, edit)
 	}
 	return edits, nil
@@ -5488,7 +5518,7 @@ func parseBatchEdits(raw any) ([]batchEditItem, error) {
 
 func batchEditInvalidArgumentResult(err error) *mcp.CallToolResult {
 	data := map[string]any{
-		"accepted_values": []string{"edit_file", "edit_symbol", "move_file", "delete_file"},
+		"accepted_values": []string{"edit_file", "edit_symbol", "create_file", "move_file", "delete_file"},
 		"accepted_shapes": batchEditAcceptedShapes[:],
 	}
 	if itemErr, ok := err.(*batchEditArgumentError); ok {
