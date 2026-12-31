@@ -892,8 +892,30 @@ var jstsRuntimeToSource = map[string][]string{
 // resolveJSTSSpec returns the file a relative specifier in fromAbs points to,
 // or "" when it is not relative or names no file.
 func resolveJSTSSpec(fromAbs, spec string) string {
+	for _, c := range jstsSpecCandidates(fromAbs, spec) {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+			return filepath.Clean(c)
+		}
+	}
+	return ""
+}
+
+// specNamesFile reports whether a relative specifier in fromAbs would
+// resolve to abs, whether or not abs exists yet.
+func specNamesFile(fromAbs, spec, abs string) bool {
+	for _, c := range jstsSpecCandidates(fromAbs, spec) {
+		if sameJSTSPath(c, abs) {
+			return true
+		}
+	}
+	return false
+}
+
+// jstsSpecCandidates lists the files a relative specifier in fromAbs may
+// name, in the order resolution tries them, or nothing for a package.
+func jstsSpecCandidates(fromAbs, spec string) []string {
 	if !isRelativeSpec(spec) {
-		return ""
+		return nil
 	}
 	base := filepath.Join(filepath.Dir(fromAbs), filepath.FromSlash(spec))
 	var cands []string
@@ -916,12 +938,7 @@ func resolveJSTSSpec(fromAbs, spec string) string {
 	for _, e := range jsBarrelExts {
 		cands = append(cands, filepath.Join(base, "index"+e))
 	}
-	for _, c := range cands {
-		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
-			return filepath.Clean(c)
-		}
-	}
-	return ""
+	return cands
 }
 
 func jstsRuntimeExt(ext string) string {
@@ -1099,7 +1116,9 @@ func (m *jstsModule) loadsAtRuntime(r *jstsRef) bool {
 // order of their first load. With elide, a TypeScript import whose bindings
 // are used only as types does not count, as the compiler drops it by
 // default; without, it counts, as under verbatimModuleSyntax.
-func jstsLoadOrder(m *jstsModule, elide bool) []string {
+// planned names the move's target, which may not exist yet: a specifier
+// that would resolve to it counts as it.
+func jstsLoadOrder(m *jstsModule, elide bool, planned string) []string {
 	var order []string
 	seen := map[string]bool{}
 	for ri := range m.refs {
@@ -1111,6 +1130,9 @@ func jstsLoadOrder(m *jstsModule, elide bool) []string {
 			continue
 		}
 		key := jstsModuleKey(m.abs, r.spec)
+		if strings.HasPrefix(key, "pkg:") && planned != "" && specNamesFile(m.abs, r.spec, planned) {
+			key = jstsFileKey(planned)
+		}
 		if !seen[key] {
 			seen[key] = true
 			order = append(order, key)
@@ -1128,7 +1150,7 @@ func jstsLoadOrder(m *jstsModule, elide bool) []string {
 func loadOrderChange(before, after *jstsModule, srcAbs, tgtAbs string, free bool) string {
 	srcKey, tgtKey := jstsFileKey(srcAbs), jstsFileKey(tgtAbs)
 	for _, elide := range []bool{false, true} {
-		old, cur := jstsLoadOrder(before, elide), jstsLoadOrder(after, elide)
+		old, cur := jstsLoadOrder(before, elide, tgtAbs), jstsLoadOrder(after, elide, tgtAbs)
 		oldHas := slices.Contains(old, tgtKey)
 		kept := cur
 		if !oldHas {
@@ -1719,14 +1741,14 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 		if err != nil {
 			return moveRefusal("%v", err), nil
 		}
-		tgtFree = tgtAfter.effectOutside(0, 0) == 0 && len(jstsLoadOrder(tgtAfter, false)) == 0
+		tgtFree = tgtAfter.effectOutside(0, 0) == 0 && len(jstsLoadOrder(tgtAfter, false, "")) == 0
 	}
 	// An existing target that starts loading a module runs that module for
 	// every file that loads the target, maybe before the source would have.
 	// Allow it only for a module shown to run nothing.
 	if tgtExists && tgtAfter != nil {
 		had := map[string]bool{}
-		for _, k := range jstsLoadOrder(tgt, false) {
+		for _, k := range jstsLoadOrder(tgt, false, "") {
 			had[k] = true
 		}
 		avoid := map[string]bool{jstsFileKey(srcAbs): true, jstsFileKey(tgtAbs): true}

@@ -472,6 +472,28 @@ func TestMoveSymbolJSTS_KeepsTargetsFirstLoadWhenSplittingAnImport(t *testing.T)
 	assert.Equal(t, "import { retained } from './src/source.js';\nimport './src/between.js';\nimport './src/target.js';\nimport { answer } from './src/target.js';\nconsole.log(answer() + retained);\n", readRel(t, dir, "consumer.js"))
 }
 
+func TestMoveSymbolJSTS_MovesIntoATargetThatDoesNotExistYet(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"package.json":      "{ \"type\": \"module\" }\n",
+		"src/whitespace.js": "console.log('whitespace');\n\nexport const nl = 10;\n",
+		"src/util.js":       "import { nl } from './whitespace.js';\n\nconsole.log('util');\n\nexport function codePointToString(c) { return String.fromCharCode(c); }\nexport const lineBreak = () => codePointToString(nl);\n",
+		"src/regexp.js":     "import { codePointToString } from './util.js';\nimport './whitespace.js';\n\nconsole.log('regexp');\n\nexport const s = () => codePointToString(65);\n",
+		"main.js":           "import { s } from './src/regexp.js';\nimport { lineBreak } from './src/util.js';\n\nconsole.log(s(), lineBreak().length);\n",
+	})
+	before := runNode(t, node, dir, "main.js")
+	require.Equal(t, []string{"whitespace\nutil\nregexp\nA 1"}, before)
+
+	moveJSTS(t, srv, map[string]any{"id": "src/util.js::codePointToString", "target_file": "src/code-point.js"})
+
+	assert.Equal(t, before, runNode(t, node, dir, "main.js"))
+	assert.Equal(t, "import './util.js';\nimport { codePointToString } from './code-point.js';\nimport './whitespace.js';\n\nconsole.log('regexp');\n\nexport const s = () => codePointToString(65);\n", readRel(t, dir, "src/regexp.js"))
+	assertMatchesFreshIndex(t, srv, dir)
+}
+
 func TestMoveSymbolJSTS_DoesNotMergeIntoABareImport(t *testing.T) {
 	srv, dir := setupMoveInlineRepo(t, map[string]string{
 		"src/util.ts": "export function helper(): number { return 1; }\n",

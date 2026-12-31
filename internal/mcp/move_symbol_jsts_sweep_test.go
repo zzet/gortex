@@ -54,6 +54,7 @@ func TestMoveSymbolJSTS_SweepKeepsEvaluationOrder(t *testing.T) {
 		"import { d } from './dep.js';\n\nconsole.log('source');\n\nexport function answer() { return d + 41; }\nexport const retained = () => answer();\n",
 	}
 	targets := []string{
+		"", // the move creates the target
 		"export const T = 1;\n",
 		"console.log('target');\n\nexport const T = 1;\n",
 		"import { d2 } from './dep2.js';\n\nexport const T = d2;\n",
@@ -102,14 +103,24 @@ func TestMoveSymbolJSTS_SweepKeepsEvaluationOrder(t *testing.T) {
 			"src/other.js":    "console.log('other');\n\nexport const other = 3;\n",
 			"src/between.js":  "console.log('between');\n",
 			"src/source.js":   src,
-			"src/target.js":   tgt,
 			"consumer.js":     consumer,
 			"target_first.js": "import './src/target.js';\nimport './src/source.js';\n",
 			"source_first.js": "import './src/source.js';\nimport './src/target.js';\n",
 		}
+		entries := []string{"consumer.js", "target_first.js", "source_first.js"}
+		if tgt != "" {
+			files["src/target.js"] = tgt
+		} else {
+			// Nothing can load a target that does not exist yet.
+			if strings.Contains(consumer, "target.js") {
+				continue
+			}
+			delete(files, "target_first.js")
+			delete(files, "source_first.js")
+			entries = []string{"consumer.js"}
+		}
 		t.Run(fmt.Sprintf("case%03d", i), func(t *testing.T) {
 			srv, dir := setupMoveInlineRepo(t, copyFiles(files))
-			entries := []string{"consumer.js", "target_first.js", "source_first.js"}
 			before, ok := tryNode(node, dir, entries)
 			if !ok {
 				skipped++
