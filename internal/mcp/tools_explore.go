@@ -88,6 +88,7 @@ func (s *Server) registerExploreTool() {
 			mcp.WithString("task", mcp.Required(), mcp.Description("Natural-language description of the task, bug report, or question to localize (e.g. paste an issue body, or 'the retry backoff never triggers on a 429').")),
 			mcp.WithNumber("max_symbols", mcp.Description("Max ranked candidate symbols (default 10).")),
 			mcp.WithNumber("token_budget", mcp.Description("Approximate source-packing budget in tokens (default 1600). Candidate locations and signatures are always listed and may exceed it; full source is reserved for the highest-ranked targets.")),
+			mcp.WithString("navigator", mcp.Enum("off", navigatorCompact), mcp.Description("Opt-in diagnostic evidence for explore.task. compact returns line-addressed source windows and may include one shared caller. off disables Navigator.")),
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
 			mcp.WithString("path", mcp.Description(explorePathParamDescription)),
 		),
@@ -3518,6 +3519,10 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		return mcp.NewToolResultError("task is required"), nil
 	}
 	localize := req.GetBool("localize", false)
+	navigator, navigatorErr := exploreNavigatorMode(req, localize)
+	if navigatorErr != nil {
+		return mcp.NewToolResultError(navigatorErr.Error()), nil
+	}
 	var sourceWindowHits *localizationSourceWindowHitCollector
 	if localize {
 		sourceWindowHits = &localizationSourceWindowHitCollector{}
@@ -3539,6 +3544,11 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 	}
 	if result, again, err := s.searchAgainAfterFirstLook(ctx, req, s.handleExplore); again {
 		return result, err
+	}
+	if navigator != "" {
+		if result, err := s.renderNavigatorTask(ctx, req, task, selection, navigator, budget); result != nil || err != nil {
+			return result, err
+		}
 	}
 	if len(selection.targets) == 0 {
 		if localize {

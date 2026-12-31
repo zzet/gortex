@@ -148,6 +148,31 @@ The compact surface defines 21 public tools. The effect is a property of the too
 | `response` | read | Re-cut or export buffered tool responses | `stats`, `grep`, `slice`, `peek`, `export_context` |
 | `capabilities` | read | List public domains/operations or return an operation schema | `detail=summary`, `detail=schema`, `detail=full_schema` |
 
+### Navigator for diagnostic tasks
+
+Navigator is an opt-in JSON response for `explore.task` with compact source
+excerpts and line numbers. It retains the ranked symbol and file locations,
+and includes source windows for up to three callables.
+
+```json
+{
+  "operation": "task",
+  "task": "Why does the HTTP subscription stop reconnecting after the time limit?",
+  "options": {"navigator": "compact"}
+}
+```
+
+When two ranked callables in the same file match distinct parts of the
+question, Navigator can include a uniquely supported shared caller under
+`navigator.related_source`. The response identifies the caller and the two
+callees. Task completion stays advisory.
+
+Set `GORTEX_NAVIGATOR=compact` in the serving process to opt in across
+diagnostic requests. Set `options.navigator="off"` to choose the ordinary task
+response for a single request. Exact lookups, explicit repository or path
+scopes, and Git ref views use the ordinary response. Use `explore.localize`
+for location-only questions.
+
 ### 6.1 Effect rules
 
 The canonical effect classes are:
