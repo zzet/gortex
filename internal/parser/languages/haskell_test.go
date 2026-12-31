@@ -111,6 +111,28 @@ instance Show B where
 	}, implements)
 }
 
+func TestHaskellExtractor_InfixOperators(t *testing.T) {
+	src := []byte("module Ops where\n\n" +
+		"(~~>) :: a -> b -> (a, b)\n" +
+		"a ~~> b = (a, b)\n\n" +
+		"lhs <~> rhs = (lhs, rhs)\n\n" +
+		"x `op` y = x + y\n\n" +
+		"(p, q) <*> r = (p, q, r)\n\n" +
+		"(<+>) u v = (u + v :: Int) + (1 :: Int)\n\n" +
+		"(m <<< n) k = (m, n, k)\n\n" +
+		"f :: (a :+: b) -> c\n" +
+		"f (h : t) = h\n")
+	result, err := NewHaskellExtractor().Extract("Ops.hs", src)
+	require.NoError(t, err)
+
+	funcs := nodesOfKind(result.Nodes, graph.KindFunction)
+	names := make([]string, len(funcs))
+	for i, f := range funcs {
+		names[i] = f.Name
+	}
+	assert.ElementsMatch(t, []string{"~~>", "<~>", "op", "<*>", "<+>", "<<<", "f"}, names)
+}
+
 func TestHaskellExtractor_TypeArrowsAreNoFunctions(t *testing.T) {
 	src := []byte(`module Shapes where
 

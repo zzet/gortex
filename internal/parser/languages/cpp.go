@@ -104,7 +104,7 @@ const qCppAll = `
     function: (qualified_identifier) @callq.name) @callq.expr
 
   [(namespace_alias_definition) (alias_declaration) (type_definition)
-   (using_declaration) (template_declaration)] @alias.def
+   (using_declaration) (template_declaration) (namespace_definition)] @alias.def
 ]
 `
 
@@ -148,7 +148,8 @@ type cppDeferredCall struct {
 	// std::size() or key.size().
 	bare bool
 	// scopes holds what stands in front of the name: a::b::c() has a and b,
-	// and ::b::c() has an empty scope and b.
+	// and ::b::c() has an empty scope and b. For a member call on a temporary,
+	// a::T(1).c(), it is a and T.
 	scopes    []string
 	startByte uint32
 	receiver  string
@@ -182,7 +183,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 
 	seen := make(map[string]bool)
 	var calls []cppDeferredCall
-	aliases := cppScopeAliases{}
+	aliases := newCppScopeAliases()
 
 	// The query and inline class/body walks emit graph values and scalar
 	// deferred calls only; no tree-sitter wrapper escapes this pass.
@@ -195,9 +196,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 
 			case m.Captures["class.def"] != nil:
 				e.emitClass(m, "class", filePath, fileID, src, scopes, result, seen)
+				aliases.addType(m.Captures["class.name"].Text, m.Captures["class.def"].Node, src)
 
 			case m.Captures["struct.def"] != nil:
 				e.emitClass(m, "struct", filePath, fileID, src, scopes, result, seen)
+				aliases.addType(m.Captures["struct.name"].Text, m.Captures["struct.def"].Node, src)
 
 			case m.Captures["enum.def"] != nil:
 				e.emitEnum(m, filePath, fileID, result, seen)
@@ -223,8 +226,9 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 					name:      m.Captures["callm.method"].Text,
 					line:      expr.StartLine + 1,
 					isMember:  true,
-					startByte: expr.Node.StartByte(),
 					receiver:  cppCallReceiverText(expr.Node, src),
+					scopes:    cppTemporaryType(expr.Node, src),
+					startByte: expr.Node.StartByte(),
 					object:    cppReceiverOf(expr.Node, src),
 					argTypes:  extractCppCallArgTypes(expr.Node, src),
 				})
@@ -343,7 +347,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				edge.Meta = map[string]any{}
 			}
 			scopes := aliases.expand(c.scopes, c.startByte)
-			edge.Meta["scope_qualifier"] = strings.Join(scopes, "::")
+			if c.isMember {
+				edge.Meta["scope_temporary"] = strings.Join(scopes, "::")
+			} else {
+				edge.Meta["scope_qualifier"] = strings.Join(scopes, "::")
+			}
 			if scopes[0] != "" && scopes[0] != "std" {
 				lookup := append([]string{namespaces[callerID]}, aliases.opened(c.startByte)...)
 				if around := strings.Join(lookup, ","); around != "" {
@@ -1132,6 +1140,35 @@ func cppArgTypeHint(arg *sitter.Node, src []byte) string {
 		}
 	}
 	return ""
+}
+
+// cppTemporaryType returns the segments of what stands in front of the arguments
+// in `a::T(1).c()` or `a::T{1}.c()`, with an empty one first if that starts
+// with ::. With parentheses it can be a function as well as a type.
+func cppTemporaryType(call *sitter.Node, src []byte) []string {
+	fn := call.ChildByFieldName("function")
+	if op := fn.ChildByFieldName("operator"); op == nil || op.Content(src) != "." {
+		return nil // T(1)->c() calls what operator-> returns
+	}
+	made := fn.ChildByFieldName("argument")
+	for made != nil && made.Type() == "parenthesized_expression" {
+		made = made.NamedChild(0)
+	}
+	if made == nil {
+		return nil
+	}
+	var name *sitter.Node
+	switch made.Type() {
+	case "call_expression":
+		name = made.ChildByFieldName("function")
+	case "compound_literal_expression":
+		name = made.ChildByFieldName("type")
+	}
+	segments := cppAliasTarget(name, src)
+	if len(segments) > 0 && name.Type() == "qualified_identifier" && name.ChildByFieldName("scope") == nil {
+		return append([]string{""}, segments...)
+	}
+	return segments
 }
 
 // cppCallReceiverText returns the receiver expression text of a member call

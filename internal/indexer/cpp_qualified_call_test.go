@@ -285,6 +285,79 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 			want: "widget.h::Widget.create",
 		},
 		{
+			name: "alias in an unnamed namespace",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\nnamespace {\nusing Base = Widget;\n}\nint run() { return Base::create(); }\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "alias in an inline namespace",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\ninline namespace v1 {\nusing Base = Widget;\n}\nint run() { return Base::create(); }\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "alias in an earlier block of the namespace",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\nnamespace ui {\nnamespace {\nusing Base = Widget;\n}\n}\nnamespace ui::detail {\nint run() { return Base::create(); }\n}\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "alias in a later block of the namespace",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\nnamespace ui {\nint run() { return Base::create(); }\n}\nnamespace ui {\nusing Base = Widget;\n}\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "alias in another namespace",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\nnamespace ui {\nusing Base = Widget;\n}\nnamespace app {\nint run() { return Base::create(); }\n}\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "alias of the inner namespace before that of the outer one",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"factory.h\"\n#include \"widget.h\"\n\nnamespace ui::detail {\nusing Base = Widget;\n}\nnamespace ui {\nusing Base = Factory;\n}\nnamespace ui::detail {\nint run() { return Base::create(); }\n}\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "class further in than an alias",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader,
+				"main.cc":   "#include \"factory.h\"\n\nusing Widget = Factory;\nnamespace ui {\n" + cppWidgetHeader + "int run() { return Widget::create(); }\n}\n",
+			},
+			want: "main.cc::Widget.create",
+		},
+		{
+			name: "alias further in than a class",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\nclass Base {};\nvoid other() {}\nnamespace {\nnamespace ui {\nusing Base = Widget;\nint run() { return Base::create(); }\n}\n}\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "using namespace in an earlier block",
+			files: map[string]string{
+				"ui.h":    "namespace ui::detail {\nint size() { return 1; }\n}\n",
+				"other.h": "namespace other::detail {\nint size() { return 2; }\n}\n",
+				"main.cc": "#include \"ui.h\"\n\nnamespace app {\nusing namespace ui;\n}\nnamespace app {\nint run() { return detail::size(); }\n}\n",
+			},
+			want: "ui.h::size",
+		},
+		{
 			name: "class without such a method",
 			files: map[string]string{
 				"factory.h": cppFactoryHeader,

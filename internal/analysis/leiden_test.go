@@ -108,6 +108,49 @@ func TestLeidenConnectednessGuarantee(t *testing.T) {
 	}
 }
 
+// TestLeidenPartitionIsDeterministic pins the bug where Go map
+// order made the same graph produce different communities. The
+// graph is two triangles joined by a bridge node that ties between
+// them, so both the best-community choice and the queue order have
+// something to get wrong. Twenty fresh computations must agree.
+func TestLeidenPartitionIsDeterministic(t *testing.T) {
+	build := func() *graph.Graph {
+		g := graph.New()
+		add := func(id string) {
+			g.AddNode(&graph.Node{ID: id, Name: id, Kind: graph.KindFunction, FilePath: id + ".go"})
+		}
+		call := func(from, to string) { g.AddEdge(&graph.Edge{From: from, To: to, Kind: graph.EdgeCalls}) }
+		for _, id := range []string{"a1", "a2", "a3", "b1", "b2", "b3", "x"} {
+			add(id)
+		}
+		call("a1", "a2")
+		call("a2", "a3")
+		call("a3", "a1")
+		call("b1", "b2")
+		call("b2", "b3")
+		call("b3", "b1")
+		call("x", "a1")
+		call("x", "b1")
+		return g
+	}
+
+	first := DetectCommunitiesLeiden(build())
+	if len(first.NodeToComm) == 0 {
+		t.Fatal("leiden produced an empty partition")
+	}
+	for i := 0; i < 19; i++ {
+		got := DetectCommunitiesLeiden(build())
+		if len(got.NodeToComm) != len(first.NodeToComm) {
+			t.Fatalf("run %d: %d assigned nodes, first run had %d", i+2, len(got.NodeToComm), len(first.NodeToComm))
+		}
+		for node, comm := range first.NodeToComm {
+			if got.NodeToComm[node] != comm {
+				t.Fatalf("run %d: node %s moved from %s to %s", i+2, node, comm, got.NodeToComm[node])
+			}
+		}
+	}
+}
+
 func isConnectedInGraph(g *graph.Graph, members []string) bool {
 	if len(members) <= 1 {
 		return true

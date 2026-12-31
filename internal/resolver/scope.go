@@ -43,9 +43,15 @@ const (
 	// `::a::b::c()` keeps the leading `::`.
 	MetaScopeQualifier = "scope_qualifier"
 
-	// MetaScopeLookup — where the first name of MetaScopeQualifier is looked
-	// up: the caller's namespace, which may be empty, and then the ones that
-	// `using namespace` opens there, separated by commas.
+	// MetaScopeTemporary — what stands in front of the arguments of the
+	// temporary that a C++ method is called on: `a::T` for `a::T(1).c()`. It is
+	// a function if there is no such class.
+	MetaScopeTemporary = "scope_temporary"
+
+	// MetaScopeLookup — where the first name of MetaScopeQualifier or
+	// MetaScopeTemporary is looked up: the caller's namespace, which may be
+	// empty, and then the ones that `using namespace` opens there, separated by
+	// commas.
 	MetaScopeLookup = "scope_lookup"
 
 	// MetaScopeClass — name of the enclosing class for class-bound

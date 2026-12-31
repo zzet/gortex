@@ -79,14 +79,7 @@ func (e *CairoExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 	captureBlock(cairoTraitRe, graph.KindType)
 	captureBlock(cairoModRe, graph.KindType)
 
-	for _, m := range cairoUseRe.FindAllSubmatchIndex(src, -1) {
-		mod := string(src[m[2]:m[3]])
-		line := lineAt(src, m[0])
-		result.Edges = append(result.Edges, &graph.Edge{
-			From: fileNode.ID, To: "unresolved::import::" + mod,
-			Kind: graph.EdgeImports, FilePath: filePath, Line: line,
-		})
-	}
+	result.Edges = append(result.Edges, useImportEdges(filePath, src, cairoUseRe)...)
 
 	return result, nil
 }

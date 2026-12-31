@@ -16,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -274,17 +275,17 @@ func TestWorktreeFamilyNeedsGitsBackLink(t *testing.T) {
 	}
 	write(filepath.Join(spoofed, ".git"), "gitdir: "+spoof+"\n")
 	write(filepath.Join(spoof, "gitdir"), filepath.Join(spoofed, ".git")+"\n")
-	want := gitFamily(main)
+	want := gitFamily(main, pathkey.CanonicalPath)
 	if want == "" {
 		t.Fatal("the canonical checkout has a family")
 	}
-	if got := gitFamily(wt); got != want {
+	if got := gitFamily(wt, pathkey.CanonicalPath); got != want {
 		t.Errorf("a back-linked worktree joins the family: %q vs %q", got, want)
 	}
-	if got := gitFamily(fake); got != "" {
+	if got := gitFamily(fake, pathkey.CanonicalPath); got != "" {
 		t.Errorf("a hand-written .git file must not join the family: %q", got)
 	}
-	if got := gitFamily(spoofed); got != "" {
+	if got := gitFamily(spoofed, pathkey.CanonicalPath); got != "" {
 		t.Errorf("an in-tree admin directory with every file faked must not join the family: %q", got)
 	}
 }
@@ -528,5 +529,27 @@ func TestDefaultGroupCollisionCheckExitsEarly(t *testing.T) {
 	mi2.liveRepoSlugs()
 	if n := logs2.Len(); n != 0 {
 		t.Errorf("no operator override means no warning, got %d", n)
+	}
+}
+
+func TestCanonicalPathsOnceResolvesEachSpellingOnce(t *testing.T) {
+	calls := map[string]int{}
+	canonicalize := func(path string) string {
+		calls[path]++
+		return strings.ToLower(path)
+	}
+	canonical := canonicalPathsOnce(canonicalize)
+	for _, path := range []string{"/Repo", "/repo", "/Repo", "/repo", "/Repo"} {
+		if got := canonical(path); got != "/repo" {
+			t.Errorf("canonical(%q) = %q", path, got)
+		}
+	}
+	if len(calls) != 2 || calls["/Repo"] != 1 || calls["/repo"] != 1 {
+		t.Errorf("each spelling must be resolved once: %v", calls)
+	}
+	// A new operation reads the filesystem again.
+	canonicalPathsOnce(canonicalize)("/Repo")
+	if calls["/Repo"] != 2 {
+		t.Errorf("a result outlived its operation: %v", calls)
 	}
 }

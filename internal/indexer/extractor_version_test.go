@@ -380,13 +380,13 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 		for path, want := range map[string]string{
 			"model.js":     policySalt + "|javascript@16",
-			"model.ts":     policySalt + "|typescript@25",
-			"model.tsx":    policySalt + "|typescript@25",
-			"model.mts":    policySalt + "|typescript@25",
-			"model.cts":    policySalt + "|typescript@25",
-			"App.vue":      policySalt + "|vue@12",
-			"App.svelte":   policySalt + "|svelte@11",
-			"App.astro":    policySalt + "|astro@11",
+			"model.ts":     policySalt + "|typescript@26",
+			"model.tsx":    policySalt + "|typescript@26",
+			"model.mts":    policySalt + "|typescript@26",
+			"model.cts":    policySalt + "|typescript@26",
+			"App.vue":      policySalt + "|vue@13",
+			"App.svelte":   policySalt + "|svelte@12",
+			"App.astro":    policySalt + "|astro@12",
 			"model.py":     policySalt + "|python@19",
 			"model.pyi":    policySalt + "|python@19",
 			"Model.java":   policySalt + "|java@10",
@@ -436,11 +436,11 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@3"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@12"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@13"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
 		for _, path := range []string{"include/widget.H", "src/widget.C"} {
-			if got, want := merkleSaltFor(path), policySalt+"|cpp@12"; got != want {
+			if got, want := merkleSaltFor(path), policySalt+"|cpp@13"; got != want {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
@@ -455,7 +455,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or
 		// Objective-C extractor bump must reach an unchanged header too.
-		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@12|objc@4"; got != want {
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@13|objc@4"; got != want {
 			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
@@ -685,6 +685,21 @@ func TestBatchExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestPascalExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"dir/u.pas", "dir/u.pp", "dir/app.dpr", "dir/lib.dpk", "dir/app.lpr", "dir/form.lfm"} {
+		if got := ExtractorLangForFile(path); got != "pascal" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|pascal@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "pascal"))
+	if !reflect.DeepEqual(got, []string{"pascal"}) {
+		t.Fatalf("an index without a Pascal version must restage Pascal only: got %v", got)
+	}
+}
+
 func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
 		t.Fatalf("language of a .sol file: got %q", got)
@@ -703,7 +718,7 @@ func TestPerlExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		if got := ExtractorLangForFile(path); got != "perl" {
 			t.Fatalf("language of %s: got %q", path, got)
 		}
-		if got := merkleSaltFor(path); !strings.Contains(got, "|perl@2") {
+		if got := merkleSaltFor(path); !strings.Contains(got, "|perl@3") {
 			t.Fatalf("salt of %s: got %q", path, got)
 		}
 	}
@@ -829,7 +844,11 @@ func TestTclAndTactExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		if got := ExtractorLangForFile(path); got != lang {
 			t.Fatalf("language of %s: got %q, want %q", path, got, lang)
 		}
-		if got := merkleSaltFor(path); !strings.Contains(got, "|"+lang+"@2") {
+		want := "|" + lang + "@2"
+		if lang == "tcl" {
+			want = "|tcl@3"
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, want) {
 			t.Fatalf("salt of %s: got %q", path, got)
 		}
 		if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, lang)); !reflect.DeepEqual(got, []string{lang}) {
@@ -844,7 +863,7 @@ func TestAdaExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		if got := ExtractorLangForFile(path); got != "ada" {
 			t.Errorf("language of %s: got %q", path, got)
 		}
-		if got := merkleSaltFor(path); !strings.Contains(got, "|ada@2") {
+		if got := merkleSaltFor(path); !strings.Contains(got, "|ada@3") {
 			t.Errorf("salt of %s: got %q", path, got)
 		}
 	}
@@ -885,8 +904,8 @@ func TestVimExtractorVersionReachesUnchangedFiles(t *testing.T) {
 func TestContractLanguageVersionsReachUnchangedFiles(t *testing.T) {
 	for path, want := range map[string]string{
 		"dir/file.sol":   "solidity@4",
-		"dir/file.move":  "move@2",
-		"dir/file.cairo": "cairo@2",
+		"dir/file.move":  "move@3",
+		"dir/file.cairo": "cairo@3",
 		"dir/file.nr":    "noir@3",
 	} {
 		lang, _, _ := strings.Cut(want, "@")
