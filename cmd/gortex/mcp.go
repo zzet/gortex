@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/indexer"
@@ -338,6 +339,7 @@ func ignoreEmbeddedTrustEnvironment(logger *zap.Logger) {
 
 func runMCP(cmd *cobra.Command, args []string) error {
 	warnLegacyMCPFlags(cmd)
+	mcpTools = withPluginToolPreset(mcpTools, os.Getenv(claudecode.PluginToolsEnv))
 
 	// A boolean liveness check cannot distinguish an absent daemon from a
 	// permission or broken-socket failure. Preserve that distinction before

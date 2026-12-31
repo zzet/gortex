@@ -130,6 +130,38 @@ func TestClientToolPreference(t *testing.T) {
 	mcpTools, mcpToolsMode = "", ""
 }
 
+// TestPluginToolPreset covers the tools_preset option of the Claude Code
+// plugin. "default" must forward nothing: a forwarded preset outranks the
+// operator's mcp.tools config and the active instruction profile.
+func TestPluginToolPreset(t *testing.T) {
+	cases := []struct {
+		name, flag, plugin, env, want string
+	}{
+		{name: "nothing set"},
+		{name: "default forwards nothing", plugin: "default"},
+		{name: "option is forwarded", plugin: "full", want: "full"},
+		{name: "option is trimmed and case-folded", plugin: " Core ", want: "core"},
+		{name: "unsubstituted option forwards nothing", plugin: "${user_config.tools_preset}"},
+		{name: "unknown value forwards nothing", plugin: "ful"},
+		{name: "flag wins over the option", flag: "nav", plugin: "full", want: "nav"},
+		{name: "GORTEX_TOOLS wins over the option", plugin: "full", env: "readonly", want: "readonly"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GORTEX_TOOLS", tc.env)
+			t.Setenv("GORTEX_TOOLS_MODE", "")
+			savedTools, savedMode := mcpTools, mcpToolsMode
+			t.Cleanup(func() { mcpTools, mcpToolsMode = savedTools, savedMode })
+			mcpToolsMode = ""
+			mcpTools = withPluginToolPreset(tc.flag, tc.plugin)
+
+			spec, _ := clientToolPreference()
+			require.Equal(t, tc.want, spec)
+			require.Equal(t, tc.want != "" && tc.want != "full", proxyToolSurface().Active())
+		})
+	}
+}
+
 func TestToolPolicyConfigFromFlags(t *testing.T) {
 	cfg := toolPolicyConfigFromFlags("search_symbols,edit_file", "hide")
 	require.Equal(t, "", cfg.Preset)

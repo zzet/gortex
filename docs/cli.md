@@ -45,7 +45,7 @@ gortex install                      # interactive-free: MCP + skills + slash com
 gortex install --start --track      # also spawn the daemon and track the current directory
 gortex install --no-hooks           # skip user-level hook installation
 gortex install --hook-mode enrich   # hook posture: deny (default) | enrich | consult-unlock | nudge
-export GORTEX_HOOK_MODE=enrich      # posture for the Claude Code plugin's hooks (set it where Claude Code starts)
+export GORTEX_HOOK_MODE=enrich      # posture for the Claude Code plugin's hooks, over its hook_mode option (set it where Claude Code starts)
 
 # Daemon lifecycle (also spawned by `gortex install --start`):
 gortex daemon start --detach        # spawn in background
