@@ -47,3 +47,14 @@ func TestUnchangedReaderKeepsItsStubTargets(t *testing.T) {
 	require.Equal(t, []string{"unresolved::*.index", "unresolved::*.index"}, got[9])
 	require.Equal(t, []string{"unresolved::*.index"}, got[11])
 }
+
+// A reader recorded as a carry-over by one chunk of a deferred catch-up and
+// read with other bytes by a later chunk is no carry-over: the catch-up
+// resolves its references again. One read again with its own bytes stays.
+func TestDeferredCarryOverForgetsAFileReadWithOtherBytes(t *testing.T) {
+	b := &reparsePendingEnrichmentBatch{}
+	b.recordDeferredCarryOverFiles(true, []string{"app/mail.py", "app/keep.py"}, []string{"lg/__init__.py", "app/mail.py", "app/keep.py"})
+	b.recordDeferredResolverEvidence(true, []string{"lg/__init__.py", "app/mail.py", "app/keep.py"}, nil, nil)
+	b.recordDeferredCarryOverFiles(true, []string{"app/keep.py"}, []string{"app/mail.py", "app/keep.py"})
+	require.Equal(t, []string{"app/keep.py"}, b.takeDeferredCarryOverFiles())
+}

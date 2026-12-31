@@ -86,10 +86,21 @@ func (b *reparsePendingEnrichmentBatch) recordDeferredResolverEvidence(
 // recordDeferredCarryOverFiles files the unchanged re-export readers of one
 // structural chunk. Like the other evidence, a path recorded by an earlier
 // chunk keeps that chunk's verdict, so call it before
-// recordDeferredResolverEvidence records the chunk's files.
-func (b *reparsePendingEnrichmentBatch) recordDeferredCarryOverFiles(enabled bool, paths []string) {
+// recordDeferredResolverEvidence records the chunk's files. A carry-over the
+// chunk reads with other bytes (chunk lists every file it read) is no
+// carry-over any more: its declarations may have changed.
+func (b *reparsePendingEnrichmentBatch) recordDeferredCarryOverFiles(enabled bool, paths, chunk []string) {
 	if b == nil || !enabled {
 		return
+	}
+	carry := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		carry[path] = struct{}{}
+	}
+	for _, path := range chunk {
+		if _, same := carry[path]; !same {
+			delete(b.deferredCarryOverFiles, path)
+		}
 	}
 	for _, path := range paths {
 		if _, recorded := b.deferredResolverFiles[path]; recorded {

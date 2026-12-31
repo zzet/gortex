@@ -1941,7 +1941,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		if markerBatch != nil && len(priorPartials) > 0 {
 			markerBatch.priorCSharpPartials = append(markerBatch.priorCSharpPartials, priorPartials...)
 		}
-		markerBatch.recordDeferredCarryOverFiles(idx.resolver.EvidenceScoping(), pythonReexportUnchangedReaders(stages))
+		markerBatch.recordDeferredCarryOverFiles(idx.resolver.EvidenceScoping(), pythonReexportUnchangedReaders(stages), paths)
 		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), paths, stagePriorDeclarations(stages), priorPending)
 	}
 
