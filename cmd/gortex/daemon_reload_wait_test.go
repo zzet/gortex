@@ -318,3 +318,45 @@ func TestDaemonReloadWaitNestedCheckouts(t *testing.T) {
 	require.NoError(t, runReloadWaitTest(t, missingChildCtrl, time.Second, "parent"))
 	require.NoError(t, runReloadWaitTest(t, missingChildCtrl, time.Second, "/work/parent"))
 }
+
+func TestDaemonReloadWaitFromInsideTrackedRepo(t *testing.T) {
+	cwd := testenv.ShortTempDir(t)
+	t.Chdir(cwd)
+
+	// Bare names must not match the current directory's tracked repository.
+	currentReadyCtrl := &reloadStatusTestController{
+		status: daemon.StatusResponse{
+			TrackedRepos: []daemon.TrackedRepoStatus{
+				{Prefix: "current", Name: "current", Path: cwd},
+			},
+		},
+	}
+	require.ErrorContains(t, runReloadWaitTest(t, currentReadyCtrl, time.Second, "absent-label"), `no tracked repository matches "absent-label"`)
+	require.NoError(t, runReloadWaitTest(t, currentReadyCtrl, time.Second, "."))
+
+	// Waiting for a ready named repository must not pull in the failed current repo.
+	targetCtrl := &reloadStatusTestController{
+		status: daemon.StatusResponse{
+			TrackedRepos: []daemon.TrackedRepoStatus{
+				{Prefix: "current", Name: "current", Path: cwd, LoadState: daemon.RepoStateFailed, LoadReason: "current failed"},
+				{Prefix: "target", Name: "target", Path: filepath.Join(filepath.Dir(cwd), "target")},
+			},
+		},
+	}
+	require.NoError(t, runReloadWaitTest(t, targetCtrl, time.Second, "target"))
+	require.ErrorContains(t, runReloadWaitTest(t, targetCtrl, time.Second, "."), "current failed")
+
+	// A structured error naming an unrelated repo with no path must not fail a
+	// wait for the current repository.
+	unrelatedCtrl := &reloadStatusTestController{
+		reloadResult: json.RawMessage(`{"errors":["unrelated: catalog error"],"error_details":[{"repo":"unrelated","message":"unrelated: catalog error"}]}`),
+		status: daemon.StatusResponse{
+			TrackedRepos: []daemon.TrackedRepoStatus{
+				{Prefix: "current", Name: "current", Path: cwd},
+			},
+		},
+	}
+	require.NoError(t, runReloadWaitTest(t, unrelatedCtrl, time.Second, "current"))
+	require.NoError(t, runReloadWaitTest(t, unrelatedCtrl, time.Second, "."))
+	require.NoError(t, runReloadWaitTest(t, unrelatedCtrl, time.Second, cwd))
+}

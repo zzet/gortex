@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -42,23 +43,41 @@ func reloadScopeReady(st daemon.StatusResponse, scope string) *reloadNotReady {
 	return &reloadNotReady{reason: strings.Join(pending, "; ")}
 }
 
+// isExplicitPathScope reports whether scope should be interpreted as a path
+// operand rather than a repository name or prefix. Bare names like
+// "absent-label" or "target" must not be resolved against the current working
+// directory when running inside a tracked repository.
+func isExplicitPathScope(scope string) bool {
+	if scope == "." || scope == ".." {
+		return true
+	}
+	if filepath.IsAbs(scope) {
+		return true
+	}
+	return strings.ContainsAny(scope, `/\`)
+}
+
 // reloadScopeRepos is the status rows the wait applies to: every tracked
-// repository, or the ones scope names by path or by name. When scope is a
-// path inside nested checkouts, only the most specific matching checkout is
-// returned.
+// repository, or the ones scope names by path or by name. When scope is an
+// explicit path inside nested checkouts, only the most specific matching
+// checkout is returned.
 func reloadScopeRepos(st daemon.StatusResponse, scope string) []daemon.TrackedRepoStatus {
 	if scope == "" {
 		return st.TrackedRepos
 	}
-	var byName []daemon.TrackedRepoStatus
+	if !isExplicitPathScope(scope) {
+		var byName []daemon.TrackedRepoStatus
+		for _, repo := range st.TrackedRepos {
+			if scope == repo.Name || scope == repo.Prefix {
+				byName = append(byName, repo)
+			}
+		}
+		return byName
+	}
 	var byPath []daemon.TrackedRepoStatus
 	for _, repo := range st.TrackedRepos {
 		if repo.Path != "" && (pathkey.EqualPaths(repo.Path, scope) || pathkey.CanonicalHasPathPrefix(scope, repo.Path)) {
 			byPath = append(byPath, repo)
-			continue
-		}
-		if scope == repo.Name || scope == repo.Prefix {
-			byName = append(byName, repo)
 		}
 	}
 	if len(byPath) > 1 {
@@ -79,14 +98,7 @@ func reloadScopeRepos(st daemon.StatusResponse, scope string) []daemon.TrackedRe
 		}
 		byPath = specific
 	}
-	return append(byName, byPath...)
-}
-
-func reloadRepoMatches(repo daemon.TrackedRepoStatus, scope string) bool {
-	if repo.Path != "" && (pathkey.EqualPaths(repo.Path, scope) || pathkey.CanonicalHasPathPrefix(scope, repo.Path)) {
-		return true
-	}
-	return scope == repo.Name || scope == repo.Prefix
+	return byPath
 }
 
 // repoNotReady says why one repository's graph is not ready to trust. A load
@@ -130,7 +142,7 @@ func repoNotReady(repo daemon.TrackedRepoStatus) *reloadNotReady {
 }
 
 func reloadDetailMatchesPath(detail daemonReloadError, scope string, repos []daemon.TrackedRepoStatus) bool {
-	if detail.Path == "" {
+	if detail.Path == "" || !isExplicitPathScope(scope) {
 		return false
 	}
 	if pathkey.EqualPaths(detail.Path, scope) {
@@ -169,7 +181,7 @@ func matchingStructuredReloadErrors(details []daemonReloadError, scope string, r
 			continue
 		}
 		for _, repo := range repos {
-			if reloadRepoMatches(repo, detail.Repo) {
+			if detail.Repo == repo.Name || detail.Repo == repo.Prefix {
 				matched = append(matched, detail.Message)
 				break
 			}
@@ -226,7 +238,7 @@ func reloadErrorTargetMatches(target, scope string, repos []daemon.TrackedRepoSt
 		return true
 	}
 	for _, repo := range repos {
-		if reloadRepoMatches(repo, target) {
+		if target == repo.Name || target == repo.Prefix {
 			return true
 		}
 	}
