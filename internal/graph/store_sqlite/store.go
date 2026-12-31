@@ -2713,15 +2713,9 @@ func (s *Store) insertNodeLocked(stmt *sql.Stmt, n *graph.Node) (bool, error) {
 	return changed > 0, err
 }
 
-// AddEdge inserts an edge. Idempotent on the logical edge key (from,
-// to, kind, file_path, line) -- a second AddEdge with the same key is
-// a no-op (INSERT OR IGNORE), matching the in-memory store's "stored
-// pointer replaced in place" semantics. Origin upgrades on a re-add
-// are NOT applied through this path; use SetEdgeProvenance for that
-// (matches the in-memory store: AddEdge replaces the *Edge pointer,
-// but the conformance suite only verifies dedup-by-key, not pointer
-// replacement, and the in-memory store also routes provenance
-// upgrades through SetEdgeProvenance).
+// AddEdge inserts an edge or replaces its payload in place on a logical
+// key collision (from, to, kind, file_path, line) in the current generation.
+// An identical payload leaves the stored row unchanged.
 func (s *Store) AddEdge(e *graph.Edge) {
 	if e == nil || graph.IsProxyID(e.From) || graph.IsProxyID(e.To) {
 		return
@@ -2733,7 +2727,7 @@ func (s *Store) AddEdge(e *graph.Edge) {
 	// Route through the set-oriented writer. During a coordinated cold load the
 	// single writer connection is pinned; using a prepared statement through
 	// database/sql here would wait for a second writer slot. AddBatch reuses the
-	// active writer and preserves INSERT OR IGNORE/idempotency semantics.
+	// active writer and applies the same collision policy.
 	s.AddBatch(nil, []*graph.Edge{e})
 }
 
@@ -2763,7 +2757,7 @@ func (s *Store) insertEdgeLocked(tx *sql.Tx, stmt *sql.Stmt, e *graph.Edge) (boo
 }
 
 // AddBatch inserts nodes and edges in one transaction using bounded multi-row
-// statements. This preserves single-row UPSERT/IGNORE semantics while avoiding
+// statements. This preserves single-row last-write semantics while avoiding
 // one SQLite execution per corpus row.
 func (s *Store) AddBatch(nodes []*graph.Node, edges []*graph.Edge) {
 	if _, err := s.addBatchSetOriented(nodes, edges); err != nil {

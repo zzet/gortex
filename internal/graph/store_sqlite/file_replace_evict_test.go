@@ -387,3 +387,32 @@ func TestReplaceFilesRefusedLeavesPriorRows(t *testing.T) {
 	require.Empty(t, digest)
 	require.Equal(t, 9, s.GetNode("b.ts::B").StartLine)
 }
+
+func TestReplaceFilesDuplicateEdgeReplayIsUnchanged(t *testing.T) {
+	s := openMutationReceiptStore(t)
+	node := &graph.Node{ID: "b.go::F", Kind: graph.KindFunction, Name: "F", FilePath: "b.go"}
+	first := &graph.Edge{From: node.ID, To: "target", Kind: graph.EdgeReferences, FilePath: "b.go", Line: 1, Origin: "plain"}
+	last := *first
+	last.Origin = "registration"
+	s.AddBatch([]*graph.Node{node}, []*graph.Edge{&last})
+
+	replay := func(edges []*graph.Edge) (uint64, graph.MutationReceipt) {
+		token := s.BeginMutationReceipt()
+		before := WriteMark()
+		revision := s.EdgeMutationRevision()
+		origins := s.EdgeIdentityRevisions()
+		_, err := s.ReplaceFiles(FileReplacement{
+			Paths: []string{"b.go"}, Nodes: []*graph.Node{node}, Edges: edges, Target: "b.go",
+		})
+		require.NoError(t, err)
+		require.Equal(t, []*graph.Edge{&last}, s.GetOutEdges(node.ID))
+		require.Zero(t, WriteMark().Since(before).Rows.Total())
+		require.Equal(t, origins, s.EdgeIdentityRevisions())
+		return s.EdgeMutationRevision() - revision, s.EndMutationReceipt(token)
+	}
+	wantRevision, wantReceipt := replay([]*graph.Edge{&last})
+	gotRevision, gotReceipt := replay([]*graph.Edge{first, &last})
+	require.Equal(t, wantRevision, gotRevision)
+	require.True(t, gotReceipt.Complete)
+	require.Equal(t, wantReceipt, gotReceipt)
+}

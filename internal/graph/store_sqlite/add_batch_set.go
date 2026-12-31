@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 
@@ -106,7 +107,7 @@ WHERE NOT (excluded.kind = nodes.kind AND
 type sqliteAddBatchStats struct {
 	targetNodeChanged      bool
 	nodeStatements         int
-	edgeStatements         int
+	edgeStatements         int // INSERT statements only; excludes collision handling.
 	nodeRowsChanged        int
 	edgeRowsInserted       int
 	analysisNodeStatements int
@@ -775,9 +776,13 @@ func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, e
 	if !hasGraphInput {
 		return stats, nil
 	}
+	edgeInputs := 0
 	for _, edge := range edges {
-		if edge != nil && graph.IsUnresolvedTarget(edge.To) &&
-			!graph.IsProxyID(edge.From) && !graph.IsProxyID(edge.To) {
+		if edge == nil || graph.IsProxyID(edge.From) || graph.IsProxyID(edge.To) {
+			continue
+		}
+		edgeInputs++
+		if graph.IsUnresolvedTarget(edge.To) {
 			s.unresolvedInserts.Add(1)
 		}
 	}
@@ -969,9 +974,31 @@ func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, e
 	if err != nil {
 		return stats, err
 	}
+	var replaced, revisedOrigins int64
+	if stats.edgeRowsInserted < edgeInputs {
+		var buffers *jsonbIngestBuffers
+		if useJSONB {
+			buffers = &s.jsonbIngestBuffers
+		}
+		replaced, revisedOrigins, err = replaceCollidingEdgesTx(ctx, tx, s.viewGen, edges, inserted, &variableLimit, receiptDelta, buffers)
+		if err != nil {
+			return stats, err
+		}
+	}
+	invalidatedAnalysis := replaced > 0 && s.analysisGenerationPresent
+	if invalidatedAnalysis {
+		if err := s.invalidateAnalysisViewTxContext(ctx, tx); err != nil {
+			return stats, err
+		}
+	}
+	if receiptDelta != nil && replaced > 0 {
+		receiptDelta.noteIncomplete("edge_payload_replaced")
+	}
 	if receiptDelta != nil && stats.edgeRowsInserted > 0 {
-		for _, edge := range edges {
-			if edge == nil || graph.IsProxyID(edge.From) || graph.IsProxyID(edge.To) {
+		// The final occurrence owns the durable payload and its receipt.
+		for i := len(edges) - 1; i >= 0; i-- {
+			edge := edges[i]
+			if edge == nil || graph.IsProxyID(edge.From) || graph.IsProxyID(edge.To) || math.IsNaN(edge.Confidence) {
 				continue
 			}
 			if added, err := inserted.take(edge); err != nil {
@@ -1000,7 +1027,13 @@ func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, e
 	if prelude != nil {
 		prelude.committed()
 	}
-	changed := stats.nodeRowsChanged > 0 || stats.edgeRowsInserted > 0
+	if invalidatedAnalysis {
+		s.analysisGenerationPresent = s.analysisLatchRemaining
+	}
+	if revisedOrigins > 0 {
+		s.noteEdgeIdentityRevisions(revisedOrigins)
+	}
+	changed := stats.nodeRowsChanged > 0 || stats.edgeRowsInserted > 0 || replaced > 0
 	s.finishAnalysisMutationLocked(changed)
 	if changed {
 		s.mergeMutationReceiptLocked(receiptDelta)

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -123,11 +124,9 @@ type replacedRows struct {
 	edgesRemoved int
 }
 
-// replaceOutgoingEdgesTx brings the edges leaving scopedNodes to what the
-// replacement states and leaves the equal ones alone (AddBatch ignores an edge
-// already present, so a stale row has to change here). An edge whose call site
-// only moved to another line has its line updated: that touches the indexes
-// over line instead of every index of the table.
+// replaceOutgoingEdgesTx reconciles outgoing edges before AddBatch writes new
+// rows. It preserves equal rows and updates moved call sites in place, touching
+// only the indexes that include the line.
 func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, scopedNodes string, edgeArgs []any, next FileReplacement, kept *replacedRows) error {
 	var gone map[string]struct{} // built for the first co_change edge
 	stays := func(id string) bool {
@@ -228,10 +227,10 @@ func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, 
 		return err
 	}
 
-	stated := make(map[sqliteReindexKey]struct{}, len(next))
+	stated := make(map[sqliteReindexKey]int, len(next))
 	for _, e := range next {
-		if e == nil || e.FilePath == "" || graph.IsProxyID(e.From) || graph.IsProxyID(e.To) ||
-			graph.StructuralEdgeTargetInvalid(e.Kind, e.To) {
+		if e == nil || e.FilePath == "" || math.IsNaN(e.Confidence) ||
+			graph.IsProxyID(e.From) || graph.IsProxyID(e.To) || graph.StructuralEdgeTargetInvalid(e.Kind, e.To) {
 			continue
 		}
 		key := sqliteReindexKey{fromID: e.From, toID: e.To, kind: string(e.Kind), filePath: e.FilePath, line: e.Line}
@@ -239,15 +238,16 @@ func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, 
 		if g == nil {
 			continue // nothing stored to reuse: the batch adds it
 		}
-		// The first statement of an identity is the one INSERT OR IGNORE stores.
-		if _, dup := stated[key]; dup {
-			continue
-		}
-		stated[key] = struct{}{}
 		row, err := sqliteReindexRowForEdge(e)
 		if err != nil {
 			return err
 		}
+		// Keep each key in its first position and match AddBatch's last payload.
+		if pos, dup := stated[key]; dup {
+			g.next[pos] = row
+			continue
+		}
+		stated[key] = len(g.next)
 		g.next = append(g.next, row)
 	}
 
@@ -270,7 +270,8 @@ func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, 
 				}
 				kept.standing[g.next[i].receiptEdge] = struct{}{}
 			}
-			write.put(g.stored[at], g.next[i], stated)
+			_, oldKeyStated := stated[g.stored[at].row.key]
+			write.put(g.stored[at], g.next[i], oldKeyStated)
 		}
 		for at, r := range g.stored {
 			if !taken[at] {
@@ -421,12 +422,12 @@ type edgeRowWrites struct {
 	added   []storedEdgeRow
 }
 
-func (w *edgeRowWrites) put(old storedEdgeRow, next sqliteReindexRow, stated map[sqliteReindexKey]struct{}) {
+func (w *edgeRowWrites) put(old storedEdgeRow, next sqliteReindexRow, oldKeyStated bool) {
 	if equalSQLiteReindexRows(old.row, next) {
 		return
 	}
 	if old.row.key != next.key {
-		if _, elsewhere := stated[old.row.key]; elsewhere {
+		if oldKeyStated {
 			w.doomed = append(w.doomed, old.id)
 			w.added = append(w.added, storedEdgeRow{old.id, next})
 			return

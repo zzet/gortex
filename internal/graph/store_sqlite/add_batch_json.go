@@ -127,8 +127,9 @@ SELECT
 FROM jsonb_each(jsonb(?1)) AS row
 WHERE true` + nodeUpsertClause
 
-const jsonbEdgeIngestSQL = `INSERT OR IGNORE INTO edges (` + edgeInsertColumns + `)
-SELECT
+const jsonbEdgeIngestSQL = `INSERT OR IGNORE INTO edges (` + edgeInsertColumns + `) ` + jsonbEdgeSelectSQL
+
+const jsonbEdgeSelectSQL = `SELECT
 	json_extract(row.value, '$[0]'), json_extract(row.value, '$[1]'),
 	json_extract(row.value, '$[2]'), json_extract(row.value, '$[3]'),
 	json_extract(row.value, '$[4]'), json_extract(row.value, '$[5]'),
