@@ -81,6 +81,7 @@ var (
 var (
 	errWALResetNotRestarted = errors.New("store_sqlite: wal in-place reset: the log did not restart")
 	errWALShrinkWALRegrown  = errors.New("store_sqlite: wal shrink yielded: live WAL regrew above reclaim threshold")
+	errWALShrinkGateTimeout = fmt.Errorf("wal shrink: writer gate: %w", context.DeadlineExceeded)
 )
 
 // resetWALForReclaim is the reclaim's reset: a TRUNCATE checkpoint for a small
@@ -623,22 +624,22 @@ func (s *Store) shrinkWALBoundedWithReason(ctx context.Context, ckptDB *sql.DB, 
 		if lerr == nil {
 			break
 		}
-		if errors.Is(lerr, errWALReclaimWriterWaiting) {
+		switch {
+		case errors.Is(lerr, errWALReclaimWriterWaiting):
 			yieldReason = "writer_waiting"
-		}
-		if err := ctx.Err(); err != nil {
-			return slices, shrunk, yieldReason, err
-		}
-		if errors.Is(lerr, errWALReclaimWriterWaiting) {
-			// Restoration is still pending. Wait without the writer, just as
-			// between slices, and retry only this actual demand refusal.
-			if err := waitPoll(); err != nil {
+		case lerr == errWALShrinkGateTimeout:
+			yieldReason = "writer_gate"
+		default:
+			if err := ctx.Err(); err != nil {
 				return slices, shrunk, yieldReason, err
 			}
-			continue
+			log.Printf("store_sqlite: wal shrink could not restore the writer's journal_size_limit error=%q", lerr)
+			return slices, shrunk, yieldReason, lerr
 		}
-		log.Printf("store_sqlite: wal shrink could not restore the writer's journal_size_limit error=%q", lerr)
-		return slices, shrunk, yieldReason, lerr
+		// Retry admission only, without replaying the slices or extending the pass.
+		if err := waitPoll(); err != nil {
+			return slices, shrunk, yieldReason, err
+		}
 	}
 	return slices, shrunk, "", nil
 }
@@ -655,9 +656,12 @@ func (s *Store) restoreWriterJournalLimit(ctx context.Context) error {
 	err := s.lockWALReclaimCompletion(wctx, res)
 	cancel()
 	if err != nil {
-		// Retain mandatory configuration cleanup for the next idle poll. No
-		// journal limit or kept-incarnation state changed on this refusal.
+		// Only the gate's own deadline is retryable, not a pager error or
+		// the end of the enclosing shrink pass.
 		s.walShrinkPending.Store(true)
+		if err == context.DeadlineExceeded && ctx.Err() == nil {
+			return errWALShrinkGateTimeout
+		}
 		return err
 	}
 	defer s.writeMu.Unlock()

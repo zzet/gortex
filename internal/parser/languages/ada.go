@@ -19,6 +19,9 @@ import (
 // `with` import clauses stay regex.
 var (
 	adaPackageRe = regexp.MustCompile(`(?im)^[ \t]*(?:private[ \t]+)?package\s+(?:body\s+)?([\w.]+)`)
+	// `package IO renames Ada.Text_IO;` gives a package a second name and
+	// declares none.
+	adaRenamesRe = regexp.MustCompile(`(?i)^\s+renames\b`)
 	adaTypeRe    = regexp.MustCompile(`(?im)^[ \t]*(?:sub)?type\s+(\w+)\s+is`)
 	// A quoted name is a project file imported by a .gpr file.
 	adaWithRe = regexp.MustCompile(`(?i)\b(?:limited\s+)?(?:private\s+)?with\s+((?:[\w.]+|"[^"\n]+")(?:\s*,\s*(?:[\w.]+|"[^"\n]+"))*)\s*;`)
@@ -74,6 +77,9 @@ func (e *AdaExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	}
 
 	for _, m := range adaPackageRe.FindAllSubmatchIndex(src, -1) {
+		if adaRenamesRe.Match(src[m[1]:]) {
+			continue
+		}
 		add(string(src[m[2]:m[3]]), graph.KindType, lineForOffset(starts, m[0]))
 	}
 	for _, m := range adaTypeRe.FindAllSubmatchIndex(src, -1) {

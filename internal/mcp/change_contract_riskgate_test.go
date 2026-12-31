@@ -75,6 +75,29 @@ func addRiskGateRows(store graph.Store, id string, kind graph.EdgeKind, rows, so
 	store.AddBatch(nodes, edges)
 }
 
+func TestChangeContractDistinguishesResultCapFromCutLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows int
+		want string
+	}{
+		{"display only", 51, "capped at 50 per depth"},
+		{"read and display", 5001, "lookup was incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := gateServer(t, graph.New())
+			addRiskGateRows(srv.graph, "Target", graph.EdgeCalls, tc.rows, 51)
+			env := contractEnvelope(t, srv, map[string]any{"source": "symbols", "symbols": "Target"})
+			require.Equal(t, verdictWarn, env.Verdict)
+			require.Equal(t, true, env.Blast["lower_bound"])
+			require.Equal(t, float64(50), env.Blast["total_affected"])
+			require.True(t, slices.ContainsFunc(env.Reasons, func(r changeReason) bool {
+				return r.Family == "impact_incomplete" && strings.Contains(r.Message, tc.want)
+			}), "expected %q in %+v", tc.want, env.Reasons)
+		})
+	}
+}
+
 func TestRiskGateAckLifecycleScanLimits(t *testing.T) {
 	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "2")
 	t.Setenv("GORTEX_RISK_ACK_TTL", "1h")

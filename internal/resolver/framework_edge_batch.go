@@ -550,12 +550,15 @@ func (s *frameworkEdgeBatchStore) MemberMethodsByType() map[string][]graph.Membe
 		if method == nil || method.Kind != graph.KindMethod {
 			continue
 		}
+		isStatic, _ := method.Meta["is_static"].(bool)
 		out[edge.To] = append(out[edge.To], graph.MemberMethodInfo{
 			MethodID:   method.ID,
 			Name:       method.Name,
 			FilePath:   method.FilePath,
 			StartLine:  method.StartLine,
 			RepoPrefix: method.RepoPrefix,
+			Language:   method.Language,
+			IsStatic:   isStatic,
 		})
 	}
 	return out

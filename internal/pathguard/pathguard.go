@@ -102,7 +102,21 @@ func EscapesResolvedRoot(path, resolvedRoot string) bool {
 // plain existing paths (certain ramdisks, container and network mounts); a
 // path that exists and has no link at or below the root is then judged by its
 // spelling instead of being refused, so such a repository keeps working.
+//
+// Most paths are spelled under root with no link below it. Those are inside
+// wherever root itself really is, so one Lstat per component below root answers
+// them, and neither path nor root is resolved. Nothing is remembered between
+// calls. The shortcut needs clean spellings: in "link/../x" the ".." may be
+// taken from the link's target, which only resolution follows.
 func RealPathEscapes(path, root string) bool {
+	if path == filepath.Clean(path) && root == filepath.Clean(root) && plainWithin(path, root) {
+		return false
+	}
+	return resolvedPathEscapes(path, root)
+}
+
+// resolvedPathEscapes is RealPathEscapes with path and root both resolved.
+func resolvedPathEscapes(path, root string) bool {
 	resolved := ResolveRoot(root)
 	real, err := resolveLinks(path)
 	if err != nil {
@@ -240,9 +254,9 @@ func realOutside(real, resolvedRoot string) bool {
 }
 
 // plainWithin reports whether path is spelled inside root and every component
-// from path up to (not including) root exists and is not a link. It is the
-// fallback for a volume on which link resolution fails: with no link below the
-// root, the spelling is the location. A missing component, or any link, is
+// from path up to (not including) root exists and is not a link. With no link
+// below the root, the spelling is the location, also on a volume where link
+// resolution fails. A missing component, or any link, is
 // not plain — those stay judged by resolution, and fail closed.
 func plainWithin(path, root string) bool {
 	if root == "" {

@@ -43,6 +43,9 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"k8s secret as JSON, data begun on the line", "secret.json", "{\n  \"kind\": \"Secret\",\n  \"data\": {\"a\": \"b\",\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"}\n}\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret as JSON", "secret.json", "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Secret\",\n  \"data\": {\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"\n  }\n}\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret stringData", "secret.yaml", "kind: Secret\nstringData:\n  conn: plain-text-value-123\n", "plain-text-value-123"},
+		{"k8s secret beside a config map", "all.yaml", "kind: ConfigMap\ndata:\n  color: blue\n---\nkind: Secret\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret or config map by template", "all.yaml", "{{- if .Values.hide }}\nkind: Secret\n{{- else }}\nkind: ConfigMap\n{{- end }}\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s kind from a template", "all.yaml", "kind: Secret\n---\nkind: {{ .Values.kind }}\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"basic auth header", "c.yaml", "headers:\n  Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==\n", "dXNlcjpwYXNzd29yZDEyMw"},
 		{"passphrase", ".env", "SSH_PASSPHRASE=CorrectHorseBattery\n", "CorrectHorseBattery"},
 		{"pwd", ".env", "DB_PWD=CorrectHorseBattery\n", "CorrectHorseBattery"},
@@ -127,6 +130,7 @@ func TestConfigLeafKeepsNonSecrets(t *testing.T) {
 		"secrets:\n  - name: db\n    key: password\n",
 		"kind: ConfigMap\ndata:\n  color: blue-green-teal\n",
 		"kind: Secret\ndata: {}\n",
+		"kind: ConfigMap\ndata:\n  color: blue-green-teal\n---\nkind: Secret\ndata: {}\n--- # colors\r\ndata:\r\n  color: blue-green-teal\r\nkind: \"ConfigMap\"\r\n",
 		"kind: Secret\ndata: {{ .Values.data }}\n",
 		"kind: List\nitems:\n  - kind: Secret\n    metadata:\n      name: demo\n  - kind: ConfigMap\n    data:\n      color: blue-green-teal\n",
 		"{\n  \"schema\": {\n    \"properties\": {\n      \"data\": {\n        \"description\": \"the entries\"\n      }\n    },\n    \"x-kubernetes-group-version-kind\": [\n      {\n        \"kind\": \"Secret\",\n        \"version\": \"v1\"\n      }\n    ]\n  }\n}\n",
@@ -904,19 +908,34 @@ func TestConfigLeafPreservesLineCountAcrossMultilineRedactions(t *testing.T) {
 
 // A long list of credential keys without a value must not take quadratic time.
 func TestConfigLeafLongCredentialList(t *testing.T) {
-	in := "api_keys:\n" + strings.Repeat("  - token:\n", 20000) + "  - token:\n      listedValue1\nname: demo\n"
-	start := time.Now()
-	out, hits := ConfigLeaf("list.yaml", in)
-	if took := time.Since(start); took > 5*time.Second {
-		t.Fatalf("%d KB took %v", len(in)/1024, took)
+	list := func(n int) string {
+		return "api_keys:\n" + strings.Repeat("  - token:\n", n) + "  - token:\n      listedValue1\nname: demo\n"
 	}
+	out, hits := ConfigLeaf("list.yaml", list(5000))
 	if hits != 1 || strings.Contains(out, "listedValue1") || !strings.HasSuffix(out, "name: demo\n") {
 		t.Fatalf("hits = %d, end = %q", hits, out[len(out)-60:])
 	}
-	start = time.Now()
-	ConfigLeaf("list.yaml", "a:\n"+strings.Repeat("  kind: Secret\n", 40000))
-	if took := time.Since(start); took > 5*time.Second {
-		t.Fatalf("repeated kind lines took %v", took)
+	requireLinearTime(t, "credential keys", list)
+	requireLinearTime(t, "repeated kind lines", func(n int) string { return "a:\n" + strings.Repeat("  kind: Secret\n", n) })
+}
+
+// requireLinearTime compares two sizes instead of setting a limit in seconds,
+// which a slow machine misses. Eight times the lines take about 8 times as
+// long, and 64 times if the time is quadratic.
+func requireLinearTime(t *testing.T, what string, text func(lines int) string) {
+	t.Helper()
+	best := func(lines int) time.Duration {
+		in, least := text(lines), time.Duration(1<<62)
+		for range 3 {
+			start := time.Now()
+			ConfigLeaf("list.yaml", in)
+			least = min(least, time.Since(start))
+		}
+		return least
+	}
+	small, large := best(2000), best(16000)
+	if large > 24*small {
+		t.Errorf("%s: 2000 lines take %v, 16000 take %v", what, small, large)
 	}
 }
 

@@ -307,6 +307,7 @@ func (r *Resolver) scopedCSharpVisibilityInvalidate(files []string) {
 		r.csharpGlobalStaticByDir = nil
 		r.csharpProjDirs = nil
 		r.csharpNSByFile = nil
+		r.javaImportsByFile = nil
 		return
 	}
 	changed := false
@@ -338,12 +339,14 @@ func (r *Resolver) scopedCSharpVisibilityInvalidate(files []string) {
 		r.csharpGlobalStaticByDir = nil
 		r.csharpProjDirs = nil
 		r.csharpNSByFile = nil
+		r.javaImportsByFile = nil
 		return
 	}
 	// Unchanged globals: only the named files' own using stamps could
 	// have moved — drop just their per-file sets.
 	for _, f := range files {
 		delete(r.csharpNSByFile, f)
+		delete(r.javaImportsByFile, f)
 	}
 }
 

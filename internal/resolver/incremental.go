@@ -43,6 +43,11 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 			if e.Meta[graph.JSPendingBindingMeta] != nil || e.Meta[graph.JSBindingModuleMeta] != nil || jsCallHasScopeEvidence(e) {
 				continue
 			}
+			// The shape of a require has no module name, so an open one would
+			// hold back every other require of the file.
+			if e.Kind == graph.EdgeImports && (isNeluaRequire(e) || isLuaRequireEdge(e)) {
+				continue
+			}
 			for _, shape := range r.receiverShapes(e) {
 				skip[shape] = struct{}{}
 			}
