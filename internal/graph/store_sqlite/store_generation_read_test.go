@@ -522,6 +522,12 @@ func generationReadProbes() []genProbe {
 		{name: "GetFileNodesContext", run: func(t *testing.T, s *Store) []string {
 			return nodeTokens(s.GetFileNodesContext(context.Background(), genReadFileA))
 		}},
+		{name: "FindNodesByFileAndName", run: func(t *testing.T, s *Store) []string {
+			return nodeTokens(s.FindNodesByFileAndName([]graph.FileSymbolNameRow{
+				{FilePath: genReadFileA, Name: "Shared" + genZeroMark},
+				{FilePath: genReadFileA, Name: "Shared" + genOneMark},
+			}))
+		}},
 		{name: "GetFileNodesByPaths", run: func(t *testing.T, s *Store) []string {
 			return nodeSliceMapTokens(s.GetFileNodesByPaths([]string{genReadFileA, genImportFile(genZeroMark), genImportFile(genOneMark)}))
 		}},
@@ -2358,6 +2364,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.FileMtimeReader)(nil), skip: skipSidecar},
 		{iface: (*graph.FileMtimeReplacer)(nil), skip: skipSidecar},
 		{iface: (*graph.FileMtimeWriter)(nil), skip: skipSidecar},
+		{iface: (*graph.FileNameNodeFinder)(nil), probe: "FindNodesByFileAndName"},
 		{iface: (*graph.FileNodeIdentitySequencer)(nil), probe: "NodesInScopeSeq"},
 		{iface: (*graph.FileReceiptPager)(nil), skip: skipSidecar},
 		{iface: (*graph.FileSubGraphCountReader)(nil), probe: "GetFileSubGraphCounts"},

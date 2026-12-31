@@ -70,6 +70,73 @@ const (
 	lookupQualifiedEdgeCols = qualifiedEdgeColsLight + `, e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source`
 )
 
+var _ graph.FileNameNodeFinder = (*Store)(nil)
+
+// FindNodesByFileAndName seeks each distinct name once, even when the same
+// name is requested by more than a chunk of files. Filter the covering rows
+// by the exact pair before fetching any full node payloads.
+func (s *Store) FindNodesByFileAndName(pairs []graph.FileSymbolNameRow) []*graph.Node {
+	wanted := make(map[graph.FileSymbolNameRow]bool, len(pairs))
+	seen := make(map[string]bool)
+	var names []string
+	for _, key := range pairs {
+		wanted[key] = true
+		if !seen[key.Name] {
+			seen[key.Name] = true
+			names = append(names, key.Name)
+		}
+	}
+
+	var ids []string
+	for chunk := range slices.Chunk(names, lookupChunkSize) {
+		args := append(toAnyArgs(chunk), s.viewGen)
+		rows, err := s.db.Query(fileNameNodeIDsQuery(len(chunk)), args...)
+		if isNoSuchIndexErr(err) {
+			// A bulk load can drop nodes_by_name. Scan once per chunk, not
+			// once per name, when the covering index is unavailable.
+			rows, err = s.db.Query(`SELECT name, file_path, id FROM nodes WHERE name IN (`+
+				inPlaceholders(len(chunk))+`) AND view_gen = ?`, args...)
+		}
+		if err != nil {
+			panicOnFatal(err)
+			return nil
+		}
+		for rows.Next() {
+			var key graph.FileSymbolNameRow
+			var id string
+			if err := rows.Scan(&key.Name, &key.FilePath, &id); err != nil {
+				_ = rows.Close()
+				panicOnFatal(err)
+				return nil
+			}
+			if wanted[key] {
+				ids = append(ids, id)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			panicOnFatal(err)
+			return nil
+		}
+	}
+	// Keep same-line declarations in file lookup order. A node may have
+	// moved or been renamed between the index read and hydration.
+	slices.Sort(ids)
+	nodes, err := s.nodesByIDsOrdered(context.Background(), ids)
+	if err != nil {
+		panicOnFatal(err)
+		return nil
+	}
+	return slices.DeleteFunc(nodes, func(n *graph.Node) bool {
+		return !wanted[graph.FileSymbolNameRow{FilePath: n.FilePath, Name: n.Name}]
+	})
+}
+
+func fileNameNodeIDsQuery(count int) string {
+	return `WITH wanted(symbol) AS (VALUES (?)` + strings.Repeat(",(?)", count-1) + `)
+SELECT n.name, n.file_path, n.id FROM wanted CROSS JOIN nodes n INDEXED BY nodes_by_name
+WHERE n.name = wanted.symbol AND n.view_gen = ?`
+}
+
 // The guard excludes ordinary flat/gob metadata; legacy JSON is also readable.
 const jsModuleExpr = `CASE WHEN substr(meta,1,1)=x'7b' AND json_valid(CAST(meta AS TEXT)) THEN json_extract(CAST(meta AS TEXT), '$.` + graph.JSBindingModuleMeta + `') END`
 

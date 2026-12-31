@@ -2645,6 +2645,13 @@ type FileSymbolNameRow struct {
 	Name     string
 }
 
+// FileNameNodeFinder reads full nodes for distinct (file, exact name)
+// pairs. All declarations of each pair are returned in file lookup order;
+// a file and a name from different pairs must not match each other.
+type FileNameNodeFinder interface {
+	FindNodesByFileAndName(pairs []FileSymbolNameRow) []*Node
+}
+
 // FileSymbolNamesByPaths is an optional capability backends MAY
 // implement to fetch the sorted distinct (file → function/method/type
 // names) projection for a slice of file paths in one backend round-

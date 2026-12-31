@@ -53,6 +53,37 @@ func planOf(t *testing.T, s *Store, query string, args ...any) string {
 	return strings.Join(out, " | ")
 }
 
+func TestFileNameNodeLookupUsesCoveringNameSeek(t *testing.T) {
+	s := openPayloadStore(t)
+	withLiveStoreNodeStats(t, s)
+	plan := planOf(t, s, fileNameNodeIDsQuery(2), "DEBUG", "VERSION", s.viewGen)
+	require.Contains(t, plan, "COVERING INDEX nodes_by_name (view_gen=? AND name=?)", plan)
+}
+
+func TestFileNameNodeLookupWithoutNameIndex(t *testing.T) {
+	s := openPayloadStore(t)
+	s.AddBatch([]*graph.Node{
+		{ID: "a.go::VERSION", FilePath: "a.go", Name: "VERSION", Kind: graph.KindConstant},
+		{ID: "b.go::VERSION", FilePath: "b.go", Name: "VERSION", Kind: graph.KindConstant},
+		{ID: "c.go::VERSION", FilePath: "c.go", Name: "VERSION", Kind: graph.KindConstant},
+		{ID: "c.go::DEBUG", FilePath: "c.go", Name: "DEBUG", Kind: graph.KindConstant},
+	}, nil)
+	pairs := []graph.FileSymbolNameRow{
+		{FilePath: "a.go", Name: "VERSION"},
+		{FilePath: "b.go", Name: "VERSION"},
+		{FilePath: "c.go", Name: "DEBUG"},
+	}
+	want := s.FindNodesByFileAndName(pairs)
+	var ids []string
+	for _, n := range want {
+		ids = append(ids, n.ID)
+	}
+	require.ElementsMatch(t, []string{"a.go::VERSION", "b.go::VERSION", "c.go::DEBUG"}, ids)
+	_, err := s.writerDB.Exec("DROP INDEX nodes_by_name")
+	require.NoError(t, err)
+	require.Equal(t, want, s.FindNodesByFileAndName(pairs))
+}
+
 // Under the live store's statistics, with three languages and 195 names (the
 // burst edit that took 268 s), the name reads seek the full key per pair and
 // never range over the repository's index entries of every generation; and
