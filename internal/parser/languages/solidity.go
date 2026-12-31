@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 
@@ -139,6 +140,9 @@ func (e *SolidityExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 		if isSolidityKeyword(name) || isSolidityType(strings.ToLower(name)) {
 			continue
 		}
+		if (name == "Error" || name == "Panic") && isSolidityCatchClause(src[:m[0]]) {
+			continue
+		}
 		line := lineAt(src, m[0])
 		callerID := findEnclosingFunc(funcRanges, line)
 		if callerID == "" || strings.HasSuffix(callerID, "::"+name) {
@@ -151,6 +155,14 @@ func (e *SolidityExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 	}
 
 	return result, nil
+}
+
+// isSolidityCatchClause reports whether the name that follows before is the one
+// of a `catch Error(...)` or `catch Panic(...)` clause. It names the built-in
+// error the clause handles. Elsewhere, as in `emit Error(reason)`, it can be a
+// call, so neither word is a keyword.
+func isSolidityCatchClause(before []byte) bool {
+	return bytes.HasSuffix(bytes.TrimRight(before, " \t\r\n"), []byte("catch"))
 }
 
 func isSolidityKeyword(s string) bool {

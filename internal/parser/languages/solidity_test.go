@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -164,4 +165,39 @@ func TestSolidityExtractor_KeywordsBeforeAParenthesisAreNoCalls(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, []string{"unresolved::min", "unresolved::send", "unresolved::log"}, calls)
+}
+
+func TestSolidityExtractor_CatchClauseNamesAreNoCalls(t *testing.T) {
+	src := []byte(`contract Vault {
+    event Error(string reason);
+
+    function pay(address to) public {
+        try token.send(to) {
+        } catch Error(string memory reason) {
+            emit Error(reason);
+        } catch Panic (uint256 code) {
+            log(code);
+        }
+        try token.send(to) {} catch
+        Error(string memory) {} catch` + "\r\n" + `Panic(uint) {}
+    }
+
+    function check() public {
+        Panic(1);
+    }
+}
+`)
+	res, err := NewSolidityExtractor().Extract("Vault.sol", src)
+	require.NoError(t, err)
+
+	var calls []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls {
+			calls = append(calls, fmt.Sprintf("%s:%d", e.To, e.Line))
+		}
+	}
+	assert.Equal(t, []string{
+		"unresolved::send:5", "unresolved::Error:7", "unresolved::log:9",
+		"unresolved::send:11", "unresolved::Panic:17",
+	}, calls)
 }
