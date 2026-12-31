@@ -602,6 +602,50 @@ func decorateContractConsumerResult(ctx context.Context, result *mcp.CallToolRes
 			}
 		}
 	}
+	fields := contractConsumerFields(status, fresh)
+	result = mergeResultMeta(result, map[string]any{"contract_analysis": fields})
+	text, ok := singleTextContent(result)
+	if !ok {
+		return result
+	}
+	object = nil
+	if json.Unmarshal([]byte(text), &object) == nil && object != nil {
+		object["contract_analysis"] = fields
+		if body, err := json.Marshal(object); err == nil {
+			return rebuildTextResult(result, string(body))
+		}
+	}
+	if status.state != graphview.StateComplete {
+		return rebuildTextResult(result, text+contractRebuildingNote)
+	}
+	return result
+}
+
+// contractRebuildingNote ends a text answer read while its analysis is not complete.
+const contractRebuildingNote = "\n\nContract analysis is rebuilding; the served attachment is not certified current."
+
+// contractConsumerReserve is the most bytes decorateContractConsumerResult will
+// add to the answer of this request, for a page that must fit a byte budget.
+func contractConsumerReserve(ctx context.Context, asJSON bool) int {
+	status := contractConsumerStatusFromContext(ctx)
+	if status == nil || (status.mode == contractConsumerOptional && !status.consulted) {
+		return 0
+	}
+	if !asJSON {
+		if status.state == graphview.StateComplete {
+			return 0
+		}
+		return len(contractRebuildingNote)
+	}
+	// "false" is the longer of the two values the answer may still get.
+	encoded, err := json.Marshal(contractConsumerFields(status, false))
+	if err != nil {
+		return 0
+	}
+	return len(`,"contract_analysis":`) + len(encoded)
+}
+
+func contractConsumerFields(status *contractConsumerStatus, fresh bool) map[string]any {
 	fields := map[string]any{"capability": graphview.CapContracts, "state": status.state, "fresh": fresh}
 	if len(status.targetRepos) > 0 {
 		fields["scope"] = "repository"
@@ -616,20 +660,5 @@ func decorateContractConsumerResult(ctx context.Context, result *mcp.CallToolRes
 	if status.retryAfter > 0 {
 		fields["retry_after"] = int64((status.retryAfter + time.Second - 1) / time.Second)
 	}
-	result = mergeResultMeta(result, map[string]any{"contract_analysis": fields})
-	text, ok := singleTextContent(result)
-	if !ok {
-		return result
-	}
-	object = nil
-	if json.Unmarshal([]byte(text), &object) == nil && object != nil {
-		object["contract_analysis"] = fields
-		if body, err := json.Marshal(object); err == nil {
-			return rebuildTextResult(result, string(body))
-		}
-	}
-	if status.state != graphview.StateComplete {
-		return rebuildTextResult(result, text+"\n\nContract analysis is rebuilding; the served attachment is not certified current.")
-	}
-	return result
+	return fields
 }

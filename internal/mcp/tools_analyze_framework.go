@@ -144,7 +144,7 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 		for _, r := range rows {
 			items = append(items, routeItem(*r))
 		}
-		res, err := fitRoutesPage(req, len(items), func(kept int) ([]byte, error) {
+		res, err := fitRoutesPage(ctx, req, len(items), func(kept int) ([]byte, error) {
 			page, err := encodeAnalyze("routes", items[:kept])
 			if next := offset + kept; err == nil && next < total {
 				paged, _ := injectGCXHeaderMeta(string(page), map[string]any{"total": total, "next_cursor": encodeCursor(next)})
@@ -158,7 +158,7 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 		return res, err
 	}
 	if isCompact(req) {
-		return fitRoutesPage(req, len(rows), func(kept int) ([]byte, error) {
+		return fitRoutesPage(ctx, req, len(rows), func(kept int) ([]byte, error) {
 			var b bytes.Buffer
 			for _, r := range rows[:kept] {
 				fmt.Fprintf(&b, "%s %-6s %s  →  %s  (%s:%d)\n", r.Kind, r.Method, r.Path, r.Handler, r.File, r.Line)
@@ -194,19 +194,20 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 // fitRoutesPage renders the most of the n rows that fit the byte budget. A
 // budget that cannot hold one row is an error: an empty page would name the
 // cursor it was read from, and lead nowhere.
-func fitRoutesPage(req mcp.CallToolRequest, n int, render func(kept int) ([]byte, error)) (*mcp.CallToolResult, error) {
+func fitRoutesPage(ctx context.Context, req mcp.CallToolRequest, n int, render func(kept int) ([]byte, error)) (*mcp.CallToolResult, error) {
 	budget := effectiveBudget(req)
+	added := contractConsumerReserve(ctx, false)
 	page, err := render(n)
-	if err == nil && budget > 0 && len(page) > budget {
+	if err == nil && budget > 0 && len(page)+added > budget {
 		// The first count that is too long; every shorter page is smaller.
 		kept := sort.Search(n, func(k int) bool {
 			var shorter []byte
 			shorter, err = render(k)
-			return err != nil || len(shorter) > budget
+			return err != nil || len(shorter)+added > budget
 		}) - 1
 		if err == nil && kept < 1 {
 			if page, err = render(min(1, n)); err == nil {
-				return responseBudgetError(len(page), budget), nil
+				return responseBudgetError(len(page)+added, budget), nil
 			}
 		}
 		if err == nil {

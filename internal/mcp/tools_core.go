@@ -519,9 +519,17 @@ func (s *Server) respondJSONOrTOON(ctx context.Context, req mcp.CallToolRequest,
 	asTOON := s.isTOON(ctx, req) || s.isGCX(ctx, req)
 	fullBudget := effectiveBudget(req)
 	fitCap := fullBudget
-	if fitCap > 0 && isRoutedPaginatedTool(req.Params.Name) {
-		if viewReserve := routedViewJSONReserve(ctx, asTOON); viewReserve > 0 {
-			fitCap = max(1, fitCap-viewReserve)
+	added := 0 // what the decorators after this one put next to the rows
+	if fitCap > 0 {
+		routesPage := offsetCursorListKey(ctx, req, payload) == "routes"
+		if routesPage || isRoutedPaginatedTool(req.Params.Name) {
+			added = routedViewJSONReserve(ctx, asTOON)
+		}
+		if routesPage {
+			added += contractConsumerReserve(ctx, !asTOON)
+		}
+		if added > 0 {
+			fitCap = max(1, fitCap-added)
 		}
 	}
 	if fitCap > 0 {
@@ -541,7 +549,7 @@ func (s *Server) respondJSONOrTOON(ctx context.Context, req mcp.CallToolRequest,
 			whole := payload
 			payload, _ = fitOffsetPaginatedPayload(ctx, payload, req, listKey, decodeCursor(req.GetString("cursor", "")), fitCap, degradeShapes[req.Params.Name].MetaStrip, decorate, asTOON)
 			if needed, empty := emptiedRoutesPage(whole, payload, asTOON); empty {
-				return responseBudgetError(needed+fullBudget-fitCap, fullBudget), nil
+				return responseBudgetError(needed+added, fullBudget), nil
 			}
 		} else {
 			innerBudget := fitCap

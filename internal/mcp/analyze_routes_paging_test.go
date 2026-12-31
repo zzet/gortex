@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // A routes answer cut by limit or by the byte budget names a cursor, and the
@@ -86,6 +88,7 @@ func TestAnalyzeRoutes_PagesHoldEveryRouteOnce(t *testing.T) {
 		{"json limit", "json", map[string]any{"limit": 25}, 3},
 		{"json limit that fits exactly", "json", map[string]any{"limit": 30}, 2},
 		{"json budget", "json", map[string]any{"max_bytes": 2000}, 0},
+		{"json small budget", "json", map[string]any{"max_bytes": 1500}, 0},
 		{"json budget under limit", "json", map[string]any{"max_bytes": 2000, "limit": 25}, 0},
 		{"gcx whole", "gcx", map[string]any{"max_bytes": 1 << 20}, 1},
 		{"gcx limit", "gcx", map[string]any{"limit": 25}, 3},
@@ -112,8 +115,7 @@ func TestAnalyzeRoutes_PagesHoldEveryRouteOnce(t *testing.T) {
 				req := mcplib.CallToolRequest{}
 				req.Params.Name = "analyze"
 				req.Params.Arguments = args
-				res, err := srv.handleAnalyze(t.Context(), req)
-				require.NoError(t, err)
+				res := analyzeRoutesAsServed(t, srv, req, graphview.StateComplete)
 				require.False(t, res.IsError, "%s", resultText(res))
 				text := resultText(res)
 				if budget, ok := tc.args["max_bytes"].(int); ok {
@@ -149,29 +151,44 @@ func TestAnalyzeRoutes_BudgetUnderOneRowIsAnError(t *testing.T) {
 		addHandlesRouteEdge(srv.graph, fmt.Sprintf("handlers/items.go::Item%03d", i), id, "handlers/items.go", i+1)
 	}
 	needs := regexp.MustCompile(`max_bytes of at least (\d+)`)
-	for _, args := range []map[string]any{
-		{"format": "json"}, {"format": "toon"}, {"format": "gcx"}, {"compact": true},
-	} {
-		t.Run(fmt.Sprint(args), func(t *testing.T) {
-			call := func(maxBytes int) *mcplib.CallToolResult {
-				args["kind"], args["max_bytes"] = "routes", maxBytes
-				req := mcplib.CallToolRequest{}
-				req.Params.Name = "analyze"
-				req.Params.Arguments = args
-				res, err := srv.handleAnalyze(t.Context(), req)
+	for _, state := range []graphview.CapabilityState{graphview.StateComplete, graphview.StateBuilding} {
+		for _, args := range []map[string]any{
+			{"format": "json"}, {"format": "toon"}, {"format": "gcx"}, {"compact": true},
+		} {
+			t.Run(fmt.Sprint(state, args), func(t *testing.T) {
+				call := func(maxBytes int) *mcplib.CallToolResult {
+					args["kind"], args["max_bytes"] = "routes", maxBytes
+					req := mcplib.CallToolRequest{}
+					req.Params.Name = "analyze"
+					req.Params.Arguments = args
+					return analyzeRoutesAsServed(t, srv, req, state)
+				}
+				res := call(70)
+				require.True(t, res.IsError, "%s", resultText(res))
+				found := needs.FindStringSubmatch(resultText(res))
+				require.NotNil(t, found, "%s", resultText(res))
+				enough, err := strconv.Atoi(found[1])
 				require.NoError(t, err)
-				return res
-			}
-			res := call(70)
-			require.True(t, res.IsError, "%s", resultText(res))
-			found := needs.FindStringSubmatch(resultText(res))
-			require.NotNil(t, found, "%s", resultText(res))
-			enough, err := strconv.Atoi(found[1])
-			require.NoError(t, err)
-			res = call(enough)
-			require.False(t, res.IsError, "%s", resultText(res))
-			require.Contains(t, resultText(res), "/v1/items/000")
-			require.LessOrEqual(t, len(resultText(res)), enough)
-		})
+				res = call(enough)
+				require.False(t, res.IsError, "%s", resultText(res))
+				require.Contains(t, resultText(res), "/v1/items/000")
+				require.LessOrEqual(t, len(resultText(res)), enough)
+				// Every budget from there on is kept, not only this one.
+				for budget := enough; budget < enough+400; budget += 7 {
+					require.LessOrEqual(t, len(resultText(call(budget))), budget)
+				}
+			})
+		}
 	}
+}
+
+// analyzeRoutesAsServed answers req with the contract analysis fields that the
+// server adds to the finished page, which count against its byte budget too.
+func analyzeRoutesAsServed(t *testing.T, srv *Server, req mcplib.CallToolRequest, state graphview.CapabilityState) *mcplib.CallToolResult {
+	t.Helper()
+	status := &contractConsumerStatus{mode: contractConsumerRequired, state: state, fresh: true, consulted: true}
+	ctx := context.WithValue(t.Context(), contractConsumerContextKey{}, status)
+	res, err := srv.handleAnalyze(ctx, req)
+	require.NoError(t, err)
+	return decorateContractConsumerResult(ctx, res)
 }
