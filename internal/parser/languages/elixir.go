@@ -21,6 +21,16 @@ var elixirKeywords = map[string]bool{
 	"defstruct": true, "defprotocol": true, "defimpl": true,
 	"defdelegate": true, "defexception": true, "defoverridable": true,
 	"test": true, "describe": true, "setup": true,
+	// Control flow and quoting forms take a do block or clauses and call nothing.
+	"if": true, "unless": true, "case": true, "cond": true, "with": true,
+	"for": true, "try": true, "receive": true, "quote": true,
+	"unquote": true, "unquote_splicing": true, "raise": true, "reraise": true,
+}
+
+// elixirReplaceable are the elixirKeywords that Kernel defines like any other
+// macro, so a module may have its own. The others are special forms.
+var elixirReplaceable = map[string]bool{
+	"if": true, "unless": true, "raise": true, "reraise": true,
 }
 
 // ElixirExtractor extracts Elixir source files. Elixir's grammar
@@ -364,7 +374,7 @@ func (e *ElixirExtractor) emitCallEdge(callNode *sitter.Node, src []byte, filePa
 			})
 		case "identifier":
 			name := child.Content(src)
-			if elixirKeywords[name] || name == "do" || name == "end" {
+			if name == "do" || name == "end" || elixirKeywords[name] && (!elixirReplaceable[name] || !e.replacesKernel(callNode, name, src)) {
 				return
 			}
 			result.Edges = append(result.Edges, &graph.Edge{
@@ -374,6 +384,120 @@ func (e *ElixirExtractor) emitCallEdge(callNode *sitter.Node, src []byte, filePa
 		}
 		return
 	}
+}
+
+// replacesKernel reports whether a call of name around callNode means something
+// other than the Kernel macro of that name and arity: a function or macro of the
+// module, or one that an import brings in where Kernel's is excepted. Both are
+// looked for in the blocks around the call.
+func (e *ElixirExtractor) replacesKernel(callNode *sitter.Node, name string, src []byte) bool {
+	arity := e.callArity(callNode, src)
+	for block := callNode.Parent(); block != nil; block = block.Parent() {
+		if block.Type() != "do_block" {
+			continue
+		}
+		for stmt := range block.NamedChildren() {
+			if stmt.Type() != "call" {
+				continue
+			}
+			switch e.getCallTarget(stmt, src) {
+			case "def", "defp", "defmacro", "defmacrop":
+				if e.extractFuncName(stmt, src) == name && e.takesArity(stmt, arity, src) {
+					return true
+				}
+			case "import":
+				if e.exceptsKernel(stmt, name, arity, src) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// callArity counts the arguments of a call, with its do block and with the value
+// that is piped into it.
+func (e *ElixirExtractor) callArity(callNode *sitter.Node, src []byte) int {
+	arity := 0
+	if args := e.findArguments(callNode); args != nil {
+		arity = elixirArgCount(args)
+	}
+	for c := range callNode.NamedChildren() {
+		if c.Type() == "do_block" {
+			arity++
+		}
+	}
+	if p := callNode.Parent(); p != nil && p.Type() == "binary_operator" {
+		op, right := p.ChildByFieldName("operator"), p.ChildByFieldName("right")
+		if op != nil && op.Content(src) == "|>" && right != nil && right.StartByte() == callNode.StartByte() {
+			arity++
+		}
+	}
+	return arity
+}
+
+// takesArity reports whether a def takes that many arguments. An argument with a
+// default may be left out.
+func (e *ElixirExtractor) takesArity(def *sitter.Node, arity int, src []byte) bool {
+	head := e.findArguments(def).NamedChild(0)
+	if head.Type() == "binary_operator" { // name(args) when guard
+		head = head.ChildByFieldName("left")
+	}
+	if head == nil || head.Type() != "call" {
+		return arity == 0
+	}
+	args := e.findArguments(head)
+	if args == nil {
+		return arity == 0
+	}
+	most := elixirArgCount(args)
+	least := most
+	for arg := range args.NamedChildren() {
+		if arg.Type() != "binary_operator" {
+			continue
+		}
+		if op := arg.ChildByFieldName("operator"); op != nil && op.Content(src) == "\\\\" {
+			least--
+		}
+	}
+	return least <= arity && arity <= most
+}
+
+func elixirArgCount(args *sitter.Node) int {
+	count := 0
+	for arg := range args.NamedChildren() {
+		if arg.Type() != "comment" {
+			count++
+		}
+	}
+	return count
+}
+
+// exceptsKernel reports whether an import statement is
+// `import Kernel, except: [name: arity]`.
+func (e *ElixirExtractor) exceptsKernel(imp *sitter.Node, name string, arity int, src []byte) bool {
+	if e.extractFirstArgText(imp, src) != "Kernel" {
+		return false
+	}
+	excepted := false
+	var walk func(n *sitter.Node, inside bool)
+	walk = func(n *sitter.Node, inside bool) {
+		if n.Type() == "pair" {
+			key, value := n.ChildByFieldName("key"), n.ChildByFieldName("value")
+			if key != nil && value != nil {
+				label := strings.TrimSuffix(strings.TrimSpace(key.Content(src)), ":")
+				if inside && label == name && value.Content(src) == strconv.Itoa(arity) {
+					excepted = true
+				}
+				inside = inside || label == "except"
+			}
+		}
+		for c := range n.NamedChildren() {
+			walk(c, inside)
+		}
+	}
+	walk(e.findArguments(imp), false)
+	return excepted
 }
 
 // dotCallMethod returns the right-hand identifier of a `dot` node

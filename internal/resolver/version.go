@@ -190,7 +190,10 @@ import (
 // own repository.
 // A C++ call through a namespace alias, or on a temporary such as `T(1).c()`, binds inside the
 // namespace or class that it names.
-const ResolutionSemanticsVersion = 52
+// A function passed as a value binds to the function that its name means on that
+// line when the file has several of the name, not to the first of them. In Python the
+// line also tells which of several definitions in one function has run.
+const ResolutionSemanticsVersion = 53
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

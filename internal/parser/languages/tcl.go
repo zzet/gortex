@@ -18,8 +18,9 @@ import (
 var (
 	tclProcRe      = regexp.MustCompile(`(?m)^[ \t]*proc\s+((?:::)?\w+(?:::\w+)*)`)
 	tclNamespaceRe = regexp.MustCompile(`(?m)^[ \t]*namespace\s+eval\s+((?:::)?\w+(?:::\w+)*)`)
-	tclPackageRe   = regexp.MustCompile(`(?m)^[ \t]*package\s+require\s+([\w:.-]+)`)
-	tclSourceRe    = regexp.MustCompile(`(?m)^[ \t]*source[ \t]+([^\r\n]*)`)
+	// A name does not start with "-", so the -exact option is never taken for it.
+	tclPackageRe = regexp.MustCompile(`(?m)^[ \t]*package\s+require\s+(?:-exact[ \t]+)?([\w:.][\w:.-]*)`)
+	tclSourceRe  = regexp.MustCompile(`(?m)^[ \t]*source[ \t]+([^\r\n]*)`)
 )
 
 // TclExtractor extracts Tcl source using regex.
