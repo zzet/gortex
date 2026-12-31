@@ -80,11 +80,11 @@ func Build(root string, relPaths []string) *Searcher {
 func BuildUnless(root string, relPaths []string, stopped func() bool) *Searcher {
 	s := &Searcher{
 		root:       root,
-		ix:         New(),
 		paths:      make([]string, len(relPaths)),
 		pathIndex:  make(map[string]uint32, len(relPaths)),
 		pathSorted: true,
 	}
+	b := newBuilder()
 	confine := pathguard.NewConfiner(root)
 	for i, rel := range relPaths {
 		if stopped != nil && stopped() {
@@ -110,15 +110,16 @@ func BuildUnless(root string, relPaths []string, stopped func() bool) *Searcher 
 		if err != nil || info.IsDir() || info.Size() > maxIndexedBytes {
 			continue
 		}
-		content, err := os.ReadFile(abs)
+		content, err := b.read(abs, info.Size())
 		if err != nil {
 			continue
 		}
 		if IsBinary(content) {
 			continue
 		}
-		s.ix.Add(uint32(i), content)
+		b.add(uint32(i), content)
 	}
+	s.ix = b.finish()
 	return s
 }
 
