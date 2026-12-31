@@ -43,8 +43,9 @@ func (f luaRepoFiles) required(e *graph.Edge, spec string) string {
 // resolveLuaModuleCall decides a call whose receiver is a required module
 // (`local x = require("m")`, then `x.name(…)`) and reports whether it did. The
 // call goes to the function that the module's file declares. If the repository
-// has no file that the module could be, the function is a library's, and the call
-// stays open. If it has several, or an alias hides which, the name decides. A file
+// has no file that the module could be, the function is a library's: the call goes to
+// the one that the repository puts into that library, if any, or stays open. If it
+// has several files, or an alias hides which, the name decides. A file
 // that doesn't declare the name often passes on the function of another file, so
 // the rules for names go on from there.
 func (r *Resolver) resolveLuaModuleCall(e *graph.Edge, name string, stats *ResolveStats) bool {
@@ -58,6 +59,11 @@ func (r *Resolver) resolveLuaModuleCall(e *graph.Edge, name string, stats *Resol
 	if file == "" {
 		if r.luaFiles(repo).mayHave(e, spec) {
 			return false
+		}
+		if target := r.luaLibraryMember(e, repo, spec, name); target != "" {
+			e.To, e.Origin, e.Confidence = target, graph.OriginASTInferred, 0.8
+			stats.Resolved++
+			return true
 		}
 		stats.Unresolved++
 		return true
@@ -78,6 +84,26 @@ func (r *Resolver) resolveLuaModuleCall(e *graph.Edge, name string, stats *Resol
 	e.To, e.Origin, e.Confidence = target, graph.OriginASTResolved, 0.95
 	stats.Resolved++
 	return true
+}
+
+// luaLibraryMember returns the one function of the repository that is put into the
+// library as name, as in `local lfs = require("lfs")` and `lfs.chdir = function(d) …`.
+// A require of the library elsewhere returns the same table.
+func (r *Resolver) luaLibraryMember(e *graph.Edge, repo, spec, name string) string {
+	if _, isRoblox := e.Meta["roblox_path"]; isRoblox || isLuauPathRequire(spec) {
+		return ""
+	}
+	member := ""
+	for _, c := range r.cachedFindNodesByNameInRepoForEdge(name, repo, e) {
+		if into, _ := c.Meta[graph.LuaModuleMeta].(string); into != spec || c.ID == member {
+			continue
+		}
+		if member != "" {
+			return ""
+		}
+		member = c.ID
+	}
+	return member
 }
 
 // luaModuleMayBeOwn reports whether the module that a Lua call's receiver requires

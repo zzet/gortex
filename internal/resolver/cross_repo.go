@@ -3096,19 +3096,24 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	// A Lua call through a required module stays in its repository, as a require
 	// does. If the module is a library, resolveLuaModuleCall left the call open.
 	// One of the repository can pass on the function of another file, so there the
-	// one declaration of the name is bound.
+	// one declaration of the name is bound: a method or, if the repository has none
+	// of the name, a function. Methods that compete leave the call open.
 	if cr.csharpVerdictCaller(e) {
 		stats.Unresolved++
 		return
 	}
 	if spec, _ := e.Meta[graph.LuaModuleMeta].(string); spec != "" {
 		if cr.luaModuleMayBeOwn(e, spec) {
-			for _, kind := range [...]graph.NodeKind{graph.KindMethod, graph.KindFunction} {
-				if only := cr.onlyOwnDeclaration(e, candidates, true, kind); only != "" {
-					e.To = only
-					stats.Resolved++
-					return
-				}
+			kind, repo := graph.KindFunction, cr.callerRepoPrefix(e)
+			if slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+				return c.Kind == graph.KindMethod && c.RepoPrefix == repo
+			}) {
+				kind = graph.KindMethod
+			}
+			if only := cr.onlyOwnDeclaration(e, candidates, true, kind); only != "" {
+				e.To = only
+				stats.Resolved++
+				return
 			}
 		}
 		stats.Unresolved++

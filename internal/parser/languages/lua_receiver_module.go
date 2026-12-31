@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"strings"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -11,23 +13,25 @@ import (
 type luaModule struct{ name, path string }
 
 // luaReceiverModules returns the module that the receiver of a call is, by the
-// end byte of the called name. The receiver is `require("m")` itself or a local
+// end byte of the called name, and the functions that the file itself puts into a
+// required module. The receiver is `require("m")` itself or a local
 // that `local x = require("m")` binds, as Lua's scopes have it.
 //
 // A `require` that a parameter or another local hides loads no known module. A
 // local that the file assigns again has none either, and a function that
 // the file itself puts into the module (`function x.name()`) isn't the module's.
-func luaReceiverModules(root *sitter.Node, src []byte) map[uint32]luaModule {
-	w := &luaModuleWalk{src: src, calls: map[uint32]luaModule{}, assigned: map[string]bool{}}
+func luaReceiverModules(root *sitter.Node, src []byte) *luaModuleWalk {
+	w := &luaModuleWalk{src: src, calls: map[uint32]luaModule{}, members: map[string]string{}, assigned: map[string]bool{}}
 	walkNodes(root, w.noteAssigned)
 	w.visit(root, nil)
-	return w.calls
+	return w
 }
 
 type luaModuleWalk struct {
 	src      []byte
 	calls    map[uint32]luaModule
-	assigned map[string]bool // `x` and `x.name` that the file assigns after a declaration
+	members  map[string]string // `x.name` that gets a function, with the module that x is
+	assigned map[string]bool   // `x` and `x.name` that the file assigns after a declaration
 }
 
 // luaLocal is one local in scope, innermost first. Its module is empty when it
@@ -76,7 +80,11 @@ func (w *luaModuleWalk) visitStatement(n *sitter.Node, scope *luaLocal) *luaLoca
 	case "variable_declaration":
 		w.visit(n, scope) // the values don't see the new locals yet
 		return w.declare(n, scope)
+	case "assignment_statement":
+		w.noteAssignedFunction(n, scope)
+		w.visit(n, scope)
 	case "function_declaration", "function_definition":
+		w.noteMember(n.ChildByFieldName("name"), scope)
 		inner := scope
 		if name := n.ChildByFieldName("name"); name != nil && isLuaLocalFunction(n) {
 			scope = &luaLocal{name: name.Content(w.src), outer: scope}
@@ -174,16 +182,61 @@ func (w *luaModuleWalk) noteCall(n *sitter.Node, scope *luaLocal) {
 		if w.assigned[name] || w.assigned[luaCalleeKey(callee, w.src)] {
 			return
 		}
-		for local := scope; local != nil; local = local.outer {
-			if local.name == name {
-				module = local.module
-				break
-			}
-		}
+		module = scope.moduleOf(name)
 	}
 	if module.name != "" {
 		w.calls[callee.EndByte()] = module
 	}
+}
+
+// noteAssignedFunction notes the target of `x.name = function() … end`.
+func (w *luaModuleWalk) noteAssignedFunction(n *sitter.Node, scope *luaLocal) {
+	targets, values := firstChildOfType(n, "variable_list"), firstChildOfType(n, "expression_list")
+	if targets != nil && values != nil && firstChildOfType(values, "function_definition") != nil {
+		w.noteMember(targets.NamedChild(0), scope)
+	}
+}
+
+// noteMember notes a function that the file puts into a required module: every
+// require of it returns the same table, so the callers in other files get it too.
+// A path or an instance names the module only from this file, so it isn't noted.
+func (w *luaModuleWalk) noteMember(target *sitter.Node, scope *luaLocal) {
+	if target == nil {
+		return
+	}
+	table := target.ChildByFieldName("table")
+	if table == nil || table.Type() != "identifier" || w.assigned[table.Content(w.src)] {
+		return
+	}
+	module := scope.moduleOf(table.Content(w.src))
+	if key := luaCalleeKey(target, w.src); module.name != "" && module.path == "" && w.members[key] == "" {
+		w.members[key] = module.name
+	}
+}
+
+// markMembers records the module on the nodes of those functions.
+func (w *luaModuleWalk) markMembers(result *parser.ExtractionResult, filePath string) {
+	if len(w.members) == 0 {
+		return
+	}
+	for _, n := range result.Nodes {
+		if n.Kind != graph.KindMethod {
+			continue
+		}
+		if module := w.members[strings.TrimPrefix(n.ID, filePath+"::")]; module != "" {
+			n.Meta[graph.LuaModuleMeta] = module
+		}
+	}
+}
+
+// moduleOf returns the module that a name in scope is.
+func (scope *luaLocal) moduleOf(name string) luaModule {
+	for local := scope; local != nil; local = local.outer {
+		if local.name == name {
+			return local.module
+		}
+	}
+	return luaModule{}
 }
 
 // isLoader reports whether `require` is Lua's own in this scope.

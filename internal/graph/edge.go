@@ -11,7 +11,8 @@ type EdgeKind string
 // changes the hierarchy fingerprint used by incremental indexing.
 const (
 	ParentImportMeta = "parent_import"
-	// LuaModuleMeta is the module that the receiver of a Lua or Luau call requires.
+	// LuaModuleMeta is the module that the receiver of a Lua or Luau call requires. On a
+	// function, it is the required module that the function is put into.
 	LuaModuleMeta   = "lua_module"
 	ParentInOwnFile = "."
 )

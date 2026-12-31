@@ -29,9 +29,19 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 		// Passes on what app.queue declares.
 		"app/all.lua": "return setmetatable({}, { __index = require(\"app.queue\") })\n",
 		// Passes on one function, whose file the caller doesn't require. A library has the name too.
-		"app/core/dir.lua":  "local dir = {}\nfunction dir.normalize(p) end\nreturn dir\n",
-		"app/dir.lua":       "local core = require(\"app.core.dir\")\nlocal dir = {}\ndir.normalize = core.normalize\nreturn dir\n",
-		"fs/linux.lua":      "local M = {}\nlocal dir = require(\"app.dir\")\nlocal lib = require(\"pl.dir\")\nfunction M.list() return dir.normalize(1) end\nfunction M.other() return lib.normalize(1) end\nreturn M\n",
+		"app/core/dir.lua": "local dir = {}\nfunction dir.normalize(p) end\nreturn dir\n",
+		"app/dir.lua":      "local core = require(\"app.core.dir\")\nlocal dir = {}\ndir.normalize = core.normalize\nreturn dir\n",
+		"fs/linux.lua":     "local M = {}\nlocal dir = require(\"app.dir\")\nlocal lib = require(\"pl.dir\")\nfunction M.list() return dir.normalize(1) end\nfunction M.other() return lib.normalize(1) end\nreturn M\n",
+		// Puts a function into a library, which another file gets by requiring it. The
+		// unrelated one of the same name has no part in that.
+		"spec/env.lua":     "local lfs = require(\"lfs\")\nlfs.chdir = function(d) end\nfunction lfs.rmdir(d) end\nreturn {}\n",
+		"app/fs.lua":       "local fs = {}\nfunction fs.chdir(d) end\nfunction fs.mkdir(d) end\nreturn fs\n",
+		"spec/fs_spec.lua": "local M = {}\nlocal lfs = require(\"lfs\")\nlocal posix = require(\"posix\")\nfunction M.enter() return lfs.chdir(1) end\nfunction M.remove() return lfs.rmdir(1) end\nfunction M.make() return lfs.mkdir(1) end\nfunction M.posix() return posix.chdir(1) end\nreturn M\n",
+		// Methods that compete for a name are not decided by a free function.
+		"app/one.lua":       "local One = {}\nfunction One.trim() end\nreturn One\n",
+		"app/two.lua":       "local Two = {}\nfunction Two.trim() end\nreturn Two\n",
+		"app/free.lua":      "function trim() end\nfunction lone() end\n",
+		"app/trim.lua":      "local M = {}\nlocal all = require(\"app.all\")\nfunction M.two() return all.trim() end\nfunction M.free() return all.lone() end\nreturn M\n",
 		"one/dup.lua":       "return require(\"app.queue\")\n",
 		"two/dup.lua":       "return require(\"app.queue\")\n",
 		"ui/Tool/init.luau": "local Tool = {}\nfunction Tool.draw() end\nreturn Tool\n",
@@ -41,7 +51,8 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 	type link struct{ to, origin string }
 	calls := func(store graph.Store, at func(string) string) map[string]link {
 		out := map[string]link{}
-		for _, from := range []string{"app/paths.lua::M.log", "app/paths.lua::M.all", "app/paths.lua::M.passed", "app/paths.lua::M.dup", "app/paths.lua::M.inline", "app/paths.lua::M.library", "ui/main.luau::show", "ui/main.luau::hide", "fs/linux.lua::M.list", "fs/linux.lua::M.other"} {
+		for _, from := range []string{"app/paths.lua::M.log", "app/paths.lua::M.all", "app/paths.lua::M.passed", "app/paths.lua::M.dup", "app/paths.lua::M.inline", "app/paths.lua::M.library", "ui/main.luau::show", "ui/main.luau::hide", "fs/linux.lua::M.list", "fs/linux.lua::M.other",
+			"spec/fs_spec.lua::M.enter", "spec/fs_spec.lua::M.remove", "spec/fs_spec.lua::M.make", "spec/fs_spec.lua::M.posix", "app/trim.lua::M.two", "app/trim.lua::M.free"} {
 			for _, e := range store.GetOutEdges(at(from)) {
 				if e.Kind == graph.EdgeCalls {
 					to := e.To
@@ -93,6 +104,12 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 			require.Empty(t, got["app/paths.lua::M.log"].to)
 			require.Empty(t, got["app/paths.lua::M.library"].to)
 			require.Empty(t, got["ui/main.luau::hide"].to)
+			require.Equal(t, link{at("spec/env.lua::lfs.chdir"), graph.OriginASTInferred}, got["spec/fs_spec.lua::M.enter"])
+			require.Equal(t, link{at("spec/env.lua::lfs.rmdir"), graph.OriginASTInferred}, got["spec/fs_spec.lua::M.remove"])
+			require.Empty(t, got["spec/fs_spec.lua::M.make"].to)
+			require.Empty(t, got["spec/fs_spec.lua::M.posix"].to)
+			require.Empty(t, got["app/trim.lua::M.two"].to)
+			require.Equal(t, at("app/free.lua::lone"), got["app/trim.lua::M.free"].to)
 			require.Equal(t, at("app/core/dir.lua::dir.normalize"), got["fs/linux.lua::M.list"].to)
 			require.Empty(t, got["fs/linux.lua::M.other"].to)
 			// The module's own file doesn't show the function: the name decides.
@@ -111,6 +128,11 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 		"passing caller moves":     {"fs/linux.lua", "\n" + files["fs/linux.lua"]},
 		"passing module goes":      {"app/dir.lua", ""},
 		"module loses the name":    {"app/text.lua", "return {}\n"},
+		"library member moves":     {"spec/env.lua", "\n" + files["spec/env.lua"]},
+		"library member goes":      {"spec/env.lua", "return {}\n"},
+		"library member file goes": {"spec/env.lua", ""},
+		"library member caller":    {"spec/fs_spec.lua", "\n" + files["spec/fs_spec.lua"]},
+		"competing method goes":    {"app/two.lua", "return {}\n"},
 		"declaring file goes":      {"app/text.lua", ""},
 	} {
 		t.Run(name, func(t *testing.T) {

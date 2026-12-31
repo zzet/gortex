@@ -445,6 +445,7 @@ func (e *LuauExtractor) extractCalls(
 	result *parser.ExtractionResult, funcRanges []funcRange,
 ) {
 	modules := luaReceiverModules(root, src)
+	modules.markMembers(result, filePath)
 	walkNodes(root, func(node *sitter.Node) {
 		if node.Type() != "function_call" {
 			return
@@ -481,7 +482,7 @@ func (e *LuauExtractor) extractCalls(
 				addLuaMethodCall(result, &graph.Edge{
 					From: callerID, To: "unresolved::*." + methodName,
 					Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
-				}, modules[fn.EndByte()])
+				}, modules.calls[fn.EndByte()])
 			}
 		}
 	})
