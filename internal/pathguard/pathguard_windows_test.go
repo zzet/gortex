@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 // mustJunction creates a directory junction. Unlike a symlink it needs no
@@ -311,4 +313,97 @@ func TestNetworkPathOutsideRoots(t *testing.T) {
 			t.Errorf("NetworkPathOutsideRoots(%q) = %v, want %v", path, got, want)
 		}
 	}
+}
+
+func TestRealPathEscapesAgreesWithResolutionOnWindows(t *testing.T) {
+	base := t.TempDir()
+	root, outside := filepath.Join(base, "Root"), filepath.Join(base, "outside")
+	mustMkdir(t, filepath.Join(root, "pkg"))
+	mustMkdir(t, outside)
+	mustWriteFile(t, filepath.Join(root, "pkg", "a.go"))
+	mustWriteFile(t, filepath.Join(outside, "a.go"))
+	mustJunction(t, root, filepath.Join(base, "alias"))
+	mustJunction(t, base, filepath.Join(base, "parent"))
+
+	otherDrive := "Q:"
+	if strings.EqualFold(filepath.VolumeName(base), otherDrive) {
+		otherDrive = "R:"
+	}
+	check := func(name, path, root string, want bool) {
+		t.Helper()
+		if got, full := RealPathEscapes(path, root), resolvedPathEscapes(path, root); got != want || full != want {
+			t.Errorf("%s: RealPathEscapes = %v, by resolution %v, want %v", name, got, full, want)
+		}
+	}
+	file := filepath.Join(root, "pkg", "a.go")
+	check("a plain file", file, root, false)
+	check("another letter case below the root", filepath.Join(root, "PKG", "A.go"), root, false)
+	check("another letter case of the root", filepath.Join(base, "rOOT", "pkg", "a.go"), root, false)
+	check("another letter case of the drive", strings.ToLower(file[:1])+file[1:], root, false)
+	check("forward slashes", filepath.ToSlash(file), root, false)
+	check("a root that is a junction", filepath.Join(base, "alias", "pkg", "a.go"), filepath.Join(base, "alias"), false)
+	check("a root beneath a junction", filepath.Join(base, "parent", "Root", "pkg", "a.go"), filepath.Join(base, "parent", "Root"), false)
+	check("the root's junction against the root", filepath.Join(base, "alias", "pkg", "a.go"), root, false)
+	check("a path on another drive", otherDrive+`\pkg\a.go`, root, true)
+
+	if err := os.Rename(filepath.Join(root, "pkg"), filepath.Join(root, "kept")); err != nil {
+		t.Fatal(err)
+	}
+	mustJunction(t, outside, filepath.Join(root, "pkg"))
+	check("a parent replaced by a junction out of the root", file, root, true)
+}
+
+// Win32 drops trailing dots and spaces from a name after ".." has been applied,
+// so ".. " names the directory it is written in, not that directory's parent.
+func TestRealPathEscapesAgreesWithResolutionOnRewrittenNames(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "Root")
+	dir := filepath.Join(root, "a long directory name")
+	mustMkdir(t, dir)
+	mustWriteFile(t, filepath.Join(dir, "a.go"))
+	mustWriteFile(t, filepath.Join(base, "outside.go"))
+
+	check := func(name, path, names string, want bool) {
+		t.Helper()
+		if got, full := RealPathEscapes(path, root), resolvedPathEscapes(path, root); got != want || full != want {
+			t.Errorf("%s: RealPathEscapes(%q) = %v, by resolution %v, want %v", name, path, got, full, want)
+		}
+		info, err := os.Lstat(path)
+		if names == "" {
+			if err == nil {
+				t.Errorf("%s: %q names an entry, want none", name, path)
+			}
+			return
+		}
+		named, nameErr := os.Lstat(names)
+		if err != nil || nameErr != nil || !os.SameFile(info, named) {
+			t.Errorf("%s: %q does not name %q: %v, %v", name, path, names, err, nameErr)
+		}
+	}
+	file := filepath.Join(dir, "a.go")
+	// Joined by hand: filepath.Join must not get to clean these.
+	check("a trailing dot", file+".", file, false)
+	check("a trailing space", file+" ", file, false)
+	check("a directory with a trailing dot", dir+`.\a.go`, file, false)
+	check("two dots and a space in the root", root+`\.. `, root, false)
+	check("two dots and a space below the root", dir+`\.. `, dir, false)
+	check("three dots", root+`\...`, root, false)
+	check("two dots and a space on the way out", root+`\.. \outside.go`, "", true)
+
+	t.Run("short name", func(t *testing.T) {
+		long, err := windows.UTF16PtrFromString(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]uint16, windows.MAX_LONG_PATH)
+		n, err := windows.GetShortPathName(long, &buf[0], uint32(len(buf)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		short := filepath.Base(windows.UTF16ToString(buf[:n]))
+		if strings.EqualFold(short, filepath.Base(dir)) {
+			t.Skip("the volume has no short names")
+		}
+		check("a short name", filepath.Join(root, short, "a.go"), file, false)
+	})
 }

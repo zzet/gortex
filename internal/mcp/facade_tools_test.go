@@ -822,6 +822,35 @@ func TestFacadeDispatchNormalizesTargetAndEditAliases(t *testing.T) {
 	require.Equal(t, "internal/mcp/server.go::Server.addTool", unmarshalResult(t, editResult)["id"])
 }
 
+func TestFacadeChangeImpactPreservesCommasInSymbolIDs(t *testing.T) {
+	target := newTestNode("repo/two,defs.go::Target", "Target", graph.KindFunction, "repo/two,defs.go", 1)
+	caller := newTestNode("repo/call,site.go::Caller", "Caller", graph.KindFunction, "repo/call,site.go", 1)
+	other := newTestNode("repo/other.go::Other", "Other", graph.KindFunction, "repo/other.go", 1)
+	second := newTestNode("repo/use.go::Use", "Use", graph.KindFunction, "repo/use.go", 1)
+	g := graph.New()
+	g.AddBatch([]*graph.Node{target, caller, other, second}, []*graph.Edge{
+		{From: caller.ID, To: target.ID, Kind: graph.EdgeCalls, Confidence: 1},
+		{From: second.ID, To: other.ID, Kind: graph.EdgeCalls, Confidence: 1},
+	})
+	srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil)
+	callers := func(selector map[string]any) []string {
+		t.Helper()
+		res, err := srv.handleFacade(t.Context(), "change", makeReq("change", map[string]any{
+			"operation": "impact", "target": selector, "output": map[string]any{"format": "json"},
+		}))
+		require.NoError(t, err)
+		body := unmarshalResult(t, res)
+		require.Equal(t, true, body["complete"], "%v", body)
+		var ids []string
+		for _, row := range body["by_depth"].(map[string]any)["1"].([]any) {
+			ids = append(ids, row.(map[string]any)["id"].(string))
+		}
+		return ids
+	}
+	require.Equal(t, []string{caller.ID}, callers(map[string]any{"symbol": target.ID}))
+	require.ElementsMatch(t, []string{caller.ID, second.ID}, callers(map[string]any{"symbols": []any{target.ID, other.ID}}))
+}
+
 func TestFacadeOperationAliasesMatchLegacyContracts(t *testing.T) {
 	srv := &Server{facades: newFacadeRegistry()}
 	captureArguments := func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {

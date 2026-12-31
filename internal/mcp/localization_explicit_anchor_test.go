@@ -455,7 +455,7 @@ func TestExploreDirectoryPathSyntaxAndSpecificity(t *testing.T) {
 	}
 	qualAnchors := exploreSyntacticAnchors(`r.GET("/base/metrics") r.DELETE("/base/v1/:id") app/pages/account/payment/index.vue::toEdit`)
 	require.Len(t, qualAnchors, 1)
-	require.Equal(t, "toedit", qualAnchors[0].source)
+	require.Equal(t, "toEdit", qualAnchors[0].source)
 	require.Equal(t, "edit", qualAnchors[0].compact)
 
 	specs := exploreSourceRangeSpecs("Check `src/payments.ts`:42 and app/pages/[id]/index.vue:106-120.")

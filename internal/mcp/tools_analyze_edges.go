@@ -1605,6 +1605,7 @@ func (s *Server) handleAnalyzeCrossRepo(ctx context.Context, req mcp.CallToolReq
 	byKey := map[string]*crossRepoRow{}
 
 	g := s.readerFor(ctx)
+	repos, _ := s.sessionWorkspaceRepoSet(ctx)
 	// repoOf prefers the live node's RepoPrefix and falls back to the
 	// edge Meta stamped at materialisation time — Meta is dropped by
 	// snapshot round-trips, so the node lookup is the durable path.
@@ -1638,6 +1639,9 @@ func (s *Server) handleAnalyzeCrossRepo(ctx context.Context, req mcp.CallToolReq
 		fromRepo := repoOf(e.From, "source_repo", e)
 		toRepo := repoOf(e.To, "target_repo", e)
 		if repoFilter != "" && fromRepo != repoFilter && toRepo != repoFilter {
+			continue
+		}
+		if repos != nil && (!repos[fromRepo] || !repos[toRepo]) {
 			continue
 		}
 		key := fromRepo + "\x00" + toRepo + "\x00" + string(base)

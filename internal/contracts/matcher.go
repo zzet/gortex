@@ -124,7 +124,7 @@ func Match(reg *Registry) MatchResult {
 		cons := consumers[key]
 		if len(cons) == 0 {
 			for _, p := range provs {
-				if isOptionalProvider(p) {
+				if isOptionalProvider(p) || isUnmatchedDIClassProvider(p) {
 					continue
 				}
 				result.OrphanProviders = append(result.OrphanProviders, p)
@@ -224,6 +224,21 @@ func compareContracts(a, b Contract) int {
 		cmp.Compare(a.Line, b.Line),
 		cmp.Compare(a.SymbolID, b.SymbolID),
 	)
+}
+
+// isUnmatchedDIClassProvider reports a class-token DI provider that cannot
+// have a consumer record yet. useClass and Spring bean bindings are taken
+// through a constructor or a factory, and no extractor emits that consumer.
+// Reporting them as orphans is a false finding. Explicit @Inject tokens
+// still pair: those bindings are useValue, useFactory, or useExisting, and
+// a consumer of one of those is still reported when its provider is missing.
+// The provider stays in the registry for `contracts list`.
+func isUnmatchedDIClassProvider(c Contract) bool {
+	if c.Type != ContractDI || c.Role != RoleProvider || c.Meta == nil {
+		return false
+	}
+	binding, _ := c.Meta["binding"].(string)
+	return binding == "useClass" || binding == "bean"
 }
 
 // isOptionalProvider reports whether a provider was extracted as an optional

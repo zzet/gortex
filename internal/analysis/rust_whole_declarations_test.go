@@ -320,10 +320,16 @@ func TestVerifyChanges_RustDeriveRemoval(t *testing.T) {
 	require.Len(t, rustWholeViolations(r, "derive_removal"), 1, "%+v", r.Violations)
 	require.Empty(t, deriveErrors(r), "%v", r.Errors)
 
-	// Retained derives (either order) record nothing, and the fallthrough
-	// note says the derives were checked rather than nothing was checked.
+	// The exact restatement records nothing and is a clean no-op.
+	r = verify(pointID, "#[derive(Debug, Clone)]\npub struct Point { pub x: u8 }")
+	require.True(t, r.Clean, "%+v", r.Errors)
+	require.Empty(t, rustWholeViolations(r, "derive_removal"))
+	require.Empty(t, deriveErrors(r), "%v", r.Errors)
+
+	// Retained derives in another order or split across attributes
+	// also record no derive finding, and the fallthrough note says
+	// the derives were checked rather than nothing was checked.
 	for _, proposal := range []string{
-		"#[derive(Debug, Clone)]\npub struct Point { pub x: u8 }",
 		"#[derive(Clone, Debug)]\npub struct Point { pub x: u8 }",
 		"#[derive(Debug)]\n#[derive(Clone)]\npub struct Point { pub x: u8 }",
 	} {

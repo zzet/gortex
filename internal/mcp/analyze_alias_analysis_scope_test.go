@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -308,4 +309,62 @@ func TestGetProcesses_UnboundSessionUnchanged(t *testing.T) {
 
 	assert.Contains(t, text, "repo-a")
 	assert.Contains(t, text, "repo-b", "an unbound session must not be clamped")
+}
+
+// ─── get_architecture and explore ───────────────────────────────────────────
+
+func TestGetArchitecture_WorkspaceIsolation(t *testing.T) {
+	srv, paths := twoWorkspaceAnalysisServer(t)
+	idA, idB := callableIDsForRepo(t, srv.graph, "repo-a")[0], callableIDsForRepo(t, srv.graph, "repo-b")[0]
+	srv.graph.AddEdge(&graph.Edge{From: idA, To: idB, Kind: graph.EdgeCrossRepoCalls})
+	srv.contractRegistry = contracts.NewRegistry()
+	for repo, id := range map[string]string{"repo-a": idA, "repo-b": idB} {
+		srv.contractRegistry.Add(contracts.Contract{ID: "http:GET:/" + repo, Type: "http", Role: contracts.RoleProvider,
+			SymbolID: id, RepoPrefix: repo, WorkspaceID: map[string]string{"repo-a": "alpha", "repo-b": "beta"}[repo]})
+	}
+	for _, level := range []string{"symbol", "file", "package", "service", "system"} {
+		text, _ := runToolOK(t, srv, sessionCtx("s-alpha", paths["repo-a"]), "get_architecture",
+			map[string]any{"resolution": level}, srv.handleGetArchitecture)
+		assert.Contains(t, text, "repo-a", level)
+		assert.NotContains(t, text, "repo-b", level)
+		assert.Contains(t, text, "alpha", level)
+		assert.NotContains(t, text, "beta", level)
+	}
+	text, _ := runToolOK(t, srv, context.Background(), "get_architecture", nil, srv.handleGetArchitecture)
+	assert.Contains(t, text, `"from_repo":"repo-a"`, "a session without a workspace sees all repositories")
+	assert.Contains(t, text, "beta")
+}
+
+func TestAnalyzeCrossRepo_WorkspaceIsolation(t *testing.T) {
+	srv, paths := twoWorkspaceAnalysisServer(t)
+	idA, idB := callableIDsForRepo(t, srv.graph, "repo-a")[0], callableIDsForRepo(t, srv.graph, "repo-b")[0]
+	srv.graph.AddEdge(&graph.Edge{From: idA, To: idB, Kind: graph.EdgeCrossRepoCalls})
+	args := map[string]any{"kind": "cross_repo"}
+	text, _ := runToolOK(t, srv, sessionCtx("s-alpha", paths["repo-a"]), "analyze", args, srv.handleAnalyze)
+	assert.NotContains(t, text, "repo-b")
+	text, _ = runToolOK(t, srv, context.Background(), "analyze", args, srv.handleAnalyze)
+	assert.Contains(t, text, "repo-b", "a session without a workspace sees all repositories")
+}
+
+func TestPrefetchContext_WorkspaceIsolation(t *testing.T) {
+	srv, paths := twoWorkspaceAnalysisServer(t)
+	idA, idB := callableIDsForRepo(t, srv.graph, "repo-a")[0], callableIDsForRepo(t, srv.graph, "repo-b")[0]
+	srv.graph.AddEdge(&graph.Edge{From: idB, To: idA, Kind: graph.EdgeCalls})
+	srv.graph.AddEdge(&graph.Edge{From: idA, To: idB, Kind: graph.EdgeCalls})
+	args := map[string]any{"recent_symbols": idA, "include_source": true, "limit": 50}
+	text, _ := runToolOK(t, srv, sessionCtx("s-alpha", paths["repo-a"]), "prefetch_context", args, srv.handlePrefetchContext)
+	assert.NotContains(t, text, "repo-b")
+	text, _ = runToolOK(t, srv, context.Background(), "prefetch_context", args, srv.handlePrefetchContext)
+	assert.Contains(t, text, "repo-b", "a session without a workspace sees all repositories")
+}
+
+// explore searches again without the workspace when it finds nothing in it.
+func TestExplore_WorkspaceIsolation(t *testing.T) {
+	srv, paths := twoWorkspaceAnalysisServer(t)
+	for _, args := range []map[string]any{{"task": "bHub"}, {"task": "bHub", "repo": "*"}, {"task": "where is bHub called from", "repo": "*"}} {
+		text, _ := runToolOK(t, srv, sessionCtx("s-alpha", paths["repo-a"]), "explore", args, srv.handleExplore)
+		assert.NotContains(t, text, "repo-b", "%v", args)
+	}
+	text, _ := runToolOK(t, srv, sessionCtx("s-beta", paths["repo-b"]), "explore", map[string]any{"task": "bHub", "repo": "*"}, srv.handleExplore)
+	assert.Contains(t, text, "repo-b", "a session of that workspace finds it")
 }

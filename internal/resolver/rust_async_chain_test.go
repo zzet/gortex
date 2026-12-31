@@ -388,6 +388,45 @@ mod b {
 	require.Equal(t, "a", module, "describe binds in the declaring inline module")
 }
 
+func TestRustAsyncChainPatternScopes(t *testing.T) {
+	const file = "src/lib.rs"
+	g := rustAsyncResolvedGraph(t, map[string]string{file: `
+pub struct Client;
+pub struct Session;
+pub struct Other;
+impl Client { pub async fn connect(&self) -> Session { Session } }
+impl Session {
+    pub fn first(&self) -> Option<Client> { None }
+    pub fn retry(&self) {}
+    pub fn peers(&self) -> Vec<Client> { vec![] }
+}
+impl Other {
+    pub async fn connect(&self) -> Other { Other }
+    pub fn first(&self) -> Option<Client> { None }
+    pub fn retry(&self) {}
+    pub fn peers(&self) -> Vec<Client> { vec![] }
+}
+async fn choose(client: Client) {
+    if let Some(client) = client.connect().await.first() {
+        client.connect().await;
+    } else {
+        client.connect().await.retry();
+    }
+    for client in client.connect().await.peers() {
+        client.connect().await;
+    }
+}
+async fn unwrap(client: Option<Client>) {
+    if let Some(client) = client { client.connect().await; }
+}
+`})
+	for _, name := range []string{"first", "retry", "peers"} {
+		requireEdge(t, g, file+"::choose", file+"::Session."+name, graph.EdgeCalls, name)
+		require.False(t, rustAsyncHasCall(g, file+"::choose", file+"::Other."+name))
+	}
+	requireEdge(t, g, file+"::unwrap", file+"::Client.connect", graph.EdgeCalls, "the successful branch sees the payload")
+}
+
 // TestRustAsyncChainLexicalVarBase: a plain variable base is typed by
 // the lexically nearest preceding let, not a file-wide name guess. An
 // explicitly typed let binds; an inner shadow with no proven type
