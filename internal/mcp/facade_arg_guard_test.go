@@ -20,8 +20,7 @@ func facadeGuardSpec(t *testing.T, srv *Server, facade, operation string) facade
 	return spec
 }
 
-// The #597 call on the surface most named clients use: the read still runs by
-// default, but the caller learns that line_range did nothing.
+// read.file validates its window options before the general argument guard.
 func TestFacadeUnknownOptionE2E(t *testing.T) {
 	t.Setenv("GORTEX_TOOLS", FacadeSurfaceVersion)
 	srv, _ := setupTestServer(t)
@@ -31,38 +30,47 @@ func TestFacadeUnknownOptionE2E(t *testing.T) {
 	}
 	unknown := map[string]any{"line_range": []any{1, 2}}
 
-	t.Setenv(toolArgGuardEnv, "")
-	text := guardResultText(guardE2ECall(t, srv, ctx, 2, "read", args(unknown)))
-	require.Contains(t, text, "func helper", "the warn default still runs the read")
-	require.Contains(t, text, "_ignored_options: options.line_range — not options of read.file")
-	require.Contains(t, text, "options.offset", "the rider names the option that would have worked")
+	for i, mode := range []string{"", "off", "reject"} {
+		t.Setenv(toolArgGuardEnv, mode)
+		res := guardE2ECall(t, srv, ctx, 2+i, "read", args(unknown))
+		text := guardResultText(res)
+		require.True(t, res.IsError, "guard mode %q: %s", mode, text)
+		require.Contains(t, text, "options.line_range")
+		require.Contains(t, text, "offset/limit")
+		require.NotContains(t, text, "func helper")
+	}
 
-	res := guardE2ECall(t, srv, ctx, 3, "read", args(map[string]any{"offset": 1, "limit": 2}))
+	res := guardE2ECall(t, srv, ctx, 5, "read", args(map[string]any{"offset": 1, "limit": 2}))
 	require.False(t, res.IsError, guardResultText(res))
 	require.NotContains(t, guardResultText(res), "_ignored_options")
-
-	t.Setenv(toolArgGuardEnv, "off")
-	require.NotContains(t, guardResultText(guardE2ECall(t, srv, ctx, 4, "read", args(unknown))), "_ignored_options")
-
-	t.Setenv(toolArgGuardEnv, "reject")
-	res = guardE2ECall(t, srv, ctx, 5, "read", args(unknown))
-	require.True(t, res.IsError)
-	require.Contains(t, guardResultText(res), "options.line_range")
-	require.NotContains(t, guardResultText(res), "func helper")
 }
 
 func TestFacadeUnknownOptionReachesJSONReaders(t *testing.T) {
 	t.Setenv("GORTEX_TOOLS", FacadeSurfaceVersion)
 	srv, _ := setupTestServer(t)
 	ctx := guardE2ESession(t, srv, "facade_arg_guard_json")
-
-	res := guardE2ECall(t, srv, ctx, 2, "workspace", map[string]any{
+	args := map[string]any{
 		"operation": "graph", "arguments": map[string]any{"mystery": true}, "output": map[string]any{"format": "json"},
-	})
-	require.False(t, res.IsError, guardResultText(res))
-	var payload map[string]any
-	require.NoError(t, json.Unmarshal([]byte(guardResultText(res)), &payload), "the rider must not break the JSON body")
-	require.Contains(t, payload["ignored_options"], "arguments.mystery")
+	}
+
+	for i, mode := range []string{"", "off", "reject"} {
+		t.Setenv(toolArgGuardEnv, mode)
+		res := guardE2ECall(t, srv, ctx, 2+i, "workspace", args)
+		text := guardResultText(res)
+		if mode == "reject" {
+			require.True(t, res.IsError, text)
+			require.Contains(t, text, "arguments.mystery")
+			continue
+		}
+		require.False(t, res.IsError, text)
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &payload), "the response must remain valid JSON")
+		if mode == "off" {
+			require.NotContains(t, payload, "ignored_options")
+		} else {
+			require.Contains(t, payload["ignored_options"], "arguments.mystery")
+		}
+	}
 }
 
 func TestFacadeRejectModeRefusesBeforeWriting(t *testing.T) {
