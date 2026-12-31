@@ -17,10 +17,11 @@ jobs:
       contents: write
     concurrency: release-footer-${{ github.event.release.id }}
     steps:
-      - name: Append the sponsor link if missing
+      - name: Maintain the sponsor link and milestone acknowledgements
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ github.event.release.id }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -29,14 +30,39 @@ jobs:
             yq -er '.release.footer')
           [[ "$footer" == *'https://github.com/sponsors/zzet?metadata_campaign=gortex_release'* ]]
 
+          # Each name requires separate permission for public release notes.
+          # Use a fixed URL, no GitHub credentials, and no shell interpolation.
+          names='[]'
+          milestone='^v?(0\.[0-9]+|[1-9][0-9]*\.0)\.0$'
+          if [[ "$RELEASE_TAG" =~ $milestone ]]; then
+            if ! names=$(curl -q -fsS --max-time 10 --retry 2 --max-filesize 32768 \
+              https://sponsor-credits.zzet.org/v1/release |
+              jq -cse 'select(length == 1) | .[0] | select(type == "array" and
+                all(.[]; type == "string" and length > 0 and length <= 100 and
+                test("^[\\p{L}\\p{M}\\p{N} .,\u0027’&()+-]+\\z")))'); then
+              echo '::warning::Could not verify sponsor names. Check the release feed and rerun.'
+              names='null'
+            fi
+          fi
+
           # Read the live body so a delayed event cannot restore an older draft.
           # Keep Markdown and contributor names as data, outside the shell script.
           release="$repo/releases/$RELEASE_ID"
-          patch=$(gh api "$release" | jq -c --arg footer "$footer" '
-            select(.draft == false and .immutable != true)
-            | (.body // "")
-            | select(test("\\S") and (contains("https://github.com/sponsors/zzet") | not))
-            | {body: (sub("[\\r\\n]+$"; "") + "\n\n" + $footer + "\n")}')
+          patch=$(gh api "$release" | jq -c --arg footer "$footer" \
+            --arg tag "$RELEASE_TAG" --argjson names "$names" '
+            select(.draft == false and .immutable != true and .tag_name == $tag)
+            | (if .prerelease then [] else $names end) as $approved
+            | (.body // "") | select(test("\\S")) | . as $original
+            | if contains("https://github.com/sponsors/zzet") then .
+              else sub("[\\r\\n]+$"; "") + "\n\n" + $footer + "\n" end
+            | if $approved == null then . else
+                gsub("(?m)^<!-- gortex-sponsors -->[^\\r\\n]*<!-- /gortex-sponsors -->\\r?\\n?"; "")
+                | if ($approved | length) == 0 then . else
+                    sub("[\\r\\n]+$"; "") + "\n\n<!-- gortex-sponsors -->Thanks to our sponsors: "
+                    + ($approved | map("`" + . + "`") | join(", ")) + ".<!-- /gortex-sponsors -->\n"
+                  end
+              end
+            | select(. != $original) | {body: .}')
           if [[ -n "$patch" ]]; then
             gh api --method PATCH "$release" --input - --silent <<< "$patch"
           fi
