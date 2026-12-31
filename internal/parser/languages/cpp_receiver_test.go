@@ -58,6 +58,19 @@ class Writer : public Base {
     r->Find().Put(1);                 // Batch
     Log log(options);
     log.Write();                      // Log
+    auto table = Table(4);
+    table.Insert(1);                  // SkipList
+    Table other_table(4);
+    other_table.Insert(1);            // SkipList
+    auto lines = Lines(2);
+    lines[0].Write();                 // Log
+    typedef ns::Counter<int> Counts;
+    auto counts = Counts{};
+    counts.Add(1);                    // ns Counter
+    auto writer = db::Writer(1);
+    writer.Flush();                   // db Writer
+    auto called = MakeWriter(1);
+    called.Flush();                   // ?
     auto made = new Batch();
     made->Put(1);                     // Batch
     auto found = Find();

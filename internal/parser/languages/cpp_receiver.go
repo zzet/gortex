@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -67,12 +68,17 @@ func (v cppVariables) member(class string, m graph.CppMember) (string, bool) {
 // `Rep/block.Block`.
 func collectCppVariables(root *sitter.Node, src []byte) (cppVariables, []string) {
 	found := cppVariables{}
+	types := cppVariables{} // the classes in the file, and other names for a type with that type
 	var nested []string
 	var walk func(n *sitter.Node, end uint32, inFunction bool)
 	walk = func(n *sitter.Node, end uint32, inFunction bool) {
 		var entry func(name string) *cppReceiver
+		typeOf := func(name string) string {
+			d, _ := types.at(name, n.StartByte())
+			return d.dot
+		}
 		declare := func(declarators ...*sitter.Node) {
-			cppDeclare(n, declarators, src, inFunction, nil, func(name string, d cppDeclared) {
+			cppDeclare(n, declarators, src, inFunction, typeOf, func(name string, d cppDeclared) {
 				d.start, d.end = n.StartByte(), end
 				if entry != nil {
 					d.entry = entry(name)
@@ -93,6 +99,11 @@ func collectCppVariables(root *sitter.Node, src []byte) (cppVariables, []string)
 					key := lastCppSegment(cppClassName(name.Content(src))) + "/" + member
 					found[key] = append(found[key], d)
 				})
+				class := name.Content(src)
+				types[class] = append(types[class], cppDeclared{dot: class, start: n.StartByte(), end: root.EndByte()})
+				for alias, of := range cppAliases(n, src) { // in the whole class, also above it
+					types[alias] = append(types[alias], cppDeclared{dot: of, start: n.StartByte(), end: n.EndByte()})
+				}
 			}
 		case "function_definition", "lambda_expression", "compound_statement":
 			end, inFunction = n.EndByte(), true
@@ -113,6 +124,10 @@ func collectCppVariables(root *sitter.Node, src []byte) (cppVariables, []string)
 			end = n.EndByte()
 		case "field_declaration":
 			end = n.EndByte()
+		case "type_definition", "alias_declaration":
+			if alias, of := cppAlias(n, src); alias != "" {
+				types[alias] = append(types[alias], cppDeclared{dot: of, start: n.StartByte(), end: end})
+			}
 		}
 		for child := range n.NamedChildren() {
 			walk(child, end, inFunction)
@@ -178,15 +193,76 @@ func cppDeclarators(n *sitter.Node) []*sitter.Node {
 	return out
 }
 
-// cppDeclare calls add with each name that the declarators of a declaration declare. aliases are
-// other names for types.
-func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFunction bool, aliases map[string]string, add func(string, cppDeclared)) {
+// cppAliases returns the other names that the body of a class gives to types.
+func cppAliases(class *sitter.Node, src []byte) map[string]string {
+	aliases := map[string]string{}
+	if body := class.ChildByFieldName("body"); body != nil {
+		for child := range body.NamedChildren() {
+			if name, of := cppAlias(child, src); name != "" {
+				aliases[name] = of
+			}
+		}
+	}
+	return aliases
+}
+
+// cppAlias reads `typedef SkipList<Key> Table;` or `using Table = SkipList<Key>;`.
+func cppAlias(n *sitter.Node, src []byte) (name, of string) {
+	var alias *sitter.Node
+	switch n.Type() {
+	case "type_definition":
+		alias = n.ChildByFieldName("declarator")
+	case "alias_declaration":
+		alias = n.ChildByFieldName("name")
+	}
+	typ := n.ChildByFieldName("type")
+	if alias == nil || typ == nil || alias.Type() != "type_identifier" {
+		return "", ""
+	}
+	if of = typ.Content(src); strings.HasSuffix(of, "*") || strings.HasSuffix(of, "&") || strings.HasSuffix(of, ")") {
+		return "", ""
+	}
+	return alias.Content(src), of
+}
+
+// cppConstructed returns the type of the object that `Table(key)` or `Table{key}` makes, if Table is
+// one that the file has. Table(key) can be a call of a function too.
+func cppConstructed(value *sitter.Node, src []byte, typeOf func(name string) string) string {
+	if value == nil {
+		return ""
+	}
+	var written *sitter.Node
+	switch value.Type() {
+	case "call_expression":
+		written = value.ChildByFieldName("function")
+	case "compound_literal_expression":
+		written = value.ChildByFieldName("type")
+	}
+	if written == nil {
+		return ""
+	}
+	switch written.Type() {
+	case "identifier", "type_identifier", "template_function", "template_type", "qualified_identifier":
+	default:
+		return ""
+	}
+	name := lastCppSegment(cppClassName(written.Content(src)))
+	of := typeOf(name)
+	if of == name {
+		return written.Content(src)
+	}
+	return of
+}
+
+// cppDeclare calls add with each name that the declarators of a declaration declare. typeOf returns
+// what another name for a type stands for.
+func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFunction bool, typeOf func(name string) string, add func(string, cppDeclared)) {
 	written := n.ChildByFieldName("type")
 	if written == nil {
 		return
 	}
 	typ := written.Content(src)
-	if of := aliases[typ]; of != "" {
+	if of := typeOf(typ); of != "" {
 		typ = of
 	}
 	for _, d := range declarators {
@@ -200,7 +276,11 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 					add(name, cppDeclared{})
 				}
 				if known {
-					cppDeclareName(name+strings.Repeat("[]", arrays), typ, pointers, value, src, aliases, add)
+					of := typ
+					if typ == "auto" {
+						of = cmp.Or(cppConstructed(value, src, typeOf), typ)
+					}
+					cppDeclareName(name+strings.Repeat("[]", arrays), of, pointers, value, src, typeOf, add)
 				}
 				d = nil
 			case "init_declarator":
@@ -220,7 +300,7 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 				// In a function, `Batch batch(options);` is a variable. Elsewhere it is a prototype.
 				if !inFunction {
 					if known && d != nil && d.Type() == "field_identifier" {
-						cppDeclareName(d.Content(src)+"()", typ, pointers, nil, src, aliases, add)
+						cppDeclareName(d.Content(src)+"()", typ, pointers, nil, src, typeOf, add)
 					}
 					d = nil
 				}
@@ -246,7 +326,7 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 
 // cppDeclareName calls add with name, and with what is in it if it is a container, a pair or a
 // pointer to one of them.
-func cppDeclareName(name, typ string, pointers int, value *sitter.Node, src []byte, aliases map[string]string, add func(string, cppDeclared)) {
+func cppDeclareName(name, typ string, pointers int, value *sitter.Node, src []byte, typeOf func(name string) string, add func(string, cppDeclared)) {
 	declared := cppDeclared{}
 	declared.dot, declared.arrow = cppReceiverTypes(typ, pointers, value, src)
 	add(name, declared)
@@ -274,10 +354,10 @@ func cppDeclareName(name, typ string, pointers int, value *sitter.Node, src []by
 			typ, pointers = pointee, pointers+1
 		}
 		typ = strings.TrimSpace(strings.TrimPrefix(typ, "const "))
-		if of := aliases[typ]; of != "" {
+		if of := typeOf(typ); of != "" {
 			typ = of
 		}
-		cppDeclareName(name+part, typ, pointers, nil, src, aliases, add)
+		cppDeclareName(name+part, typ, pointers, nil, src, typeOf, add)
 	}
 	container, args := cppTemplate(typ)
 	switch kind := cppContainers[container]; {
@@ -444,22 +524,8 @@ func cppMembers(class *sitter.Node, src []byte, add func(string, cppDeclared)) {
 	if body == nil {
 		return
 	}
-	// Other names that the class gives to classes: typedef SkipList<Key> Table;
-	aliases := map[string]string{}
-	for child := range body.NamedChildren() {
-		var name *sitter.Node
-		switch child.Type() {
-		case "type_definition":
-			name = child.ChildByFieldName("declarator")
-		case "alias_declaration":
-			name = child.ChildByFieldName("name")
-		}
-		if typ := child.ChildByFieldName("type"); name != nil && typ != nil && name.Type() == "type_identifier" {
-			if of := typ.Content(src); !strings.HasSuffix(of, "*") && !strings.HasSuffix(of, "&") && !strings.HasSuffix(of, ")") {
-				aliases[name.Content(src)] = of
-			}
-		}
-	}
+	aliases := cppAliases(class, src)
+	typeOf := func(name string) string { return aliases[name] }
 	var walk func(n *sitter.Node)
 	walk = func(n *sitter.Node) {
 		for child := range n.NamedChildren() {
@@ -467,7 +533,7 @@ func cppMembers(class *sitter.Node, src []byte, add func(string, cppDeclared)) {
 			case "preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif":
 				walk(child)
 			case "field_declaration", "function_definition":
-				cppDeclare(child, cppDeclarators(child), src, false, aliases, add)
+				cppDeclare(child, cppDeclarators(child), src, false, typeOf, add)
 			}
 		}
 	}

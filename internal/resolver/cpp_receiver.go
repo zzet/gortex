@@ -60,6 +60,9 @@ func (r *Resolver) resolveCppMemberCall(e *graph.Edge, candidates []*graph.Node,
 			if target := r.cppMethodOf(e, caller, node, candidates); target != nil {
 				e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTResolved, 0.95
 				stats.Resolved++
+			} else if target := r.cppMethodOfCutClass(e, caller, node, candidates); target != nil {
+				e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTResolved, 0.9
+				stats.Resolved++
 			} else {
 				stats.Unresolved++
 			}
@@ -188,20 +191,59 @@ func (r *Resolver) cppMethodOf(e *graph.Edge, caller, class *graph.Node, candida
 	return methods[0]
 }
 
+// cppMethodOfCutClass returns the method of a class, or else of a base, that the parser read only the
+// start of. The methods behind that are plain functions below the class. With a base from outside,
+// the method can be from there, and the result is nil.
+func (r *Resolver) cppMethodOfCutClass(e *graph.Edge, caller, class *graph.Node, candidates []*graph.Node) *graph.Node {
+	if class == nil {
+		return nil
+	}
+	classes := []*graph.Node{class}
+	for i := 0; i < len(classes); i++ {
+		for _, ref := range cppBases(classes[i]) {
+			if ref.name == "" {
+				continue
+			}
+			base, _ := r.cppClassMeant(e, caller, ref)
+			if base == nil {
+				return nil
+			}
+			if !slices.Contains(classes, base) {
+				classes = append(classes, base)
+			}
+		}
+	}
+	for _, c := range classes {
+		methods := selectNodes(candidates, func(n *graph.Node) bool {
+			return isLostCppMethod(n) && n.FilePath == c.FilePath && n.StartLine > c.EndLine
+		})
+		if len(methods) == 0 {
+			continue
+		}
+		if best := ResolveCppOverload(scopePositionalArgHints(e.Meta), methods); best != nil {
+			return best
+		}
+		return methods[0]
+	}
+	return nil
+}
+
+// isLostCppMethod reports whether n can be a method whose class the parser lost.
+func isLostCppMethod(n *graph.Node) bool {
+	return n.Kind == graph.KindFunction && n.Language == "cpp" && nodeReceiverType(n) == ""
+}
+
 // cppMethodOfLostClass returns the method of a class that the parser couldn't read, as with some
 // macros in its body. Its methods are plain functions then, and so are its constructors, which tell
 // the file it is in. The result is nil if there is no such file or are several.
 func (r *Resolver) cppMethodOfLostClass(e *graph.Edge, class string, candidates []*graph.Node) *graph.Node {
-	lost := func(n *graph.Node) bool {
-		return n.Kind == graph.KindFunction && n.Language == "cpp" && nodeReceiverType(n) == ""
-	}
-	methods := selectNodes(candidates, lost)
+	methods := selectNodes(candidates, isLostCppMethod)
 	if len(methods) == 0 {
 		return nil
 	}
 	files := map[string]bool{}
 	for _, n := range r.cachedFindNodesByNameInRepoForEdge(class, r.callerRepoPrefix(e), e) {
-		if lost(n) && (n.FilePath == e.FilePath || !isCppSourceFile(n.FilePath)) {
+		if isLostCppMethod(n) && (n.FilePath == e.FilePath || !isCppSourceFile(n.FilePath)) {
 			files[n.FilePath] = true
 		}
 	}

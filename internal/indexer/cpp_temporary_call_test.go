@@ -58,7 +58,7 @@ func TestCppCallOnATemporaryEndsInItsClass(t *testing.T) {
 		{name: "function", code: "Writer open(int to) { return Writer(to); }\nint run() { return open(1).size(); }\n", want: writer},
 		{name: "function with the name of a class", code: "Writer Reader(int to) { return Writer(to); }\nint run() { return Reader(1).size(); }\n", want: writer},
 		{name: "template parameter", code: "template <typename Reader>\nint run() { return Reader(1).size(); }\n", want: open},
-		{name: "variable", code: "int run(Reader& other) { return other.size(); }\n", want: open},
+		{name: "variable", code: "int run(Reader& other) { return other.size(); }\n", want: reader},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := map[string]string{
