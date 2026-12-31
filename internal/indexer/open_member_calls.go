@@ -209,13 +209,36 @@ func reusedInBindOrder(before, after []*graph.Edge, openBefore func(*graph.Edge)
 			order = append(order, e)
 		}
 	}
-	open := false
+	var opened []*graph.Edge
 	for _, e := range order {
 		if graph.IsUnresolvedTarget(e.To) {
 			if !openBefore(e) {
-				open = true
+				opened = append(opened, e)
 			}
-		} else if open && !claimsItsOwnLink(e) {
+		} else if len(opened) > 0 && !claimsItsOwnLink(e) && !noneCanTake(opened, e) {
+			return false
+		}
+	}
+	return true
+}
+
+// noneCanTake reports that the row of link stays with the call that holds it:
+// every call that opened in the save names its own class (a static call,
+// `ExceptionUtils.getCause(t)` once ExceptionUtils is deleted) and that class
+// is not the one the link's method belongs to. Such a call opened because its
+// own class's method went; a fresh index may bind it by name to the link's
+// method instead, but the line keeps one link to that method either way. A
+// call with a receiver type (`b.Size()` once b is an Ext) may take the row.
+func noneCanTake(opened []*graph.Edge, link *graph.Edge) bool {
+	owner := memberOwnerName(link.To)
+	for _, o := range opened {
+		switch ExtractorLangForFile(o.FilePath) {
+		case "csharp", "java", "kotlin":
+		default:
+			return false
+		}
+		name := stringMeta(o.Meta, "receiver_name")
+		if name == "" || name == owner || stringMeta(o.Meta, "receiver_type") != "" {
 			return false
 		}
 	}

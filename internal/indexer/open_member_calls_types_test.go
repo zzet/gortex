@@ -155,3 +155,57 @@ func openMemberCallsNestedStaticCase(t *testing.T, line string) {
 	save(p+"ExceptionUtils.java", callee)
 	check("callee saved")
 }
+
+// Static calls of two classes on one line, one class deleted
+// (`Causes.getCause(…)` beside `ExceptionUtils.getCause(…)`): the other class's
+// call keeps its link, as in a fresh index, and the deleted class's call is
+// left open on no other call's link.
+func TestOpenMemberCallsKeepTheOtherStaticLinkWhenOneClassIsDeleted(t *testing.T) {
+	for name, line := range map[string]string{
+		"nested":  "assertSame(Causes.getCause(cause.getCause().getCause()), ExceptionUtils.getCause(cause.getCause().getCause()));",
+		"in turn": "assertSame(cause.getCause().getCause(), Causes.getCause(th), ExceptionUtils.getCause(th));",
+	} {
+		t.Run(name, func(t *testing.T) { openMemberCallsDeletedClassCase(t, line) })
+	}
+}
+
+func openMemberCallsDeletedClassCase(t *testing.T, line string) {
+	const p = "src/org/x/"
+	const callee = "package org.x;\n\npublic class ExceptionUtils {\n    public static Throwable getCause(final Throwable throwable) {\n        return null;\n    }\n}\n"
+	const causes = "package org.x;\n\npublic class Causes {\n    public static Throwable getCause(final Throwable throwable) {\n        return null;\n    }\n}\n"
+	test := "package org.x;\n\npublic class ExceptionUtilsTest {\n" +
+		"    private static final class NestableException extends Exception {\n        @Override\n        public synchronized Throwable getCause() {\n            return null;\n        }\n    }\n\n" +
+		"    private static final class ExceptionWithCause extends Exception {\n        @Override\n        public synchronized Throwable getCause() {\n            return null;\n        }\n    }\n\n" +
+		"    private ExceptionWithCause cause;\n\n" +
+		"    void t(Throwable th) {\n        " + line + "\n    }\n\n" +
+		"    static void assertSame(Object a, Object b) {}\n    static void assertSame(Object a, Object b, Object c) {}\n}\n"
+	dir := t.TempDir()
+	writeFileMk(t, filepath.Join(dir, p+"ExceptionUtils.java"), callee)
+	writeFileMk(t, filepath.Join(dir, p+"Causes.java"), causes)
+	writeFileMk(t, filepath.Join(dir, p+"ExceptionUtilsTest.java"), test)
+	idx := typedIndex(t, dir)
+	const caller = p + "ExceptionUtilsTest.java::ExceptionUtilsTest.t"
+	save := func(rel string) {
+		_, err := idx.IncrementalReindexPaths(dir, []string{rel})
+		require.NoError(t, err)
+	}
+	writeFileMk(t, filepath.Join(dir, p+"ExceptionUtilsTest.java"), test+"// saved\n")
+	save(p + "ExceptionUtilsTest.java")
+	writeFileMk(t, filepath.Join(dir, p+"ExceptionUtils.java"), callee+"// saved\n")
+	save(p + "ExceptionUtils.java")
+	require.NoError(t, os.Remove(filepath.Join(dir, p+"ExceptionUtils.java")))
+	save(p + "ExceptionUtils.java")
+	var causesLink *graph.Edge
+	for _, e := range idx.graph.GetOutEdges(caller) {
+		if e.Kind != graph.EdgeCalls || e.Line != 21 {
+			continue
+		}
+		if e.To == p+"Causes.java::Causes.getCause" {
+			causesLink = e
+		} else if !graph.IsUnresolvedTarget(e.To) {
+			require.NotEqual(t, "ExceptionUtils", e.Meta["receiver_name"], "the deleted class's call takes no link: %s", e.To)
+		}
+	}
+	require.NotNil(t, causesLink, "the call of the class still there keeps its link")
+	require.Equal(t, "Causes", causesLink.Meta["receiver_name"], "on its own receiver")
+}

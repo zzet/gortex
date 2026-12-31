@@ -60,6 +60,7 @@ type incrementalBatchStage struct {
 	importsAdded           bool // read again because it imports an added file (added_importers.go)
 	reuse                  map[reuseKey]*reuseVal
 	priorPending           []*graph.Edge
+	priorOpen              []*graph.Edge // open rows before the save, kept when priorPending is dropped
 	// rustMount records prior Rust #[path] mount edges observed in this
 	// stage's prior out-edges during the capture read.
 	rustMount bool
@@ -1130,6 +1131,10 @@ func (idx *Indexer) commitIncrementalStages(
 				stage.src,
 			),
 		)
+		// The open rows before the save, for the merge of open member calls
+		// (openBeforeSave): a deletion importer's skip list is dropped below,
+		// but its open calls were still open before the save.
+		stage.priorOpen = stage.priorPending
 		// Prior mount edges are evidence this file's framework-owned
 		// rows must be re-derived after its reparse, even when the
 		// edit moved no derived fingerprint. Observed here, in the
@@ -1302,7 +1307,7 @@ func (idx *Indexer) commitIncrementalStages(
 		existing[id] = struct{}{}
 	}
 	for _, stage := range structural {
-		stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage), stage.priorPending)
+		stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage), stage.priorOpen)
 		keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 		if !idx.deferGlobalPasses.Load() {
 			stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1315,7 +1320,7 @@ func (idx *Indexer) commitIncrementalStages(
 			// only happen if an in-memory adapter mutated the snapshot concurrently.
 			stage.metadataOnly = false
 			structural = append(structural, stage)
-			stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage), stage.priorPending)
+			stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage), stage.priorOpen)
 			keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 			if !idx.deferGlobalPasses.Load() {
 				stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1684,7 +1689,7 @@ func prepareMetadataRefreshFromView(
 		stage.edgeRefreshes = nil
 		return true
 	}
-	stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, nil, stage.priorPending)
+	stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, nil, stage.priorOpen)
 	for _, edge := range stage.result.Edges {
 		if edge != nil && priorByID[edge.From] == nil {
 			return false
