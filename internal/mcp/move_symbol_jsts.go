@@ -1071,6 +1071,48 @@ func targetLoadEffect(tgt, src *jstsModule, srcAbs, tgtAbs string) string {
 	return ""
 }
 
+// loadsAtRuntime reports whether import statement r loads its module
+// whatever the compiler settings: a bare import, any import in JavaScript,
+// or a TypeScript import with a binding m uses as a value. TypeScript drops
+// other imports unless settings such as verbatimModuleSyntax keep them.
+func (m *jstsModule) loadsAtRuntime(r *jstsRef) bool {
+	if r.typeOnly {
+		return false
+	}
+	if r.bindings() == 0 || !isTypeScriptPath(m.abs) {
+		return true
+	}
+	for _, local := range []string{r.defaultLocal, r.nsLocal} {
+		if local != "" && m.valueIdents[local] > 0 {
+			return true
+		}
+	}
+	for _, sp := range r.named {
+		if m.valueIdents[sp.local()] > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// jstsModuleKey names the module a specifier in fromAbs loads: its file
+// for a relative specifier, else the specifier itself.
+func jstsModuleKey(fromAbs, spec string) string {
+	if res := resolveJSTSSpec(fromAbs, spec); res != "" {
+		return jstsFileKey(res)
+	}
+	return "pkg:" + spec
+}
+
+// jstsFileKey is the key of a file, equal for paths sameJSTSPath matches.
+func jstsFileKey(abs string) string {
+	abs = filepath.Clean(abs)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		abs = strings.ToLower(abs)
+	}
+	return "file:" + abs
+}
+
 // sourceImportsTargetBefore reports whether src imports or re-exports
 // from tgtAbs before the move.
 func sourceImportsTargetBefore(src *jstsModule, srcAbs, tgtAbs string) bool {
@@ -1328,7 +1370,16 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 	for _, c := range carried {
 		carriedLocal[c.local] = true
 	}
-	var srcEdits []jstsEdit
+	// Imports the move leaves unused. A statement that goes whole may have
+	// been the source's only load of its module, so a file that loads only
+	// the source would stop evaluating that module.
+	type pruned struct {
+		ref          *jstsRef
+		drop         map[int]bool
+		othersUnused bool
+		whole        bool
+	}
+	var prunes []pruned
 	for ri := range after.refs {
 		r := &after.refs[ri]
 		if r.isExport {
@@ -1342,11 +1393,48 @@ func (s *Server) moveJSTSSymbol(ctx context.Context, req mcp.CallToolRequest, no
 		}
 		othersUnused := (r.defaultLocal == "" || (movedImports[r.defaultLocal] && after.idents[r.defaultLocal] == 0)) &&
 			(r.nsLocal == "" || (movedImports[r.nsLocal] && after.idents[r.nsLocal] == 0))
-		if len(r.named) == 0 && r.bindings() > 0 && othersUnused {
+		whole := (len(r.named) == 0 && r.bindings() > 0 && othersUnused) ||
+			(len(drop) > 0 && len(drop) == len(r.named) && (r.bindings() == len(r.named) || othersUnused))
+		prunes = append(prunes, pruned{ref: r, drop: drop, othersUnused: othersUnused, whole: whole})
+	}
+	goesWhole := map[*jstsRef]bool{}
+	for _, pr := range prunes {
+		goesWhole[pr.ref] = pr.whole
+	}
+	// Modules the source still loads for certain after the move.
+	stillLoaded := map[string]bool{}
+	for ri := range after.refs {
+		r := &after.refs[ri]
+		if !r.isExport && !goesWhole[r] && after.loadsAtRuntime(r) {
+			stillLoaded[jstsModuleKey(srcAbs, r.spec)] = true
+		}
+	}
+	tgtKey := jstsFileKey(tgtAbs)
+	if sourceStillUses && !decl.typeOnly && (!isTypeScriptPath(srcAbs) || after.valueIdents[name] > 0) {
+		stillLoaded[tgtKey] = true
+	}
+	var srcEdits []jstsEdit
+	for _, pr := range prunes {
+		r := pr.ref
+		if !pr.whole {
+			srcEdits = append(srcEdits, removeSpecs(srcCut, r, pr.drop, pr.othersUnused)...)
+			continue
+		}
+		key := jstsModuleKey(srcAbs, r.spec)
+		if r.typeOnly || stillLoaded[key] {
 			srcEdits = append(srcEdits, removeStatement(srcCut, r.start, r.end))
 			continue
 		}
-		srcEdits = append(srcEdits, removeSpecs(srcCut, r, drop, othersUnused)...)
+		if !src.loadsAtRuntime(r) {
+			return moveRefusal("%s imports %q only for %s, and whether TypeScript keeps that import at runtime depends on compiler settings move_symbol cannot see; use `import type` if it is only for types, or move it by hand", srcRel, r.spec, name), nil
+		}
+		// Keep the module evaluating, in the same place.
+		stillLoaded[key] = true
+		bare := "import " + string(srcCut[r.specStart:r.specEnd])
+		if srcCut[r.end-1] == ';' {
+			bare += ";"
+		}
+		srcEdits = append(srcEdits, jstsEdit{start: r.start, end: r.end, text: bare})
 	}
 	if sourceStillUses {
 		oldSpec, oldRes := after.styleSpec()

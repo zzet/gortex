@@ -106,7 +106,7 @@ export const Bar = 1;
 	assert.Equal(t, "src/b.ts::Foo", resp["target_id"])
 	assert.Equal(t, float64(1), resp["references_rewritten"])
 
-	assert.Equal(t, "export const Bar = 1;\n", readRel(t, dir, "src/a.ts"))
+	assert.Equal(t, "import './util';\n\nexport const Bar = 1;\n", readRel(t, dir, "src/a.ts"))
 	assert.Equal(t, `import { helper } from './util';
 
 export const existing = 2;
@@ -187,7 +187,7 @@ export const Other = 1;
 	resp := moveJSTS(t, srv, map[string]any{"id": "src/a.tsx::Button", "target_file": "src/ui/Button.tsx"})
 	require.NotEmpty(t, resp["touched"])
 
-	assert.Equal(t, "'use client';\n\nexport const Other = 1;\n", readRel(t, dir, "src/a.tsx"))
+	assert.Equal(t, "'use client';\n\nimport 'react';\nimport './theme';\n\nexport const Other = 1;\n", readRel(t, dir, "src/a.tsx"))
 	assert.Equal(t, `'use client';
 
 import React from 'react';
@@ -219,7 +219,7 @@ func TestMoveSymbolJSTS_DropsSourceImportOnlyTheMovedCodeUsed(t *testing.T) {
 
 	moveJSTS(t, srv, map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"})
 
-	assert.Equal(t, "export const A = 1;\n", readRel(t, dir, "src/a.ts"))
+	assert.Equal(t, "import './b';\nexport const A = 1;\n", readRel(t, dir, "src/a.ts"))
 	assert.Equal(t, "export const B = 2;\n\nexport function Foo() { return B; }\n", readRel(t, dir, "src/b.ts"))
 	assertMatchesFreshIndex(t, srv, dir)
 }
@@ -304,6 +304,87 @@ func TestMoveSymbolJSTS_ImportersKeepEvaluatingTheSource(t *testing.T) {
 	assert.Equal(t, "import './a.js';\nimport { answer } from './b.js';\nimport { log } from './log.js';\n\nexport const run = () => [answer(), ...log].join(',');\n", readRel(t, dir, "src/c.js"))
 	assert.Equal(t, "import './a.js';\nexport { answer } from './b.js';\n", readRel(t, dir, "src/index.js"))
 	assertMatchesFreshIndex(t, srv, dir)
+}
+
+func TestMoveSymbolJSTS_SourceKeepsLoadingWhatOnlyTheMovedCodeUsed(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"package.json":  "{ \"type\": \"module\" }\n",
+		"src/log.js":    "export const log = [];\n",
+		"src/plugin.js": "import { log } from './log.js';\n\nlog.push('plugin');\n\nexport function register() { return 1; }\n",
+		"src/a.js":      "import { register } from './plugin.js';\nimport { log } from './log.js';\n\nexport function answer() { return register() + 41; }\nexport const other = () => log.join(',');\n",
+		"src/b.js":      "export const B = 1;\n",
+		"consumer.js":   "import { other } from './src/a.js';\n\nconsole.log(other());\n",
+	})
+	before := runNode(t, node, dir, "consumer.js")
+	require.Equal(t, []string{"plugin"}, before)
+
+	moveJSTS(t, srv, map[string]any{"id": "src/a.js::answer", "target_file": "src/b.js"})
+
+	assert.Equal(t, before, runNode(t, node, dir, "consumer.js"))
+	assert.Equal(t, "import './plugin.js';\nimport { log } from './log.js';\nexport const other = () => log.join(',');\n", readRel(t, dir, "src/a.js"))
+	assertMatchesFreshIndex(t, srv, dir)
+}
+
+func TestMoveSymbolJSTS_SourceImportsTheMovedCodeOnlyUsed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		id    string
+		want  string
+	}{
+		{
+			name: "package import keeps a bare import",
+			files: map[string]string{
+				"src/a.ts": "import React from 'react';\nimport { x } from './x';\n\nexport function Foo() { return React.createElement('div'); }\nexport const A = x;\n",
+				"src/x.ts": "export const x = 1;\n",
+				"src/b.ts": "export const B = 1;\n",
+			},
+			id:   "src/a.ts::Foo",
+			want: "import 'react';\nimport { x } from './x';\nexport const A = x;\n",
+		},
+		{
+			name: "another import of the module still loads it",
+			files: map[string]string{
+				"src/a.js":      "import { register } from './plugin.js';\nimport { other } from './plugin.js';\n\nexport function Foo() { return register(); }\nexport const A = other;\n",
+				"src/plugin.js": "export function register() { return 1; }\nexport const other = 2;\n",
+				"src/b.js":      "export const B = 1;\n",
+			},
+			id:   "src/a.js::Foo",
+			want: "import { other } from './plugin.js';\nexport const A = other;\n",
+		},
+		{
+			name: "an unused JavaScript import still loads the module",
+			files: map[string]string{
+				"src/a.js":      "import { register } from './plugin.js';\nimport { other } from './plugin.js';\n\nexport function Foo() { return register(); }\nexport const A = 1;\n",
+				"src/plugin.js": "export function register() { return 1; }\nexport const other = 2;\n",
+				"src/b.js":      "export const B = 1;\n",
+			},
+			id:   "src/a.js::Foo",
+			want: "import { other } from './plugin.js';\nexport const A = 1;\n",
+		},
+		{
+			name: "type-only import goes",
+			files: map[string]string{
+				"src/a.ts":     "import type { Props } from './props';\n\nexport interface Foo { p: Props }\nexport const A = 1;\n",
+				"src/props.ts": "export interface Props { n: number }\n",
+				"src/b.ts":     "export const B = 1;\n",
+			},
+			id:   "src/a.ts::Foo",
+			want: "export const A = 1;\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, dir := setupMoveInlineRepo(t, tc.files)
+			src := strings.SplitN(tc.id, "::", 2)[0]
+			tgt := strings.Replace(src, "/a.", "/b.", 1)
+			moveJSTS(t, srv, map[string]any{"id": tc.id, "target_file": tgt})
+			assert.Equal(t, tc.want, readRel(t, dir, src))
+		})
+	}
 }
 
 func TestMoveSymbolJSTS_AddsNoSourceImportWhenNotNeeded(t *testing.T) {
@@ -536,6 +617,16 @@ func TestMoveSymbolJSTS_Refusals(t *testing.T) {
 			},
 			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
 			reason: "src/a.ts would start loading src/b.ts, which runs code when it loads (line 1)",
+		},
+		{
+			name: "import kept or dropped by compiler settings",
+			files: map[string]string{
+				"src/a.ts":     "import { Props } from './props';\n\nexport interface Foo { p: Props }\nexport const A = 1;\n",
+				"src/props.ts": "export interface Props { n: number }\n",
+				"src/b.ts":     "export const B = 1;\n",
+			},
+			args:   map[string]any{"id": "src/a.ts::Foo", "target_file": "src/b.ts"},
+			reason: "src/a.ts imports \"./props\" only for Foo, and whether TypeScript keeps that import at runtime depends on compiler settings",
 		},
 		{
 			name: "require",
