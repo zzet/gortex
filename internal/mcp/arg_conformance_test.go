@@ -71,7 +71,7 @@ func TestClosedToolsReceiveUndeclaredArgsUnchanged(t *testing.T) {
 		for _, key := range tool.InputSchema.Required {
 			base[key] = argProbeValue(tool, key)
 		}
-		args := maps.Clone(base)
+		args := cloneArgs(base)
 		var sent []string
 		for _, key := range keys {
 			if _, ok := allowed[key]; ok {
@@ -95,19 +95,22 @@ func TestClosedToolsReceiveUndeclaredArgsUnchanged(t *testing.T) {
 		}
 		sentTotal += len(sent)
 		echo := toolArgGuardEcho(sent)
+		// An independent copy: nothing the chain does to the request can
+		// reach it, so a change inside a nested object or array shows.
+		want := cloneArgs(args)
 
 		var got map[string]any
 		calls := 0
 		record := func(_ context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 			calls++
-			got = maps.Clone(req.GetArguments())
+			got = cloneArgs(req.GetArguments())
 			return mcplib.NewToolResultText("recorded"), nil
 		}
 		handler := srv.wrapToolHandler(wrapToolArgGuard(tool, record))
 		call := func() *mcplib.CallToolResult {
 			req := mcplib.CallToolRequest{}
 			req.Params.Name = name
-			req.Params.Arguments = maps.Clone(args)
+			req.Params.Arguments = cloneArgs(args)
 			calls, got = 0, nil
 			res, err := handler(ctx, req)
 			require.NoError(t, err, name)
@@ -120,8 +123,8 @@ func TestClosedToolsReceiveUndeclaredArgsUnchanged(t *testing.T) {
 		switch {
 		case calls != 1:
 			problems = append(problems, fmt.Sprintf("%s: warn mode ran the handler %d times, want once", name, calls))
-		case !argsEqual(got, args):
-			problems = append(problems, name+": the handler did not receive the arguments it was sent: "+argsDiff(args, got))
+		case !argsEqual(got, want):
+			problems = append(problems, name+": the handler did not receive the arguments it was sent: "+argsDiff(want, got))
 		case res.IsError || !strings.Contains(resultText(res), "_ignored_options: "+echo+" — "):
 			problems = append(problems, name+": warn mode did not name "+echo+" in the rider")
 		}
@@ -143,12 +146,37 @@ func TestClosedToolsReceiveUndeclaredArgsUnchanged(t *testing.T) {
 func aliasRenames(s *Server, name string, base map[string]any, key string, value any) bool {
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = name
-	args := maps.Clone(base)
+	args := cloneArgs(base)
 	args[key] = value
 	req.Params.Arguments = args
 	s.reconcileToolParams(&req)
 	_, kept := req.GetArguments()[key]
 	return !kept
+}
+
+// cloneArgs copies arguments deeply, so the copy shares no map or slice
+// with the original.
+func cloneArgs(args map[string]any) map[string]any {
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		out[k] = cloneArg(v)
+	}
+	return out
+}
+
+func cloneArg(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		return cloneArgs(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, e := range v {
+			out[i] = cloneArg(e)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func argsEqual(a, b map[string]any) bool {
@@ -176,7 +204,8 @@ func argsDiff(sent, got map[string]any) string {
 	return strings.Join(diff, " ")
 }
 
-// argProbeValue is a value of key's declared type.
+// argProbeValue is a value of key's declared type. Arrays and objects are
+// nonempty and nest a value, so a change made inside one is visible.
 func argProbeValue(tool mcplib.Tool, key string) any {
 	property, _ := tool.InputSchema.Properties[key].(map[string]any)
 	switch property["type"] {
@@ -187,7 +216,7 @@ func argProbeValue(tool mcplib.Tool, key string) any {
 	case "array":
 		return []any{"x"}
 	case "object":
-		return map[string]any{}
+		return map[string]any{"probe": []any{"x"}}
 	default:
 		return "x"
 	}
