@@ -165,3 +165,28 @@ func TestSolidityExtractor_KeywordsBeforeAParenthesisAreNoCalls(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"unresolved::min", "unresolved::send", "unresolved::log"}, calls)
 }
+
+func TestSolidityExtractor_CallNamesItsLibrary(t *testing.T) {
+	src := []byte(`contract Vault {
+    function run(bytes memory input) public {
+        Memory.slice(input, 1);
+        input.asSlice().trim(2);
+        IERC20(token).transfer(to, 3);
+        Types.Pool.settle(input);
+        super.run(input);
+        token.mint(to, 4);
+        check(input);
+    }
+}
+`)
+	res, err := NewSolidityExtractor().Extract("Vault.sol", src)
+	require.NoError(t, err)
+
+	owners := map[string]any{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls && e.Meta["receiver_name"] != nil {
+			owners[e.To] = e.Meta["receiver_name"]
+		}
+	}
+	assert.Equal(t, map[string]any{"unresolved::slice": "Memory"}, owners)
+}

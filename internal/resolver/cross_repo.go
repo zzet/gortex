@@ -197,6 +197,10 @@ type CrossRepoResolver struct {
 	// contract as the field of the same name on Resolver — see
 	// jsts_imports.go.
 	pathAlias PathAliasResolver
+	// solidityRemap rewrites a non-relative Solidity import specifier using
+	// `remappings.txt` and `foundry.toml`. Same contract as Resolver.solidityRemap.
+	solidityRemap       SolidityRemappingResolver
+	solUnresolvedImport sync.Map // filePath -> bool
 	// workspaceMembers maps a file path to the package-manager
 	// workspace it belongs to, used to prefer a same-workspace
 	// candidate on a same-named import collision. Same contract as
@@ -1744,6 +1748,7 @@ func (cr *CrossRepoResolver) clearReachableReposIndex() {
 	cr.jsTSBindingsByFile = nil
 	cr.rustImportsByFile = nil
 	cr.rustValueProviders.clear()
+	cr.solUnresolvedImport.Clear()
 	cr.clearRequireCache()
 }
 
@@ -2535,6 +2540,10 @@ func (cr *CrossRepoResolver) onlyOwnDeclaration(e *graph.Edge, candidates []*gra
 	switch caller.Language {
 	case "go", "rust", "typescript", "tsx":
 		return ""
+	case "solidity":
+		if !cr.solidityFileHasUnresolvedImport(caller.FilePath) {
+			return ""
+		}
 	case "java":
 		if !memberCall {
 			return "" // the name of a type: all calls are written as member calls
@@ -2760,6 +2769,15 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 		return
 	}
 	callerRepo := cr.callerRepoPrefix(e)
+	if isSolidityImport(e) {
+		if target := cr.resolveSolidityImport(e.From, callerRepo, importPath); target != "" {
+			e.To, e.Origin = target, graph.OriginASTResolved
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return
+	}
 	callerWS := cr.callerWorkspaceID(e)
 	callerFile := jsTSImportCallerFile(e)
 	origImportPath := importPath

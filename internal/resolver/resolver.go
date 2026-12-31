@@ -969,6 +969,11 @@ type Resolver struct {
 	// contract. Set via SetPathAliasResolver before ResolveAll runs.
 	pathAlias PathAliasResolver
 
+	// solidityRemap, when non-nil, rewrites a non-relative Solidity import
+	// specifier using `remappings.txt` and `foundry.toml`. See
+	// solidity_imports.go for the contract.
+	solidityRemap SolidityRemappingResolver
+
 	nuxtAutoImport NuxtAutoImportResolver
 
 	// workspaceMembers, when non-nil, maps a file path to the
@@ -5302,7 +5307,8 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 	// just their entries (identical to the whole-graph build's).
 	callerFiles := make([]string, 0, len(jobs))
 	for i := range jobs {
-		if file := r.edgeCallerFile(jobs[i].edge); file != "" {
+		// targetImportReachable needs no closure for a Solidity file.
+		if file := r.edgeCallerFile(jobs[i].edge); file != "" && !strings.HasSuffix(file, ".sol") {
 			callerFiles = append(callerFiles, file)
 		}
 	}
@@ -6440,6 +6446,19 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		}
 		return
 	}
+	if isSolidityImport(e) {
+		// Resolve relative, remapped, and repo-root Solidity imports before the
+		// call guard builds its import closure, on both fresh indexes and
+		// incremental saves.
+		if target := r.resolveSolidityImport(e.From, r.callerRepoPrefix(e), importPath); target != "" {
+			e.To, e.Origin = target, graph.OriginASTResolved
+			stats.Resolved++
+		} else {
+			e.To = "external::" + importPath
+			stats.External++
+		}
+		return
+	}
 	callerRepo := r.callerRepoPrefix(e)
 	callerWorkspace := r.callerWorkspaceID(e)
 	goOwnership := r.goImportGateForEdge(e, importPath)
@@ -7044,6 +7063,11 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// exempt from the ordinary window.
 	candidates = csharpNarrowMethodByApplicability(e, candidates)
 
+	if pick := r.solidityNamedCallee(e, candidates); pick != nil {
+		bindSolidityCallee(e, pick, stats)
+		return
+	}
+
 	// File-local candidates outrank everything below: a symbol defined in
 	// the caller's own file is strictly more local than a same-directory
 	// neighbour in every language (in Go both are package scope, so the
@@ -7106,6 +7130,17 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// Only file-level evidence remains after the explicit and generated binding tiers.
 	if pick := r.pickImportEvidenceCallee(e.FilePath, funcName, candidates); pick != nil {
 		bindImportCall(e, pick, resolutionImportClosure, stats)
+		return
+	}
+	if strings.HasSuffix(e.FilePath, ".sol") {
+		// A Solidity file sees only what it declares or imports. The tiers below
+		// go by directory and name alone, so all that they could add is a file
+		// that this one does not import.
+		if pick := r.solidityImportedCallee(e, candidates); pick != nil {
+			bindSolidityCallee(e, pick, stats)
+		} else {
+			stats.Unresolved++
+		}
 		return
 	}
 

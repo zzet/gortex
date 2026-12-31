@@ -1287,6 +1287,11 @@ func (r *Resolver) targetImportReachable(callerFile string, callerNode, target *
 		// shown unreachable — leave the edge alone.
 		return true
 	}
+	if strings.HasSuffix(callerFile, ".sol") {
+		// resolveFunctionCall links a Solidity call only to a callable of its own
+		// file or of a file that this one imports, directly or through others.
+		return true
+	}
 	callerDir := filePathDir(callerFile)
 	targetDir := filePathDir(target.FilePath)
 	if targetDir == callerDir {

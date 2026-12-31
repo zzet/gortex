@@ -242,8 +242,9 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// (added_importers.go).
 	defer func(prior map[string]struct{}) {
 		idx.forcedReparse, idx.addedFiles, idx.passMustRead = prior, nil, nil
-		idx.addedImporters, idx.addedNodes = nil, nil
+		idx.addedImporters, idx.addedNodes, idx.solidityFollowers = nil, nil, nil
 	}(idx.forcedReparse)
+	retargeted, solidityImporters := idx.retargetedSolidityFiles(staleFiles)
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
@@ -317,6 +318,27 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 			idx.deletionImporterKeys, idx.deletionImporterLines = priorKeys, priorLines
 			idx.deletionImporters, idx.savedImporters = priorImporters, priorSaved
 		}()
+	}
+	if len(retargeted) > 0 {
+		// Calls follow the imports, also those of other files. So first read the files
+		// whose own imports move, and once these are in the graph the rest. Files
+		// of an earlier chunk have not seen the later ones: read them again too.
+		staleFiles = appendUniqueSorted(append([]string(nil), staleFiles...), retargeted...)
+		followers := map[string]struct{}{}
+		for _, abs := range solidityImporters {
+			followers[abs] = struct{}{}
+		}
+		if len(staleFiles) > incrementalBatchFiles {
+			for _, abs := range retargeted {
+				followers[abs] = struct{}{}
+			}
+		}
+		forced := map[string]struct{}{}
+		for _, abs := range retargeted {
+			forced[abs] = struct{}{}
+		}
+		idx.forceImporterReads(forced)
+		idx.solidityFollowers = followers
 	}
 	// A reference recorded in a file this batch re-derives from source is not
 	// parked by the deletion: the reparse re-emits it from the extractor, and
@@ -483,6 +505,9 @@ func (idx *Indexer) reindexIncrementalStalePass(
 			more := idx.importersOfAddedFiles(append(read, files...))
 			if len(cargoBefore) != 0 {
 				more = appendUniqueSorted(more, idx.cargoExampleImporters(cargoBefore)...)
+			}
+			if len(idx.solidityFollowers) != 0 {
+				more = appendUniqueSorted(more, idx.forceImporterReads(idx.solidityFollowers)...)
 			}
 			files = append(files[:start:start], more...)
 		}

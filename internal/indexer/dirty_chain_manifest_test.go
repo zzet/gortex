@@ -455,6 +455,7 @@ func TestDependencyManifestPathClassification(t *testing.T) {
 		"go.mod": true, "sub/go.mod": true, "go.sum": true, "go.work": true,
 		"package.json": true, "web/package-lock.json": true, "Cargo.toml": true,
 		"tsconfig.json": true, "apps/x/tsconfig.app.json": true, "jsconfig.json": true,
+		"remappings.txt": true, "sub/foundry.toml": true,
 		".gitignore": true, "pkg/.gortexignore": true, ".gortex.yaml": true,
 		"pkg/a/a.go": false, "README.md": false, "config.json": false, "gomod.go": false,
 	} {

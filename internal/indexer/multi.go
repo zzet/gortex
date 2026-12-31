@@ -405,6 +405,25 @@ func (mi *MultiIndexer) npmDependencyLookup() resolver.NpmDependencyLookup {
 	return idx.DeclaresExternalDependency
 }
 
+// solidityRemappingResolver builds a resolver.SolidityRemappingResolver
+// covering every tracked repo's root so Solidity imports remapped via
+// `remappings.txt` or `foundry.toml` resolve to their in-repo file nodes.
+func (mi *MultiIndexer) solidityRemappingResolver() resolver.SolidityRemappingResolver {
+	roots := map[string]string{}
+	trees := map[string]manifestTree{}
+	for prefix, meta := range mi.AllMetadata() {
+		if meta != nil && meta.RootPath != "" {
+			roots[prefix] = meta.RootPath
+			trees[meta.RootPath] = mi.manifestTreeFor(prefix, meta.RootPath)
+		}
+	}
+	idx := newSolidityRemapIndexWithTrees(roots, func(root string) manifestTree { return trees[root] })
+	if idx == nil {
+		return nil
+	}
+	return idx.Resolve
+}
+
 // workspaceMembershipResolver builds a resolver.WorkspaceMembership
 // covering every tracked repo's on-disk root. Installed on the global
 // post-pass resolver and the cross-repo resolver so a same-named import
@@ -2107,6 +2126,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 	master.SetNpmAliasResolver(mi.npmAliasResolver())
 	master.SetNpmDependencyLookup(mi.npmDependencyLookup())
 	master.SetPathAliasResolver(mi.pathAliasResolver())
+	master.SetSolidityRemappingResolver(mi.solidityRemappingResolver())
 	if mi.anyRepoMayHaveNuxtAutoImports() {
 		// Left unset on a workspace known to have none: no per-call lookup.
 		master.SetNuxtAutoImportResolver(mi.nuxtAutoImportResolver())

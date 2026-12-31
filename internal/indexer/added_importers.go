@@ -128,6 +128,7 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 		}
 	}
 	importers, guessed := map[string]struct{}{}, map[string]int{}
+	var solidity []string
 	for _, name := range slices.SortedFunc(maps.Keys(found), func(a, b string) int {
 		return cmp.Or(len(found[a])-len(found[b]), strings.Compare(a, b))
 	}) {
@@ -137,13 +138,52 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			}
 		}
 		for abs := range found[name] {
+			if strings.HasSuffix(abs, ".sol") {
+				solidity = append(solidity, idx.prefixPath(idx.relKey(abs)))
+			}
 			if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
 				importers[abs] = struct{}{}
 			}
 		}
 	}
+	for abs := range idx.solidityImporters(solidity) {
+		if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+			importers[abs] = struct{}{}
+		}
+	}
 	idx.markAddedImporters(importers, names.files)
 	return idx.forceImporterReads(importers)
+}
+
+// solidityImporters returns the Solidity files of this repository that import one of the files
+// with the given graph paths, directly or through others: the graph path by the absolute one.
+// A Solidity file sees what its imports import. So when a file comes or goes, that moves the
+// calls of all of them, and not only of those that name it.
+func (idx *Indexer) solidityImporters(files []string) map[string]string {
+	importers := map[string]string{}
+	seen := map[string]struct{}{}
+	for _, file := range files {
+		seen[file] = struct{}{}
+	}
+	for len(files) > 0 {
+		imported := files
+		files = nil
+		for _, edges := range idx.graph.GetInEdgesByNodeIDs(imported) {
+			for _, e := range edges {
+				if e == nil || e.Kind != graph.EdgeImports || !strings.HasSuffix(e.FilePath, ".sol") {
+					continue
+				}
+				rel, own := strings.CutPrefix(e.FilePath, idx.prefixPath(""))
+				if _, again := seen[e.FilePath]; again || !own {
+					continue
+				}
+				seen[e.FilePath] = struct{}{}
+				files = append(files, e.FilePath)
+				importers[filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(rel)))] = e.FilePath
+			}
+		}
+	}
+	return importers
 }
 
 func (idx *Indexer) forceImporterReads(importers map[string]struct{}) []string {
@@ -258,7 +298,7 @@ func (idx *Indexer) pythonImports(names addedFileNames) map[string][]string {
 }
 
 // importMeans reports whether an import in the file importer can mean an added file. For
-// JavaScript and TypeScript the resolver's rules say that. For other languages the last two
+// JavaScript, TypeScript and Solidity the resolver's rules say that. For other languages the last two
 // names have to be the same, or the only one if the standard library has no such module, and
 // these names are returned too. That is a guess: a file read again without need gets the links
 // that a save of it gives.
@@ -272,6 +312,11 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		return "", means
 	}
 	ext := path.Ext(importer)
+	if ext == ".sol" {
+		// The specifier is the path of one file, so this is no guess either.
+		_, means := names.files[resolver.SolidityImportPath(idx.resolveSolidityRemapping, importer, idx.repoPrefix, specifier)]
+		return "", means
+	}
 	if ext == ".rs" {
 		// The method can predate the save that restores its receiver's field.
 		// Match the longest module prefix of crate::module::item, in this crate.

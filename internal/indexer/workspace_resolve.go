@@ -763,6 +763,7 @@ func (mi *MultiIndexer) newCrossRepoResolver() *resolver.CrossRepoResolver {
 	cr.SetNpmPackageLookup(lookup)
 	cr.SetNpmRequireRecheck(recheck)
 	cr.SetPathAliasResolver(mi.pathAliasResolver())
+	cr.SetSolidityRemappingResolver(mi.solidityRemappingResolver())
 	cr.SetWorkspaceMembership(mi.workspaceMembershipResolver())
 	cr.SetRetryStateBridge(
 		mi.takePendingCrossRepoRepoints,

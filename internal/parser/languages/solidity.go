@@ -144,13 +144,38 @@ func (e *SolidityExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 		if callerID == "" || strings.HasSuffix(callerID, "::"+name) {
 			continue
 		}
-		result.Edges = append(result.Edges, &graph.Edge{
+		edge := &graph.Edge{
 			From: callerID, To: "unresolved::" + name,
 			Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
-		})
+		}
+		if owner := solidityCallOwner(src, m[2]); owner != "" {
+			edge.Meta = map[string]any{"receiver_name": owner}
+		}
+		result.Edges = append(result.Edges, edge)
 	}
 
 	return result, nil
+}
+
+// solidityCallOwner returns the library or contract that a call names in front
+// of the function at start, such as Bytes in `Bytes.slice(...)`. Those names
+// start with a capital letter, and variables do not.
+func solidityCallOwner(src []byte, start int) string {
+	if start == 0 || src[start-1] != '.' {
+		return ""
+	}
+	end := start - 1
+	begin := end
+	for begin > 0 && (src[begin-1] == '_' || src[begin-1] == '$' ||
+		'0' <= src[begin-1] && src[begin-1] <= '9' ||
+		'a' <= src[begin-1] && src[begin-1] <= 'z' || 'A' <= src[begin-1] && src[begin-1] <= 'Z') {
+		begin--
+	}
+	owner := string(src[begin:end])
+	if owner == "" || !isUpperASCII(owner[0]) || begin > 0 && src[begin-1] == '.' {
+		return ""
+	}
+	return owner
 }
 
 func isSolidityKeyword(s string) bool {
@@ -176,3 +201,12 @@ func isSolidityType(s string) bool {
 }
 
 var _ parser.Extractor = (*SolidityExtractor)(nil)
+
+// SolidityImports returns the import specifiers of a Solidity file as they are written.
+func SolidityImports(src []byte) []string {
+	var specifiers []string
+	for _, m := range solImportRe.FindAllSubmatch(src, -1) {
+		specifiers = append(specifiers, string(m[1]))
+	}
+	return specifiers
+}

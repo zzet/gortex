@@ -1151,6 +1151,7 @@ func (idx *Indexer) coordinateRepositoryReindex(
 	ctx context.Context,
 	paths []string,
 ) (*IndexResult, error) {
+	idx.resetSolidityRemapCache()
 	return idx.repositoryMutations().reconcile(ctx, paths)
 }
 
