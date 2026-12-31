@@ -17,16 +17,8 @@ import (
 // tools here (analyze, explore, review), so the omissions went unnoticed, but
 // calling a working option ignored would be worse than saying nothing.
 // TestFacadeUndeclaredReadsMatchHandlers derives the same set from the source.
-//
-// The analyze entry covers every kind: an option that only another kind reads
-// is not reported.
+// analyze is not here: its options differ per kind (see analyzeKindOptions).
 var facadeUndeclaredReads = map[string][]string{
-	"analyze": {
-		"context", "damping", "dir", "direction", "include_recent", "k8s_kind", "level", "max_commits",
-		"max_iterations", "member_limit", "method", "min_degree", "min_missing", "mode", "model", "module_kind",
-		"module_path", "namespace", "node_kinds", "orm", "reason", "ref", "role", "since", "table", "tolerance",
-		"tool", "top", "transport", "type", "type_id", "use_llm", "value", "window_days", "zero_only",
-	},
 	"explore":           {"localize", "project", "ref", "scope", "workspace"},
 	"get_symbol_source": {"project", "ref", "repo", "scope", "workspace"},
 	"read_file":         {"project", "ref", "repo", "scope", "workspace"},
@@ -68,7 +60,7 @@ func (s *Server) facadeOptionHonored(spec facadeOperationSpec, container, field,
 		// when the caller asked for something else.
 		return reflect.DeepEqual(fixed, value)
 	}
-	if s.legacyDeclaresField(spec.Legacy, field) {
+	if s.operationDeclaresField(spec, field) {
 		return true
 	}
 	for _, read := range facadeUndeclaredReads[spec.Legacy] {
