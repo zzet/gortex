@@ -108,6 +108,7 @@ type MultiIndexer struct {
 	relationsPending         atomic.Bool                        // restart batch has not published its shared resolver tail
 	startupLinksPending      atomic.Bool                        // restart batch has parsed files whose references no resolve has bound
 	startReboundFiles        map[string]struct{}                // files whose waiting calls the startup bound; only its own task uses it
+	tiersChanged             tierSignal                         // wakes readers waiting for a watcher tier or the relation boundary
 	recoveryRelationsPending atomic.Int32                       // recovered failed repos awaiting ResolveRecoveredRepo publication
 	boundRecoveryRelations   map[string]*boundRecoveryRelations // guarded by mu; releases pending debt on untrack or replacement
 	batchTracks              atomic.Int32                       // repositories being added in batch mode, which leaves their references unbound

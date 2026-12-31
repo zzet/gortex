@@ -53,7 +53,12 @@ func (w *Watcher) clearRefusedFailedPathLocked(path string, at time.Time) {
 func (w *Watcher) markRelations(path string, generation, repairedGeneration uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	at := time.Now()
+	w.markRelationsLocked(path, generation, repairedGeneration, time.Now())
+	w.tiersChanged.notify()
+}
+
+// markRelationsLocked leaves waking the readers to its caller, which holds w.mu.
+func (w *Watcher) markRelationsLocked(path string, generation, repairedGeneration uint64, at time.Time) {
 	if repairedGeneration != 0 && w.failedPaths[path].Generation <= repairedGeneration {
 		w.clearRefusedFailedPathLocked(path, at)
 	}
@@ -79,6 +84,7 @@ func (w *Watcher) markRepairedFailedPaths(absPaths []string, all bool) {
 	if len(w.failedPaths) == 0 {
 		return
 	}
+	defer w.tiersChanged.notify()
 	at := time.Now()
 	if all {
 		for p, prior := range w.failedPaths {
@@ -118,10 +124,20 @@ func (w *Watcher) mutationTierFrontier(paths []string) map[string]uint64 {
 	return frontier
 }
 
+// markRelationsFrontier publishes a whole batch before it wakes the readers. The
+// signal is shared by every repository, and a woken reader takes w.mu, so a wake
+// per path would make every waiting reader compete with the batch for the lock.
 func (w *Watcher) markRelationsFrontier(frontier map[string]uint64) {
-	for path, generation := range frontier {
-		w.markRelations(path, generation, generation)
+	if len(frontier) == 0 {
+		return
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	at := time.Now()
+	for path, generation := range frontier {
+		w.markRelationsLocked(path, generation, generation, at)
+	}
+	w.tiersChanged.notify()
 }
 
 // finishMutationTierLocked runs before removing a waiter or delivering Done.
@@ -242,6 +258,7 @@ func (w *Watcher) CaptureTierRepair(path string) func() {
 		}
 		if current == observed {
 			delete(w.failedPaths, path)
+			w.tiersChanged.notify()
 		}
 	}
 }
@@ -321,6 +338,7 @@ func (mi *MultiIndexer) BeginRecoveryRelations() func() {
 	return func() {
 		once.Do(func() {
 			mi.recoveryRelationsPending.Add(-1)
+			mi.tiersChanged.notify()
 		})
 	}
 }
@@ -438,6 +456,7 @@ func (t *MutationTicket) TierState() MutationTierState {
 func (mi *MultiIndexer) CompleteStartupRelations() {
 	mi.CompleteStartupLinks()
 	mi.relationsPending.Store(false)
+	mi.tiersChanged.notify()
 }
 
 // StartupLinksPending reports whether the startup still owes its resolve: files
@@ -482,6 +501,7 @@ func (w *Watcher) markRefusedRelationTiers(path string, generation uint64, dupli
 	}
 	at := time.Now()
 	latest := prior
+	defer w.tiersChanged.notify()
 	for ordinal, waiter := range w.mutationWaiters[path] {
 		if ordinal <= generation && waiter.ticket != nil {
 			waiter.ticket.tierMu.Lock()

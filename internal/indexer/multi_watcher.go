@@ -282,6 +282,7 @@ func (mw *MultiWatcher) createWatcher(prefix string, cfg config.WatchConfig) err
 	if mw.promoteSem != nil {
 		w.nativePromoteSem = mw.promoteSem
 	}
+	w.tiersChanged = mw.multi.tierChanges()
 	w.setStatusChangeCallback(mw.refreshWatchStatuses)
 	// Resolve the current callback at delivery time: replacements and future
 	// watchers share registration without a stale fanout snapshot.
@@ -1630,6 +1631,7 @@ func (mw *MultiWatcher) AddRepoContext(ctx context.Context, repoPrefix string, c
 		if meta == nil {
 			w.setStatusChangeCallback(nil)
 			delete(mw.watchers, repoPrefix)
+			mw.multi.tierChanges().notify()
 			mw.mu.Unlock()
 			return fmt.Errorf("repository metadata not found: %s", repoPrefix)
 		}
@@ -1637,6 +1639,7 @@ func (mw *MultiWatcher) AddRepoContext(ctx context.Context, repoPrefix string, c
 		if err := w.Start([]string{meta.RootPath}); err != nil {
 			w.setStatusChangeCallback(nil)
 			delete(mw.watchers, repoPrefix)
+			mw.multi.tierChanges().notify()
 			mw.mu.Unlock()
 			return fmt.Errorf("starting watcher for %s: %w", repoPrefix, err)
 		}
@@ -1735,6 +1738,7 @@ func (mw *MultiWatcher) RemoveRepoContext(ctx context.Context, repoPrefix string
 		w.setStatusChangeCallback(nil)
 		delete(mw.gitWatchers, repoPrefix)
 		delete(mw.watchers, repoPrefix)
+		mw.multi.tierChanges().notify()
 		delete(mw.started, repoPrefix)
 		delete(mw.startFailures, repoPrefix)
 		mw.deleteWatchStatusEntry(repoPrefix)
@@ -1772,6 +1776,7 @@ func (mw *MultiWatcher) RemoveRepoContext(ctx context.Context, repoPrefix string
 	w.setStatusChangeCallback(nil)
 	delete(mw.gitWatchers, repoPrefix)
 	delete(mw.watchers, repoPrefix)
+	mw.multi.tierChanges().notify()
 	delete(mw.started, repoPrefix)
 	delete(mw.startFailures, repoPrefix)
 	mw.deleteWatchStatusEntry(repoPrefix)

@@ -788,20 +788,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		label.storeBusy = true
 	}
 	putTiers := func(path string, tiers indexer.MutationTierState) {
-		at := tiers.RelationsAt
-		switch scope {
-		case "file":
-			at = tiers.FileGraphAt
-		case "derived":
-			at = tiers.DerivedAt
-		}
-		state := ""
-		if tiers.Failed {
-			state = "failed"
-		} else if at.IsZero() || scope == "derived" && tiers.Partial {
-			state = "pending"
-		}
-		if state != "" {
+		if state := scopedTierState(scope, tiers); state != "" {
 			put(path, state, tiers.Generation)
 		}
 	}
@@ -875,6 +862,25 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		}
 	}
 	return label
+}
+
+// scopedTierState is what one path's tiers mean for scope: "failed", "pending",
+// or "" when that tier is published.
+func scopedTierState(scope string, tiers indexer.MutationTierState) string {
+	at := tiers.RelationsAt
+	switch scope {
+	case "file":
+		at = tiers.FileGraphAt
+	case "derived":
+		at = tiers.DerivedAt
+	}
+	switch {
+	case tiers.Failed:
+		return "failed"
+	case at.IsZero() || scope == "derived" && tiers.Partial:
+		return "pending"
+	}
+	return ""
 }
 
 func (s *Server) canonicalTierPaths(ctx context.Context) (map[string]indexer.MutationTierState, bool) {
@@ -2110,9 +2116,8 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 		}
 		return nil
 	}
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
 	for {
+		watch := s.watchFreshness(ctx)
 		label := s.freshnessFor(ctx, scope, ids, files)
 		if label.state == "" {
 			waited := waitedSoFar()
@@ -2134,9 +2139,7 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 		if hook := s.freshnessWaitHook; hook != nil {
 			hook()
 		}
-		select {
-		case <-ticker.C:
-		case <-ctx.Done():
+		if !s.awaitFreshnessChange(ctx, watch, scope, label, deadline, freshnessSignalledPoll) {
 			return end(label)
 		}
 	}
