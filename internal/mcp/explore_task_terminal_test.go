@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -296,5 +297,105 @@ func TestRenderExploreTaskOutlineShrinksCloneOnly(t *testing.T) {
 	}
 	if len(page.Leading.Rows) != originalRows {
 		t.Fatalf("cached outline mutated: got %d rows want %d", len(page.Leading.Rows), originalRows)
+	}
+}
+
+func TestRenderExploreTaskCappedFitsExplicitBytesRetainingRankedEvidence(t *testing.T) {
+	targets := make([]exploreTarget, 0, exploreDefaultMaxSymbols)
+	for index := range exploreDefaultMaxSymbols {
+		name := fmt.Sprintf("Candidate%02d", index)
+		targets = append(targets, exploreTarget{
+			node: &graph.Node{
+				ID: "candidate.go::" + name, Name: name, Kind: graph.KindFunction,
+				FilePath: "candidate.go", StartLine: index + 1, EndLine: index + 4, Language: "go",
+			},
+			source: fmt.Sprintf("func %s() error {\n\treturn nil\n}", name),
+		})
+	}
+	srv := &Server{}
+	full := srv.renderExploreTask("retry backoff", targets, exploreDefaultBudgetTokens, nil)
+	if len(full) <= 3000 {
+		t.Fatalf("precondition: full rendering (%d bytes) must exceed the 3000-byte cap", len(full))
+	}
+
+	text, _, ok := srv.renderExploreTaskCapped(context.Background(), "retry backoff", targets, exploreDefaultBudgetTokens, 3000, nil, "")
+	if !ok {
+		t.Fatalf("capped rendering refused a cap the compact minimum fits")
+	}
+	if len(text) > 3000 {
+		t.Fatalf("capped rendering used %d bytes, cap 3000:\n%s", len(text), text)
+	}
+	for _, target := range targets {
+		if !strings.Contains(text, target.node.ID) || !strings.Contains(text, nodeLoc(target.node)) {
+			t.Fatalf("capped rendering missing ranked identity %q at %s:\n%s", target.node.ID, nodeLoc(target.node), text)
+		}
+	}
+	for _, want := range []string{
+		"## Completion", `"state": "localized"`, `"required_action": "continue_task"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("capped rendering missing %q:\n%s", want, text)
+		}
+	}
+	if !strings.HasSuffix(text, "```\n") {
+		t.Fatalf("capped rendering truncated the completion contract:\n%s", text)
+	}
+}
+
+func TestRenderExploreTaskCappedRefusesWhenMandatoryMinimumExceedsCap(t *testing.T) {
+	text, minimum, ok := (&Server{}).renderExploreTaskCapped(
+		context.Background(), "retry backoff", exploreTestTargets(), exploreDefaultBudgetTokens, 200, nil, "")
+	if ok || text != "" {
+		t.Fatalf("tiny cap = (%q, ok=%v), want refusal", text, ok)
+	}
+	if minimum <= 200 {
+		t.Fatalf("mandatory minimum = %d bytes, want > 200 (the cap)", minimum)
+	}
+	emptyHelp := strings.Repeat("e", 300)
+	if _, minimum, ok := (&Server{}).renderExploreTaskCapped(
+		context.Background(), "nomatch", nil, exploreDefaultBudgetTokens, 200, nil, emptyHelp); ok || minimum != len(emptyHelp) {
+		t.Fatalf("zero-target refusal = (minimum %d, ok %v), want (%d, false): no ranked rows may be claimed", minimum, ok, len(emptyHelp))
+	}
+	compact := compactExploreTaskText("retry backoff", exploreTestTargets())
+	if !strings.Contains(compact, "Compact rendering under your byte budget") {
+		t.Fatalf("compact rendering must visibly mark omitted detail:\n%s", compact)
+	}
+	if minimum < len(compact) {
+		t.Fatalf("mandatory minimum %d understates the compact rendering %d bytes", minimum, len(compact))
+	}
+}
+
+func TestRenderExploreTaskCappedMultibyteStaysWithinByteCap(t *testing.T) {
+	node := &graph.Node{
+		ID: "rétry/☃.go::Réparer", Name: "Réparer", Kind: graph.KindFunction,
+		FilePath: "rétry/☃.go", StartLine: 3, EndLine: 9, Language: "go",
+	}
+	targets := []exploreTarget{{
+		node:   node,
+		source: "func Réparer() error {\n" + strings.Repeat("\t// 修理のバックオフ☃ step\n", 300) + "\treturn nil\n}",
+	}}
+	task := strings.Repeat("日本語のタスク☃", 60)
+	srv := &Server{}
+	full := srv.renderExploreTask(task, targets, exploreDefaultBudgetTokens, nil)
+	compactLen := len(compactExploreTaskText(task, targets))
+	if len(full) <= compactLen {
+		t.Fatalf("precondition: full (%d bytes) must exceed compact (%d bytes)", len(full), compactLen)
+	}
+	capBytes := (len(full) + compactLen) / 2
+
+	text, _, ok := srv.renderExploreTaskCapped(context.Background(), task, targets, exploreDefaultBudgetTokens, capBytes, nil, "")
+	if !ok {
+		t.Fatalf("multibyte capped rendering refused cap %d (compact minimum %d bytes)", capBytes, compactLen)
+	}
+	if len(text) > capBytes {
+		t.Fatalf("multibyte capped rendering used %d bytes, cap %d", len(text), capBytes)
+	}
+	if !utf8.ValidString(text) {
+		t.Fatalf("multibyte capped rendering is not valid UTF-8:\n%q", text)
+	}
+	for _, want := range []string{"rétry/☃.go::Réparer", "rétry/☃.go:3-9", `"required_action": "continue_task"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("multibyte capped rendering missing %q:\n%s", want, text)
+		}
 	}
 }

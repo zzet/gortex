@@ -326,7 +326,11 @@ func (s *Server) registerFacadeTools() {
 		tool := s.facadeToolDefinition(facade)
 		var handler server.ToolHandlerFunc
 		if facade == "capabilities" {
-			handler = s.handleCapabilities
+			// capabilities has one flat request shape, so the closed-schema
+			// guard fits it as is.
+			closed := tool
+			closed.InputSchema.AdditionalProperties = false
+			handler = wrapToolArgGuard(closed, s.handleCapabilities)
 		} else {
 			handler = func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 				return s.handleFacade(ctx, facade, req)
@@ -336,6 +340,7 @@ func (s *Server) registerFacadeTools() {
 		// filter hides these from legacy clients; facade clients need every
 		// dispatcher callable immediately.
 		scrubToolText(&tool)
+		s.recordDeclaredParams(tool)
 		s.mcpServer.AddTool(tool, s.wrapControlToolHandler(handler))
 	}
 }
@@ -1252,6 +1257,9 @@ func (s *Server) checkFacadeRequest(ctx context.Context, spec facadeOperationSpe
 	if invalid := s.validateFacadeInput(spec, req.GetArguments()); invalid != nil {
 		return invalid, facadeOutcomeInvalidArgument
 	}
+	if refusal := s.rejectIgnoredFacadeOptions(spec, *req); refusal != nil {
+		return refusal, facadeOutcomeInvalidArgument
+	}
 	return nil, ""
 }
 
@@ -1532,6 +1540,9 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		}
 	}
 	result = decorateFacadeResultIdentity(result, spec)
+	if err == nil {
+		s.warnIgnoredFacadeOptions(ctx, spec, req, result)
+	}
 	if state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt); state != nil {
 		state.decorate = func(raw *mcpgo.CallToolResult) *mcpgo.CallToolResult {
 			raw = ensureExplicitJSONPayload(ctx, spec.Facade, forwarded, raw)
@@ -2070,6 +2081,26 @@ func (s *Server) validateFacadeInput(spec facadeOperationSpec, input map[string]
 	if invalid := s.validateFacadeRequestFields(spec, input); invalid != nil {
 		return invalid
 	}
+	// search.text takes its needle as query and scopes it with options.path,
+	// so a target combining exactly file and query gets that shape pointed
+	// out, with placeholder values only -- never the caller's selectors.
+	if spec.Facade == "search" && spec.Operation == "text" {
+		if target, ok := input["target"].(map[string]any); ok && len(target) == 2 &&
+			facadeSelectorPresent(target["file"]) && facadeSelectorPresent(target["query"]) {
+			return NewStructuredErrorResult(StructuredError{
+				ErrorCode: ErrCodeInvalidArgument,
+				Message:   "target must contain exactly one selector; for search.text, move query to the top level and keep target.file, or pass the file as options.path",
+				Data: map[string]any{
+					"field":     "target",
+					"selectors": []string{"file", "query"},
+					"example": map[string]any{
+						"operation": "text", "query": "needle",
+						"options": map[string]any{"path": "src/a.go"},
+					},
+				},
+			})
+		}
+	}
 	for _, field := range []string{"target", "to"} {
 		if raw, present := input[field]; present && (raw != nil || spec.Facade == "change") {
 			if invalid := validateFacadeSelector(field, raw); invalid != nil {
@@ -2148,6 +2179,21 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 		legacy, _ := s.facades.legacy(spec.Legacy)
 		searchFields = legacy.tool.InputSchema.Properties
 	}
+	// read.file dispatches to the captured legacy handler directly, so the
+	// tool arg guard never sees its arguments: an unsupported option
+	// (line_range, a misspelled limit) would vanish and widen the read to
+	// the whole file. Validate against the captured schema only; a bare
+	// capture declaring no fields has nothing to validate against.
+	isReadFile := spec.Legacy == "read_file"
+	var readFileFields map[string]any
+	if isReadFile {
+		if legacy, ok := s.facades.legacy(spec.Legacy); ok {
+			readFileFields = legacy.tool.InputSchema.Properties
+		}
+	}
+	if len(readFileFields) == 0 {
+		isReadFile = false
+	}
 	return forEachFacadeRequestField(input, func(containerName, field, path string, value any) *mcpgo.CallToolResult {
 		if spec.Legacy == "search_text" && field == "regex" {
 			return NewStructuredErrorResult(StructuredError{
@@ -2168,12 +2214,48 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 				// implement different subsets of the presentation hints.
 				presentation := containerName == "output" && facadeFallbackPublicPath(spec, field).container == "output"
 				if !declared && !shaping && !freshness && !presentation {
+					message := fmt.Sprintf(`unknown field %q for search.%s; see capabilities(domain:"search",operation:%q,detail:"schema")`, path, spec.Operation, spec.Operation)
+					data := map[string]any{"field": path}
+					if spec.Legacy == "search_text" && field == "file" {
+						message += "; use options.path to scope search.text to a file"
+						data["suggested_field"] = "options.path"
+					}
 					return NewStructuredErrorResult(StructuredError{
-						ErrorCode: ErrCodeInvalidArgument,
-						Message:   fmt.Sprintf(`unknown field %q for search.%s; see capabilities(domain:"search",operation:%q,detail:"schema")`, path, spec.Operation, spec.Operation),
-						Data:      map[string]any{"field": path},
+						ErrorCode: ErrCodeInvalidArgument, Message: message, Data: data,
 					})
 				}
+			}
+			if isReadFile {
+				if field == "window" {
+					if value == nil {
+						return nil
+					}
+					window, ok := value.(map[string]any)
+					if !ok {
+						return facadeReadFileUnknown(path, true)
+					}
+					for _, sub := range sortedFacadeMapKeys(window) {
+						switch sub {
+						case "offset", "limit", "line":
+						default:
+							return facadeReadFileUnknown(path+"."+sub, true)
+						}
+					}
+					return nil
+				}
+				switch field {
+				case "line", "start", "end", "start_line", "end_line", "new_user_task", viewArgName, "compact", "scope", "ref":
+					return nil
+				}
+				_, declared := readFileFields[field]
+				_, shaping := toolArgShapingKeys[field]
+				_, freshness := requestFreshnessArgKeys[field]
+				presentation := containerName == "output" && facadeFallbackPublicPath(spec, field).container == "output"
+				if declared || shaping || freshness || presentation ||
+					s.facadeFieldConsumed(spec, containerName, field, value) {
+					return nil
+				}
+				return facadeReadFileUnknown(path, false)
 			}
 			if !fileOperation {
 				return nil
@@ -2216,6 +2298,19 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 			return nil
 		}
 		return facadeUnknownFieldResult(spec, canonicalPath, containerName, path, field)
+	})
+}
+
+// facadeReadFileUnknown is the diagnostic for an unsupported read.file option.
+func facadeReadFileUnknown(path string, window bool) *mcpgo.CallToolResult {
+	hint := "use offset/limit (options:{offset:120,limit:41}), start_line/end_line, window:{offset:120,limit:41}, or line:120"
+	if window {
+		hint = "window takes offset/limit/line (window:{offset:120,limit:41} or window:{line:120})"
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeInvalidArgument,
+		Message:   fmt.Sprintf(`unknown field %q for read.file; %s; see capabilities(domain:"read",operation:"file",detail:"schema")`, path, hint),
+		Data:      map[string]any{"field": path, "hint": hint},
 	})
 }
 
@@ -2803,8 +2898,11 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 		// is the canonical selector and therefore wins deterministically when
 		// a caller supplies both forms during migration.
 		alias("symbols", "ids")
-		if target := facadeSelector(input["target"], "symbols", "symbol"); target != nil {
+		if target := facadeSelector(input["target"], "symbols"); target != nil {
 			out["ids"] = target
+		} else if target := facadeSelector(input["target"], "symbol"); target != nil {
+			// A singular handle may itself contain top-level commas.
+			out["ids"] = encodeSymbolIDField([]string{fmt.Sprint(target)})
 		}
 		switch values := out["ids"].(type) {
 		case []any:

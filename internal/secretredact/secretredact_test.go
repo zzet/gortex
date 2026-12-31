@@ -908,19 +908,34 @@ func TestConfigLeafPreservesLineCountAcrossMultilineRedactions(t *testing.T) {
 
 // A long list of credential keys without a value must not take quadratic time.
 func TestConfigLeafLongCredentialList(t *testing.T) {
-	in := "api_keys:\n" + strings.Repeat("  - token:\n", 20000) + "  - token:\n      listedValue1\nname: demo\n"
-	start := time.Now()
-	out, hits := ConfigLeaf("list.yaml", in)
-	if took := time.Since(start); took > 5*time.Second {
-		t.Fatalf("%d KB took %v", len(in)/1024, took)
+	list := func(n int) string {
+		return "api_keys:\n" + strings.Repeat("  - token:\n", n) + "  - token:\n      listedValue1\nname: demo\n"
 	}
+	out, hits := ConfigLeaf("list.yaml", list(5000))
 	if hits != 1 || strings.Contains(out, "listedValue1") || !strings.HasSuffix(out, "name: demo\n") {
 		t.Fatalf("hits = %d, end = %q", hits, out[len(out)-60:])
 	}
-	start = time.Now()
-	ConfigLeaf("list.yaml", "a:\n"+strings.Repeat("  kind: Secret\n", 40000))
-	if took := time.Since(start); took > 5*time.Second {
-		t.Fatalf("repeated kind lines took %v", took)
+	requireLinearTime(t, "credential keys", list)
+	requireLinearTime(t, "repeated kind lines", func(n int) string { return "a:\n" + strings.Repeat("  kind: Secret\n", n) })
+}
+
+// requireLinearTime compares two sizes instead of setting a limit in seconds,
+// which a slow machine misses. Eight times the lines take about 8 times as
+// long, and 64 times if the time is quadratic.
+func requireLinearTime(t *testing.T, what string, text func(lines int) string) {
+	t.Helper()
+	best := func(lines int) time.Duration {
+		in, least := text(lines), time.Duration(1<<62)
+		for range 3 {
+			start := time.Now()
+			ConfigLeaf("list.yaml", in)
+			least = min(least, time.Since(start))
+		}
+		return least
+	}
+	small, large := best(2000), best(16000)
+	if large > 24*small {
+		t.Errorf("%s: 2000 lines take %v, 16000 take %v", what, small, large)
 	}
 }
 

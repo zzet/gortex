@@ -472,6 +472,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			ctx = withDiffContextTrimHint(ctx)
 		}
 		ctx = withExplicitBudget(ctx, req)
+		if req.Params.Name == "explore" && explicitBudget(ctx, req) > 0 {
+			ctx = withExploreTaskBudgetMarker(ctx)
+		}
 		if !dedicated {
 			ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
 		}
@@ -631,7 +634,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			isTextReadResp = res != nil && !res.IsError && ((activeWarmView != nil && activeWarmView.textReadResponse) ||
 				((fitReqForWarming.Params.Name == "read_file" || fitReqForWarming.Params.Name == "search_text") &&
 					s.useTextReadFormat(ctx, fitReqForWarming) && looksLikeRenderedTextReadOrSearch(res)))
-			if isTextReadResp {
+			if cappedExploreTaskMarked(ctx) {
+				// Marked capped task: keep the warming envelope typed in
+				// meta instead of wrapping/escaping or merging it into
+				// content, which would break the caller's byte cap.
+				res = mergeResultMeta(res, map[string]any{"warming": env})
+			} else if isTextReadResp {
 				res = decorateTextResultWithWarming(res, env)
 			} else {
 				res = decorateResultWithWarming(res, env)
@@ -737,6 +745,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				res = s.fitToolFreshnessBudgetForServer(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)
+			res = guardExploreTaskExplicitBudget(ctx, req, res)
 		}
 		return res, hErr
 	}))))
@@ -845,6 +854,25 @@ func explicitBudget(ctx context.Context, req mcp.CallToolRequest) int {
 		return recorded
 	}
 	return explicitBudgetFromReq(req)
+}
+
+// exploreTaskBudgetMarkerKey carries the request-local *bool set only by a
+// capped non-localize explore(task) leaf; replays/localize never set it.
+type exploreTaskBudgetMarkerKey struct{}
+
+func withExploreTaskBudgetMarker(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exploreTaskBudgetMarkerKey{}, new(bool))
+}
+
+func markCappedExploreTask(ctx context.Context) {
+	if marker, ok := ctx.Value(exploreTaskBudgetMarkerKey{}).(*bool); ok && marker != nil {
+		*marker = true
+	}
+}
+
+func cappedExploreTaskMarked(ctx context.Context) bool {
+	marker, ok := ctx.Value(exploreTaskBudgetMarkerKey{}).(*bool)
+	return ok && marker != nil && *marker
 }
 
 // ensureExplicitJSONPayload guarantees Content[0] is valid JSON on non-error
@@ -962,6 +990,19 @@ func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *
 	if !hasIgnored && len(excluded) == 0 {
 		return res
 	}
+	if cappedExploreTaskMarked(ctx) && hasIgnored {
+		// Marked capped task: only the ignored-option rider moves to
+		// diagnostics (screened inside attachPendingArgGuardRider);
+		// exclusions below still merge visibly into the JSON body.
+		res = s.attachPendingArgGuardRider(ctx, res)
+		if pending.text == "" {
+			res = appendResultDiagnostics(res, pending.ignored)
+		}
+		hasIgnored = false
+		if len(excluded) == 0 {
+			return res
+		}
+	}
 	text, ok := singleTextContent(res)
 	if !ok || !json.Valid([]byte(text)) {
 		// Defensive fallback if Content[0] is unexpectedly non-JSON.
@@ -985,18 +1026,7 @@ func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *
 			}
 		}
 	}
-	if len(excluded) > 0 {
-		prefixes := make([]string, 0, len(excluded))
-		for _, fence := range excluded {
-			prefixes = append(prefixes, fence.Graph.RepoPrefix)
-		}
-		if _, taken := obj["incomplete"]; !taken {
-			obj["incomplete"] = true
-		}
-		if _, taken := obj["excluded_repositories"]; !taken {
-			obj["excluded_repositories"] = prefixes
-		}
-	}
+	applyBareOwnerExclusionsJSON(obj, excluded)
 	body, err := json.Marshal(obj)
 	if err != nil {
 		return res
@@ -1042,6 +1072,28 @@ func fitExplicitWrappedTextBudget(ctx context.Context, req mcp.CallToolRequest, 
 		return rebuildTextResult(res, string(wrapped))
 	}
 	return res
+}
+
+// guardExploreTaskExplicitBudget refuses a marked capped task reply whose
+// decorated content bytes exceed the caller's cap, at its actual size.
+func guardExploreTaskExplicitBudget(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if res == nil || res.IsError || !cappedExploreTaskMarked(ctx) {
+		return res
+	}
+	budget := explicitBudget(ctx, req)
+	if budget <= 0 {
+		return res
+	}
+	total := 0
+	for _, item := range res.Content {
+		if tc, ok := mcp.AsTextContent(item); ok {
+			total += len(tc.Text)
+		}
+	}
+	if total <= budget {
+		return res
+	}
+	return responseBudgetError(total, budget)
 }
 
 // separateExplicitJSONDiagnostics moves ephemeral appended diagnostic text

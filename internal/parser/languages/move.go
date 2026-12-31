@@ -78,14 +78,7 @@ func (e *MoveExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		add(name, graph.KindType, line, findBlockEnd(lines, line))
 	}
 
-	for _, m := range moveUseRe.FindAllSubmatchIndex(src, -1) {
-		mod := string(src[m[2]:m[3]])
-		line := lineAt(src, m[0])
-		result.Edges = append(result.Edges, &graph.Edge{
-			From: fileNode.ID, To: "unresolved::import::" + mod,
-			Kind: graph.EdgeImports, FilePath: filePath, Line: line,
-		})
-	}
+	result.Edges = append(result.Edges, useImportEdges(filePath, src, moveUseRe)...)
 
 	return result, nil
 }

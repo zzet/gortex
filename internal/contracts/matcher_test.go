@@ -2,6 +2,71 @@ package contracts
 
 import "testing"
 
+func TestMatch_UseClassProviderIsNotAnOrphan(t *testing.T) {
+	reg := NewRegistry()
+	reg.Add(Contract{
+		ID:       "di::IUserRepo",
+		Type:     ContractDI,
+		Role:     RoleProvider,
+		SymbolID: "Program.cs::Composition.Register",
+		FilePath: "Program.cs",
+		Line:     25,
+		Meta: map[string]any{
+			"binding":  "useClass",
+			"useClass": "Program.cs::UserRepo",
+		},
+	})
+	reg.Add(Contract{
+		ID:       "di::Notifier",
+		Type:     ContractDI,
+		Role:     RoleProvider,
+		SymbolID: "src/app.module.ts::AppModule",
+		FilePath: "src/app.module.ts",
+		Meta:     map[string]any{"binding": "useClass"},
+	})
+	reg.Add(Contract{
+		ID:       "di::Clock",
+		Type:     ContractDI,
+		Role:     RoleProvider,
+		SymbolID: "Clocks.java::Clocks.systemClock",
+		FilePath: "Clocks.java",
+		Meta:     map[string]any{"binding": "bean"},
+	})
+	// An explicit token still pairs, and a token with no consumer is still an orphan.
+	reg.Add(Contract{
+		ID:       "di::DATABASE_URL",
+		Type:     ContractDI,
+		Role:     RoleProvider,
+		SymbolID: "src/app.module.ts::AppModule",
+		FilePath: "src/app.module.ts",
+		Meta:     map[string]any{"binding": "useValue"},
+	})
+	reg.Add(Contract{
+		ID:       "di::DATABASE_URL",
+		Type:     ContractDI,
+		Role:     RoleConsumer,
+		SymbolID: "src/db.ts::connect",
+		FilePath: "src/db.ts",
+		Meta:     map[string]any{"via": "@Inject"},
+	})
+	reg.Add(Contract{
+		ID:       "di::UNUSED_TOKEN",
+		Type:     ContractDI,
+		Role:     RoleProvider,
+		SymbolID: "src/app.module.ts::AppModule",
+		FilePath: "src/app.module.ts",
+		Meta:     map[string]any{"binding": "useFactory"},
+	})
+
+	result := Match(reg)
+	if len(result.Matched) != 1 || result.Matched[0].ContractID != "di::DATABASE_URL" {
+		t.Fatalf("explicit @Inject token did not pair: %+v", result.Matched)
+	}
+	if len(result.OrphanProviders) != 1 || result.OrphanProviders[0].ID != "di::UNUSED_TOKEN" {
+		t.Fatalf("orphan providers = %+v, want only di::UNUSED_TOKEN", result.OrphanProviders)
+	}
+}
+
 func TestMatch_ProviderConsumerPairing(t *testing.T) {
 	reg := NewRegistry()
 
