@@ -376,3 +376,100 @@ class Item extends Base {}
 		t.Errorf("javaParentClass(A.Item) = %q, want empty (must not fall through to B.java)", parent)
 	}
 }
+
+func TestJavaAnonymousComparator_StaysUnresolvedAcrossClasses(t *testing.T) {
+	const linkedTreeMap = `package com.google.gson.internal;
+
+import java.util.AbstractMap;
+import java.util.Comparator;
+
+public final class LinkedTreeMap<K, V> extends AbstractMap<K, V> {
+  private static final Comparator<Comparable> NATURAL_ORDER = new Comparator<Comparable>() {
+    @Override
+    public int compare(Comparable a, Comparable b) {
+      return a.compareTo(b);
+    }
+  };
+}
+`
+	const linkedHashTreeMapBoth = `package com.google.gson.internal;
+
+import java.util.AbstractMap;
+import java.util.Comparator;
+
+public final class LinkedHashTreeMap<K, V> extends AbstractMap<K, V> {
+  // Different line number from LinkedTreeMap so both anonymous classes have distinct synthetic names.
+  private static final Comparator<Comparable> NATURAL_ORDER = new Comparator<Comparable>() {
+    @Override
+    public int compare(Comparable a, Comparable b) {
+      return a.compareTo(b);
+    }
+  };
+
+  Comparator<? super K> comparator;
+
+  int find(K key, K nearestKey) {
+    return comparator.compare(key, nearestKey);
+  }
+}
+`
+	const linkedHashTreeMapNoOwnAnon = `package com.google.gson.internal;
+
+import java.util.AbstractMap;
+import java.util.Comparator;
+
+public final class LinkedHashTreeMap<K, V> extends AbstractMap<K, V> {
+  Comparator<? super K> comparator;
+
+  int find(K key, K nearestKey) {
+    return comparator.compare(key, nearestKey);
+  }
+}
+`
+
+	for _, tc := range []struct {
+		name    string
+		lhtmSrc string
+	}{
+		{name: "two_anonymous_comparators", lhtmSrc: linkedHashTreeMapBoth},
+		{name: "single_anonymous_comparator", lhtmSrc: linkedHashTreeMapNoOwnAnon},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ext := languages.NewJavaExtractor()
+			g := graph.New()
+			for file, src := range map[string]string{
+				"com/google/gson/internal/LinkedTreeMap.java":     linkedTreeMap,
+				"com/google/gson/internal/LinkedHashTreeMap.java": tc.lhtmSrc,
+			} {
+				res, err := ext.Extract(file, []byte(src))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, n := range res.Nodes {
+					g.AddNode(n)
+				}
+				for _, e := range res.Edges {
+					g.AddEdge(e)
+				}
+			}
+
+			New(g).ResolveAll()
+			NewCrossRepo(g).ResolveAll()
+
+			callerID := "com/google/gson/internal/LinkedHashTreeMap.java::LinkedHashTreeMap.find"
+			var compareEdges []*graph.Edge
+			for _, e := range g.GetOutEdges(callerID) {
+				if e.Kind == graph.EdgeCalls {
+					compareEdges = append(compareEdges, e)
+				}
+			}
+			if len(compareEdges) != 1 {
+				t.Fatalf("expected exactly 1 call edge from %s, got %d: %+v", callerID, len(compareEdges), compareEdges)
+			}
+			if compareEdges[0].To != "unresolved::*.compare" || compareEdges[0].IsSpeculative() {
+				t.Fatalf("comparator.compare must stay unresolved (non-speculative), got to=%q origin=%q spec=%v",
+					compareEdges[0].To, compareEdges[0].Origin, compareEdges[0].IsSpeculative())
+			}
+		})
+	}
+}

@@ -110,9 +110,43 @@ func javaUnresolvedMemberName(to string) string {
 	return rest
 }
 
+// isJavaAnonymousTypeName reports whether name is a synthetic Java anonymous
+// class name (`Base$anon@<line>`).
+func isJavaAnonymousTypeName(name string) bool {
+	return strings.Contains(name, "$anon@")
+}
+
+// isJavaAnonymousTypeNode reports whether n is a Java anonymous class type node.
+func isJavaAnonymousTypeNode(n *graph.Node) bool {
+	if n == nil || n.Language != "java" {
+		return false
+	}
+	if n.Meta != nil {
+		if anon, ok := n.Meta["anonymous"].(bool); ok && anon {
+			return true
+		}
+		if flavor, ok := n.Meta["type_flavor"].(string); ok && flavor == "anonymous_class" {
+			return true
+		}
+	}
+	return isJavaAnonymousTypeName(n.Name)
+}
+
+// isJavaAnonymousMethod reports whether n is a method declared on a Java
+// anonymous class (`Base$anon@<line>`). An anonymous class is a local inline
+// implementation at a single allocation site and must not be speculatively or
+// locality-bound to unrelated receivers without reachability evidence.
+func isJavaAnonymousMethod(n *graph.Node) bool {
+	if n == nil || n.Language != "java" || n.Kind != graph.KindMethod {
+		return false
+	}
+	return isJavaAnonymousTypeName(nodeReceiverType(n)) ||
+		isJavaAnonymousTypeName(scopeMetaString(n.Meta, MetaScopeClass))
+}
+
 // javaOverrideCandidates filters name-matched nodes to the in-repo Java method
-// definitions, one per declaring type (deduped by receiver), excluding stubs
-// and definitions with no declaring type.
+// definitions, one per declaring type (deduped by receiver), excluding stubs,
+// anonymous class methods, and definitions with no declaring type.
 func javaOverrideCandidates(raw []*graph.Node) []*graph.Node {
 	var out []*graph.Node
 	seen := map[string]bool{}
@@ -121,6 +155,9 @@ func javaOverrideCandidates(raw []*graph.Node) []*graph.Node {
 			continue
 		}
 		if graph.IsStub(n.ID) || graph.IsUnresolvedTarget(n.ID) {
+			continue
+		}
+		if isJavaAnonymousMethod(n) {
 			continue
 		}
 		recv := nodeReceiverType(n)
@@ -204,7 +241,7 @@ func javaTypeAncestors(g graph.Store) map[string]map[string]bool {
 	}
 	for _, kind := range []graph.NodeKind{graph.KindType, graph.KindInterface} {
 		for n := range g.NodesByKind(kind) {
-			if n == nil || n.Language != "java" || n.Name == "" || n.Meta == nil {
+			if n == nil || n.Language != "java" || n.Name == "" || n.Meta == nil || isJavaAnonymousTypeNode(n) {
 				continue
 			}
 			if p, ok := n.Meta[MetaScopeParentClass].(string); ok {

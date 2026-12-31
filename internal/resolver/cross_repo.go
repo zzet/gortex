@@ -2531,7 +2531,8 @@ func (cr *CrossRepoResolver) onlyOwnDeclaration(e *graph.Edge, candidates []*gra
 	}
 	only, overloaded := onlyDeclaration(candidates, func(c *graph.Node) bool {
 		return c.RepoPrefix != caller.RepoPrefix || !slices.Contains(kinds, c.Kind) ||
-			c.Kind == graph.KindMethod && !memberCall && bareCallSkipsMethods(caller.Language)
+			c.Kind == graph.KindMethod && !memberCall && bareCallSkipsMethods(caller.Language) ||
+			isJavaAnonymousMethod(c)
 	})
 	if only == nil {
 		return ""

@@ -8126,6 +8126,13 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		if isCSharpExtension(c) {
 			continue
 		}
+		// Anonymous Java class methods are inline implementations at a single
+		// allocation site; calls from inside the anonymous class already bind
+		// via preferJavaScopeCandidate, so a locality fallback must not guess
+		// them for an unrelated receiver.
+		if isJavaAnonymousMethod(c) {
+			continue
+		}
 		// A member call never locality-binds to the calling method itself:
 		// `x.Foo()` inside Foo is the facade shape wrapping a same-named
 		// member on x, not recursion — self-recursion through `this`
