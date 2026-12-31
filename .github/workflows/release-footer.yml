@@ -1,0 +1,42 @@
+name: Release notes footer
+
+# GoReleaser supplies the initial footer. Maintainers often replace the
+# changelog with a summary of contributions after publishing the release.
+on:
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  footer:
+    if: github.repository == 'zzet/gortex' && !github.event.release.draft
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-footer-${{ github.event.release.id }}
+    steps:
+      - name: Append the sponsor link if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          footer=$(gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/.goreleaser.yml" |
+            yq -er '.release.footer')
+          [[ "$footer" == *'https://github.com/sponsors/zzet?metadata_campaign=gortex_release'* ]]
+
+          # Read the live body so a delayed event cannot restore an older draft.
+          # Keep Markdown and contributor names as data, outside the shell script.
+          release="$repo/releases/$RELEASE_ID"
+          patch=$(gh api "$release" | jq -c --arg footer "$footer" '
+            select(.draft == false and .immutable != true)
+            | (.body // "")
+            | select(test("\\S") and (contains("https://github.com/sponsors/zzet") | not))
+            | {body: (sub("[\\r\\n]+$"; "") + "\n\n" + $footer + "\n")}')
+          if [[ -n "$patch" ]]; then
+            gh api --method PATCH "$release" --input - --silent <<< "$patch"
+          fi
