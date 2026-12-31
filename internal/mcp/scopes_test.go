@@ -53,6 +53,36 @@ func TestSavedScope_FiltersSearchResults(t *testing.T) {
 	require.Contains(t, strings.Join(ids, " "), "AlphaThing")
 }
 
+// TestSaveScope_BracePathsStoredExpanded verifies the brace-aware split
+// in save_scope: commas inside a group or bracket class are not entry
+// separators, brace alternatives are expanded once at save time (so
+// stored paths are plain spellings), and a malformed group refuses.
+func TestSaveScope_BracePathsStoredExpanded(t *testing.T) {
+	t.Setenv("GORTEX_SCOPES_PATH", filepath.Join(tempSidecarDir(t), "scopes.json"))
+	srv, _, _ := newIsolationServer(t)
+	ctx := context.Background()
+
+	save := func(name, paths string) *mcplib.CallToolResult {
+		req := mcplib.CallToolRequest{}
+		req.Params.Name = "save_scope"
+		req.Params.Arguments = map[string]any{"name": name, "repos": "repo-a", "paths": paths}
+		res, err := srv.handleSaveScope(ctx, req)
+		require.NoError(t, err)
+		return res
+	}
+
+	res := save("grouped", "src/{api,web},docs/[a,b]")
+	require.False(t, res.IsError)
+	sc, ok := srv.lookupScope("grouped")
+	require.True(t, ok)
+	require.Equal(t, []string{"docs/[a,b]", "src/api", "src/web"}, sc.Paths)
+
+	res = save("broken", "src/{api,{web}}")
+	require.True(t, res.IsError)
+	_, ok = srv.lookupScope("broken")
+	require.False(t, ok, "a refused save must not persist a scope")
+}
+
 func TestSavedScope_UnknownScopeErrors(t *testing.T) {
 	t.Setenv("GORTEX_SCOPES_PATH", filepath.Join(tempSidecarDir(t), "scopes.json"))
 	srv, _, _ := newIsolationServer(t)

@@ -20,6 +20,19 @@ import (
 // Preset names are deliberately not reserved: a user custom provider of
 // the same name (providers.json or inline `llm.custom`) always wins.
 var gatewayPresets = map[string]CustomProvider{
+	// AI API (https://docs.aiapi.network) serves models from several labs
+	// over the OpenAI Chat Completions API; model ids are bare (list: GET
+	// /v1/models, needs the key). The default model reasons by default, which
+	// can spend the whole 192-token expand budget before any JSON; "none"
+	// turns that off.
+	"aiapi-network": {
+		BaseURL:         "https://api.aiapi.network/v1",
+		Model:           "deepseek-v4.1-flash",
+		APIKeyEnv:       "AI_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// AIGROW (https://aigrow.gg/ai-api/guide) serves Claude, GPT, Gemini,
 	// Grok, Qwen and Kimi models over the OpenAI Chat Completions API with
 	// bare model ids (list with prices: GET /v1/models, no key needed). The

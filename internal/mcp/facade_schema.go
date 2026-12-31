@@ -239,6 +239,19 @@ func facadePublicCapabilitySchema(
 		if changeSelectorReaches(spec, "repo", legacyProperties) && !slices.Contains(legacyRequired, "path") {
 			putPath(facadePublicPath{container: "target", field: "repo"}, facadeTargetProperties()["repo"])
 		}
+		if spec.Operation == "contract" {
+			// The target.symbols probe lowers to legacy source=symbols and
+			// would otherwise claim (and hide) this discriminator.
+			if _, declaresSource := legacyProperties["source"]; declaresSource {
+				sourcePath := facadePublicPath{container: "source", field: "source"}
+				putPath(sourcePath, map[string]any{
+					"type":        "string",
+					"enum":        []string{"auto", "edit", "diff", "symbols", "ranges"},
+					"description": "Change source. Non-symbol calls must set it explicitly (ranges/edit/diff); auto/symbols without target symbols is rejected. Example: {\"operation\":\"contract\",\"source\":{\"source\":\"ranges\",\"path\":\"a.go\"},\"options\":{\"start_line\":2,\"end_line\":3}}.",
+				})
+				addLegacyPath("source", sourcePath)
+			}
+		}
 	}
 
 	// Every remaining captured field is still public, but only through a stable
@@ -270,12 +283,34 @@ func facadePublicCapabilitySchema(
 		if spec.Facade == "search" && spec.Operation == "text" {
 			putPath(facadePublicPath{container: "output", field: "max_bytes"}, map[string]any{
 				"type":        "number",
-				"description": "Cap response size in bytes; 0 disables the display byte cap.",
+				"description": maxBytesParamDescription,
 			})
 		}
 		putPath(facadePublicPath{container: "output", field: "max_tokens"}, map[string]any{
 			"type":        "number",
 			"description": tokenBudgetParamDescription,
+		})
+	}
+	// explore.task renders prose by default and a structured envelope only
+	// for explicit JSON, so it advertises text/json rather than the full
+	// format set. Its JSON envelope also honors the shared fields filter.
+	if spec.Facade == "explore" && spec.Operation == "task" {
+		putPath(facadePublicPath{container: "output", field: "format"}, map[string]any{
+			"type":        "string",
+			"enum":        []string{"json", "text"},
+			"description": "Output format: text (default prose) or json (structured envelope).",
+		})
+		putPath(facadePublicPath{container: "output", field: "max_bytes"}, map[string]any{
+			"type":        "number",
+			"description": maxBytesParamDescription,
+		})
+		putPath(facadePublicPath{container: "output", field: "max_tokens"}, map[string]any{
+			"type":        "number",
+			"description": tokenBudgetParamDescription,
+		})
+		putPath(facadePublicPath{container: "output", field: "fields"}, map[string]any{
+			"type":        "string",
+			"description": "Comma-separated envelope fields to keep; applies only with format:json.",
 		})
 	}
 

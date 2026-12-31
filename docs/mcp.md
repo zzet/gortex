@@ -291,7 +291,7 @@ For legacy presets, `tool_profile` and `tools_search` are always kept. The compa
 
 ### Search paths
 
-For `search.text`, `search.symbols` and `search.files`, `options.path` accepts comma-separated alternatives relative to the repository root. A literal file or directory selects that path and its descendants. Wildcards use the same rules as `search.files`'s `glob` and `fidelity_globs`:
+For `search.text`, `search.symbols` and `search.files`, `options.path` accepts comma-separated alternatives relative to the repository root; flat `{a,b}` groups expand (no brace escapes; at most 64 per pattern and 256 paths in total), while comma-free groups such as `{id}` stay literal. In a comma list, `a{b.go,c.go` is an unclosed group and is refused. A literal file or directory selects that path and its descendants. Wildcards use the same rules as `search.files`'s `glob` and `fidelity_globs`:
 
 - `*_test.go` matches basenames at any depth. `internal/analysis/*_test.go` selects direct children, and `internal/analysis/**/*_test.go` includes nested directories.
 - `*` and `?` stay within a segment. A whole `**` spans zero or more segments. Both `internal/*` and `internal/**` select the entire subtree.
@@ -389,7 +389,7 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 
 **Prompt-injection screening.** Every tool call is screened by middleware that scans arguments and result text for injection patterns. On a hit it attaches a non-blocking `_meta.gortex_security` advisory — the call still succeeds and the result body is never mutated. Disable with `GORTEX_MCP_SANITIZE=0`.
 
-**Unknown-option guard.** Tools published with a closed schema (`additionalProperties: false`) enforce it at dispatch. By default an unknown option still executes the call and the result carries an `_ignored_options` rider naming the unknown keys and the valid ones — the self-correct signal for a mistyped or hallucinated option (#597). `GORTEX_TOOL_ARG_GUARD=reject` upgrades that to a refusal before the handler runs; `GORTEX_TOOL_ARG_GUARD=0` / `false` / `off` / `no` disables enforcement. Response-shaping keys generic layers honor on any tool (`format`, `fields`, `max_bytes`, `max_tokens`, `cursor`) are always accepted, and facade tools are exempt — their compatibility wrappers deliberately take legacy call shapes.
+**Unknown-option guard.** Tools published with a closed schema (`additionalProperties: false`) enforce it at dispatch. By default an unknown option still executes the call and the result carries an `_ignored_options` rider naming the unknown keys and the valid ones — the self-correct signal for a mistyped or hallucinated option (#597). `GORTEX_TOOL_ARG_GUARD=reject` upgrades that to a refusal before the handler runs; `GORTEX_TOOL_ARG_GUARD=0` / `false` / `off` / `no` disables enforcement. Response-shaping keys generic layers honor on any tool (`format`, `fields`, `max_bytes`, `max_tokens`, `cursor`) are always accepted. Facade tools keep open schemas, so their dispatcher applies the same guard per operation: `read(operation:"file", options:{line_range:…})` names `options.line_range` and lists the options `read.file` takes. Aliases and legacy call shapes that reach the handler are accepted, and a value the operation fixes itself (`keep` on `change.simulate`) is reported when the caller asks for a different one. Unknown `search` fields, repository selectors and `target` / `to` selectors are refused in every mode.
 
 ## Core navigation
 

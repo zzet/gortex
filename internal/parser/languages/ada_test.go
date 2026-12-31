@@ -170,3 +170,29 @@ func TestAdaExtractor_PrivatePackageAndStartLine(t *testing.T) {
 		assert.Equal(t, 3, line, name)
 	}
 }
+
+func TestAdaExtractor_RenamedPackageIsNoPackage(t *testing.T) {
+	src := []byte(`with Ada.Text_IO;
+package Shapes is
+   package IO renames Ada.Text_IO;
+   package
+     Fmt --float output
+     renames Ada.Float_Text_IO;
+   PACKAGE Upper RENAMES Ada.Characters.Handling;
+   package Ints is new Ada.Containers.Vectors (Positive, Integer);
+   package Renames is
+      type Id is range 1 .. 9;
+   end Renames;
+   X : constant String := "package Fake renames Y;";
+end Shapes;
+`)
+	res, err := NewAdaExtractor().Extract("shapes.ads", src)
+	require.NoError(t, err)
+	var names []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindType {
+			names = append(names, n.Name)
+		}
+	}
+	assert.ElementsMatch(t, []string{"Shapes", "Ints", "Renames", "Id"}, names)
+}

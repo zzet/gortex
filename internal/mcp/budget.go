@@ -29,6 +29,10 @@ const avgBytesPerToken = respbudget.AvgBytesPerToken
 // Centralised so the wording stays consistent across the registry.
 const tokenBudgetParamDescription = "Cap response tokens. Tighter of max_tokens/max_bytes wins (~3.5 bytes/token); 0 opts out."
 
+// maxBytesParamDescription is the canonical description string for the
+// `max_bytes` parameter, shared by the capability schemas that advertise it.
+const maxBytesParamDescription = "Cap response size in bytes; 0 disables the display byte cap."
+
 // tokensToBytes converts a token budget into a byte cap; see
 // respbudget.TokensToBytes for the ratio's calibration notes.
 func tokensToBytes(maxTokens int) int {
