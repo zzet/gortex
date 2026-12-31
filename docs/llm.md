@@ -232,6 +232,8 @@ Hopscotch also serves embeddings through the same base URL and key. Pass `--embe
 
 The `aiapi-network`, `atmorouter`, `cheapaimodel`, `flatkey`, `haryai`, `impact-relay`, `notholy`, `quicksilverpro`, `scrokroad`, `teamorouter` and `voight` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
 
+For `quicksilverpro`, `reasoning_effort: none` was verified with the default model, `deepseek-v4.1-flash-1214`. Other models may need a different setting: `glm-5.4` and `gpt-6.2-sol`, for example, reject `none` with HTTP 400 and accept `low`. When you change `GORTEX_LLM_MODEL`, set `GORTEX_LLM_EFFORT` to a value that model supports.
+
 When `llm.provider` names `X`, gortex resolves it in this order: a true built-in provider `X` → your custom provider `X` (global `providers.json`, the opt-in repo-local one, or inline `llm.custom.X`) → the preset `X`. Your own entry always wins over a same-named preset, as a whole — no preset field leaks into it. `GORTEX_LLM_MODEL` / `GORTEX_LLM_EFFORT` apply on top of whichever entry is resolved.
 
 To customise a preset, copy it into your own entry and override fields:
