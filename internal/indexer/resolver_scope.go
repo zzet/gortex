@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -80,6 +81,36 @@ func (b *reparsePendingEnrichmentBatch) recordDeferredResolverEvidence(
 	for _, path := range files {
 		b.deferredResolverFiles[path] = struct{}{}
 	}
+}
+
+// recordDeferredCarryOverFiles files the unchanged re-export readers of one
+// structural chunk. Like the other evidence, a path recorded by an earlier
+// chunk keeps that chunk's verdict, so call it before
+// recordDeferredResolverEvidence records the chunk's files.
+func (b *reparsePendingEnrichmentBatch) recordDeferredCarryOverFiles(enabled bool, paths []string) {
+	if b == nil || !enabled {
+		return
+	}
+	for _, path := range paths {
+		if _, recorded := b.deferredResolverFiles[path]; recorded {
+			continue
+		}
+		if b.deferredCarryOverFiles == nil {
+			b.deferredCarryOverFiles = make(map[string]struct{}, len(paths))
+		}
+		b.deferredCarryOverFiles[path] = struct{}{}
+	}
+}
+
+// takeDeferredCarryOverFiles hands the recorded carry-over files to one
+// catch-up and forgets them.
+func (b *reparsePendingEnrichmentBatch) takeDeferredCarryOverFiles() []string {
+	if b == nil || len(b.deferredCarryOverFiles) == 0 {
+		return nil
+	}
+	paths := slices.Sorted(maps.Keys(b.deferredCarryOverFiles))
+	b.deferredCarryOverFiles = nil
+	return paths
 }
 
 // noteDeletedNames keeps the names that a Rust file declared which the batch deletes.
@@ -274,6 +305,7 @@ func (idx *Indexer) resolveWithDeferredEvidence(batch *reparsePendingEnrichmentB
 		idx.resolver.SetPriorBindings(bindings)
 		defer idx.resolver.SetPriorBindings(nil)
 	}
+	carryOver := batch.takeDeferredCarryOverFiles()
 	prior, priorPending := batch.takeDeferredResolverEvidence()
 	if idx == nil || idx.resolver == nil || (prior == nil && priorPending == nil) {
 		resolve()
@@ -281,9 +313,11 @@ func (idx *Indexer) resolveWithDeferredEvidence(batch *reparsePendingEnrichmentB
 	}
 	idx.resolver.SetPriorDeclarations(prior)
 	idx.resolver.SetIncrementalSkip(priorPending)
+	idx.resolver.SetCarryOverFiles(carryOver)
 	defer func() {
 		idx.resolver.SetPriorDeclarations(nil)
 		idx.resolver.SetIncrementalSkip(nil)
+		idx.resolver.SetCarryOverFiles(nil)
 	}()
 	resolve()
 }

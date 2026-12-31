@@ -65,7 +65,10 @@ type incrementalBatchStage struct {
 	// save parked or woke: it keeps its reuse, but carries no prior binding
 	// by position on them (stagePriorBindings).
 	pythonReexportLines map[pythonReexportSite]struct{}
-	priorPending        []*graph.Edge
+	// pythonReexportUnchanged marks such a reader read with the bytes it was
+	// indexed with: its open references stay as they were (SetCarryOverFiles).
+	pythonReexportUnchanged bool
+	priorPending            []*graph.Edge
 	// rustMount records prior Rust #[path] mount edges observed in this
 	// stage's prior out-edges during the capture read.
 	rustMount bool
@@ -1228,6 +1231,7 @@ func (idx *Indexer) commitIncrementalStages(
 		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, added.owners)
 		if drop := idx.pythonReexportRereadDropFor(stage.absPath, extractionEdges(stage.result)); drop != nil {
 			stage.pythonReexportLines = drop.lines
+			stage.pythonReexportUnchanged = idx.IndexedContentMatches(stage.relPath, stage.src)
 			drop.apply(stage.reuse)
 			stage.priorPending = pendingWithoutAddedNames(stage.priorPending, drop.pendingNames())
 		}
@@ -1890,6 +1894,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.observeIncrementalCatchup("resolve", paths)
 		idx.resolver.SetIncrementalSkip(priorPending)
 		idx.resolver.SetPriorDeclarations(markerBatch.withDeletedNames(stagePriorDeclarations(stages)))
+		idx.resolver.SetCarryOverFiles(pythonReexportUnchangedReaders(stages))
 		idx.resolver.SetPriorCSharpPartials(priorPartials)
 		if markerBatch != nil {
 			idx.resolver.SetPriorParentBindings(markerBatch.priorParentBindings)
@@ -1902,6 +1907,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		markerBatch.recordResolveStats(stats)
 		rebound = idx.reboundFactFiles(stats)
 		idx.resolver.SetIncrementalSkip(nil)
+		idx.resolver.SetCarryOverFiles(nil)
 		idx.resolver.SetPriorDeclarations(nil)
 		idx.resolver.SetPriorParentBindings(nil)
 		idx.resolver.SetPriorCSharpPartials(nil)
@@ -1932,6 +1938,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		if markerBatch != nil && len(priorPartials) > 0 {
 			markerBatch.priorCSharpPartials = append(markerBatch.priorCSharpPartials, priorPartials...)
 		}
+		markerBatch.recordDeferredCarryOverFiles(idx.resolver.EvidenceScoping(), pythonReexportUnchangedReaders(stages))
 		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), paths, stagePriorDeclarations(stages), priorPending)
 	}
 
@@ -4226,4 +4233,16 @@ func (idx *Indexer) clearIncrementalContent(graphPaths []string) {
 	for _, graphPath := range graphPaths {
 		_ = searcher.WipeContentFile(graphPath)
 	}
+}
+
+// pythonReexportUnchangedReaders lists the stages read again only as readers
+// of a changed re-export, with unchanged bytes.
+func pythonReexportUnchangedReaders(stages []*incrementalBatchStage) []string {
+	var paths []string
+	for _, stage := range stages {
+		if stage != nil && stage.pythonReexportUnchanged {
+			paths = append(paths, stage.graphPath)
+		}
+	}
+	return paths
 }

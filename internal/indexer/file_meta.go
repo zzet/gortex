@@ -414,6 +414,10 @@ type reparsePendingEnrichmentBatch struct {
 	// First structural observation is independent of declaration eligibility:
 	// a C# visibility change or an empty pending set must still mark the file.
 	deferredResolverFiles map[string]struct{}
+	// deferredCarryOverFiles are the recorded files staged only as unchanged
+	// readers of a changed re-export (pythonReexportUnchangedReaders), for the
+	// catch-up's SetCarryOverFiles.
+	deferredCarryOverFiles map[string]struct{}
 	// deferredPriorBindings are the forward leg's carried bindings
 	// (edit_delta_prior_bindings.go); dropped when the batch deletes files.
 	deferredPriorBindings map[string]resolver.PriorBinding
