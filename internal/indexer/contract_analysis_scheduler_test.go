@@ -1039,14 +1039,20 @@ func TestContractSchedulerNewSequenceRetainsSuccessfulContinuation(t *testing.T)
 func TestContractSchedulerReportsABuildFromScratch(t *testing.T) {
 	p := newSchedulerProbe(t, nil)
 	p.hold("a/@k")
+	var build *contractBuildCount
 	p.c.run = func(job *contractAnalysisJob) string {
-		job.delta.build.total.Store(3844)
-		job.delta.countBuilt(1200)
+		build = job.delta.build
 		return p.run(job)
 	}
 	a := p.schedule("", []string{"a"}, "a", "k")
 	require.Zero(t, p.c.Status(a.Actor).RetryAfter, "no job has ended yet: nothing is known of how long one takes")
 	p.waitStarts(1)
+	status := p.c.Status(a.Actor)
+	require.NotNil(t, status.Build, "a first build, its files not counted yet")
+	require.Zero(t, status.Build.Total)
+	require.Zero(t, status.RetryAfter)
+	build.total.Store(3844)
+	build.done.Store(1200)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
 	status, err := p.c.WaitActor(ctx, a.Actor, a.ArrivalSeq)

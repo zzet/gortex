@@ -573,7 +573,9 @@ func (s *Server) openContractConsumerTargets(ctx context.Context, selected *grap
 // hint when the scheduler gave one.
 func contractWaitRefusal(err error, waited indexer.ContractActorStatus) *mcp.CallToolResult {
 	message := "graph.contracts did not become complete within this request: " + err.Error()
-	if build := waited.Build; build != nil {
+	if build := waited.Build; build != nil && build.Total == 0 {
+		message += fmt.Sprintf("; contracts have been building in the background for %s, retry once that is done", build.Elapsed.Round(time.Second))
+	} else if build != nil {
 		message += fmt.Sprintf("; contracts are being built from scratch in the background: %d of %d files read after %s, retry once that is done",
 			build.Done, build.Total, build.Elapsed.Round(time.Second))
 	} else if waited.RetryAfter > 0 {

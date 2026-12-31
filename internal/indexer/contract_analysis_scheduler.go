@@ -238,12 +238,14 @@ type ContractActorStatus struct {
 	Stalled        bool
 	// RetryAfter is about how long a job takes, zero while that isn't known.
 	RetryAfter time.Duration
-	// Build is set while the actor's contracts are built from scratch.
+	// Build is set while the actor's contracts are built from scratch, or for
+	// the first time.
 	Build *ContractBuildProgress
 }
 
 // ContractBuildProgress is how far a build of every file's contracts is: how
-// long ago it started, and the files read out of all of them.
+// long ago it started, and the files read out of all of them. Total is zero
+// while the files aren't counted yet.
 type ContractBuildProgress struct {
 	Elapsed     time.Duration
 	Done, Total int
@@ -966,12 +968,12 @@ func (c *ContractAnalysisCoordinator) Status(actor ContractActor) ContractActorS
 }
 
 // statusLocked is an actor's state at seq, without how seq resolved. The mean
-// job says nothing of a build from scratch, nor does the default before any
+// job says nothing of such a build, nor does the default before any
 // job ended: neither gets a retry hint.
 func (c *ContractAnalysisCoordinator) statusLocked(a *contractActor, seq uint64) ContractActorStatus {
 	status := ContractActorStatus{Seq: seq, State: a.state.String(), FillCheckpoint: a.fillCheckpoint, Stalled: a.stalled.cycles > 0}
 	if a.build != nil {
-		if total := a.build.total.Load(); total > 0 {
+		if total := a.build.total.Load(); total > 0 || a.lastPublished.seq == 0 {
 			status.Build = &ContractBuildProgress{Elapsed: c.now().Sub(a.buildStartedAt), Done: int(min(a.build.done.Load(), total)), Total: int(total)}
 		}
 	}

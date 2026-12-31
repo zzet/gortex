@@ -916,20 +916,35 @@ func TestContractReadsWaitOnlyForTheirOwnSessionsEdit(t *testing.T) {
 	}
 }
 
-// TestContractConsumerSaysABuildFromScratchIsRunning: a call refused during
-// the first build gets its progress and no retry time, which would be a guess.
+// TestContractConsumerSaysABuildFromScratchIsRunning: a routes call refused
+// during the first build gets its progress and no retry time, which would be a
+// guess. The same call succeeds once the build is published.
 func TestContractConsumerSaysABuildFromScratchIsRunning(t *testing.T) {
 	f := newContractConsumerFixture(t)
+	build := &indexer.ContractBuildProgress{Elapsed: 130 * time.Second}
 	fake := &contractRuntimeFake{t: t, schedule: scheduledAt(1), waitActor: func(ctx context.Context, _ indexer.ContractActor, seq uint64) (indexer.ContractActorStatus, error) {
 		<-ctx.Done()
-		return indexer.ContractActorStatus{Seq: seq, Build: &indexer.ContractBuildProgress{Elapsed: 130 * time.Second, Done: 1200, Total: 3844}}, ctx.Err()
+		return indexer.ContractActorStatus{Seq: seq, Build: build, RetryAfter: time.Second}, ctx.Err()
 	}}
 	f.srv.SetContractAnalysisRuntime(fake.runtime())
-	result, err := f.strictList(t.Context(), time.Second)
-	require.NoError(t, err)
-	require.True(t, result.IsError)
-	text := viewResultText(t, result)
-	require.Contains(t, text, "required_capability_incomplete")
-	require.Contains(t, text, "built from scratch in the background: 1200 of 3844 files read after 2m10s")
-	require.NotContains(t, text, "retry after")
+	routes := func(wait time.Duration) (bool, string) {
+		result, err := f.request(t.Context(), "analyze", map[string]any{"kind": "routes", "format": "json", "wait_deadline": time.Now().Add(wait).Format(time.RFC3339Nano)}, f.srv.handleAnalyze)
+		require.NoError(t, err)
+		return result.IsError, viewResultText(t, result)
+	}
+	refused := func(want string) {
+		isError, text := routes(time.Second)
+		require.True(t, isError, text)
+		require.Contains(t, text, "required_capability_incomplete")
+		require.Contains(t, text, want)
+		require.NotContains(t, text, "retry after")
+	}
+	refused("contracts have been building in the background for 2m10s, retry once that is done")
+	build.Done, build.Total = 1200, 3844
+	refused("built from scratch in the background: 1200 of 3844 files read after 2m10s")
+
+	f.publish(t, nil, "", "/after")
+	isError, text := routes(5 * time.Second)
+	require.False(t, isError, text)
+	require.Contains(t, text, `"state":"complete"`)
 }
