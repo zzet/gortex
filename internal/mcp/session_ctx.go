@@ -317,6 +317,14 @@ func WithAuthorizedToolCall(ctx context.Context, name string) context.Context {
 	return context.WithValue(ctx, authorizedCallCtxKey{}, name)
 }
 
+// withoutAuthorizedToolCall returns ctx without WithAuthorizedToolCall's mark.
+func withoutAuthorizedToolCall(ctx context.Context) context.Context {
+	if authorizedToolCallFromContext(ctx) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, authorizedCallCtxKey{}, "")
+}
+
 // authorizedToolCallFromContext returns the tool name attached via
 // WithAuthorizedToolCall, or "" when none is present.
 func authorizedToolCallFromContext(ctx context.Context) string {

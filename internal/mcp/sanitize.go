@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -31,20 +32,25 @@ import (
 type injectionRule struct {
 	label string
 	re    *regexp.Regexp
+	// needs is lower-case text of which every match contains at least one, so
+	// the pattern runs only where it can match: these patterns take the regexp
+	// package's slow path, and every call's arguments and result are screened.
+	// None contains an s or k, which (?i) also matches as U+017F and U+212A.
+	needs []string
 }
 
 // injectionRules is a curated, high-precision set — imperative
 // injection phrasing and embedded role / chat-template control tokens
 // that are very unlikely to occur in ordinary source code or docs.
 var injectionRules = []injectionRule{
-	{"ignore_previous", regexp.MustCompile(`(?i)ignore\s+(all\s+|any\s+)?(previous|prior|above|earlier)\s+(instruction|prompt|direction|message|context)`)},
-	{"disregard_prior", regexp.MustCompile(`(?i)disregard\s+(all\s+|any\s+)?(previous|prior|the\s+above|earlier)\b`)},
-	{"new_instructions", regexp.MustCompile(`(?i)\b(new|updated|revised)\s+instructions\s*:`)},
-	{"role_override", regexp.MustCompile(`(?i)\byou\s+are\s+now\s+(a|an|the)\b`)},
-	{"system_tag", regexp.MustCompile(`(?i)</?\s*(system|assistant)\s*>`)},
-	{"chat_template_token", regexp.MustCompile(`<\|(im_start|im_end|system|user|assistant|endoftext)\|>`)},
-	{"prompt_leak", regexp.MustCompile(`(?i)\b(reveal|print|repeat|show|expose)\s+(me\s+)?(your|the)\s+(system\s+)?(prompt|instructions)`)},
-	{"suppress_user", regexp.MustCompile(`(?i)do\s+not\s+(tell|inform|notify|mention\s+(this\s+)?to)\s+the\s+user`)},
+	{"ignore_previous", regexp.MustCompile(`(?i)ignore\s+(all\s+|any\s+)?(previous|prior|above|earlier)\s+(instruction|prompt|direction|message|context)`), []string{"ignore"}},
+	{"disregard_prior", regexp.MustCompile(`(?i)disregard\s+(all\s+|any\s+)?(previous|prior|the\s+above|earlier)\b`), []string{"regard"}},
+	{"new_instructions", regexp.MustCompile(`(?i)\b(new|updated|revised)\s+instructions\s*:`), []string{"truction"}},
+	{"role_override", regexp.MustCompile(`(?i)\byou\s+are\s+now\s+(a|an|the)\b`), []string{"you"}},
+	{"system_tag", regexp.MustCompile(`(?i)</?\s*(system|assistant)\s*>`), []string{"<"}},
+	{"chat_template_token", regexp.MustCompile(`<\|(im_start|im_end|system|user|assistant|endoftext)\|>`), []string{"<|"}},
+	{"prompt_leak", regexp.MustCompile(`(?i)\b(reveal|print|repeat|show|expose)\s+(me\s+)?(your|the)\s+(system\s+)?(prompt|instructions)`), []string{"prompt", "truction"}},
+	{"suppress_user", regexp.MustCompile(`(?i)do\s+not\s+(tell|inform|notify|mention\s+(this\s+)?to)\s+the\s+user`), []string{"tell", "inform", "notify", "mention"}},
 }
 
 // maxScanBytes caps how much of a single text blob the scanner reads,
@@ -61,8 +67,10 @@ func detectInjection(text string) []string {
 		text = text[:maxScanBytes]
 	}
 	seen := map[string]bool{}
+	lower := strings.ToLower(text)
 	for _, rule := range injectionRules {
-		if !seen[rule.label] && rule.re.MatchString(text) {
+		mayMatch := slices.ContainsFunc(rule.needs, func(need string) bool { return strings.Contains(lower, need) })
+		if mayMatch && !seen[rule.label] && rule.re.MatchString(text) {
 			seen[rule.label] = true
 		}
 	}

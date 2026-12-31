@@ -191,11 +191,22 @@ func (s *Server) batchProjectionResponse(receipt batchTransactionReceipt) batchP
 	if receipt.Status != "committed" || receipt.DiskStatus != "committed" {
 		return response
 	}
-	for _, file := range receipt.Files {
+	// A pending edit's caller polls this reply, and the files of one batch
+	// mostly share their directories: resolve each directory once.
+	var keys pathkey.MutationKeyBatch
+	fileKeys := make([]string, len(receipt.Files))
+	for i, file := range receipt.Files {
+		fileKeys[i] = keys.Key(file.Path)
+	}
+	if !keys.Validate() {
+		for i, file := range receipt.Files {
+			fileKeys[i] = pathkey.MutationKey(file.Path)
+		}
+	}
+	for i, file := range receipt.Files {
 		view := batchProjectionFileView{Path: file.Path, ContentSHA256: file.AfterSHA256,
 			FileView: mutationFileView{State: "unavailable", Reason: "projection_not_live", DeltaState: "unavailable", DeltaReason: "projection_not_live", SyntaxHealth: fileViewSyntaxHealth{State: "unknown"}}}
-		key := pathkey.MutationKey(file.Path)
-		entry := pendingFileProjections.snap.Load().entries[key]
+		entry := pendingFileProjections.snap.Load().entries[fileKeys[i]]
 		if response.CommitSeq != 0 && entry != nil && entry.commitSeq == response.CommitSeq &&
 			entry.contentSHA256 == file.AfterSHA256 && entry.tombstone == file.AfterAbsent && liveProjectionForAcknowledgement(entry) {
 			view.ReadbackExact, view.FileView = true, fileViewForEntry(entry)

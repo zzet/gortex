@@ -44,7 +44,9 @@ func (c *CheckoutCoordinator) leaveLaneForCommitPass(ctx context.Context, base p
 	stay := func() {}
 	lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
 	yield, _ := ctx.Value(buildCommitPointKey{}).(*backgroundLaneYield)
-	if lane == nil || lane.detached || yield == nil || c.commitPassInLane || typecheckRepairFrom(ctx) != nil || !c.builder.Semantic.CommittedPassLeavesRoom() {
+	// A promoted cycle also carries a yield for its eventual route flip,
+	// but its current turn is interactive and must not queue to come back.
+	if lane == nil || lane.detached || yield == nil || c.commitPassInLane || typecheckRepairFrom(ctx) != nil || c.gate.heldInteractive() || !c.builder.Semantic.CommittedPassLeavesRoom() {
 		return nil, stay, nil
 	}
 	ancestry, immutable := captureCommitAncestry(c.store, reader)

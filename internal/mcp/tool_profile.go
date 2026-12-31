@@ -146,13 +146,36 @@ func (s *Server) sessionToolBlocked(ctx context.Context, p *toolPolicy, name str
 	return s.sessionHostContext(ctx).excluded[name]
 }
 
+// sessionToolLive answers for one tool what registeredToolNames and
+// sessionLiveToolNames answer for all of them. Every tool call asks, so it runs
+// the tools/list filter over this tool alone. The deferred catalogue is read
+// before the registered tools for the reason registeredToolNames gives.
+func (s *Server) sessionToolLive(ctx context.Context, name string) (registered, live bool) {
+	if s.lazy != nil {
+		_, registered = s.lazy.DeferredTool(name)
+	}
+	var tools []mcp.Tool
+	if entry := s.mcpServer.GetTool(name); entry != nil {
+		registered = true
+		tools = append(tools, entry.Tool)
+	}
+	if !registered {
+		return false, false
+	}
+	// An authorized call is let through the filter unseen; this asks what the
+	// filter itself says.
+	tools = s.toolSurfaceFilter(withoutAuthorizedToolCall(ctx), tools)
+	return true, slices.ContainsFunc(tools, func(tool mcp.Tool) bool { return tool.Name == name })
+}
+
 // sessionToolStatus classifies name against the effective surface for ctx,
 // rather than the process-global registration split.
 func (s *Server) sessionToolStatus(ctx context.Context, name string) string {
-	if !slices.Contains(s.registeredToolNames(), name) {
+	registered, live := s.sessionToolLive(ctx, name)
+	if !registered {
 		return "absent"
 	}
-	if slices.Contains(s.sessionLiveToolNames(ctx), name) {
+	if live {
 		return "live"
 	}
 	if s.sessionToolBlocked(ctx, s.effectiveSessionPolicy(ctx), name) {

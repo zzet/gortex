@@ -821,6 +821,11 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
+If a linked worktree's route moves while its batch is being prepared, the batch
+is refused with `view_read_only`, exactly as if it had moved before admission.
+No file was changed and the transaction is not recorded, so send the identical
+request again, with the same `transaction_id` if you set one.
+
 Clients can request `commit_evidence: "v1"` or `commit_evidence: "v2"` on
 `edit.batch` or `batch_edit`. Check the advertised enum first. Only the original committing
 invocation receives `result._meta["gortex/commit_evidence"]`, even when graph
@@ -1406,7 +1411,7 @@ Selector and freshness behavior depends on whether the request needs source byte
 | Same dedicated/base graph read | `require_fresh:true`, without `require_exact` | On a watched checkout, callers, usages, impact and symbol search wait for the pending edits in their scope, up to `wait_deadline`. Once those are published they answer, with `fresh:true` when the graph stayed current during the read; at the deadline they refuse and name the pending files. Reads without such a wait answer with `fresh:false` and `fresh_reason:committed_base_advance_unimplemented`. |
 | Same dedicated/base graph read | Both `require_fresh:true` and `require_exact:true` | Refuses with `capability_unavailable`, preserving `committed_base_advance_unimplemented`; no fallback is served. A later `wait_deadline` cannot advance this committed base; remove `require_exact` to keep the wait for pending edits. |
 | Dedicated checkout selected as `worktree`, by checkout ID or absolute root path, without a ready automatic route; graph read | With or without strict freshness | Refuses with `capability_unavailable`. Use `view:{kind:"base",graph_id:"<dedicated-graph-id>"}` to read its indexed graph without `require_fresh`, or select an automatic checkout for a fresh working-copy graph. No build token or retry hint is advertised. |
-| Automatic checkout selected as `worktree`; graph read | Strict selection while the route is pending | Activates its coordinator and returns `view_building`. A missing route or `coordinator_live:false` alone does not establish an unsupported capability. |
+| Automatic checkout selected as `worktree`; graph read | Strict selection while the route is pending | Activates its coordinator and returns `view_building`. While other worktree builds are queued, that answer is held back for up to 250 ms, and the read is answered if the route becomes ready in that time. A missing route or `coordinator_live:false` alone does not establish an unsupported capability. |
 | Automatic checkout; graph read | `require_fresh:true` | Waits for publication up to `wait_deadline`; a successful exact answer reads the published route. Without `require_exact`, an unfresh answer remains labelled; with it, transient failures retain their specific refusal codes and reasons. |
 | Supported source-only file read, including `read` operation `file` through an explicit dedicated worktree selector | With or without strict freshness | Proves the bytes it serves independently of graph publication. `freshness_scope:file` and `fresh:true` certify only those bytes; inspect `graph_freshness` before relying on relationships. |
 | File read with a nonempty `context.keep`, or explicit graph capability requirements | With strict freshness | Uses graph selection and freshness rules above; a dedicated checkout's unsupported graph request remains `capability_unavailable`. |

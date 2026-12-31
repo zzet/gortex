@@ -5,6 +5,8 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -103,4 +105,50 @@ func clip(s string) string {
 		return s
 	}
 	return strings.TrimSpace(s[:400]) + "…"
+}
+
+// Every tool call asks for one tool's status, which is answered without building
+// the session's whole surface. The answer has to be the one that surface gives.
+func TestSessionToolStatusMatchesTheWholeSurface(t *testing.T) {
+	for _, tc := range []struct {
+		preset, mode string
+		planning     bool
+	}{
+		{preset: FacadeSurfaceVersion, mode: "hide"},
+		{preset: FacadeSurfaceVersion, mode: "hide", planning: true},
+		{preset: "core", mode: "defer"},
+		{preset: "core", mode: "hide", planning: true},
+		{preset: "nav", mode: "hide"},
+		{preset: "agent", mode: "defer"},
+		{preset: "full", mode: "defer"},
+	} {
+		t.Run(fmt.Sprintf("%s %s planning=%t", tc.preset, tc.mode, tc.planning), func(t *testing.T) {
+			srv, _ := setupTestServer(t)
+			const sessionID = "one_status"
+			srv.NoteSessionToolPolicy(sessionID, tc.preset, tc.mode)
+			ctx := WithSessionID(t.Context(), sessionID)
+			if tc.planning {
+				srv.sessionFor(ctx).planningMode = true
+				require.True(t, srv.editingToolsHidden(ctx))
+			}
+			srv.EnsureToolPromoted("export_context")
+
+			live := srv.sessionLiveToolNames(ctx)
+			require.NotEmpty(t, live)
+			policy := srv.effectiveSessionPolicy(ctx)
+			for _, name := range append(srv.registeredToolNames(), "no_such_tool") {
+				want := "deferred"
+				switch {
+				case name == "no_such_tool":
+					want = "absent"
+				case slices.Contains(live, name):
+					want = "live"
+				case srv.sessionToolBlocked(ctx, policy, name):
+					want = "blocked"
+				}
+				require.Equal(t, want, srv.sessionToolStatus(ctx, name), name)
+				require.Equal(t, want, srv.sessionToolStatus(WithAuthorizedToolCall(ctx, name), name), "authorized %s", name)
+			}
+		})
+	}
 }

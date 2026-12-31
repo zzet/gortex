@@ -451,6 +451,9 @@ type Server struct {
 	// mutationRouteWaitEntered observes a real pending source-mutation route
 	// after selection and before polling. Nil outside deterministic tests.
 	mutationRouteWaitEntered func(context.Context)
+	// routeBuildContended replaces CheckoutLifecycle.RouteBuildContended in
+	// tests.
+	routeBuildContended func(checkoutID string) bool
 	// freshnessWaitHook runs each time a freshness wait found its scope still
 	// pending, just before it waits for the next poll. Tests publish the change
 	// there, once the call is waiting. Nil in production.

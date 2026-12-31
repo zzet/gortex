@@ -33,6 +33,7 @@ var nonSourceWriters = map[string]string{
 	"Server.writeBatchBackups":    "writes before-images in the batch transaction directory",
 	"Server.preparePhysicalBatch": "creates the physical batch transaction directory",
 	"Server.batchDurability":      "selects the durable source primitive",
+	"Server.forgetBatchJournal":   "removes the journal of a batch transaction that wrote nothing",
 	"Server.cleanupBatchBackups":  "removes transaction backups only",
 	"symbolPageStorage.close":     "symbol page spill directory",
 	"symbolPageStorage.spill":     "symbol page spill directory",
