@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -59,10 +60,9 @@ type LeidenOptions struct {
 	// follow-up rather than shipped partially.
 }
 
-// defaultLeidenOptions returns the options that reproduce the
-// historical Leiden behaviour exactly: γ = 1.0 (a no-op multiply on
-// the penalty term, so the partition is bit-identical to the
-// pre-resolution implementation).
+// defaultLeidenOptions returns the default options (γ = 1.0). The same
+// graph produces the same partition on every run, and γ = 1.0 matches
+// DetectCommunitiesLeiden.
 func defaultLeidenOptions() LeidenOptions {
 	return LeidenOptions{Resolution: 1.0}
 }
@@ -78,8 +78,9 @@ func (o LeidenOptions) resolution() float64 {
 
 // DetectCommunitiesLeidenWith runs the Leiden pipeline with explicit
 // options (resolution γ). Passing defaultLeidenOptions() — or an
-// options value whose Resolution is 1.0 — yields a partition that is
-// byte-identical to DetectCommunitiesLeiden.
+// options value whose Resolution is 1.0 — matches
+// DetectCommunitiesLeiden, and the same graph yields the same
+// partition on every run.
 func DetectCommunitiesLeidenWith(g graph.Store, opts LeidenOptions) *CommunityResult {
 	result, _ := detectCommunitiesLeidenRaw(g, opts, nil)
 	return result
@@ -181,7 +182,7 @@ func detectCommunitiesLeidenRaw(g graph.Store, opts LeidenOptions, pace *Pace) (
 // Returns the final node → community map.
 func leidenFastLocalMoves(
 	nodeIDs []string,
-	neighbors map[string]map[string]float64,
+	neighbors map[string][]leidenNeighbor,
 	degree map[string]float64,
 	totalWeight float64,
 	initial map[string]string,
@@ -217,23 +218,29 @@ func leidenFastLocalMoves(
 		delete(inQueue, id)
 
 		currentComm := comm[id]
+		// Sum in the neighbour order fixed when the graph was built.
+		// Map order would make a fractional-weight sum differ between
+		// runs, and a tie would then go either way (#3564).
 		commWeights := make(map[string]float64)
-		for nbr, w := range neighbors[id] {
-			commWeights[comm[nbr]] += w
+		var selfLoop float64
+		for _, e := range neighbors[id] {
+			commWeights[comm[e.id]] += e.weight
+			// Subtract the self-loop (one direction) since it shouldn't
+			// participate in the move calculation — it stays with the node.
+			if e.id == id {
+				selfLoop = e.weight
+			}
 		}
 		ki := degree[id]
-		kiIn := commWeights[currentComm]
-		// Subtract the self-loop (one direction) since it shouldn't
-		// participate in the move calculation — it stays with the node.
-		if loop, ok := neighbors[id][id]; ok {
-			kiIn -= loop
-		}
+		kiIn := commWeights[currentComm] - selfLoop
 		// γ (resolution) scales the expected-edges (null-model) penalty
 		// only; the actual-edges terms (kiIn, wc) are untouched. With
-		// resolution == 1.0 the multiply is the IEEE-754 identity, so
-		// the default partition is bit-identical to the unscaled form.
+		// resolution == 1.0 the multiply is the IEEE-754 identity.
 		removeDelta := kiIn - resolution*((sigmaTot[currentComm]-ki)*ki/(2*totalWeight))
 
+		// Highest gain wins; equal gains break to the smallest
+		// community id without allocating or sorting a slice.
+		// bestComm != currentComm keeps a zero-gain tie in place.
 		bestComm := currentComm
 		bestGain := 0.0
 		for c, wc := range commWeights {
@@ -241,7 +248,7 @@ func leidenFastLocalMoves(
 				continue
 			}
 			gain := wc - resolution*(sigmaTot[c]*ki/(2*totalWeight)) - removeDelta
-			if gain > bestGain {
+			if gain > bestGain || (gain == bestGain && bestComm != currentComm && c < bestComm) {
 				bestGain = gain
 				bestComm = c
 			}
@@ -265,16 +272,14 @@ func leidenFastLocalMoves(
 		commMembers[bestComm][id] = true
 		sigmaTot[bestComm] += ki
 
-		// Wake up any neighbour that isn't already queued — their
-		// modularity-best community might have changed.
-		for nbr := range neighbors[id] {
-			if nbr == id {
+		// Wake neighbours in the fixed order. Map order here would
+		// change every later move even after ties are broken (#3564).
+		for _, e := range neighbors[id] {
+			if e.id == id || inQueue[e.id] {
 				continue
 			}
-			if !inQueue[nbr] {
-				queue = append(queue, nbr)
-				inQueue[nbr] = true
-			}
+			queue = append(queue, e.id)
+			inQueue[e.id] = true
 		}
 	}
 
@@ -292,7 +297,7 @@ func leidenFastLocalMoves(
 // construction (we only look at intra-community edges).
 func leidenRefine(
 	comm map[string]string,
-	neighbors map[string]map[string]float64,
+	neighbors map[string][]leidenNeighbor,
 	degree map[string]float64,
 	resolution float64,
 	pace *Pace,
@@ -314,19 +319,19 @@ func leidenRefine(
 		for _, id := range members {
 			memberSet[id] = true
 		}
-		// Induced sub-graph: edges from `members` to `members`.
-		subNbrs := make(map[string]map[string]float64, len(members))
+		// Induced sub-graph: edges from `members` to `members`,
+		// kept in the parent graph's fixed neighbour order.
+		subNbrs := make(map[string][]leidenNeighbor, len(members))
 		subDeg := make(map[string]float64, len(members))
 		var subTotal float64
 		for _, id := range members {
-			subNbrs[id] = make(map[string]float64)
-			for nbr, w := range neighbors[id] {
-				if !memberSet[nbr] {
+			for _, e := range neighbors[id] {
+				if !memberSet[e.id] {
 					continue
 				}
-				subNbrs[id][nbr] = w
-				subDeg[id] += w
-				subTotal += w
+				subNbrs[id] = append(subNbrs[id], e)
+				subDeg[id] += e.weight
+				subTotal += e.weight
 			}
 		}
 		subTotal /= 2
@@ -387,12 +392,12 @@ func leidenAggregate(
 	nodes []string,
 	comm map[string]string,
 	refined map[string]string,
-	neighbors map[string]map[string]float64,
+	neighbors map[string][]leidenNeighbor,
 	pace *Pace,
 ) (
 	newNodes []string,
 	newComm map[string]string,
-	newNbrs map[string]map[string]float64,
+	newNbrs map[string][]leidenNeighbor,
 	newDeg map[string]float64,
 	newTotal float64,
 ) {
@@ -417,26 +422,43 @@ func leidenAggregate(
 		newComm[r] = comm[members[0]]
 	}
 
-	// Aggregate edge weights.
-	newNbrs = make(map[string]map[string]float64, len(newNodes))
+	// Aggregate edge weights in the fixed neighbour order, so a
+	// fractional sum lands on the same value every run (#3564).
+	aggNbrs := make(map[string]map[string]float64, len(newNodes))
 	newDeg = make(map[string]float64, len(newNodes))
-	for src, srcNbrs := range neighbors {
+	for _, src := range nodes {
 		pace.Tick()
 		srcMeta := refined[src]
 		if _, ok := metaSet[srcMeta]; !ok {
 			continue
 		}
-		if newNbrs[srcMeta] == nil {
-			newNbrs[srcMeta] = make(map[string]float64)
+		if aggNbrs[srcMeta] == nil {
+			aggNbrs[srcMeta] = make(map[string]float64)
 		}
-		for dst, w := range srcNbrs {
-			dstMeta := refined[dst]
-			newNbrs[srcMeta][dstMeta] += w
-			newDeg[srcMeta] += w
+		for _, e := range neighbors[src] {
+			dstMeta := refined[e.id]
+			aggNbrs[srcMeta][dstMeta] += e.weight
+			newDeg[srcMeta] += e.weight
 		}
 	}
-	for _, w := range newDeg {
-		newTotal += w
+	newNbrs = make(map[string][]leidenNeighbor, len(aggNbrs))
+	for _, meta := range newNodes {
+		nbrs := aggNbrs[meta]
+		if len(nbrs) == 0 {
+			continue
+		}
+		list := make([]leidenNeighbor, 0, len(nbrs))
+		for nbr, w := range nbrs {
+			list = append(list, leidenNeighbor{id: nbr, weight: w})
+		}
+		sort.Slice(list, func(i, j int) bool {
+			return list[i].id < list[j].id
+		})
+		newNbrs[meta] = list
+		delete(aggNbrs, meta)
+	}
+	for _, meta := range newNodes {
+		newTotal += newDeg[meta]
 	}
 	newTotal /= 2
 
@@ -450,7 +472,7 @@ func leidenAggregate(
 func buildCommunityResult(
 	g graph.Store,
 	finalComm map[string]string,
-	neighbors map[string]map[string]float64,
+	neighbors map[string][]leidenNeighbor,
 	totalWeight float64,
 	degree map[string]float64,
 	pace *Pace,
@@ -512,8 +534,8 @@ func buildCommunityResult(
 			Members:  members,
 			Files:    files,
 			Size:     len(members),
-			Cohesion: computeCohesion(members, neighbors),
-			Hub:      findHub(members, nodeMap, neighbors),
+			Cohesion: computeCohesionSorted(members, neighbors),
+			Hub:      findHubSorted(members, nodeMap, neighbors),
 		}
 		result.Communities = append(result.Communities, c)
 	}
@@ -525,8 +547,75 @@ func buildCommunityResult(
 	})
 
 	// Modularity over original graph using final partition.
-	result.Modularity = computeModularity(finalComm, neighbors, degree, totalWeight)
+	result.Modularity = computeModularitySorted(finalComm, neighbors, degree, totalWeight)
 	return result
+}
+
+func findHubSorted(members []string, nodeMap map[string]*graph.Node, neighbors map[string][]leidenNeighbor) string {
+	if len(members) == 0 {
+		return ""
+	}
+	memberSet := make(map[string]bool, len(members))
+	for _, m := range members {
+		memberSet[m] = true
+	}
+	var hubID string
+	var hubDeg float64
+	for _, m := range members {
+		var deg float64
+		for _, e := range neighbors[m] {
+			if memberSet[e.id] {
+				deg += e.weight
+			}
+		}
+		if deg > hubDeg || (deg == hubDeg && hubID == "") || (deg == hubDeg && m < hubID) {
+			hubDeg = deg
+			hubID = m
+		}
+	}
+	if hubID == "" {
+		return ""
+	}
+	n := nodeMap[hubID]
+	if n == nil {
+		return ""
+	}
+	return n.Name
+}
+
+func computeCohesionSorted(members []string, neighbors map[string][]leidenNeighbor) float64 {
+	memberSet := make(map[string]bool, len(members))
+	for _, m := range members {
+		memberSet[m] = true
+	}
+	var internal, total float64
+	for _, m := range members {
+		for _, e := range neighbors[m] {
+			total += e.weight
+			if memberSet[e.id] {
+				internal += e.weight
+			}
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	return math.Round(internal/total*100) / 100
+}
+
+func computeModularitySorted(comm map[string]string, neighbors map[string][]leidenNeighbor, degree map[string]float64, totalWeight float64) float64 {
+	if totalWeight == 0 {
+		return 0
+	}
+	var q float64
+	for i, ci := range comm {
+		for _, e := range neighbors[i] {
+			if comm[e.id] == ci {
+				q += e.weight - degree[i]*degree[e.id]/(2*totalWeight)
+			}
+		}
+	}
+	return math.Round(q/(2*totalWeight)*1000) / 1000
 }
 
 func sortedKeys(m map[string]bool) []string {
