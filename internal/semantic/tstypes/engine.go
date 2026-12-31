@@ -1,6 +1,7 @@
 package tstypes
 
 import (
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -1869,6 +1870,34 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 			return true
 		}
 	}
+	// Open calls of one name on one line share a row (graph.CoReceiversMeta).
+	// When this call is one of a row's merged calls, it leaves the row for a
+	// row of its own, bound here, and the open row keeps the others, as a line
+	// without the merge stores them: binding the shared row would drop them.
+	if cf.recvIdent != "" && target.ID != caller.ID {
+		for _, e := range outs {
+			if e.Kind != graph.EdgeCalls || e.Line != cf.line || !isStubTarget(e.To) || !trailingNameMatches(e.To, cf.method) {
+				continue
+			}
+			entry, ok := takeMergedCall(e, cf.recvIdent)
+			if !ok {
+				continue
+			}
+			a.persistEdgeRow(e)
+			bound := a.addASTEdgeThrough(caller.ID, target.ID, graph.EdgeCalls, e.FilePath, cf.line, strategy, confidence, through)
+			if bound.Meta == nil {
+				bound.Meta = make(map[string]any, len(entry))
+			}
+			for k, v := range entry {
+				if _, set := bound.Meta[k]; !set {
+					bound.Meta[k] = v
+				}
+			}
+			a.persistEdgeRow(bound)
+			res.EdgesAdded++
+			return true
+		}
+	}
 	// A line can hold calls of this name on other receivers. The row whose
 	// receiver is this call's own is its row, ahead of the first by order.
 	if cf.recvIdent != "" {
@@ -1905,6 +1934,47 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 		return true
 	}
 	return false
+}
+
+// takeMergedCall takes the call on receiver recv out of e, an open row that
+// shares its key with other calls (graph.CoReceiversMeta), and returns that
+// call's metadata. The row keeps the others: when the call was the row's own,
+// the first listed call becomes the row's own. A row without a list, or
+// without such a call, is left alone. e's Meta is replaced, not mutated.
+func takeMergedCall(e *graph.Edge, recv string) (map[string]any, bool) {
+	entries := graph.CoReceivers(e)
+	if len(entries) == 0 {
+		return nil, false
+	}
+	rest := func(list []map[string]any) map[string]any {
+		meta := maps.Clone(list[0])
+		if meta == nil {
+			meta = make(map[string]any, 1)
+		}
+		if len(list) > 1 {
+			meta[graph.CoReceiversMeta] = slices.Clone(list[1:])
+		}
+		return meta
+	}
+	if name, _ := e.Meta["receiver_name"].(string); name == recv {
+		own := maps.Clone(e.Meta)
+		delete(own, graph.CoReceiversMeta)
+		e.Meta = rest(entries)
+		return own, true
+	}
+	for k, entry := range entries {
+		if name, _ := entry["receiver_name"].(string); name != recv {
+			continue
+		}
+		meta := maps.Clone(e.Meta)
+		delete(meta, graph.CoReceiversMeta)
+		if others := append(slices.Clone(entries[:k]), entries[k+1:]...); len(others) > 0 {
+			meta[graph.CoReceiversMeta] = others
+		}
+		e.Meta = meta
+		return entry, true
+	}
+	return nil, false
 }
 
 // takeOwnReceiver returns the row of the call the fact is about, given e,

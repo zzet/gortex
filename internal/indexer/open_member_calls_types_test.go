@@ -90,3 +90,68 @@ func openMemberCallsTypeAnalysisCase(t *testing.T, line string) {
 	save(p + "AnnotationUtilsTest.java")
 	check("caller saved")
 }
+
+// A static call shares its line with instance calls of the same name, one of
+// them on a library type, nested in its argument (`ExceptionUtils.getCause(
+// cause.getCause().getCause())` beside `cause.getCause()`). The two open
+// calls share a row: the type analysis links the static call on a row of its
+// own, and the library call keeps the open row, in either argument order, in
+// the index and after a save of the caller or the callee.
+func TestOpenMemberCallsTypeAnalysisLinksTheStaticCallBesideNestedCalls(t *testing.T) {
+	for name, line := range map[string]string{
+		"instance call first": "assertSame(cause.getCause(), ExceptionUtils.getCause(cause.getCause().getCause()));",
+		"static call first":   "assertSame(ExceptionUtils.getCause(cause.getCause().getCause()), cause.getCause());",
+	} {
+		t.Run(name, func(t *testing.T) { openMemberCallsNestedStaticCase(t, line) })
+	}
+}
+
+func openMemberCallsNestedStaticCase(t *testing.T, line string) {
+	const p = "src/org/x/"
+	const callee = "package org.x;\n\npublic class ExceptionUtils {\n    public static Throwable getCause(final Throwable throwable) {\n        return null;\n    }\n\n    public static Throwable getCause(final Throwable throwable, String[] methodNames) {\n        return null;\n    }\n}\n"
+	test := "package org.x;\n\npublic class ExceptionUtilsTest {\n" +
+		"    private static final class NestableException extends Exception {\n        @Override\n        public synchronized Throwable getCause() {\n            return null;\n        }\n    }\n\n" +
+		"    private static final class ExceptionWithCause extends Exception {\n        @Override\n        public synchronized Throwable getCause() {\n            return null;\n        }\n    }\n\n" +
+		"    private ExceptionWithCause cause;\n\n" +
+		"    void t() {\n        " + line + "\n    }\n\n" +
+		"    static void assertSame(Object a, Object b) {}\n}\n"
+	dir := t.TempDir()
+	writeFileMk(t, filepath.Join(dir, p+"ExceptionUtils.java"), callee)
+	writeFileMk(t, filepath.Join(dir, p+"ExceptionUtilsTest.java"), test)
+	idx := typedIndex(t, dir)
+	const caller = p + "ExceptionUtilsTest.java::ExceptionUtilsTest.t"
+	check := func(step string) {
+		t.Helper()
+		var static, instance, open *graph.Edge
+		for _, e := range idx.graph.GetOutEdges(caller) {
+			if e.Kind != graph.EdgeCalls || e.Line != 21 {
+				continue
+			}
+			switch {
+			case e.To == p+"ExceptionUtils.java::ExceptionUtils.getCause":
+				static = e
+			case e.To == p+"ExceptionUtilsTest.java::ExceptionWithCause.getCause":
+				instance = e
+			case graph.IsUnresolvedTarget(e.To):
+				open = e
+			}
+		}
+		require.NotNil(t, static, "%s: the static call is linked", step)
+		require.Equal(t, "ExceptionUtils", static.Meta["receiver_name"], "%s: by its own receiver", step)
+		require.Nil(t, static.Meta["receiver_type"], "%s: not another call's", step)
+		require.NotNil(t, instance, "%s: the typed instance call is linked", step)
+		require.NotNil(t, open, "%s: the library call stays open", step)
+		require.Equal(t, "Throwable", open.Meta["receiver_type"], "%s: on its own row", step)
+		require.Nil(t, graph.CoReceivers(open), "%s: with no other call left on it", step)
+	}
+	save := func(rel, body string) {
+		writeFileMk(t, filepath.Join(dir, rel), body+"// saved\n")
+		_, err := idx.IncrementalReindexPaths(dir, []string{rel})
+		require.NoError(t, err)
+	}
+	check("index")
+	save(p+"ExceptionUtilsTest.java", test)
+	check("caller saved")
+	save(p+"ExceptionUtils.java", callee)
+	check("callee saved")
+}
