@@ -676,6 +676,43 @@ func (l *GenerationLayer) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph
 	return out
 }
 
+// GetReceiverMutationOutEdgesByNodeIDs forwards un-preloaded layer reads to
+// handle's compact ReceiverMutationReader while preserving serveEdges masking.
+func (l *GenerationLayer) GetReceiverMutationOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	if len(ids) == 0 {
+		return nil
+	}
+	var batch map[string][]*graph.Edge
+	rows := l.preloadedRows()
+	switch {
+	case rows != nil:
+		batch = rows.outBatch
+	case !l.noEdgeRows():
+		if fast, ok := any(l.handle).(graph.ReceiverMutationReader); ok {
+			batch = fast.GetReceiverMutationOutEdgesByNodeIDs(ids)
+		} else {
+			batch = l.handle.GetOutEdgesByNodeIDs(ids)
+		}
+	}
+	out := make(map[string][]*graph.Edge, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+		if rows != nil {
+			out[id] = l.copyServedEdges(batch[id])
+			continue
+		}
+		out[id] = l.serveEdges(batch[id])
+	}
+	return out
+}
+
 // Nodes iterates every node the generation carries.
 func (l *GenerationLayer) Nodes() iter.Seq[*graph.Node] {
 	return func(yield func(*graph.Node) bool) {

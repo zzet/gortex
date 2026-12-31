@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -100,11 +101,25 @@ func (c *composedMutationReader) GetNodesByIDs(ids []string) map[string]*graph.N
 	}
 	if len(missing) > 0 {
 		inLayer := c.layer.GetNodesByIDs(missing)
-		inBase := lowerLayerReader(c.lower.base).GetNodesByIDs(missing)
+		var baseMissing []string
 		for _, id := range missing {
-			if inLayer[id] != nil {
+			if layerNode := inLayer[id]; layerNode != nil {
 				c.inLayer[id] = true
+				if c.isSuperseded(layerNode) && strings.HasPrefix(id, layerNode.FilePath+"::") {
+					c.resolved[id] = layerNode
+					if layerNode.Kind == graph.KindMethod {
+						c.methodDirs[nodePackageDir(layerNode.ID)] = struct{}{}
+					}
+					continue
+				}
 			}
+			baseMissing = append(baseMissing, id)
+		}
+		var inBase map[string]*graph.Node
+		if len(baseMissing) > 0 {
+			inBase = receiverMutationNodes(lowerLayerReader(c.lower.base), baseMissing)
+		}
+		for _, id := range baseMissing {
 			if baseNode := inBase[id]; baseNode != nil && !c.isSuperseded(baseNode) {
 				c.resolved[id] = baseNode
 				c.fromBase[id] = true
@@ -152,7 +167,7 @@ func (c *composedMutationReader) GetOutEdgesByNodeIDs(ids []string) map[string][
 
 	var layerOut map[string][]*graph.Edge
 	if len(layerIDs) > 0 {
-		layerOut = c.layer.GetOutEdgesByNodeIDs(layerIDs)
+		layerOut = filterReceiverMutationEdges(c.layer.GetOutEdgesByNodeIDs(layerIDs))
 	}
 	out := make(map[string][]*graph.Edge, len(ids))
 	for _, id := range layerIDs {
@@ -164,7 +179,7 @@ func (c *composedMutationReader) GetOutEdgesByNodeIDs(ids []string) map[string][
 		return out
 	}
 
-	baseOut := graph.OutEdgesByNodeIDsOfKinds(lowerLayerReader(c.lower.base), baseIDs, []graph.EdgeKind{graph.EdgeCalls, graph.EdgeWrites})
+	baseOut := receiverMutationOutEdges(lowerLayerReader(c.lower.base), baseIDs)
 	var targetIDs []string
 	for _, id := range baseIDs {
 		for _, e := range baseOut[id] {
@@ -182,9 +197,43 @@ func (c *composedMutationReader) GetOutEdgesByNodeIDs(ids []string) map[string][
 			targetIDs = append(targetIDs, e.To)
 		}
 	}
-	liveTargets := c.GetNodesByIDs(targetIDs)
+	var liveTargets map[string]*graph.Node
+	if len(targetIDs) > 0 {
+		liveTargets = c.GetNodesByIDs(targetIDs)
+	}
 	for _, id := range baseIDs {
 		out[id] = mergeUnchangedOutEdges(baseOut[id], layerOut[id], c.lower.superseded, liveTargets)
+	}
+	return out
+}
+
+func receiverMutationNodes(r graph.Reader, ids []string) map[string]*graph.Node {
+	if fast, ok := r.(graph.ReceiverMutationReader); ok {
+		return fast.GetReceiverMutationNodesByIDs(ids)
+	}
+	return r.GetNodesByIDs(ids)
+}
+
+func receiverMutationOutEdges(r graph.Reader, ids []string) map[string][]*graph.Edge {
+	if fast, ok := r.(graph.ReceiverMutationReader); ok {
+		return fast.GetReceiverMutationOutEdgesByNodeIDs(ids)
+	}
+	return filterReceiverMutationEdges(graph.OutEdgesByNodeIDsOfKinds(r, ids, []graph.EdgeKind{graph.EdgeCalls, graph.EdgeWrites}))
+}
+
+func filterReceiverMutationEdges(in map[string][]*graph.Edge) map[string][]*graph.Edge {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string][]*graph.Edge, len(in))
+	for id, edges := range in {
+		var kept []*graph.Edge
+		for _, e := range edges {
+			if e != nil && (e.Kind == graph.EdgeWrites || isReceiverCallEdge(e)) {
+				kept = append(kept, e)
+			}
+		}
+		out[id] = kept
 	}
 	return out
 }
@@ -305,8 +354,8 @@ func (c *composedMutationReader) FindNodesByNamesInRepo(names []string, repoPref
 	}
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
-	// Hydrate Meta["receiver"] because declaration visits only promise light rows.
-	for _, node := range reader.GetNodesByIDs(ids) {
+	// Hydrate Meta["receiver"] without decoding full node metadata.
+	for _, node := range receiverMutationNodes(reader, ids) {
 		if node == nil || node.Kind != graph.KindField || c.isSuperseded(node) {
 			continue
 		}

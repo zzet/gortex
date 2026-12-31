@@ -339,8 +339,8 @@ func TestComposedMutationReaderEdgeCases(t *testing.T) {
 		lower := &lowerLayerMutations{ctx: context.Background(), base: commitLayerBase{Reader: base}, repo: "repo"}
 		comp := lower.compose(graph.New(), nil)
 		got := comp.GetOutEdgesByNodeIDs([]string{caller.ID})
-		if len(got[caller.ID]) != 3 {
-			t.Fatalf("got %d edges, want 3", len(got[caller.ID]))
+		if len(got[caller.ID]) != 2 {
+			t.Fatalf("got %d edges, want 2 (receiver calls only)", len(got[caller.ID]))
 		}
 		fetched := make(map[string]bool, len(base.getIDs))
 		for _, id := range base.getIDs {
@@ -352,6 +352,30 @@ func TestComposedMutationReaderEdgeCases(t *testing.T) {
 		for _, want := range []string{recvTarget.ID, recvFieldTarget.ID} {
 			if !fetched[want] {
 				t.Fatalf("GetNodesByIDs skipped receiver target %s (all: %v)", want, base.getIDs)
+			}
+		}
+	})
+
+	t.Run("GetNodesByIDs skips base lookup for superseded layer nodes", func(t *testing.T) {
+		changed := &graph.Node{ID: "repo/pkg/a.go::S.A", Kind: graph.KindMethod, FilePath: "repo/pkg/a.go", Meta: map[string]any{"receiver": "S"}}
+		unchanged := &graph.Node{ID: "repo/pkg/b.go::S.B", Kind: graph.KindMethod, FilePath: "repo/pkg/b.go", Meta: map[string]any{"receiver": "S"}}
+		layer := graph.New()
+		layer.AddNode(changed)
+		base := &stubFieldDeclReader{nodes: map[string]*graph.Node{changed.ID: changed, unchanged.ID: unchanged}}
+		lower := &lowerLayerMutations{
+			ctx:        context.Background(),
+			base:       commitLayerBase{Reader: base},
+			repo:       "repo",
+			superseded: map[string]struct{}{"repo/pkg/a.go": {}},
+		}
+		comp := lower.compose(layer, nil)
+		got := comp.GetNodesByIDs([]string{changed.ID, unchanged.ID})
+		if got[changed.ID] == nil || got[unchanged.ID] == nil {
+			t.Fatalf("got %v, want both nodes", got)
+		}
+		for _, id := range base.getIDs {
+			if id == changed.ID {
+				t.Fatalf("base GetNodesByIDs unexpectedly fetched superseded node %s", changed.ID)
 			}
 		}
 	})
