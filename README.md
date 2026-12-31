@@ -213,6 +213,8 @@ and cover the infrastructure behind our benchmarks, automated testing, and relea
 
 [♥ Sponsor Gortex on GitHub](https://github.com/sponsors/zzet?metadata_campaign=gortex_readme)
 
+[![Gortex sponsors](https://zzet-sponsor-credits.devtuckso.workers.dev/readme.svg)](https://zzet-sponsor-credits.devtuckso.workers.dev/readme)
+
 ## License
 
 Apache License 2.0. See [LICENSE.md](LICENSE.md). Copyright 2024-2026 Andrey Kumanyaev <me@zzet.org>.
