@@ -34,7 +34,7 @@ func (e *SASExtractor) Language() string     { return "sas" }
 func (e *SASExtractor) Extensions() []string { return []string{".sas"} }
 
 func (e *SASExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	src = sasBlankComments(src)
+	src, code := sasBlankText(src)
 	lines := strings.Split(string(src), "\n")
 	result := &parser.ExtractionResult{}
 
@@ -103,7 +103,7 @@ func (e *SASExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	}
 
 	funcRanges := buildFuncRanges(result)
-	for _, m := range sasCallRe.FindAllSubmatchIndex(src, -1) {
+	for _, m := range sasCallRe.FindAllSubmatchIndex(code, -1) {
 		name := string(src[m[2]:m[3]])
 		if isSASMacroKeyword(name) {
 			continue
@@ -122,12 +122,16 @@ func (e *SASExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	return result, nil
 }
 
-// sasBlankComments returns src with comments replaced by spaces, line breaks
-// kept: `/* ... */` anywhere outside a string, `* ... ;` where a statement can
+// sasBlankText returns src with comments replaced by spaces, line breaks kept:
+// `/* ... */` anywhere outside a string, `* ... ;` where a statement can
 // start, and `%* ... ;`. A string is only followed to the end of its line, so
 // that a lone apostrophe in data lines does not swallow the rest of the file.
-func sasBlankComments(src []byte) []byte {
-	out := append([]byte(nil), src...)
+//
+// code is the same text without the content of single-quoted strings, where SAS
+// calls no macro. A quote marked as text, as in `%str(%'%name%')`, opens none.
+func sasBlankText(src []byte) (out, code []byte) {
+	out = append(out, src...)
+	var literals [][2]int
 	blankTo := func(i int, end string) int {
 		stop := len(src)
 		if n := bytes.Index(src[i:], []byte(end)); n >= 0 {
@@ -152,8 +156,14 @@ func sasBlankComments(src []byte) []byte {
 			i = blankTo(i, ";")
 			statementStart = true
 			continue
+		case (c == '\'' || c == '"') && i > 0 && src[i-1] == '%':
+			statementStart = false
 		case c == '\'' || c == '"':
+			open := i
 			for i++; i < len(src) && src[i] != c && src[i] != '\n'; i++ {
+			}
+			if c == '\'' && i < len(src) && src[i] == c {
+				literals = append(literals, [2]int{open + 1, i})
 			}
 			statementStart = false
 		case c == ';':
@@ -163,7 +173,13 @@ func sasBlankComments(src []byte) []byte {
 		}
 		i++
 	}
-	return out
+	code = append(code, out...)
+	for _, l := range literals {
+		for i := l[0]; i < l[1]; i++ {
+			code[i] = ' '
+		}
+	}
+	return out, code
 }
 
 // isSASMacroKeyword reports whether %name is a statement or function of the

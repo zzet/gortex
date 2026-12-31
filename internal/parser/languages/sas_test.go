@@ -135,6 +135,24 @@ func TestSASExtractor_MacroCalls(t *testing.T) {
 `))
 }
 
+func TestSASExtractor_CallsInStrings(t *testing.T) {
+	assert.Equal(t, []string{
+		"print 1-10",
+		"print -> bare@2", "print -> double@3", "print -> nested@5",
+		"print -> after@6", "print -> marked@7", "print -> data@8",
+	}, sasFacts(t, `proc print data=a;
+  %bare;
+  title "double %double;";
+  title 'literal %helper; "%helper;"';
+  title "it's 'nested %nested;'";
+  title 'it''s %helper(1);'; %after;
+  title %str(%'%marked;%');
+  x = don't %data;
+  y = '100%';
+run;
+`))
+}
+
 func TestSASExtractor_UnfinishedText(t *testing.T) {
 	for _, tail := range []string{"/*", "/* x", "* x", "%* x", "'x", `"`, "/", "%", "*"} {
 		assert.Equal(t, []string{"a 1-2"}, sasFacts(t, "data a;\nrun; "+tail), tail)
