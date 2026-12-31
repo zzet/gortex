@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sort"
@@ -107,7 +108,14 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 		if rows[i].Method != rows[j].Method {
 			return rows[i].Method < rows[j].Method
 		}
-		return rows[i].Handler < rows[j].Handler
+		if rows[i].Handler != rows[j].Handler {
+			return rows[i].Handler < rows[j].Handler
+		}
+		// One order for every call: a cursor counts rows.
+		if rows[i].File != rows[j].File {
+			return rows[i].File < rows[j].File
+		}
+		return rows[i].Line < rows[j].Line
 	})
 	// A zero-row answer here is ambiguous: this repository may register no
 	// routes, or its contract tier may never have been built (a lost index
@@ -119,12 +127,24 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 	if len(rows) == 0 {
 		unbuilt = s.contractTierUnbuiltRepos(ctx, repoAllowFromContext(ctx))
 	}
+	// The page asked for: limit rows from the cursor, or all that is left.
+	total := len(rows)
+	offset := min(max(0, decodeCursor(req.GetString("cursor", ""))), total)
+	end := total
+	if limit := req.GetInt("limit", 0); limit > 0 && limit < total-offset {
+		end = offset + limit
+	}
+	rows = rows[offset:end]
+	nextCursor := ""
+	if end < total {
+		nextCursor = encodeCursor(end)
+	}
 	if s.isGCX(ctx, req) {
 		items := make([]routeItem, 0, len(rows))
 		for _, r := range rows {
 			items = append(items, routeItem(*r))
 		}
-		res, err := s.gcxResponseWithBudget(req)(encodeAnalyze("routes", items))
+		res, err := s.gcxRoutesPage(req, items, offset, total)
 		if err == nil {
 			stampContractTierCaveat(res, unbuilt)
 		}
@@ -135,8 +155,11 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 		for _, r := range rows {
 			fmt.Fprintf(&b, "%s %-6s %s  →  %s  (%s:%d)\n", r.Kind, r.Method, r.Path, r.Handler, r.File, r.Line)
 		}
-		if len(rows) == 0 {
+		if total == 0 {
 			b.WriteString("no routes\n")
+		}
+		if nextCursor != "" {
+			fmt.Fprintf(&b, "... truncated (%d total, next_cursor=%s)\n", total, nextCursor)
 		}
 		if len(unbuilt) > 0 {
 			b.WriteString(contractTierCaveatLine(unbuilt))
@@ -144,13 +167,51 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 		return mcp.NewToolResultText(b.String()), nil
 	}
 	payload := map[string]any{
-		"routes": rows,
-		"total":  len(rows),
+		"routes":    rows,
+		"total":     total,
+		"truncated": nextCursor != "",
+	}
+	if nextCursor != "" {
+		// A byte budget that cuts the page moves this to the first row it
+		// left out (offsetCursorListKey).
+		payload["next_cursor"] = nextCursor
 	}
 	if len(unbuilt) > 0 {
 		payload["contract_tier"] = contractTierCaveat(unbuilt)
 	}
 	return s.respondJSONOrTOON(ctx, req, payload)
+}
+
+// gcxRoutesPage encodes routes offset onwards. When rows are left, by the page
+// or by the byte budget, the header carries the total and the cursor of the
+// first of them.
+func (s *Server) gcxRoutesPage(req mcp.CallToolRequest, items []routeItem, offset, total int) (*mcp.CallToolResult, error) {
+	payload, err := encodeAnalyze("routes", items)
+	if err != nil {
+		return s.gcxResponseWithBudget(req)(nil, err)
+	}
+	// Room in the header for " next_cursor=… total=…".
+	const metaReserve = 64
+	budget, _ := gcxPayloadBudget(req)
+	size := len(payload)
+	if offset+len(items) < total {
+		size += metaReserve
+	}
+	kept := len(items)
+	if budget > 0 && size > budget {
+		payload, _ = trimGCXBytes(payload, max(1, budget-metaReserve))
+		kept = -1 // the header
+		for line := range bytes.Lines(payload) {
+			if line[0] != '#' {
+				kept++
+			}
+		}
+	}
+	if next := offset + kept; next < total {
+		paged, _ := injectGCXHeaderMeta(string(payload), map[string]any{"total": total, "next_cursor": encodeCursor(next)})
+		payload = []byte(paged)
+	}
+	return s.gcxResponseWithBudget(req)(payload, nil)
 }
 
 // handleAnalyzeRouteFrameworks lists the registered structural route passes

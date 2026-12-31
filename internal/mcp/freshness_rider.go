@@ -1846,7 +1846,7 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 				return rebuildTextResult(res, string(encoded))
 			}
 			return mcp.NewToolResultError("freshness exceeds max_bytes")
-		} else if key := offsetCursorListKey(ctx, req); key != "" {
+		} else if key := offsetCursorListKey(ctx, req, fields); key != "" {
 			// Step 2: offset-paginated tools reuse the unified prefix fitter so next_cursor stays exact.
 			reserve := tokenBudgetDecorationReserve(req)
 			decorate := reserve == 0 || reserve < budget
@@ -1978,7 +1978,7 @@ var keptWhenDroppingFields = map[string]bool{
 // that also moves the cursor.
 func hasCursorPaging(ctx context.Context, req mcp.CallToolRequest, fields map[string]any) bool {
 	_, hasNext := fields["next_cursor"]
-	return hasNext || req.Params.Name == "diff_context" || offsetCursorListKey(ctx, req) != ""
+	return hasNext || req.Params.Name == "diff_context" || offsetCursorListKey(ctx, req, fields) != ""
 }
 
 // dropLargestFields removes the largest top-level values until the object

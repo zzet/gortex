@@ -723,12 +723,20 @@ func payloadWireSize(payload any, asTOON bool) (int, error) {
 	return len(encoded), nil
 }
 
-func offsetCursorListKey(ctx context.Context, req mcp.CallToolRequest) string {
+// offsetCursorListKey names the list that an offset cursor pages in this reply,
+// or "" when the tool has no such paging.
+func offsetCursorListKey(ctx context.Context, req mcp.CallToolRequest, payload any) string {
 	switch req.Params.Name {
 	case "winnow_symbols":
 		return "results"
 	case "prefetch_context":
 		return "candidates"
+	case "analyze":
+		// Only the routes kind pages, and only it answers with this list.
+		if fields, ok := payload.(map[string]any); ok && fields["routes"] != nil {
+			return "routes"
+		}
+		return ""
 	case "search_symbols":
 		if symbolBudgetRetainer(ctx, req) == nil {
 			if _, isV2 := parseSymbolCursor(req.GetString("cursor", "")); !isV2 {

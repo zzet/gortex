@@ -536,7 +536,7 @@ func (s *Server) respondJSONOrTOON(ctx context.Context, req mcp.CallToolRequest,
 		// of letting it become the bytes that break the contract.
 		reserve := tokenBudgetDecorationReserve(req)
 		decorate := reserve == 0 || reserve < fitCap
-		if listKey := offsetCursorListKey(ctx, req); listKey != "" {
+		if listKey := offsetCursorListKey(ctx, req, payload); listKey != "" {
 			payload = shedTopLevelPendingFiles(payload, fitCap, asTOON)
 			payload, _ = fitOffsetPaginatedPayload(ctx, payload, req, listKey, decodeCursor(req.GetString("cursor", "")), fitCap, degradeShapes[req.Params.Name].MetaStrip, decorate, asTOON)
 		} else {
