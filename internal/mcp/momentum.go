@@ -133,7 +133,8 @@ func (s *Server) maybeAttachMomentumNote(ctx context.Context, toolName string, r
 		notes = append(notes, momentumEscalationNote(streak, exploreUsed))
 	}
 	// Clients may join adjacent text blocks, turning a note into source past EOF.
-	if toolName == "read_file" {
+	// Marked capped tasks likewise keep notes in _meta.diagnostics.
+	if toolName == "read_file" || cappedExploreTaskMarked(ctx) {
 		return appendResultDiagnostics(res, notes...)
 	}
 	for _, note := range notes {

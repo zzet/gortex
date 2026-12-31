@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/elide"
 	"github.com/zzet/gortex/internal/graph"
@@ -91,6 +92,98 @@ func (s *Server) renderExploreTask(
 		return renderWithoutOutline()
 	}
 	return withOutline
+}
+
+// exploreTaskReserveBytes pre-funds post-handler additions that stay visible
+// in content: the view rider and bare-owner exclusions (Markdown note, or
+// the JSON incomplete/excluded_repositories keys). Warming, arg-guard, and
+// momentum notes go to meta/diagnostics for marked tasks instead.
+func exploreTaskReserveBytes(ctx context.Context, asJSON bool) int {
+	reserve := 0
+	if asJSON {
+		reserve += routedViewJSONReserve(ctx, false)
+	} else if view := requestViewFromContext(ctx); view != nil && view.rider != nil && view.textReadResponse {
+		reserve += viewRiderReserveBytes(ctx)
+	}
+	if excluded := bareOwnerExclusions(ctx); len(excluded) > 0 {
+		if asJSON {
+			probe := map[string]any{}
+			applyBareOwnerExclusionsJSON(probe, excluded)
+			if encoded, err := json.Marshal(probe); err == nil {
+				// Strip both braces, add back one comma for the nonempty task object.
+				reserve += len(encoded) - 1
+			}
+		} else {
+			note, _ := bareOwnerExclusionNote(excluded)
+			reserve += len(note)
+		}
+	}
+	return reserve
+}
+
+// renderExploreTaskCapped tries the full Markdown first under the explicit
+// byte cap; on overflow it falls back to the compact rendering. ok=false
+// reports the mandatory minimum size for refusal.
+func (s *Server) renderExploreTaskCapped(
+	ctx context.Context,
+	task string,
+	targets []exploreTarget,
+	budget int,
+	maxBytes int,
+	outlineProvider exploreTaskOutlineProvider,
+	emptyText string,
+) (text string, minimum int, ok bool) {
+	reserve := exploreTaskReserveBytes(ctx, false)
+	handlerBudget := maxBytes - reserve
+	full := emptyText
+	if len(targets) > 0 {
+		tokenBudget := min(budget, max(1, bytesToTokens(max(handlerBudget, 1))))
+		full = s.renderExploreTask(task, targets, tokenBudget, outlineProvider)
+	}
+	if len(full) <= handlerBudget {
+		return full, 0, true
+	}
+	if len(targets) == 0 {
+		return "", len(full) + reserve, false
+	}
+	compact := compactExploreTaskText(task, targets)
+	if handlerBudget <= 0 || len(compact) > handlerBudget {
+		return "", len(compact) + reserve, false
+	}
+	return compact, 0, true
+}
+
+// truncateOneLineSafe whitespace-normalizes s onto one line, then cuts at a
+// byte boundary that does not split a rune (unlike truncateOneLine).
+func truncateOneLineSafe(s string, maxBytes int) string {
+	normalized := truncateOneLine(s, len(s))
+	if len(normalized) <= maxBytes {
+		return normalized
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(normalized[cut]) {
+		cut--
+	}
+	return normalized[:cut] + "…"
+}
+
+// compactExploreTaskText is the minimum viable task Markdown for a byte cap:
+// heading, omission notice, one ranked ID+location line per target, completion.
+func compactExploreTaskText(task string, targets []exploreTarget) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "EXPLORE — %s\n", truncateOneLineSafe(task, 200))
+	b.WriteString("Compact rendering under your byte budget: source bodies, answer draft, and outlines omitted; ranked IDs and locations follow.\n")
+	rank := 0
+	for _, t := range targets {
+		if t.node == nil {
+			continue
+		}
+		rank++
+		fmt.Fprintf(&b, "\n%d. %s · %s", rank, t.node.ID, nodeLoc(t.node))
+	}
+	b.WriteString("\n\n")
+	b.WriteString(renderExploreTaskCompletion())
+	return b.String()
 }
 
 func joinExploreTaskSections(base, outlines, completion string) string {

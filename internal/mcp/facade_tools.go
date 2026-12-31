@@ -326,7 +326,11 @@ func (s *Server) registerFacadeTools() {
 		tool := s.facadeToolDefinition(facade)
 		var handler server.ToolHandlerFunc
 		if facade == "capabilities" {
-			handler = s.handleCapabilities
+			// capabilities has one flat request shape, so the closed-schema
+			// guard fits it as is.
+			closed := tool
+			closed.InputSchema.AdditionalProperties = false
+			handler = wrapToolArgGuard(closed, s.handleCapabilities)
 		} else {
 			handler = func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 				return s.handleFacade(ctx, facade, req)
@@ -1253,6 +1257,9 @@ func (s *Server) checkFacadeRequest(ctx context.Context, spec facadeOperationSpe
 	if invalid := s.validateFacadeInput(spec, req.GetArguments()); invalid != nil {
 		return invalid, facadeOutcomeInvalidArgument
 	}
+	if refusal := s.rejectIgnoredFacadeOptions(spec, *req); refusal != nil {
+		return refusal, facadeOutcomeInvalidArgument
+	}
 	return nil, ""
 }
 
@@ -1525,6 +1532,9 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		}
 	}
 	result = decorateFacadeResultIdentity(result, spec)
+	if err == nil {
+		s.warnIgnoredFacadeOptions(ctx, spec, req, result)
+	}
 	if state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt); state != nil {
 		state.decorate = func(raw *mcpgo.CallToolResult) *mcpgo.CallToolResult {
 			raw = ensureExplicitJSONPayload(ctx, spec.Facade, forwarded, raw)
@@ -2161,6 +2171,21 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 		legacy, _ := s.facades.legacy(spec.Legacy)
 		searchFields = legacy.tool.InputSchema.Properties
 	}
+	// read.file dispatches to the captured legacy handler directly, so the
+	// tool arg guard never sees its arguments: an unsupported option
+	// (line_range, a misspelled limit) would vanish and widen the read to
+	// the whole file. Validate against the captured schema only; a bare
+	// capture declaring no fields has nothing to validate against.
+	isReadFile := spec.Legacy == "read_file"
+	var readFileFields map[string]any
+	if isReadFile {
+		if legacy, ok := s.facades.legacy(spec.Legacy); ok {
+			readFileFields = legacy.tool.InputSchema.Properties
+		}
+	}
+	if len(readFileFields) == 0 {
+		isReadFile = false
+	}
 	return forEachFacadeRequestField(input, func(containerName, field, path string, value any) *mcpgo.CallToolResult {
 		if spec.Legacy == "search_text" && field == "regex" {
 			return NewStructuredErrorResult(StructuredError{
@@ -2191,6 +2216,38 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 						ErrorCode: ErrCodeInvalidArgument, Message: message, Data: data,
 					})
 				}
+			}
+			if isReadFile {
+				if field == "window" {
+					if value == nil {
+						return nil
+					}
+					window, ok := value.(map[string]any)
+					if !ok {
+						return facadeReadFileUnknown(path, true)
+					}
+					for _, sub := range sortedFacadeMapKeys(window) {
+						switch sub {
+						case "offset", "limit", "line":
+						default:
+							return facadeReadFileUnknown(path+"."+sub, true)
+						}
+					}
+					return nil
+				}
+				switch field {
+				case "line", "start", "end", "start_line", "end_line", "new_user_task", viewArgName, "compact", "scope", "ref":
+					return nil
+				}
+				_, declared := readFileFields[field]
+				_, shaping := toolArgShapingKeys[field]
+				_, freshness := requestFreshnessArgKeys[field]
+				presentation := containerName == "output" && facadeFallbackPublicPath(spec, field).container == "output"
+				if declared || shaping || freshness || presentation ||
+					s.facadeFieldConsumed(spec, containerName, field, value) {
+					return nil
+				}
+				return facadeReadFileUnknown(path, false)
 			}
 			if !fileOperation {
 				return nil
@@ -2233,6 +2290,19 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 			return nil
 		}
 		return facadeUnknownFieldResult(spec, canonicalPath, containerName, path, field)
+	})
+}
+
+// facadeReadFileUnknown is the diagnostic for an unsupported read.file option.
+func facadeReadFileUnknown(path string, window bool) *mcpgo.CallToolResult {
+	hint := "use offset/limit (options:{offset:120,limit:41}), start_line/end_line, window:{offset:120,limit:41}, or line:120"
+	if window {
+		hint = "window takes offset/limit/line (window:{offset:120,limit:41} or window:{line:120})"
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeInvalidArgument,
+		Message:   fmt.Sprintf(`unknown field %q for read.file; %s; see capabilities(domain:"read",operation:"file",detail:"schema")`, path, hint),
+		Data:      map[string]any{"field": path, "hint": hint},
 	})
 }
 
