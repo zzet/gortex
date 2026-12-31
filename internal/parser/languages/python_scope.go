@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -66,13 +67,14 @@ type pyValue struct {
 type pyScopes struct {
 	module  *pyScope
 	calls   map[uintptr]*pyScope // by node ID
+	bodies  map[uintptr]*pyScope // of functions, lambdas, classes and comprehensions, by node ID
 	classes map[string]int       // class definitions per name, nested ones too
 }
 
 func buildPyScopes(root *sitter.Node, src []byte, parents map[uintptr][]*graph.Edge) *pyScopes {
-	scopes := &pyScopes{module: newPyScope(nil, pyFunctionScope), calls: map[uintptr]*pyScope{}, classes: map[string]int{}}
+	scopes := &pyScopes{module: newPyScope(nil, pyFunctionScope), calls: map[uintptr]*pyScope{}, bodies: map[uintptr]*pyScope{}, classes: map[string]int{}}
 	if root != nil {
-		(&pyScopeWalk{src: src, calls: scopes.calls, classes: scopes.classes, parents: parents}).children(root, scopes.module)
+		(&pyScopeWalk{src: src, calls: scopes.calls, bodies: scopes.bodies, classes: scopes.classes, parents: parents}).children(root, scopes.module)
 	}
 	return scopes
 }
@@ -84,6 +86,50 @@ func (p *pyScopes) of(call *sitter.Node) *pyScope {
 		return s
 	}
 	return p.module
+}
+
+// around returns the scope in which a name is read. Defaults, annotations and base
+// classes belong to the scope around the function or class.
+func (p *pyScopes) around(name *sitter.Node) *pyScope {
+	for n, up := name, name.Parent(); up != nil; n, up = up, up.Parent() {
+		body := p.bodies[up.Id()]
+		if body == nil {
+			continue
+		}
+		if part := up.ChildByFieldName("body"); body.kind == pyComprehensionScope || part != nil && part.Equal(n) {
+			return body
+		}
+	}
+	return p.module
+}
+
+// meansNoFunction reports whether an identifier can't mean a function: the name of
+// a keyword argument or of a parameter, or a name that the innermost scope binding
+// it gives only to something else, such as a parameter or a variable.
+func (p *pyScopes) meansNoFunction(n *sitter.Node, src []byte) bool {
+	if n.Type() != "identifier" {
+		return false
+	}
+	if up := n.Parent(); up != nil {
+		is := func(field string) bool {
+			part := up.ChildByFieldName(field)
+			return part != nil && part.Equal(n)
+		}
+		switch up.Type() {
+		case "attribute":
+			if is("attribute") {
+				return false // `x.cb`: whose cb is unknown here
+			}
+		case "keyword_argument", "default_parameter", "typed_default_parameter":
+			if is("name") {
+				return true
+			}
+		case "parameters", "lambda_parameters", "typed_parameter":
+			return true
+		}
+	}
+	bound := p.around(n).lookup(n.Content(src))
+	return bound != nil && !slices.ContainsFunc(bound.values, func(v pyValue) bool { return v.function })
 }
 
 // isModuleClass reports whether name, where scope s runs, can only be a class
@@ -205,6 +251,7 @@ func (s *pyScope) bind(name string, v pyValue) {
 type pyScopeWalk struct {
 	src     []byte
 	calls   map[uintptr]*pyScope
+	bodies  map[uintptr]*pyScope
 	classes map[string]int
 	parents map[uintptr][]*graph.Edge
 }
@@ -226,12 +273,14 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		w.targets(n.ChildByFieldName("name"), s, pyValue{function: true})
 		s = w.typeParams(n, s)
 		inner := newPyScope(s, pyFunctionScope)
+		w.bodies[n.Id()] = inner
 		w.params(n.ChildByFieldName("parameters"), s, inner)
 		w.visit(n.ChildByFieldName("return_type"), s)
 		w.visit(n.ChildByFieldName("body"), inner)
 		return
 	case "lambda":
 		inner := newPyScope(s, pyFunctionScope)
+		w.bodies[n.Id()] = inner
 		w.params(n.ChildByFieldName("parameters"), s, inner)
 		w.visit(n.ChildByFieldName("body"), inner)
 		return
@@ -244,7 +293,9 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		}
 		s = w.typeParams(n, s)
 		w.visit(n.ChildByFieldName("superclasses"), s)
-		w.visit(n.ChildByFieldName("body"), newPyScope(s, pyClassScope))
+		inner := newPyScope(s, pyClassScope)
+		w.bodies[n.Id()] = inner
+		w.visit(n.ChildByFieldName("body"), inner)
 		return
 	case "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression":
 		w.comprehension(n, s)
@@ -347,6 +398,7 @@ func (w *pyScopeWalk) firstName(n *sitter.Node, s *pyScope) bool {
 
 func (w *pyScopeWalk) comprehension(n *sitter.Node, s *pyScope) {
 	inner := newPyScope(s, pyComprehensionScope)
+	w.bodies[n.Id()] = inner
 	first := true
 	for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
 		c := n.NamedChild(i)

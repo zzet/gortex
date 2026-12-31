@@ -545,7 +545,9 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	MaybeEnrichDatabricks(filePath, fileID, src, result)
 
 	captureValueRefCandidates(result, root, filePath, src)
-	captureFnValueCandidates(result, root, filePath, src)
+	captureFnValueCandidatesExcept(result, root, filePath, src, func(n *sitter.Node) bool {
+		return scopes.meansNoFunction(n, src)
+	})
 	captureCeleryDispatch(result, root, filePath, src)
 	captureDjangoDescriptors(result, root, filePath, src)
 	captureFastAPIRouterRefs(result, root, filePath, src)

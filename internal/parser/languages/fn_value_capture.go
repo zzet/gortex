@@ -84,13 +84,19 @@ type FnValueCandidate struct {
 // the file actually declares means it never emits a candidate that cannot bind.
 // Call it once at the end of an extractor's Extract with the parse-tree root.
 func captureFnValueCandidates(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte) {
-	captureFnValueCandidatesWithGoWork(result, root, filePath, src, nil)
+	captureFnValueCandidatesExcept(result, root, filePath, src, nil)
+}
+
+// captureFnValueCandidatesExcept leaves out the names for which meansNoFunction
+// is true: there, the name can't mean a function or method of this file.
+func captureFnValueCandidatesExcept(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, meansNoFunction func(*sitter.Node) bool) {
+	captureFnValueCandidatesWithGoWork(result, root, filePath, src, nil, meansNoFunction)
 }
 
 // captureFnValueCandidatesWithGoWork retains the common semantic callback.
 // Only Go supplies the two qualifying grammar kinds from its existing tail
 // preorder; other extractors keep the original all-node walk through the wrapper.
-func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, goWork *goTailWork) {
+func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, goWork *goTailWork, meansNoFunction func(*sitter.Node) bool) {
 	if root == nil || result == nil {
 		return
 	}
@@ -248,6 +254,9 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 		}
 		if isDecl {
 			return // the declaration of the function, not a use of it
+		}
+		if meansNoFunction != nil && meansNoFunction(n) {
+			return
 		}
 		line := int(n.StartPoint().Row) + 1
 		fromID := findEnclosingFunc(funcRanges, line)
