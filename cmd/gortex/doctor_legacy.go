@@ -14,6 +14,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/indexer"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/respbudget"
@@ -292,9 +293,10 @@ func dedicatedWorktreeCorpora(overview indexer.FamiliesOverview) []DoctorLegacyC
 				continue
 			}
 			// The family's main checkout is the base corpus itself; a linked
-			// worktree is everything else. AdminName is the git worktree
-			// administrative name, and only the main one is empty.
-			if co.AdminName == "" {
+			// worktree is everything else. The main checkout has no git
+			// worktree administrative name of its own: the catalog records it
+			// as gitstate.MainAdminName.
+			if co.AdminName == "" || co.AdminName == gitstate.MainAdminName {
 				continue
 			}
 			graph := graphByID[co.GraphID]

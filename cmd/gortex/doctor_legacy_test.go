@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -162,6 +163,33 @@ func TestDedicatedWorktreeCorpora(t *testing.T) {
 	}
 	if !got[0].CoordinatorLive {
 		t.Error("a live coordinator must be reported")
+	}
+}
+
+// TestDedicatedWorktreeCorporaMainMarker proves the main checkout is skipped
+// under the name the catalog records for it, also when a dedicated linked
+// worktree serves as the family's primary.
+func TestDedicatedWorktreeCorporaMainMarker(t *testing.T) {
+	overview := indexer.FamiliesOverview{Families: []indexer.FamilyOverview{{
+		FamilyID:       "fam-1",
+		DisplayRemote:  "github.com/example/repo",
+		PrimaryGraphID: "graph-wt1",
+		Graphs: []indexer.GraphOverview{
+			{GraphID: "graph-main", RepoPrefix: "repo", State: "ready"},
+			{GraphID: "graph-wt1", RepoPrefix: "repo~wt1", IsPrimary: true, State: "ready"},
+		},
+		Checkouts: []indexer.CheckoutOverview{
+			{CheckoutID: "c0", RootPath: "/r/repo", AdminName: gitstate.MainAdminName, EffectiveMode: "dedicated", GraphID: "graph-main"},
+			{CheckoutID: "c1", RootPath: "/r/wt1", AdminName: "wt1", EffectiveMode: "dedicated", GraphID: "graph-wt1"},
+		},
+	}}}
+
+	got := dedicatedWorktreeCorpora(overview)
+	if len(got) != 1 || got[0].GraphID != "graph-wt1" {
+		t.Fatalf("dedicated corpora = %+v, want only the linked worktree", got)
+	}
+	if !got[0].FamilyPrimary {
+		t.Error("a linked worktree that is the family's primary must be reported as such")
 	}
 }
 
