@@ -846,7 +846,7 @@ func TestTclAndTactExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		}
 		want := "|" + lang + "@2"
 		if lang == "tcl" {
-			want = "|tcl@3"
+			want = "|tcl@4"
 		}
 		if got := merkleSaltFor(path); !strings.Contains(got, want) {
 			t.Fatalf("salt of %s: got %q", path, got)
