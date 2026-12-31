@@ -203,7 +203,11 @@ var extractorSaltExtLang = map[string]string{
 	".ads":    "ada",
 	".gpr":    "ada",
 	".java":   "java",
-	".rb":     "ruby",
+
+	".rb":      "ruby",
+	".rake":    "ruby",
+	".gemspec": "ruby",
+
 	".pl":     "perl",
 	".pm":     "perl",
 	".t":      "perl",

@@ -361,8 +361,10 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@4"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@5"; got != want {
-			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
+		for _, path := range []string{"model.rb", "task.rake", "project.gemspec"} {
+			if got, want := merkleSaltFor(path), policySalt+"|ruby@5"; got != want {
+				t.Errorf("Ruby extractor salt for %s = %q, want %q", path, got, want)
+			}
 		}
 		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"ruby": 4})); !reflect.DeepEqual(got, []string{"ruby"}) {
 			t.Errorf("snapshot without literal relative-link evidence = %v, want [ruby]", got)

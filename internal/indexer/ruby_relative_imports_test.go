@@ -145,7 +145,10 @@ func (e rubyWithoutRelativeMarker) Extract(file string, src []byte) (*parser.Ext
 
 func TestRubyRelativeImportWarmUpgrade(t *testing.T) {
 	root := t.TempDir()
-	writeFileMk(t, filepath.Join(root, "lib", "app.rb"), "require_relative 'helper'\n")
+	callers := []string{"lib/app.rb", "lib/task.rake", "lib/project.gemspec"}
+	for _, caller := range callers {
+		writeFileMk(t, filepath.Join(root, caller), "require_relative 'helper'\n")
+	}
 	writeFileMk(t, filepath.Join(root, "lib", "helper.rb"), "def helper; end\n")
 	entry := config.RepoEntry{Path: root, Name: "repo"}
 	cm := newTestConfigManager(t)
@@ -159,10 +162,12 @@ func TestRubyRelativeImportWarmUpgrade(t *testing.T) {
 	seed := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
 	_, err = seed.ReconcileRepoCtx(t.Context(), entry, nil)
 	require.NoError(t, err)
-	const caller = "repo/lib/app.rb"
 	const target = "repo/lib/helper.rb"
-	require.True(t, markdownImportTargets(store, caller)["external::helper"])
-	require.False(t, markdownImportTargets(store, caller)[target])
+	for _, caller := range callers {
+		links := markdownImportTargets(store, "repo/"+caller)
+		require.True(t, links["external::helper"], caller)
+		require.False(t, links[target], caller)
+	}
 	previous := seed.GetIndexer(entry.Name).FileMtimes()
 	state, found, err := store.GetRepoIndexState(entry.Name)
 	require.NoError(t, err)
@@ -174,9 +179,12 @@ func TestRubyRelativeImportWarmUpgrade(t *testing.T) {
 	restarted := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
 	result, err := restarted.ReconcileRepoCtx(t.Context(), entry, previous)
 	require.NoError(t, err)
-	require.Equal(t, 2, result.StaleFileCount)
-	require.True(t, markdownImportTargets(store, caller)[target])
-	require.False(t, markdownImportTargets(store, caller)["external::helper"])
+	require.Equal(t, len(callers)+1, result.StaleFileCount)
+	for _, caller := range callers {
+		links := markdownImportTargets(store, "repo/"+caller)
+		require.True(t, links[target], caller)
+		require.False(t, links["external::helper"], caller)
+	}
 }
 
 func TestRubyRelativeImportDoesNotInventReceiver(t *testing.T) {
