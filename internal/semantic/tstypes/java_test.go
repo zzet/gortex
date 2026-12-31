@@ -654,6 +654,41 @@ public class App {
 	assertUntouched(t, g, caller.ID, "foo", "java-types")
 }
 
+// A field of the same name has the plain ID, so the first overload has its line in the
+// ID. The call still moves to the overload that fits, and does not get a second link.
+func TestJava_FirstOverloadWithALineInItsID(t *testing.T) {
+	g, dir := buildFixture(t, map[string]string{
+		"a/Text.java": "package a;\n\npublic class Text {\n    static final String[] padding = {};\n    public static String padding(int w) { return \"\"; }\n    public static String padding(int w, int max) { return \"\"; }\n}\n",
+		"b/App.java":  "package b;\n\nimport a.Text;\n\npublic class App {\n    public void handle() {\n        Text.padding(1, 2);\n    }\n}\n",
+	})
+	edges := callEdgesNamed(g, "b/App.java::App.handle", "padding")
+	if len(edges) != 1 {
+		t.Fatalf("want one call, got %v", edges)
+	}
+	e, open := edges[0], edges[0].To
+	e.To, e.Origin, e.Confidence = "a/Text.java::Text.padding_L5", graph.OriginASTResolved, 0.85
+	if g.GetNode(e.To) == nil {
+		t.Fatal("the first overload has another ID")
+	}
+	if e.Meta == nil {
+		e.Meta = map[string]any{}
+	}
+	e.Meta["resolution"] = graph.ResolutionFirstOverload
+	g.ReindexEdge(e, open)
+	if _, err := NewProvider(JavaSpec(), zap.NewNop()).Enrich(g, dir); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range g.GetOutEdges("b/App.java::App.handle") {
+		if e.Kind == graph.EdgeCalls {
+			got = append(got, e.To)
+		}
+	}
+	if len(got) != 1 || got[0] != "a/Text.java::Text.padding_L6" {
+		t.Fatalf("want one call to a/Text.java::Text.padding_L6, got %v", got)
+	}
+}
+
 // The resolver links a call on a receiver of a known type to the first overload. The
 // number of arguments names another one here, so the call moves there. A link that the
 // resolver made to the only method of a type stays.

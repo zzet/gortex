@@ -7893,10 +7893,16 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	// from the name, but not a method of the classes around the call.
 	qualifier := javaCallQualifier(e)
 	if qualifier != "" {
-		if pick := r.javaQualifiedMethod(e, qualifier, rawCandidates); pick != nil {
+		if pick, overloaded := r.javaQualifiedMethod(e, qualifier, rawCandidates); pick != nil {
 			e.To = pick.ID
 			e.Confidence = 0.95
 			e.Origin = graph.OriginASTResolved
+			if overloaded {
+				// The class is certain, the overload is not: the type analysis
+				// compares the arguments.
+				e.Confidence = 0.85
+				e.Meta["resolution"] = graph.ResolutionFirstOverload
+			}
 			stats.Resolved++
 			return
 		}

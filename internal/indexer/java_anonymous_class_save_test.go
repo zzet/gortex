@@ -18,6 +18,8 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/semantic"
+	"github.com/zzet/gortex/internal/semantic/tstypes"
 )
 
 // TestJavaAnonymousComparatorFreshAndSave models Gson's LinkedTreeMap /
@@ -348,4 +350,96 @@ class RequestDispatch {
 		require.NoError(t, err)
 		check(t, idx.Graph(), "", "after restoring RequestDispatch.java")
 	})
+}
+
+// The class in front of a call decides among classes, and the arguments decide
+// among its overloads: BooleanUtils.and of Commons Lang calls the
+// requireNonEmpty with two parameters, and DataUtil of jsoup the notEmpty with
+// two. The same holds for padding, which is the name of a field too.
+func TestJavaQualifiedCallKeepsItsOverload(t *testing.T) {
+	const (
+		validate = "org/jsoup/helper/Validate.java"
+		dataUtil = "org/jsoup/helper/DataUtil.java"
+		inLang   = "org/apache/commons/lang3/"
+	)
+	files := map[string]string{
+		validate: `package org.jsoup.helper;
+
+public class Validate {
+  static final String[] padding = {};
+  public static void notEmpty(String string) {}
+  public static void notEmpty(String string, String msg) {}
+  public static String padding(int width) { return ""; }
+  public static String padding(int width, int max) { return ""; }
+}
+`,
+		dataUtil: `package org.jsoup.helper;
+
+public class DataUtil {
+  static void detectCharset(String name) {
+    Validate.notEmpty(name, "Must set charset arg");
+    Validate.notEmpty(name);
+    Validate.padding(1, 2);
+    Validate.padding(1);
+  }
+}
+`,
+		inLang + "ObjectUtils.java": `package org.apache.commons.lang3;
+
+public class ObjectUtils {
+  public static <T> T requireNonEmpty(final T obj) { return requireNonEmpty(obj, "object"); }
+  public static <T> T requireNonEmpty(final T obj, final String message) { return obj; }
+}
+`,
+		inLang + "BooleanUtils.java": `package org.apache.commons.lang3;
+
+public class BooleanUtils {
+  public static boolean and(final boolean... array) {
+    ObjectUtils.requireNonEmpty(array, "array");
+    return true;
+  }
+}
+`,
+	}
+	want := []string{
+		dataUtil + ":5 -> " + validate + "::Validate.notEmpty_L6",
+		dataUtil + ":6 -> " + validate + "::Validate.notEmpty",
+		dataUtil + ":7 -> " + validate + "::Validate.padding_L8",
+		dataUtil + ":8 -> " + validate + "::Validate.padding_L7",
+		inLang + "BooleanUtils.java:5 -> " + inLang + "ObjectUtils.java::ObjectUtils.requireNonEmpty_L5",
+	}
+	sort.Strings(want)
+
+	root := t.TempDir()
+	for name, body := range files {
+		writeFileMk(t, filepath.Join(root, filepath.FromSlash(name)), body)
+	}
+	idx, _ := newSQLiteIndexer(t)
+	mgr := semantic.NewManager(semantic.Config{Enabled: true, EnrichOnWatch: true}, zap.NewNop())
+	mgr.RegisterProvider(tstypes.NewProvider(tstypes.JavaSpec(), zap.NewNop()))
+	idx.SetSemanticManager(mgr)
+	check := func(when string) {
+		t.Helper()
+		var got []string
+		for _, e := range idx.Graph().AllEdges() {
+			if e.Kind == graph.EdgeCalls && (e.FilePath == dataUtil || e.FilePath == inLang+"BooleanUtils.java") {
+				got = append(got, fmt.Sprintf("%s:%d -> %s", e.FilePath, e.Line, e.To))
+			}
+		}
+		sort.Strings(got)
+		require.Equal(t, want, got, when)
+	}
+	idx.SetRootPath(root)
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	check("fresh index")
+
+	// The callers first, then the classes that they name.
+	for _, name := range []string{dataUtil, inLang + "BooleanUtils.java", validate, inLang + "ObjectUtils.java"} {
+		file := filepath.Join(root, filepath.FromSlash(name))
+		writeFile(t, file, files[name]+"\n// saved\n")
+		_, err = idx.IncrementalReindexPaths(root, []string{file})
+		require.NoError(t, err)
+		check("after saving " + name)
+	}
 }

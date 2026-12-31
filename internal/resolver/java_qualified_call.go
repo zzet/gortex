@@ -31,7 +31,8 @@ func javaNamesType(qualifier string) bool {
 // one that the class of this name declares, or else inherits. Of several
 // classes with the name, the caller's file must see exactly one. It is nil if
 // the qualifier names no class of the repository, or if no such method is known.
-func (r *Resolver) javaQualifiedMethod(e *graph.Edge, qualifier string, candidates []*graph.Node) *graph.Node {
+// If the method is overloaded, it is the first of the overloads.
+func (r *Resolver) javaQualifiedMethod(e *graph.Edge, qualifier string, candidates []*graph.Node) (pick *graph.Node, overloaded bool) {
 	// An import of exactly this name decides which class it is. That class may
 	// be outside the repository, and then a namesake here is not meant.
 	var imported []string
@@ -50,12 +51,13 @@ func (r *Resolver) javaQualifiedMethod(e *graph.Edge, qualifier string, candidat
 		}
 	}
 	if len(named) > 0 {
-		return r.methodOfVisibleType(e, named)
+		pick = r.methodOfVisibleType(e, named)
+	} else if class := r.typeNear(e, qualifier, e.FilePath); class != nil && mayMean(class.FilePath) {
+		pick = r.inheritedMethod(e, qualifier, candidates)
 	}
-	if class := r.typeNear(e, qualifier, e.FilePath); class == nil || !mayMean(class.FilePath) {
-		return nil
-	}
-	return r.inheritedMethod(e, qualifier, candidates)
+	return pick, pick != nil && slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+		return c.ID != pick.ID && c.Kind == graph.KindMethod && overloadsOfOne(pick, c)
+	})
 }
 
 // javaTypeOutside reports whether the file of a Java call imports the qualifier
