@@ -405,7 +405,7 @@ func (s *Server) wrapLegacyFacade(name string, raw server.ToolHandlerFunc) serve
 			if name == "analyze" && s.facadeAnalyzeKindAliased(ctx, req) {
 				return s.handleFacade(ctx, name, req)
 			}
-			return raw(ctx, req)
+			return s.callLegacyShape(ctx, name, req, raw)
 		}
 		if name == "analyze" {
 			// Compact calls, including native dispatcher kinds, all pass through

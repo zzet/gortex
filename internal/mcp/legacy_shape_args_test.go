@@ -11,11 +11,9 @@ import (
 )
 
 // analyze, explore and review keep their old call shape outside a facade-v1
-// session (see wrapLegacyFacade). Neither ignored-option guard sees those
-// calls: the names are exempt from the closed-schema guard, and the request
-// never reaches the facade dispatcher. These tests record what happens to the
-// arguments today, so that a guard for this shape (#636) can be checked
-// against it.
+// session (see wrapLegacyFacade). The names are exempt from the closed-schema
+// guard and the request never reaches the facade dispatcher, so callLegacyShape
+// guards these calls (#636).
 
 const legacyShapeDiff = "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,1 +1,2 @@\n package main\n+// x\n"
 
@@ -68,33 +66,67 @@ func TestLegacyShapeRouting(t *testing.T) {
 	}
 }
 
-// The gap #636 leaves open: an ignored option gives no feedback in any mode,
-// reject included. When these calls are guarded, this test has to change.
-func TestLegacyShapeIgnoredOptionsAreSilent(t *testing.T) {
+func TestLegacyShapeReportsIgnoredOptions(t *testing.T) {
 	_, _, call := legacyShapeCall(t)
-	for _, mode := range []string{"", "reject", "off"} {
-		for _, tc := range []struct {
-			name, tool string
-			args       map[string]any
-		}{
-			{"unknown option", "analyze", map[string]any{"kind": "kcore", "mystery": 1}},
-			{"option of another kind", "analyze", map[string]any{"kind": "cycles", "window_days": 30}},
-			{"unknown option", "explore", map[string]any{"task": "helper", "mystery": 1}},
-			{"unknown option", "review", map[string]any{"diff": legacyShapeDiff, "mystery": 1}},
-		} {
-			t.Run(tc.tool+" "+tc.name+" mode="+mode, func(t *testing.T) {
-				t.Setenv(toolArgGuardEnv, mode)
-				res := call(tc.tool, tc.args)
-				require.False(t, res.IsError, guardResultText(res))
-				require.NotContains(t, guardResultText(res), "gnored_options")
-			})
-		}
+	for _, tc := range []struct {
+		name, tool string
+		args       map[string]any
+		report     string
+	}{
+		{"unknown option", "analyze", map[string]any{"kind": "kcore", "mystery": 1}, "mystery — not options of analyze(kind=kcore); valid options: compact, "},
+		{"option of another kind", "analyze", map[string]any{"kind": "cycles", "window_days": 30}, "window_days — not options of analyze(kind=cycles)"},
+		{"declared option of another kind", "analyze", map[string]any{"kind": "cycles", "threshold": 5}, "threshold — not options of analyze(kind=cycles)"},
+		{"scalar under a container name", "analyze", map[string]any{"kind": "cycles", "options": "x"}, "options — not options of analyze(kind=cycles)"},
+		{"unknown option", "explore", map[string]any{"task": "helper", "mystery": 1}, "mystery — not options of explore; valid options: localize, "},
+		{"unknown option", "review", map[string]any{"diff": legacyShapeDiff, "mystery": 1}, "mystery — not options of review; valid options: base, "},
+	} {
+		t.Run(tc.tool+" "+tc.name, func(t *testing.T) {
+			t.Setenv(toolArgGuardEnv, "")
+			res := call(tc.tool, tc.args)
+			require.False(t, res.IsError, guardResultText(res))
+			require.Contains(t, guardResultText(res), "_ignored_options: "+tc.report)
+
+			t.Setenv(toolArgGuardEnv, "off")
+			res = call(tc.tool, tc.args)
+			require.False(t, res.IsError, guardResultText(res))
+			require.NotContains(t, guardResultText(res), "gnored_options")
+
+			t.Setenv(toolArgGuardEnv, "reject")
+			res = call(tc.tool, tc.args)
+			require.True(t, res.IsError)
+			require.Contains(t, guardResultText(res), "The call was not executed")
+		})
 	}
+}
+
+// The CLI and other JSON callers parse the body, so the report goes inside it.
+func TestLegacyShapeReportStaysInsideExplicitJSON(t *testing.T) {
+	_, _, call := legacyShapeCall(t)
+	res := call("analyze", map[string]any{"kind": "cycles", "limit": 5, "format": "json"})
+	require.Contains(t, unmarshalResult(t, res)["ignored_options"], "limit")
+}
+
+func TestLegacyShapeAcceptsUnusedFieldsOfAStrictClient(t *testing.T) {
+	_, _, call := legacyShapeCall(t)
+	t.Setenv(toolArgGuardEnv, "reject")
+	res := call("analyze", map[string]any{"kind": "cycles", "tag": "", "threshold": 0, "include_fields": false, "email": nil})
+	require.False(t, res.IsError, guardResultText(res))
+}
+
+// help and unknown kinds keep the handler's own answer.
+func TestLegacyShapeLeavesOtherKindsToTheHandler(t *testing.T) {
+	_, _, call := legacyShapeCall(t)
+	t.Setenv(toolArgGuardEnv, "reject")
+	require.False(t, call("analyze", map[string]any{"kind": "help", "limit": 5}).IsError)
+	res := call("analyze", map[string]any{"kind": "nope", "limit": 5})
+	require.True(t, res.IsError)
+	require.Contains(t, guardResultText(res), "unknown analyze kind")
 }
 
 // Options the published schema omits but the call honours. Checking this shape
 // against the schema alone would report every one of them.
 func TestLegacyShapeHonoursUndeclaredOptions(t *testing.T) {
+	t.Setenv(toolArgGuardEnv, "reject")
 	srv, ctx, call := legacyShapeCall(t)
 	declares := func(tool, option string) bool {
 		captured, ok := srv.facades.legacy(tool)
@@ -127,6 +159,7 @@ func TestLegacyShapeHonoursUndeclaredOptions(t *testing.T) {
 		}
 		res := call(tool, args)
 		require.True(t, res.IsError, guardResultText(res))
+		require.NotContains(t, guardResultText(res), "does not accept option", "the handler must refuse it, not the guard")
 	}
 	for tool, options := range map[string][]string{
 		"analyze": {"ref"}, "explore": {"project", "ref", "scope"}, "review": {"project", "ref"},

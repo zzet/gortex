@@ -3851,7 +3851,8 @@ func (s *Server) prepareTool(tool *mcp.Tool, handler server.ToolHandlerFunc) ser
 	// wrapper deliberately accepts legacy call shapes the facade schema
 	// does not declare, and their options envelopes are open by design. The
 	// facade dispatcher applies the same guard per operation instead (see
-	// facadeIgnoredOptions).
+	// facadeIgnoredOptions), and calls in the old shape get it per tool (see
+	// callLegacyShape).
 	guarded := !isFacadeToolName(tool.Name)
 	if guarded && tool.RawInputSchema == nil && tool.InputSchema.AdditionalProperties == nil {
 		tool.InputSchema.AdditionalProperties = false
