@@ -31,6 +31,14 @@ import (
 // ordinary prose and would link an artifact to half the graph.
 const minRefTokenLen = 4
 
+// shortOrdinaryNameMaxLen is the longest ordinary lowercase word (see
+// isOrdinaryWord) that still counts as "short" for evidence purposes:
+// words up to five letters ("value", "state", "from", "read") are
+// everyday vocabulary that documents backtick while discussing other
+// systems, so a sole candidate needs real evidence tying the mention to
+// it. Longer ordinary words are distinctive enough to trust backticks.
+const shortOrdinaryNameMaxLen = 5
+
 // maxScanBytes caps how much of a file is scanned for symbol
 // references. The content hash still covers the whole file.
 const maxScanBytes = 1 << 20 // 1 MiB
@@ -394,6 +402,13 @@ func symbolOwner(qualName, name, id string) string {
 //     "each", "from", "state") counts only when the text marks it as code:
 //     backticks, a call "name(", or a qualified "Type.name". Names with an
 //     underscore or an internal capital count as plain whole tokens.
+//   - A short ordinary word (up to shortOrdinaryNameMaxLen letters, e.g.
+//     "value") whose only code mark is backticks links its sole candidate
+//     only with evidence tying the mention to that declaration: a qualified
+//     "Type.name", a call "name(", or a mention of the candidate's owner
+//     type or declaring file. Bare backticks around everyday vocabulary
+//     usually discuss another system (a C option field `value` is not a
+//     Perl method named value), so they link nothing.
 //   - A name shared by several symbols links only the declarations whose
 //     owner type or declaring file the text also names; with neither, it
 //     links nothing rather than guessing.
@@ -408,6 +423,11 @@ func scanReferences(data []byte, nameIndex map[string][]SymbolInfo) []string {
 	text := string(scan)
 	present := make(map[string]bool)
 	matched := make(map[string]bool)
+	// qualified and called record the strong code marks per name: a
+	// "Type.name" qualification or a "name(" call. Backticks alone are the
+	// weak mark — enough for longer names, not for short ordinary words.
+	qualified := make(map[string]bool)
+	called := make(map[string]bool)
 	start := -1
 	flush := func(end int) {
 		if start < 0 {
@@ -421,6 +441,12 @@ func scanReferences(data []byte, nameIndex map[string][]SymbolInfo) []string {
 					(end < len(text) && text[end] == '(')
 				if codeMarked || !isOrdinaryWord(tok) {
 					matched[tok] = true
+				}
+				if start > 0 && text[start-1] == '.' {
+					qualified[tok] = true
+				}
+				if end < len(text) && text[end] == '(' {
+					called[tok] = true
 				}
 			}
 		}
@@ -443,7 +469,16 @@ func scanReferences(data []byte, nameIndex map[string][]SymbolInfo) []string {
 	for name := range matched {
 		cands := nameIndex[name]
 		if len(cands) == 1 {
-			hits[cands[0].ID] = true
+			cand := cands[0]
+			// A short ordinary word needs evidence tying the mention to
+			// its sole candidate; bare backticks are not enough.
+			if isOrdinaryWord(name) && len(name) <= shortOrdinaryNameMaxLen &&
+				!qualified[name] && !called[name] &&
+				!(cand.Owner != "" && present[cand.Owner]) &&
+				!mentionsFile(text, cand.FilePath) {
+				continue
+			}
+			hits[cand.ID] = true
 			continue
 		}
 		for _, cand := range cands {
