@@ -14,8 +14,9 @@ import (
 
 // cppDeclared is the declared type of a name, or no type if it isn't known, as for most of auto.
 type cppDeclared struct {
-	dot, arrow string // the class that name.m() and name->m() look in
-	start, end uint32 // where the name means this
+	dot, arrow string       // the class that name.m() and name->m() look in
+	start, end uint32       // where the name means this
+	entry      *cppReceiver // for auto in a loop over a list: an entry of it
 }
 
 func (d cppDeclared) class(arrow bool) string {
@@ -27,8 +28,8 @@ func (d cppDeclared) class(arrow bool) string {
 
 // cppVariables are the variables and parameters of a file by their name. The data members of the
 // classes in it are there too, as `Rep/block`, and their methods with what they return, as
-// `Iterator/key()`. `list[]` is an element of the array list, and the class around a test is
-// there without a name.
+// `Iterator/key()`. `list[]` is an element of the array or container list, as in graph.CppMember, and
+// the class around a test is there without a name.
 type cppVariables map[string][]cppDeclared
 
 // at returns what name means at pos: the innermost declaration of it there.
@@ -45,17 +46,20 @@ func (v cppVariables) at(name string, pos uint32) (cppDeclared, bool) {
 
 // member returns the class that `.` or `->` behind a member of class looks in, and whether the file
 // has the member.
-func (v cppVariables) member(class string, m cppMember) (string, bool) {
-	known := v[class+"/"+m.name]
-	if list, element := strings.CutSuffix(m.name, "[]"); element && len(known) == 0 && !m.arrow {
-		known, m.arrow = v[class+"/"+list], true // list is a pointer
+func (v cppVariables) member(class string, m graph.CppMember) (string, bool) {
+	known := v[class+"/"+m.Name]
+	if list, element := strings.CutSuffix(m.Name, "[]"); element && len(known) == 0 && !m.Arrow {
+		if known = v[class+"/"+list]; len(known) > 0 && known[0].arrow == "" {
+			return "", false
+		}
+		m.Arrow = true // list is a pointer
 	}
 	if len(known) == 0 || slices.ContainsFunc(known, func(d cppDeclared) bool {
 		return d.dot != known[0].dot || d.arrow != known[0].arrow
 	}) {
 		return "", false
 	}
-	return known[0].class(m.arrow), true
+	return known[0].class(m.Arrow), true
 }
 
 // collectCppVariables also returns the members of structs like Table::Rep that a file defines for a
@@ -66,9 +70,13 @@ func collectCppVariables(root *sitter.Node, src []byte) (cppVariables, []string)
 	var nested []string
 	var walk func(n *sitter.Node, end uint32, inFunction bool)
 	walk = func(n *sitter.Node, end uint32, inFunction bool) {
+		var entry func(name string) *cppReceiver
 		declare := func(declarators ...*sitter.Node) {
-			cppDeclare(n, declarators, src, inFunction, func(name string, d cppDeclared) {
+			cppDeclare(n, declarators, src, inFunction, nil, func(name string, d cppDeclared) {
 				d.start, d.end = n.StartByte(), end
+				if entry != nil {
+					d.entry = entry(name)
+				}
 				found[name] = append(found[name], d)
 			})
 		}
@@ -93,6 +101,7 @@ func collectCppVariables(root *sitter.Node, src []byte) (cppVariables, []string)
 			}
 		case "for_range_loop":
 			end = n.EndByte()
+			entry = cppLoopEntry(n, src)
 			declare(n.ChildByFieldName("declarator"))
 		case "for_statement", "if_statement", "while_statement", "switch_statement", "catch_clause":
 			end = n.EndByte()
@@ -111,6 +120,29 @@ func collectCppVariables(root *sitter.Node, src []byte) (cppVariables, []string)
 	}
 	walk(root, root.EndByte(), false)
 	return found, nested
+}
+
+// cppLoopEntry returns what the names of `for (auto& entry : list)` or `for (auto& [key, value] : list)`
+// mean, or nil if they have a type of their own.
+func cppLoopEntry(loop *sitter.Node, src []byte) func(name string) *cppReceiver {
+	typ, names, list := loop.ChildByFieldName("type"), loop.ChildByFieldName("declarator"), loop.ChildByFieldName("right")
+	if typ == nil || names == nil || list == nil || typ.Content(src) != "auto" {
+		return nil
+	}
+	parts := strings.HasPrefix(strings.TrimLeft(names.Content(src), "& "), "[")
+	count := 0
+	return func(string) *cppReceiver {
+		suffix := "{}"
+		if count++; parts && count <= 2 {
+			suffix += [...]string{":first", ":second"}[count-1]
+		} else if parts {
+			return nil
+		}
+		if entry := cppReceiverAt(list, false, suffix, src); entry.name != "" || len(entry.members) > 0 {
+			return &entry
+		}
+		return nil
+	}
 }
 
 // cppTestFixture returns DBTest for `TEST_F(DBTest, Empty) { ... }`, which GoogleTest makes a method
@@ -146,11 +178,16 @@ func cppDeclarators(n *sitter.Node) []*sitter.Node {
 	return out
 }
 
-// cppDeclare calls add with each name that the declarators of a declaration declare.
-func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFunction bool, add func(string, cppDeclared)) {
-	typ := n.ChildByFieldName("type")
-	if typ == nil {
+// cppDeclare calls add with each name that the declarators of a declaration declare. aliases are
+// other names for types.
+func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFunction bool, aliases map[string]string, add func(string, cppDeclared)) {
+	written := n.ChildByFieldName("type")
+	if written == nil {
 		return
+	}
+	typ := written.Content(src)
+	if of := aliases[typ]; of != "" {
+		typ = of
 	}
 	for _, d := range declarators {
 		var value *sitter.Node
@@ -158,15 +195,12 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 		for d != nil {
 			switch d.Type() {
 			case "identifier", "field_identifier":
-				declared := cppDeclared{}
-				if known && arrays == 0 {
-					declared.dot, declared.arrow = cppReceiverTypes(typ.Content(src), pointers, value, src)
+				name := d.Content(src)
+				if !known || arrays > 0 {
+					add(name, cppDeclared{})
 				}
-				add(d.Content(src), declared)
-				if known && arrays == 1 {
-					element := cppDeclared{}
-					element.dot, element.arrow = cppReceiverTypes(typ.Content(src), pointers, nil, src)
-					add(d.Content(src)+"[]", element)
+				if known {
+					cppDeclareName(name+strings.Repeat("[]", arrays), typ, pointers, value, src, aliases, add)
 				}
 				d = nil
 			case "init_declarator":
@@ -186,9 +220,7 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 				// In a function, `Batch batch(options);` is a variable. Elsewhere it is a prototype.
 				if !inFunction {
 					if known && d != nil && d.Type() == "field_identifier" {
-						declared := cppDeclared{}
-						declared.dot, declared.arrow = cppReceiverTypes(typ.Content(src), pointers, nil, src)
-						add(d.Content(src)+"()", declared)
+						cppDeclareName(d.Content(src)+"()", typ, pointers, nil, src, aliases, add)
 					}
 					d = nil
 				}
@@ -210,6 +242,110 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 			}
 		}
 	}
+}
+
+// cppDeclareName calls add with name, and with what is in it if it is a container, a pair or a
+// pointer to one of them.
+func cppDeclareName(name, typ string, pointers int, value *sitter.Node, src []byte, aliases map[string]string, add func(string, cppDeclared)) {
+	declared := cppDeclared{}
+	declared.dot, declared.arrow = cppReceiverTypes(typ, pointers, value, src)
+	add(name, declared)
+	switch pointers {
+	case 0:
+	case 1:
+		name = "(*" + name + ")"
+	case 2:
+		add("(*"+name+")", cppDeclared{arrow: cppClassName(typ)})
+		return
+	default:
+		return
+	}
+	if strings.Count(name, "[]")+strings.Count(name, ":") > maxCppContainers {
+		return
+	}
+	inside := func(part, typ string) {
+		pointers := 0
+		for {
+			typ = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(typ), "const"))
+			pointee, ok := strings.CutSuffix(typ, "*")
+			if !ok {
+				break
+			}
+			typ, pointers = pointee, pointers+1
+		}
+		typ = strings.TrimSpace(strings.TrimPrefix(typ, "const "))
+		if of := aliases[typ]; of != "" {
+			typ = of
+		}
+		cppDeclareName(name+part, typ, pointers, nil, src, aliases, add)
+	}
+	container, args := cppTemplate(typ)
+	switch kind := cppContainers[container]; {
+	case kind == cppList && len(args) > 0:
+		inside("[]", args[0])
+	case kind == cppMap && len(args) > 1:
+		inside("[]", args[1])
+		inside("{}:first", args[0])
+		inside("{}:second", args[1])
+	case kind == cppPair && len(args) == 2:
+		inside(":first", args[0])
+		inside(":second", args[1])
+	}
+}
+
+// maxCppContainers caps how deep a container of containers is read.
+const maxCppContainers = 3
+
+type cppContainer int
+
+const (
+	cppList cppContainer = iota + 1
+	cppMap
+	cppPair
+)
+
+// The templates of std and absl that hold objects of their arguments. A set has no `[]`, but a loop
+// goes over its elements.
+var cppContainers = map[string]cppContainer{
+	"vector": cppList, "deque": cppList, "array": cppList, "list": cppList, "forward_list": cppList,
+	"stack": cppList, "queue": cppList, "priority_queue": cppList, "span": cppList,
+	"set": cppList, "multiset": cppList, "unordered_set": cppList, "unordered_multiset": cppList,
+	"InlinedVector": cppList, "FixedArray": cppList, "Span": cppList,
+	"flat_hash_set": cppList, "node_hash_set": cppList, "btree_set": cppList,
+	"map": cppMap, "multimap": cppMap, "unordered_map": cppMap, "unordered_multimap": cppMap,
+	"flat_hash_map": cppMap, "node_hash_map": cppMap, "btree_map": cppMap,
+	"pair": cppPair,
+}
+
+// cppTemplate splits a type like `std::map<int, Batch*>` into `map` and its arguments, if it is one
+// of std or absl, or written without a namespace.
+func cppTemplate(typ string) (name string, args []string) {
+	open := strings.IndexByte(typ, '<')
+	if open < 0 || !strings.HasSuffix(typ, ">") {
+		return "", nil
+	}
+	scope, name := splitCppQualified(strings.TrimPrefix(strings.TrimSpace(typ[:open]), "::"))
+	if scope != "" && scope != "std" && scope != "absl" {
+		return "", nil
+	}
+	inner := typ[open+1 : len(typ)-1]
+	depth, start := 0, 0
+	for i, c := range inner {
+		switch c {
+		case '<', '(', '[':
+			depth++
+		case '>', ')', ']':
+			if depth--; depth < 0 {
+				return "", nil
+			}
+		case ',':
+			if depth == 0 {
+				args = append(args, inner[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return name, append(args, inner[start:])
 }
 
 // cppReceiverTypes returns the class in which `.` and `->` look for a member of a name with this
@@ -320,18 +456,9 @@ func cppMembers(class *sitter.Node, src []byte, add func(string, cppDeclared)) {
 		}
 		if typ := child.ChildByFieldName("type"); name != nil && typ != nil && name.Type() == "type_identifier" {
 			if of := typ.Content(src); !strings.HasSuffix(of, "*") && !strings.HasSuffix(of, "&") && !strings.HasSuffix(of, ")") {
-				aliases[name.Content(src)] = cppClassName(of)
+				aliases[name.Content(src)] = of
 			}
 		}
-	}
-	declared := func(name string, d cppDeclared) {
-		if of := aliases[d.dot]; of != "" {
-			d.dot = of
-		}
-		if of := aliases[d.arrow]; of != "" {
-			d.arrow = of
-		}
-		add(name, d)
 	}
 	var walk func(n *sitter.Node)
 	walk = func(n *sitter.Node) {
@@ -340,25 +467,11 @@ func cppMembers(class *sitter.Node, src []byte, add func(string, cppDeclared)) {
 			case "preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif":
 				walk(child)
 			case "field_declaration", "function_definition":
-				cppDeclare(child, cppDeclarators(child), src, false, declared)
+				cppDeclare(child, cppDeclarators(child), src, false, aliases, add)
 			}
 		}
 	}
 	walk(body)
-}
-
-// cppMember is a data member, an element of it as `list[]`, or a method as `key()` for what it
-// returns, and the operator behind it.
-type cppMember struct {
-	name  string
-	arrow bool
-}
-
-func (m cppMember) String() string {
-	if m.arrow {
-		return m.name + "->"
-	}
-	return m.name + "."
 }
 
 // cppReceiver is the object of a member call: a name, this, or a class for `Env::Default()`, and
@@ -367,56 +480,87 @@ func (m cppMember) String() string {
 type cppReceiver struct {
 	name, class string
 	arrow       bool // `->` behind name
-	members     []cppMember
+	members     []graph.CppMember
 }
 
 // maxCppReceiverMembers caps how far a receiver like `a.b().c` is followed.
 const maxCppReceiverMembers = 8
 
 func cppReceiverOf(call *sitter.Node, src []byte) cppReceiver {
-	var members []cppMember
 	access := call.ChildByFieldName("function")
-	for access != nil && access.Type() == "field_expression" && len(members) <= maxCppReceiverMembers {
-		object, arrow := cppObjectOf(access)
+	if access == nil || access.Type() != "field_expression" {
+		return cppReceiver{}
+	}
+	object, arrow := cppObjectOf(access)
+	return cppReceiverAt(object, arrow, "", src)
+}
+
+// cppReceiverAt reads an object, with the operator behind it, and suffix behind its name.
+func cppReceiverAt(object *sitter.Node, arrow bool, suffix string, src []byte) cppReceiver {
+	var members []graph.CppMember
+	for object != nil && len(members) <= maxCppReceiverMembers {
+		prefix := ""
+	outside:
+		for object != nil {
+			switch object.Type() {
+			case "call_expression":
+				object, suffix = object.ChildByFieldName("function"), "()"+suffix
+			case "subscript_expression":
+				object, suffix = object.ChildByFieldName("argument"), "[]"+suffix
+			case "parenthesized_expression":
+				object = object.NamedChild(0)
+			case "pointer_expression":
+				if op := object.ChildByFieldName("operator"); op == nil || op.Type() != "*" {
+					return cppReceiver{}
+				}
+				object, prefix, suffix = object.ChildByFieldName("argument"), "(*", ")"+suffix
+				break outside
+			default:
+				break outside
+			}
+		}
 		if object == nil {
 			break
 		}
-		called := ""
-		if object.Type() == "call_expression" {
-			called = "()"
-			if object = object.ChildByFieldName("function"); object == nil {
-				break
-			}
-		} else if object.Type() == "subscript_expression" {
-			called = "[]"
-			if object = object.ChildByFieldName("argument"); object == nil {
-				break
-			}
+		member := func(name string) []graph.CppMember {
+			return append([]graph.CppMember{{Name: prefix + name + suffix, Arrow: arrow}}, members...)
 		}
 		switch object.Type() {
 		case "identifier", "this":
-			if called != "()" {
-				return cppReceiver{name: object.Content(src) + called, arrow: arrow, members: members}
+			if strings.HasPrefix(suffix, "()") {
+				return cppReceiver{members: member(object.Content(src))}
 			}
-			return cppReceiver{members: append([]cppMember{{object.Content(src) + called, arrow}}, members...)}
+			return cppReceiver{name: prefix + object.Content(src) + suffix, arrow: arrow, members: members}
 		case "qualified_identifier":
 			class, name := splitCppQualified(object.Content(src))
-			if called != "()" || class == "" || strings.ContainsAny(name, "<( ") {
+			if !strings.HasPrefix(suffix, "()") || class == "" || strings.ContainsAny(name, "<( ") {
 				return cppReceiver{}
 			}
-			return cppReceiver{class: cppClassName(class), members: append([]cppMember{{name + called, arrow}}, members...)}
+			return cppReceiver{class: cppClassName(class), members: member(name)}
 		case "field_expression":
 			field := object.ChildByFieldName("field")
 			if field == nil || field.Type() != "field_identifier" {
 				return cppReceiver{}
 			}
-			members = append([]cppMember{{field.Content(src) + called, arrow}}, members...)
-			access = object
+			members = member(field.Content(src))
+			object, arrow = cppObjectOf(object)
+			suffix = ""
 		default:
 			return cppReceiver{}
 		}
 	}
 	return cppReceiver{}
+}
+
+// then returns the receiver that c, an entry of what a loop goes over, is the start of.
+func (c cppReceiver) then(arrow bool, members []graph.CppMember) cppReceiver {
+	if len(c.members) == 0 {
+		c.arrow, c.members = arrow, members
+		return c
+	}
+	c.members = slices.Concat(c.members, members)
+	c.members[len(c.members)-len(members)-1].Arrow = arrow
+	return c
 }
 
 // splitCppQualified splits `a::B::c` into `a::B` and `c`.
@@ -443,6 +587,15 @@ func cppObjectOf(access *sitter.Node) (*sitter.Node, bool) {
 	return object, operator.Type() == "->"
 }
 
+// cppBaseName returns the name in `(*list)[]` or `map{}:first`.
+func cppBaseName(name string) string {
+	name = strings.TrimPrefix(name, "(*")
+	if i := strings.IndexAny(name, ")[{:("); i >= 0 {
+		return name[:i]
+	}
+	return name
+}
+
 // stampCppReceiver records on a member call the class of its object: the name in receiver_type, and
 // the namespace or class written in front of it in receiver_scope. Where the declarations of the
 // file end before that, it is the class known last and the members from there on, and the resolver
@@ -459,11 +612,21 @@ func stampCppReceiver(edge *graph.Edge, c cppReceiver, pos uint32, class string,
 		}
 		edge.Meta[key] = value
 	}
-	owner, members := c.class, c.members
 	around := "" // the class of a test, as the caller isn't in one
 	if test, ok := variables.at("", pos); ok && class == "" {
 		class, around = test.dot, test.dot
 	}
+	for hops := 0; c.name != ""; hops++ {
+		d, ok := variables.at(c.name, pos)
+		if !ok || d.entry == nil {
+			break
+		}
+		if hops == maxCppReceiverMembers || d.start == 0 {
+			return
+		}
+		c, pos = d.entry.then(c.arrow, c.members), d.start-1
+	}
+	owner, members := c.class, c.members
 	if c.name == "this" {
 		if owner = around; len(members) == 0 {
 			set("receiver_type", class)
@@ -471,26 +634,42 @@ func stampCppReceiver(edge *graph.Edge, c cppReceiver, pos uint32, class string,
 	} else if c.name == "" && owner == "" {
 		owner = around
 	} else if c.name != "" {
-		if d, ok := variables.at(c.name, pos); !ok {
-			if list, local := variables.at(strings.TrimSuffix(c.name, "[]"), pos); !local {
-				owner, members = around, append([]cppMember{{c.name, c.arrow}}, members...)
-			} else if owner = list.arrow; owner == "" || c.arrow {
-				return // an element of something that is neither an array nor a pointer
+		path := append([]graph.CppMember{{Name: c.name, Arrow: c.arrow}}, members...)
+		local := false
+		for _, step := range graph.CppSteps(path) {
+			if d, ok := variables.at(step.Name, pos); ok {
+				if owner = d.class(step.Arrow); owner == "" {
+					return
+				}
+				members, local = path[step.Taken:], true
+				break
 			}
-		} else if owner = d.class(c.arrow); owner == "" {
-			return
+		}
+		if !local {
+			list, _ := variables.at(strings.TrimSuffix(c.name, "[]"), pos)
+			if _, known := variables.at(cppBaseName(c.name), pos); !known {
+				owner, members = around, path
+			} else if owner = list.arrow; owner == "" || c.arrow || !strings.HasSuffix(c.name, "[]") {
+				return // an element of something that is neither a list nor a pointer
+			}
 		}
 	}
 	inTest := around != "" && owner == around && (c.name == "" || len(members) > len(c.members))
 	for owner != "" && len(members) > 0 {
-		class, ok := variables.member(lastCppSegment(owner), members[0])
-		if !ok {
+		taken := 0
+		for _, step := range graph.CppSteps(members) {
+			if class, ok := variables.member(lastCppSegment(owner), step.CppMember); ok {
+				if class == "" {
+					return
+				}
+				owner, taken, inTest = class, step.Taken, false
+				break
+			}
+		}
+		if taken == 0 {
 			break
 		}
-		if class == "" {
-			return
-		}
-		owner, members, inTest = class, members[1:], false
+		members = members[taken:]
 	}
 	if len(members) > 0 {
 		path := owner

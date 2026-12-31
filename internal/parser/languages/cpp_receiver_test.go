@@ -40,7 +40,7 @@ class Writer : public Base {
     owned.reset();                    // std unique_ptr
     std::vector<Batch> list;
     list.clear();                     // std vector
-    list[0].Put(1);                   // ?
+    list[0].Put(1);                   // Batch
     Rep* r = rep_;
     r->block.Add(1);                  // Batch
     r->next->Add(1);                  // Rep
@@ -70,6 +70,39 @@ class Writer : public Base {
     many[1].Put(1);                   // Batch
     Batch** deep = nullptr;
     deep->Put(1);                     // ?
+    (*deep)->Put(1);                  // Batch
+    const std::vector<Batch*>& files = Files();
+    files[0]->Put(1);                 // Batch
+    files.front()->Put(1);            // Batch
+    files.size();                     // std vector
+    std::vector<std::pair<int, const Batch*>> marks[2];
+    marks[1][0].second->Put(1);       // Batch
+    std::vector<std::unique_ptr<Batch>>* all = nullptr;
+    (*all)[0]->Put(1);                // Batch
+    all->back()->Put(1);              // Batch
+    std::map<std::string, Batch*> named;
+    named["a"]->Put(1);               // Batch
+    named.at("a")->Put(1);            // Batch
+    for (const auto& kvp : named) {
+      kvp.second->Put(1);             // Batch
+      kvp.first.size();               // std string
+    }
+    for (auto& [key, value] : named) {
+      value->Put(1);                  // Batch
+    }
+    for (auto* one : files) {
+      one->Put(1);                    // Batch
+    }
+    for (const auto& line : lines_) {
+      line.Write();                   // /lines_{}.
+    }
+    lines_[0].Write();                // /lines_[].
+    lines_.back().Write();            // /lines_./back().
+    Queue queue;
+    queue.front().Put(1);             // Queue/front().
+    queue[0].Put(1);                  // ?
+    mine::vector<Batch> own;
+    own[0].Put(1);                    // ?
     {
       Log batch;
       batch.Write();                  // Log
@@ -118,6 +151,10 @@ TEST_F(Writer, Runs) {
   other_thing_.Put(1);                // Writer::/other_thing_.
   Drop(1).ok();                       // Writer::/Drop().
   table_.Insert(1);                   // SkipList
+  lines_.back().Write();              // Log
+  for (const auto& line : lines_) {
+    line.Write();                     // Log
+  }
 }
 `
 	res, err := NewCppExtractor().Extract("w.cc", []byte(src))
@@ -142,6 +179,6 @@ TEST_F(Writer, Runs) {
 	}
 	require.Equal(t, want, got)
 	members := fmt.Sprint(cppNodeByID(res)["w.cc::Writer"].Meta["cpp_member_types"])
-	require.Equal(t, "block_.Batch,db_.std::shared_ptr,db_->DB,extra_.Log,other_->Log,name_.std::string,table_.SkipList,lines_.std::vector,Copy().Batch,Last()->Batch,At().Batch,logs_[]->Log,guarded_.Batch,shared_->Rep,plain_->Rep,Locked().Log", members)
+	require.Equal(t, "block_.Batch,db_.std::shared_ptr,db_->DB,extra_.Log,other_->Log,name_.std::string,table_.SkipList,lines_.std::vector,lines_[].Log,Copy().Batch,Last()->Batch,At().Batch,logs_[]->Log,guarded_.Batch,shared_->Rep,plain_->Rep,Locked().Log", members)
 	require.Equal(t, "Rep/block.Batch,Rep/next->Rep,Rep/Find().Batch,Rep/own.Stats", cppNodeByID(res)["w.cc"].Meta["cpp_nested_members"])
 }

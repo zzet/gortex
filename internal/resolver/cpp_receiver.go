@@ -29,12 +29,22 @@ func (r *Resolver) resolveCppMemberCall(e *graph.Edge, candidates []*graph.Node,
 			owner, within = callerEnclosingClass(caller), true
 		}
 		class = cppClassRefOf(owner)
-		for i, step := range strings.Split(member, "/") {
-			class = r.cppMemberType(e, caller, class, step)
-			if i == 0 && within && class.name == "" {
-				class = r.cppReturnedBy(e, step)
+		var path []graph.CppMember
+		for step := range strings.SplitSeq(member, "/") {
+			path = append(path, graph.ParseCppMember(step))
+		}
+		for first := true; len(path) > 0; first = false {
+			next, taken := cppClassRef{}, 1
+			for _, step := range graph.CppSteps(path) {
+				if next = r.cppMemberType(e, caller, class, step.String()); next.name != "" {
+					taken = step.Taken
+					break
+				}
 			}
-			if class.name == "" || class.std() {
+			if first && within && next.name == "" {
+				next = r.cppReturnedBy(e, path[0].String())
+			}
+			if class, path = next, path[taken:]; class.name == "" || class.std() {
 				break
 			}
 		}
@@ -211,8 +221,8 @@ func (r *Resolver) cppMethodOfLostClass(e *graph.Edge, class string, candidates 
 // cppReturnedBy returns the class that a function returns, written as in `Open().`: one of the file
 // of e or of what it includes.
 func (r *Resolver) cppReturnedBy(e *graph.Edge, call string) cppClassRef {
-	name, _, ok := strings.Cut(call, "()")
-	if !ok {
+	name, rest, ok := strings.Cut(call, "()")
+	if !ok || rest != "." && rest != "->" {
 		return cppClassRef{}
 	}
 	returned, included := "", r.includedBy(e.FilePath)
