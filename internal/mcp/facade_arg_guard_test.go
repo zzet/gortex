@@ -149,7 +149,7 @@ func TestFacadeIgnoredOptions(t *testing.T) {
 		}, nil},
 		{"legacy shape of a reused name", "analyze", "hotspots", map[string]any{
 			"kind": "hotspots", "window_days": 30, "limit": 5,
-		}, []string{"limit"}},
+		}, nil},
 		{"option of another analyze kind", "analyze", "cycles", map[string]any{
 			"options": map[string]any{"window_days": 30, "scope": "internal/"},
 		}, []string{"options.window_days"}},

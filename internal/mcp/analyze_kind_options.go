@@ -131,6 +131,7 @@ var analyzeKindOptions = map[string][]analyzeOption{
 	},
 	"hotspots": {
 		strOption("direction", "For mode=directional: adds (default) ranks recent additions first, stable ranks old ones first"),
+		numOption("limit", analyzeRows20Blurb),
 		strOption("mode", "Ranking: complexity (default), novelty, or directional"),
 		numOption("window_days", "Look-back window for the novelty and directional modes; default 30"),
 	},
