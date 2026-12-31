@@ -848,9 +848,10 @@ type Indexer struct {
 	preparedMu sync.Mutex
 	prepared   map[string]*preparedExtraction
 
-	// At most the two root npm inputs. A warm save can compare with the
+	// Only root npm and pnpm inputs. A warm save can compare with the
 	// prior parse only while the store still certifies its exact bytes.
-	npmInputs map[string]*npmInput
+	npmInputs      map[string]*npmInput
+	npmImportIndex *npmImportIndex
 
 	// repositoryMutation is the single discovery/parse/resolve/derived lane
 	// for this repository. It is lazy so focused Indexer fixtures do not need
@@ -11560,7 +11561,7 @@ func (idx *Indexer) extractOneModuleManifestSource(
 	if ownPathFromSrc != nil {
 		ownModulePath = ownPathFromSrc(src)
 	}
-	modules.LinkImportsIn(idx.graph, idx.repoImportNodes(), specs, ownModulePath)
+	modules.LinkImportsIn(idx.graph, idx.manifestImports(relPath), specs, ownModulePath)
 }
 
 func applyManifestMetadata(file *graph.Node, relPath string, src []byte) {

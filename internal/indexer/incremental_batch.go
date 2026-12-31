@@ -54,6 +54,7 @@ type incrementalBatchStage struct {
 	resolutionStale        bool
 	bindingCallers         []string
 	metadataOnly           bool
+	npm                    *npmInput
 	priorRawEdgesCompleted bool
 	edgeRefreshes          []graph.EdgeReindex
 	abSnap                 *affectedBySnapshot
@@ -653,8 +654,12 @@ func (idx *Indexer) reindexIncrementalChunk(
 			probe.fingerprints.metadata == storedGraph.metadata &&
 			unchangedProbeContractInputs(priorNodes, probe)
 		var npm *npmInput
-		if inert && rootManifest && !forced {
-			npm, inert = idx.inertManifest(filePath, graphPath)
+		manifestReuse := false
+		if rootManifest && !forced && probeOK && !resolutionStale {
+			if inert || npmManifest(idx.relKey(filePath)) {
+				npm, manifestReuse = idx.inertManifest(filePath, graphPath)
+			}
+			inert = inert && manifestReuse
 		}
 		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil &&
 			!idx.forceReparseDropsResolutions(filePath) && !idx.isDeletionImporter(filePath) &&
@@ -688,9 +693,15 @@ func (idx *Indexer) reindexIncrementalChunk(
 		}
 		if !forced && inert {
 			if npm != nil {
-				// Only manifest attribution changed. No source import or
-				// framework binding was replaced by this additive write.
-				idx.applyNPMAdditions(npm)
+				// Only manifest attribution changed. The source import and
+				// framework binding rows are still current.
+				if err := idx.applyNPMChange(npm); err != nil {
+					idx.discardPreparedExtraction(filePath)
+					delete(inertMeta, filePath)
+					idx.noteFileIndexFailure(filePath, err)
+					readFailed = append(readFailed, filePath)
+					continue
+				}
 			}
 			if _, kept := inertMeta[filePath]; !kept {
 				if prepared, ok := idx.takePreparedSnapshot(filePath); ok {
@@ -760,6 +771,11 @@ func (idx *Indexer) reindexIncrementalChunk(
 			metadataOnly: !rootManifest && !resolutionStale && !forced && storedGraph.semantic != "" &&
 				probe.fingerprints.semantic == storedGraph.semantic &&
 				unchangedProbeContractInputs(priorNodes, probe),
+		}
+		if manifestReuse && npm != nil && len(files) == 1 && markerBatch != nil && storedGraph.semantic != "" && unchangedProbeContractInputs(priorNodes, probe) {
+			stage.npm = npm
+			stage.metadataOnly = probe.fingerprints.semantic == storedGraph.semantic ||
+				prepared.relPath == "package.json" && onlyPackageSearchChanged(stage)
 		}
 		// Capture completion authority BEFORE commitIncrementalStages opens
 		// the next pending receipt. Absence/errors preserve the old path.
@@ -1376,6 +1392,9 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	if len(metadata) > 0 {
 		idx.commitMetadataIncrementalBatch(metadata, markerBatch)
+		if idx.batchRefusal() != nil {
+			return plan
+		}
 	}
 	idx.applyLap("metadata")
 	idx.persistIncrementalSidecars(stages)
@@ -1662,6 +1681,35 @@ func applyResolvedOutEdgesFromView(
 	return reused
 }
 
+// The JSON extractor indexes each top-level key's line for search. Recheck
+// the full semantic fingerprint with the prior display text before treating
+// a value edit as metadata-only. The actual write keeps the new display text.
+func onlyPackageSearchChanged(stage *incrementalBatchStage) bool {
+	prior := make(map[string]*graph.Node, len(stage.priorNodes))
+	for _, n := range stage.priorNodes {
+		if n != nil {
+			prior[n.ID] = n
+		}
+	}
+	probe := *stage.result
+	probe.Nodes = slices.Clone(stage.result.Nodes)
+	for i, n := range probe.Nodes {
+		if n == nil || n.Kind != graph.KindVariable || n.Language != "json" {
+			continue
+		}
+		old := prior[n.ID]
+		if old == nil {
+			return false
+		}
+		copyNode := *n
+		copyNode.Meta = maps.Clone(n.Meta)
+		graph.SetRetrievalMetadata(&copyNode, old.RetrievalMetadata())
+		probe.Nodes[i] = &copyNode
+	}
+	fp, _, ok := extractionFingerprints(&probe)
+	return ok && fp.semantic == stage.storedGraph.semantic
+}
+
 func prepareMetadataRefreshFromView(
 	stage *incrementalBatchStage,
 	outByNode map[string][]*graph.Edge,
@@ -1669,6 +1717,9 @@ func prepareMetadataRefreshFromView(
 ) bool {
 	priorByID := make(map[string]*graph.Node, len(stage.priorNodes))
 	for _, node := range stage.priorNodes {
+		if node != nil && node.Kind == graph.KindModule && stage.npm != nil {
+			continue
+		}
 		if node != nil {
 			priorByID[node.ID] = node
 		}
@@ -2016,6 +2067,19 @@ func (idx *Indexer) commitMetadataIncrementalBatch(stages []*incrementalBatchSta
 	}
 	idx.addIncrementalNodes(nodes, nil, markerBatch)
 	idx.graph.ReindexEdges(updates)
+	for _, stage := range stages {
+		if stage.npm == nil {
+			continue
+		}
+		if err := idx.applyNPMChange(stage.npm); err != nil {
+			idx.bindingWriteErr = err
+			return
+		}
+		if markerBatch.manifests == nil {
+			markerBatch.manifests = make(map[string]*manifestSave)
+		}
+		markerBatch.manifests[stage.relPath] = &manifestSave{reused: true}
+	}
 }
 
 // addIncrementalNodes observes the existing graph commit only when the exact

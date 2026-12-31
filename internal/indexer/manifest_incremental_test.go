@@ -549,3 +549,71 @@ func TestManifestWarmAdditions(t *testing.T) {
 		})
 	}
 }
+
+func TestManifestPnpmWarmEdits(t *testing.T) {
+	const file = "pnpm-lock.yaml"
+	const original = "lockfileVersion: '9.0'\npackages:\n  a@1:\n    resolution: {}\n"
+	const extended = original + "  b@2:\n    resolution: {}\n"
+	const updated = original + "  b@3:\n    resolution: {}\n"
+	root := t.TempDir()
+	writeManifestTree(t, root, map[string]string{
+		file:                  original,
+		"package.json":        `{"name":"app","dependencies":{"a":"^1"}}`,
+		"pnpm-workspace.yaml": "packages:\n  - 'apps/*'\n",
+		"apps/x/package.json": `{"name":"x"}`,
+		"main.ts":             "import b from 'b/subpath'\nexport const x=b\n",
+	}, time.Time{})
+	cfg := config.Default().Index
+	cfg.Workers = 1
+	idx, db := openManifestTestIndexer(t, root, "", cfg)
+	for i, src := range []string{original + "\n", extended, updated, updated, extended, extended + "  b@4:\n    resolution: {}\n", original, "", original} {
+		if i == 3 {
+			idx = New(db, manifestTestRegistry(), cfg, zap.NewNop())
+			idx.SetRootPath(root)
+		}
+		abs := filepath.Join(root, file)
+		if src == "" {
+			require.NoError(t, os.Remove(abs))
+			idx.EvictFile(abs)
+		} else {
+			writeManifestTree(t, root, map[string]string{file: src}, time.Now().Add(time.Duration(i+1)*time.Second))
+			require.NoError(t, idx.IndexFile(abs))
+		}
+		_, fresh := openManifestTestIndexer(t, root, "", cfg)
+		assertGraphMatchesFreshManifestState(t, db, fresh, src)
+		if src == updated {
+			require.Contains(t, collectGraphEdges(db, graph.EdgeDependsOnModule), "main.ts::import::b/subpath -> module::npm:b@3")
+		}
+	}
+}
+
+func TestManifestSearchAndImportRefresh(t *testing.T) {
+	const file = "package.json"
+	const initial = "{\n  \"description\": \"before\",\n  \"dependencies\": {\"a\":\"1\"}\n}"
+	root := t.TempDir()
+	writeManifestTree(t, root, map[string]string{file: initial, "main.ts": "import a from 'a'\nexport const x=a\n"}, time.Time{})
+	cfg := config.Default().Index
+	cfg.Workers = 1
+	idx, db := openManifestTestIndexer(t, root, "", cfg)
+	save := func(name, src string) {
+		writeManifestTree(t, root, map[string]string{name: src}, time.Now().Add(time.Second))
+		require.NoError(t, idx.IndexFile(filepath.Join(root, name)))
+	}
+	changed := strings.Replace(initial, "before", "after", 1)
+	save(file, changed)
+	require.Contains(t, db.GetNode(file+"::description").RetrievalMetadata().Signature, "after")
+	save("main.ts", "import b from 'b'\nexport const x=b\n")
+	save(file, strings.Replace(changed, `"a":"1"`, `"a":"1","b":"2"`, 1))
+	require.Contains(t, collectGraphEdges(db, graph.EdgeDependsOnModule), "main.ts::import::b -> module::npm:b@2")
+	_, fresh := openManifestTestIndexer(t, root, "", cfg)
+	assertGraphMatchesFreshManifestState(t, db, fresh, "import changed after initial manifest scan")
+}
+
+func TestManifestPnpmReorderedProviders(t *testing.T) {
+	a := modules.Spec{Path: "a", Version: "1", Ecosystem: "npm"}
+	b := a
+	b.Version = "2"
+	old := &npmInput{specs: []modules.Spec{a, b}}
+	next := &npmInput{specs: []modules.Spec{b, a, {Path: "c", Version: "1", Ecosystem: "npm"}}}
+	require.False(t, (&Indexer{}).planNPMChange(old, next))
+}

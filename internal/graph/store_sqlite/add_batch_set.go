@@ -996,6 +996,9 @@ func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, e
 		return stats, err
 	}
 	builtinKeysCommitted = true
+	if stats.nodeRowsChanged > 0 {
+		s.noteImportWrites(nodes)
+	}
 	stats.targetNodeChanged = targetChanged
 	if prelude != nil {
 		prelude.committed()

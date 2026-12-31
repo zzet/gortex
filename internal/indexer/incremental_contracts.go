@@ -318,19 +318,22 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 }
 
 type manifestSave struct {
+	reused bool
 	specs  []modules.Spec
 	own    string
 	legacy []*graph.Edge
 	links  []*graph.Edge
 }
 
-// npmInput is immutable after publication. A module path with two
-// providers cannot safely be handled as an append-only change.
+// A manifest snapshot is usable only while the stored file receipt matches
+// the exact source used to build its declarations.
 type npmInput struct {
 	path, hash, own string
 	workspace       []string
 	specs           []modules.Spec
 	added           []modules.Spec
+	replace         string
+	moves           []graph.EdgeReindex
 }
 
 func npmSnapshot(path, hash string, src []byte, specs []modules.Spec) *npmInput {
@@ -342,21 +345,28 @@ func npmSnapshot(path, hash string, src []byte, specs []modules.Spec) *npmInput 
 	return n
 }
 
+func npmManifest(rel string) bool {
+	return rel == "package.json" || rel == "package-lock.json" || rel == "pnpm-lock.yaml"
+}
+
 func (idx *Indexer) rememberNPM(rel string, src []byte, specs []modules.Spec) {
-	if rel != "package.json" && rel != "package-lock.json" {
+	if !npmManifest(rel) {
 		return
 	}
-	input := npmSnapshot(rel, contentHashForSource(src), src, specs)
+	idx.publishNPM(npmSnapshot(rel, contentHashForSource(src), src, specs))
+}
+
+func (idx *Indexer) publishNPM(n *npmInput) {
+	snapshot := *n
+	snapshot.added, snapshot.replace, snapshot.moves = nil, "", nil
 	idx.preparedMu.Lock()
 	defer idx.preparedMu.Unlock()
 	if idx.npmInputs == nil {
 		idx.npmInputs = make(map[string]*npmInput)
 	}
-	idx.npmInputs[rel] = input
+	idx.npmInputs[n.path] = &snapshot
 }
 
-// A parser-inert edit may still add dependencies. Keep all existing rows
-// only when every old declaration, owner and workspace glob survives.
 func (idx *Indexer) inertManifest(filePath, graphPath string) (*npmInput, bool) {
 	reader, ok := idx.graph.(graph.FileMetaPathReader)
 	if !ok {
@@ -375,63 +385,212 @@ func (idx *Indexer) inertManifest(filePath, graphPath string) (*npmInput, bool) 
 	}
 	hash := contentHashForSource(p.src)
 	prior := rows[graphPath].ContentHash
-	if prior == hash {
+	if prior == hash && (!npmManifest(p.relPath) || old != nil && old.hash == prior) {
 		return nil, true
 	}
-	if old == nil || old.hash != prior {
+	if !npmManifest(p.relPath) || prior != hash && (old == nil || old.hash != prior) {
 		return nil, false
 	}
 	manifest, _ := rootManifestForRelPath(p.relPath)
 	next := npmSnapshot(p.relPath, hash, p.src, manifest.parse(p.src))
+	// The first identical read after restart can safely seed the next edit.
+	if prior == hash {
+		return next, true
+	}
 	if old.own != next.own || !slices.Equal(old.workspace, next.workspace) {
 		return nil, false
 	}
 	if slices.Equal(old.specs, next.specs) {
 		return next, true
 	}
-	if len(next.specs) <= len(old.specs) {
+	if !idx.planNPMChange(old, next) {
 		return nil, false
-	}
-	byPath := modules.SpecsByPath(next.specs)
-	if len(byPath) != len(next.specs) {
-		return nil, false
-	}
-	for _, spec := range old.specs {
-		if current, ok := byPath[spec.Path]; !ok || current != spec {
-			return nil, false
-		}
-		delete(byPath, spec.Path)
-	}
-	// A broader or narrower provider can change a longest-prefix match.
-	// Check prefixes in both directions without comparing every pair.
-	oldPaths := modules.SpecsByPath(old.specs)
-	for _, prev := range old.specs {
-		if modules.ImportProvider(prev.Path, byPath, "").Path != "" {
-			return nil, false
-		}
-	}
-	for _, spec := range next.specs {
-		if _, added := byPath[spec.Path]; !added {
-			continue
-		}
-		if modules.ImportProvider(spec.Path, oldPaths, "").Path != "" {
-			return nil, false
-		}
-		next.added = append(next.added, spec)
 	}
 	return next, true
 }
 
-func (idx *Indexer) applyNPMAdditions(n *npmInput) {
+// Multisets matter: a pnpm lock can contain several versions of a package.
+// A version swap is local only if that path has one provider on both sides.
+// Removing a path, changing prefix precedence or sharing an ID still needs
+// the full link repair.
+func (idx *Indexer) planNPMChange(old, next *npmInput) bool {
+	if len(next.specs) < len(old.specs) {
+		return false
+	}
+	left := make(map[modules.Spec]int, len(old.specs))
+	for _, s := range old.specs {
+		left[s]++
+	}
+	for _, s := range next.specs {
+		if left[s] > 0 {
+			left[s]--
+			continue
+		}
+		next.added = append(next.added, s)
+	}
+	if len(next.added) == 0 {
+		return false
+	}
+	// Reordering two locked versions can change the first provider even
+	// when both versions are still present.
+	oldPaths := modules.SpecsByPath(old.specs)
+	if len(oldPaths) < len(old.specs) {
+		newPaths := modules.SpecsByPath(next.specs)
+		for p, first := range oldPaths {
+			if first != newPaths[p] && left[first] == 0 {
+				return false
+			}
+		}
+	}
+	if len(next.specs) == len(old.specs) {
+		if len(next.added) != 1 {
+			return false
+		}
+		for s, count := range left {
+			if count > 0 {
+				return idx.planModuleVersion(s, next)
+			}
+		}
+		return false
+	}
+	if len(next.specs)-len(old.specs) != len(next.added) {
+		return false
+	}
+	added := modules.SpecsByPath(next.added)
+	if len(added) != len(next.added) {
+		return false
+	}
+	for _, prev := range old.specs {
+		if modules.ImportProvider(prev.Path, added, "").Path != "" {
+			return false
+		}
+	}
+	for _, s := range next.added {
+		if modules.ImportProvider(s.Path, oldPaths, "").Path != "" || idx.graph.GetNode(idx.prefixPath(modules.ModuleNodeID(s.Ecosystem, s.Path, s.Version))) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (idx *Indexer) planModuleVersion(prev modules.Spec, next *npmInput) bool {
+	// Older prefixed stores may still target raw module IDs. Let full
+	// replacement reconcile both spellings in that case.
+	if _, ok := idx.graph.(*store_sqlite.Store); !ok || idx.repoPrefix != "" {
+		return false
+	}
+	fresh := next.added[0]
+	if prev.Path != fresh.Path || prev.Version == fresh.Version || prev.Ecosystem != fresh.Ecosystem || prev.Line != fresh.Line {
+		return false
+	}
+	matches := 0
+	for _, s := range next.specs {
+		if s.Path == fresh.Path {
+			matches++
+		}
+	}
+	if matches != 1 {
+		return false
+	}
+	oldID := idx.prefixPath(modules.ModuleNodeID(prev.Ecosystem, prev.Path, prev.Version))
+	newID := idx.prefixPath(modules.ModuleNodeID(fresh.Ecosystem, fresh.Path, fresh.Version))
+	owner := idx.prefixPath(next.path)
+	node := idx.graph.GetNode(oldID)
+	if node == nil || node.Kind != graph.KindModule || node.FilePath != owner || idx.graph.GetNode(newID) != nil || len(idx.graph.GetOutEdges(oldID)) != 0 {
+		return false
+	}
+	var declaration bool
+	for _, edge := range idx.graph.GetInEdges(oldID) {
+		if edge.Kind != graph.EdgeDependsOnModule {
+			return false
+		}
+		if edge.From == owner {
+			declaration = true
+		} else {
+			from := idx.graph.GetNode(edge.From)
+			if from == nil || from.Kind != graph.KindImport || from.RepoPrefix != idx.repoPrefix {
+				return false
+			}
+		}
+		moved := *edge
+		moved.To = newID
+		next.moves = append(next.moves, graph.EdgeReindex{Edge: &moved, OldFrom: edge.From, OldTo: oldID})
+	}
+	next.replace = oldID
+	return declaration
+}
+
+// Keep just candidate IDs, not nodes. A deletion cannot introduce a match:
+// re-read each candidate, including its path, before linking. Any import
+// upsert invalidates the projection, even when the ID stayed the same.
+type npmImportIndex struct {
+	db       *store_sqlite.Store
+	repo     string
+	revision uint64
+	byRoot   map[string][]string
+}
+
+func (idx *Indexer) manifestImports(rel string) []*graph.Node {
+	db, ok := idx.graph.(*store_sqlite.Store)
+	if !ok || !npmManifest(rel) {
+		return idx.repoImportNodes()
+	}
+	rev := db.ImportWriteRevision()
+	imports := idx.repoImportNodes()
+	cache := &npmImportIndex{db: db, repo: idx.repoPrefix, revision: rev, byRoot: map[string][]string{}}
+	for _, n := range imports {
+		p, _ := n.Meta["path"].(string)
+		if p != "" {
+			root, _, _ := strings.Cut(p, "/")
+			cache.byRoot[root] = append(cache.byRoot[root], n.ID)
+		}
+	}
+	idx.preparedMu.Lock()
+	idx.npmImportIndex = cache
+	idx.preparedMu.Unlock()
+	return imports
+}
+
+func (idx *Indexer) importsForAddedModules(n *npmInput) []*graph.Node {
+	idx.preparedMu.Lock()
+	cache := idx.npmImportIndex
+	idx.preparedMu.Unlock()
+	if cache == nil || cache.db != idx.graph || cache.repo != idx.repoPrefix || cache.revision != cache.db.ImportWriteRevision() {
+		return idx.manifestImports(n.path)
+	}
+	var ids []string
+	for _, s := range n.added {
+		root, _, _ := strings.Cut(s.Path, "/")
+		ids = append(ids, cache.byRoot[root]...)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var imports []*graph.Node
+	for _, node := range cache.db.GetNodesByIDs(ids) {
+		if node != nil && node.RepoPrefix == idx.repoPrefix {
+			imports = append(imports, node)
+		}
+	}
+	return imports
+}
+
+func (idx *Indexer) applyNPMChange(n *npmInput) error {
 	if len(n.added) > 0 {
 		nodes, edges := modules.BuildGraphArtifacts(n.path, n.added)
 		idx.applyRepoPrefix(nodes, edges)
-		idx.graph.AddBatch(nodes, edges)
-		modules.LinkImportsIn(idx.graph, idx.repoImportNodes(), n.added, n.own)
+		if n.replace != "" {
+			if err := idx.graph.(*store_sqlite.Store).ReplaceModuleVersion(n.replace, nodes[0], n.moves); err != nil {
+				return err
+			}
+		} else {
+			imports := idx.importsForAddedModules(n)
+			idx.graph.AddBatch(nodes, edges)
+			modules.LinkImportsIn(idx.graph, imports, n.added, n.own)
+		}
 	}
-	idx.preparedMu.Lock()
-	idx.npmInputs[n.path] = n
-	idx.preparedMu.Unlock()
+	idx.publishNPM(n)
+	return nil
 }
 
 func (idx *Indexer) captureManifest(batch *reparsePendingEnrichmentBatch, rel string, prior []*graph.Node) *manifestSave {
@@ -587,6 +746,9 @@ func (idx *Indexer) refreshParsedManifests(batch *reparsePendingEnrichmentBatch,
 	var imports []*graph.Node
 	for _, abs := range reparsed {
 		rel := idx.relKey(abs)
+		if save := batch.manifests[rel]; save != nil && save.reused {
+			continue
+		}
 		workspace = workspace || isWorkspaceManifestRelPath(rel)
 		if m, ok := rootManifestForRelPath(rel); ok {
 			save, ok := batch.manifests[rel]
@@ -1150,8 +1312,13 @@ func (idx *Indexer) extractContractsForGraphFileFromBatch(
 }
 
 func contractSourceNeedsFullRefresh(graphPath, language string, src []byte) bool {
-	lowerPath := strings.ToLower(graphPath)
+	// A pnpm lock is not a Spring configuration source. Local YAML
+	// extraction still runs for changed contracts and explicit API specs.
 	lowerSource := strings.ToLower(string(src))
+	if path.Base(graphPath) == "pnpm-lock.yaml" && language == "yaml" && strings.Contains(lowerSource, "lockfileversion:") && !strings.Contains(lowerSource, "openapi") && !strings.Contains(lowerSource, "swagger") {
+		return false
+	}
+	lowerPath := strings.ToLower(graphPath)
 	// These constructs can rewrite contracts owned by sibling files. They are
 	// uncommon, so retain the full pass only when the changed bytes actually
 	// contain a cross-file mount or DI declaration.
