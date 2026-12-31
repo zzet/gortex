@@ -45,6 +45,11 @@ for what they still write.
 | Plugin | What it adds |
 |--------|--------------|
 | [` + "`gortex`" + `](plugins/gortex/) | MCP server, workflow skills (` + "`/gortex:explore`" + `, ` + "`/gortex:impact`" + `, ...), sub-agents and hooks |
+
+## Support Gortex
+
+[Sponsor Gortex on GitHub](https://github.com/sponsors/zzet?metadata_campaign=gortex_claude_plugin_readme)
+to help us test the plugin’s hooks and MCP tools with new Claude Code releases.
 `
 
 // EmitMarketplace writes a Claude Code plugin marketplace under
