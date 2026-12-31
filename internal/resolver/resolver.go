@@ -6064,7 +6064,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// the same-repo-only resolveTypeRef below.
 		r.resolveExtern(e, strings.TrimPrefix(target, "extern::"), stats)
 	case e.Kind == graph.EdgeExtends || e.Kind == graph.EdgeImplements || e.Kind == graph.EdgeComposes ||
-		e.Kind == graph.EdgeReturns || e.Kind == graph.EdgeTypedAs:
+		e.Kind == graph.EdgeReturns || e.Kind == graph.EdgeTypedAs ||
+		(e.Kind == graph.EdgeAliases && strings.HasSuffix(e.FilePath, ".go")):
 		// Type-hierarchy and type-position edges must land on a type
 		// or interface — never a function or method. Without this
 		// gate the default case routes them through resolveFunctionCall

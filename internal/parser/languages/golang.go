@@ -127,13 +127,13 @@ const qGoAll = `
       name: (type_identifier) @compq.type)) @compq.expr
 
   (field_declaration
-    type: (type_identifier) @ftype.name) @ftype.decl
+    type: (_) @ftype.name) @ftype.decl
 
   (const_spec
     type: (type_identifier) @ctype.name) @ctype.decl
 
   (var_spec
-    type: (type_identifier) @vtype.name) @vtype.decl
+    type: (_) @vtype.name) @vtype.decl
 
   (parameter_declaration
     type: (type_identifier) @ptype.name) @ptype.decl
@@ -747,11 +747,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["ftype.decl"] != nil:
 			decl := m.Captures["ftype.decl"]
-			typeRefs = append(typeRefs, goDeferredTypeRef{
-				typeName: m.Captures["ftype.name"].Text,
-				line:     decl.StartLine + 1,
-				kind:     graph.EdgeReferences,
-			})
+			typ := m.Captures["ftype.name"]
+			refs := goDeclarationTypeRefs(typ.Node, src, decl.StartLine+1)
+			typeRefs = append(typeRefs, refs...)
 
 		case m.Captures["ctype.decl"] != nil:
 			decl := m.Captures["ctype.decl"]
@@ -763,11 +761,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["vtype.decl"] != nil:
 			decl := m.Captures["vtype.decl"]
-			typeRefs = append(typeRefs, goDeferredTypeRef{
-				typeName: m.Captures["vtype.name"].Text,
-				line:     decl.StartLine + 1,
-				kind:     graph.EdgeReferences,
-			})
+			typ := m.Captures["vtype.name"]
+			refs := goDeclarationTypeRefs(typ.Node, src, decl.StartLine+1)
+			typeRefs = append(typeRefs, refs...)
 
 		case m.Captures["ptype.decl"] != nil:
 			decl := m.Captures["ptype.decl"]
@@ -1209,6 +1205,20 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: r.target(imports),
 			Kind: r.kind, FilePath: filePath, Line: r.line,
 		})
+	}
+
+	// Qualify alias targets once every import in the file has been read.
+	for _, edge := range result.Edges {
+		if edge.Kind == graph.EdgeAliases && edge.FilePath == filePath {
+			if pkg, ok := edge.Meta["go_alias_package"].(string); ok {
+				delete(edge.Meta, "go_alias_package")
+				if len(edge.Meta) == 0 {
+					edge.Meta = nil
+				}
+				target := strings.TrimPrefix(edge.To, "unresolved::")
+				edge.To = (goDeferredTypeRef{typeName: target, pkg: pkg}).target(imports)
+			}
+		}
 	}
 
 	// --- Type assertions + declaration type references ---
@@ -2059,6 +2069,10 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 	// the newtype case — agents need to distinguish.
 	if aliasType, ok := m.Captures["alias.type"]; ok && aliasType != nil {
 		if target := canonicalizeGoTypeRef(aliasType.Text); target != "" {
+			var meta map[string]any
+			if refs := goDeclarationTypeRefs(aliasType.Node, src, def.StartLine+1); len(refs) == 1 && refs[0].pkg != "" {
+				meta = map[string]any{"go_alias_package": refs[0].pkg}
+			}
 			result.Edges = append(result.Edges, &graph.Edge{
 				From:     id,
 				To:       "unresolved::" + target,
@@ -2066,6 +2080,7 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 				FilePath: filePath,
 				Line:     def.StartLine + 1,
 				Origin:   graph.OriginASTInferred,
+				Meta:     meta,
 			})
 		}
 	}
