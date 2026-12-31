@@ -409,6 +409,28 @@ func TestMoveSymbolJSTS_KeepsFirstSourceLoadBeforeAnInterveningImport(t *testing
 	assertMatchesFreshIndex(t, srv, dir)
 }
 
+func TestMoveSymbolJSTS_KeepsFirstSourceLoadWhenTheNextLoadIsRewrittenToo(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	srv, dir := setupMoveInlineRepo(t, map[string]string{
+		"package.json":   "{ \"type\": \"module\" }\n",
+		"src/source.js":  "console.log('source');\n\nexport function answer() { return 42; }\nexport const retained = 1;\n",
+		"src/between.js": "console.log('between');\n",
+		"src/target.js":  "export const T = 1;\n",
+		"consumer.js":    "import { answer as a } from './src/source.js';\nimport { answer as b } from './src/source.js';\nimport './src/between.js';\nexport { retained } from './src/source.js';\nconsole.log(a() + b());\n",
+	})
+	before := runNode(t, node, dir, "consumer.js")
+	require.Equal(t, []string{"source\nbetween\n84"}, before)
+
+	moveJSTS(t, srv, map[string]any{"id": "src/source.js::answer", "target_file": "src/target.js"})
+
+	assert.Equal(t, before, runNode(t, node, dir, "consumer.js"))
+	assert.Equal(t, "import './src/source.js';\nimport { answer as a } from './src/target.js';\nimport { answer as b } from './src/target.js';\nimport './src/between.js';\nexport { retained } from './src/source.js';\nconsole.log(a() + b());\n", readRel(t, dir, "consumer.js"))
+	assertMatchesFreshIndex(t, srv, dir)
+}
+
 func TestMoveSymbolJSTS_AddsNoSourceImportWhenNotNeeded(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

@@ -1851,7 +1851,9 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 	// evaluates, since modules load in the order of their import and
 	// re-export statements. If that statement carries only the moved name,
 	// a bare import keeps the load in its place, unless the next load of
-	// the source follows with no other module loaded in between.
+	// the source that survives the move follows with no other module
+	// loaded in between. A statement that also carries only the moved name
+	// is rewritten to load the target instead, so it does not count.
 	keepLoad := false
 	loadsSource := func(r *jstsRef) bool {
 		res := resolveJSTSSpec(m.abs, r.spec)
@@ -1868,7 +1870,7 @@ func rewriteJSTSImporter(m *jstsModule, rel, srcAbs, tgtAbs, srcRel, name string
 		keepLoad = true
 		for rj := ri + 1; rj < len(m.refs); rj++ {
 			o := &m.refs[rj]
-			if loadsSource(o) {
+			if loadsSource(o) && !onlyName(o) {
 				keepLoad = false
 				break
 			}
