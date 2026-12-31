@@ -58,3 +58,50 @@ fn unknown(x: SIMD):
 	// A value names no type, so the choice is the same as without a receiver.
 	assert.Equal(t, "std/builtin/dtype.mojo::exponent_width", target("unknown"))
 }
+
+// The target of a call on a nested expression has no type to go by. A function
+// of that name inside another function elsewhere must not make it ambiguous.
+func TestResolveMojoCallIgnoresLocalFunctionElsewhere(t *testing.T) {
+	files := map[string]string{
+		"std/collections/deque.mojo": `struct Deque[ElementType: Movable]:
+    def peekleft(
+        self,
+    ) raises -> Self.ElementType where conforms_to(Self.ElementType, Copyable):
+        return (self._data.unsafe_offset(self._head))[].copy()
+`,
+		"std/memory/memory.mojo": `def memcpy(n: Int):
+    def copy[width: Int](offset: Int):
+        store(offset)
+
+    copy(n)
+`,
+		"std/memory/pointer.mojo": `struct Pointer[T: AnyType]:
+    def unsafe_offset(self, offset: Int) -> Self:
+        return self
+`,
+		"std/traits/copyable.mojo": `trait Copyable(Movable):
+    def copy(self) -> Self:
+        return self
+`,
+	}
+	g := graph.New()
+	for path, src := range files {
+		res, err := languages.NewMojoExtractor().Extract(path, []byte(src))
+		require.NoError(t, err)
+		g.AddBatch(res.Nodes, res.Edges)
+	}
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+
+	targets := func(caller string) (got []string) {
+		for _, e := range g.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeCalls {
+				got = append(got, e.To)
+			}
+		}
+		return got
+	}
+	assert.ElementsMatch(t, []string{"unresolved::conforms_to", "std/traits/copyable.mojo::copy", "std/memory/pointer.mojo::unsafe_offset"},
+		targets("std/collections/deque.mojo::peekleft"))
+	assert.Contains(t, targets("std/memory/memory.mojo::memcpy"), "std/memory/memory.mojo::copy")
+}

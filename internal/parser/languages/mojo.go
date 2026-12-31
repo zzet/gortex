@@ -62,13 +62,38 @@ func (e *MojoExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		})
 	}
 
+	// A node stands for every function of its name in the file: the lines of the
+	// others stay in the metadata for buildFuncRanges. A function inside another
+	// one is not visible outside of it, so a node is local if all of them are.
+	outerEnd := 0
+	ranges := make(map[string][]funcRange)
+	visible := make(map[string]bool)
 	for _, m := range mojoFuncRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
 		line := lineAt(src, m[0])
-		// The body follows the signature, which can span several lines and
-		// close at the indent of the `fn`.
-		body := lineAt(src, mojoSignatureEnd(src, m[1]-1))
-		add(name, graph.KindFunction, line, findIndentedBlockEnd(lines, body))
+		end := mojoFuncEnd(lines, line, lineAt(src, mojoSignatureEnd(src, m[1]-1)))
+		add(name, graph.KindFunction, line, end)
+		ranges[name] = append(ranges[name], funcRange{startLine: line, endLine: end})
+		if line > outerEnd {
+			visible[name] = true
+			outerEnd = end
+		}
+	}
+	for _, n := range result.Nodes {
+		if n.Kind != graph.KindFunction {
+			continue
+		}
+		n.Meta = map[string]any{}
+		if !visible[n.Name] {
+			n.Meta["local"] = true
+		}
+		if others := ranges[n.Name][1:]; len(others) > 0 {
+			overloads := make([]map[string]any, 0, len(others))
+			for _, o := range others {
+				overloads = append(overloads, map[string]any{"line": o.startLine, "end_line": o.endLine})
+			}
+			n.Meta[metaOverloadRanges] = overloads
+		}
 	}
 	for _, m := range mojoTypeRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
@@ -117,22 +142,49 @@ func (e *MojoExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	return result, nil
 }
 
-// mojoSignatureEnd returns the offset of the `)` that closes the argument list
-// of a function. open is the offset of the `[` or `(` after its name.
+// mojoFuncEnd returns the last line of the function declared on line start. Its
+// body follows the signature, which ends on line signature: any line up to there
+// can have the indent of the function or less.
+func mojoFuncEnd(lines []string, start, signature int) int {
+	end := signature
+	for i := signature; i < len(lines); i++ {
+		if trimmed(lines[i]) == "" {
+			continue
+		}
+		if leadingIndent(lines[i]) <= leadingIndent(lines[start-1]) {
+			break
+		}
+		end = i + 1
+	}
+	return end
+}
+
+// mojoSignatureEnd returns the offset of the `:` that ends the signature of a
+// function, after its arguments, its result and its `where` clause. open is the
+// offset of the `[` or `(` after its name. An unfinished signature ends at the
+// `)` of its arguments, or at open without one.
 func mojoSignatureEnd(src []byte, open int) int {
-	depth := 0
+	depth, end := 0, open
 	for i := open; i < len(src); i++ {
 		switch src[i] {
 		case '[', '(', '{':
 			depth++
 		case ']', ')', '}':
 			depth--
-			if depth <= 0 && src[i] == ')' {
+			if depth <= 0 && src[i] == ')' && end == open {
+				end = i
+			}
+		case ':':
+			if depth <= 0 {
 				return i
+			}
+		case '\n':
+			if depth <= 0 && end != open {
+				return end
 			}
 		}
 	}
-	return open
+	return end
 }
 
 // mojoReceiver returns the name before the dot of a call, without its

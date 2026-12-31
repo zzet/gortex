@@ -230,6 +230,12 @@ func (r *Resolver) preferScopeCandidate(e *graph.Edge, name string, candidates [
 	return nil
 }
 
+// mojoLocalElsewhere reports whether n is a Mojo function inside another one,
+// in a file that is not the caller's. No call in e's file can mean it.
+func mojoLocalElsewhere(e *graph.Edge, n *graph.Node) bool {
+	return n.Language == "mojo" && n.Meta["local"] == true && n.FilePath != e.FilePath
+}
+
 // preferMojoReceiverCandidate picks the method of the type a call names, as in
 // `FPUtils[dtype].exponent_width()`. Mojo methods don't record their type, so
 // the match is the one candidate in a file that declares it; a type in the

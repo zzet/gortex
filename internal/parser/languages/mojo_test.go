@@ -129,6 +129,21 @@ def last(a: Int, b: List[Int] = [(1)]):
 `))
 }
 
+func TestMojoExtractor_SignatureClauses(t *testing.T) {
+	assert.Equal(t, []string{"union 1-7", "bounds 9-11", "union -> conforms@3", "union -> conforms@3", "union -> add@7", "bounds -> size@11"}, mojoFacts(t, `def union(
+    self, other: Self
+) -> Self where conforms(Self.T, Copyable) and conforms(
+    Self.T, Deinitable
+):
+    """Set union."""
+    add(other)
+
+def bounds(self,
+           n: Int) raises {mut x, y}:
+    size(n)
+`))
+}
+
 func TestMojoExtractor_UnfinishedSignature(t *testing.T) {
 	assert.Equal(t, []string{"f 1-1"}, mojoFacts(t, "fn f[T"))
 	assert.Equal(t, []string{"f 1-1"}, mojoFacts(t, "fn f("))
@@ -152,4 +167,34 @@ func TestMojoExtractor_CallReceivers(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []string{"FPUtils", "Inner", "x", "", "", ""}, got)
+}
+
+func TestMojoExtractor_FunctionsOfOneName(t *testing.T) {
+	assert.Equal(t, []string{"__init__ 2-3", "S 1-5", "__init__ -> first@3", "__init__ -> second@5"}, mojoFacts(t, `struct S:
+    def __init__(out self):
+        first()
+    def __init__(out self, n: Int):
+        second(n)
+`))
+}
+
+func TestMojoExtractor_LocalFunctions(t *testing.T) {
+	res, err := NewMojoExtractor().Extract("a.mojo", []byte(`def outer():
+    def inner[n: Int]():
+        def deep(): pass
+    def both(): pass
+    inner()
+
+struct S:
+    def both(self): pass
+    def last(self): pass
+`))
+	require.NoError(t, err)
+	var local []string
+	for _, n := range res.Nodes {
+		if n.Meta["local"] == true {
+			local = append(local, n.Name)
+		}
+	}
+	assert.Equal(t, []string{"inner", "deep"}, local)
 }
