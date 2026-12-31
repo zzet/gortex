@@ -133,3 +133,23 @@ func TestMojoExtractor_UnfinishedSignature(t *testing.T) {
 	assert.Equal(t, []string{"f 1-1"}, mojoFacts(t, "fn f[T"))
 	assert.Equal(t, []string{"f 1-1"}, mojoFacts(t, "fn f("))
 }
+
+func TestMojoExtractor_CallReceivers(t *testing.T) {
+	res, err := NewMojoExtractor().Extract("a.mojo", []byte(`fn run(x: Int):
+    a(FPUtils[x.dtype].width())
+    b(Outer.Inner[List[Int]].size())
+    x.size()
+    self.size()
+    make()[0].size()
+    size()
+`))
+	require.NoError(t, err)
+	var got []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls && (e.To == "unresolved::width" || e.To == "unresolved::size") {
+			receiver, _ := e.Meta["receiver_type"].(string)
+			got = append(got, receiver)
+		}
+	}
+	assert.Equal(t, []string{"FPUtils", "Inner", "x", "", "", ""}, got)
+}

@@ -104,10 +104,14 @@ func (e *MojoExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		if callerID == "" || strings.HasSuffix(callerID, "::"+name) {
 			continue
 		}
-		result.Edges = append(result.Edges, &graph.Edge{
+		edge := &graph.Edge{
 			From: callerID, To: "unresolved::" + name,
 			Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
-		})
+		}
+		if receiver := mojoReceiver(src, m[2]); receiver != "" {
+			edge.Meta = map[string]any{"receiver_type": receiver}
+		}
+		result.Edges = append(result.Edges, edge)
 	}
 
 	return result, nil
@@ -129,6 +133,43 @@ func mojoSignatureEnd(src []byte, open int) int {
 		}
 	}
 	return open
+}
+
+// mojoReceiver returns the name before the dot of a call, without its
+// parameters: `FPUtils` for `FPUtils[x.dtype].exponent_width()`. at is the
+// offset of the called name. The receiver may be a value and not a type; the
+// resolver uses it only where a type has that name.
+func mojoReceiver(src []byte, at int) string {
+	if at == 0 || src[at-1] != '.' {
+		return ""
+	}
+	end := at - 1
+	if end > 0 && src[end-1] == ']' {
+		depth := 0
+		for end > 0 {
+			end--
+			if src[end] == ']' {
+				depth++
+			} else if src[end] == '[' {
+				depth--
+				if depth == 0 {
+					break
+				}
+			}
+		}
+		if depth != 0 {
+			return ""
+		}
+	}
+	start := end
+	for start > 0 && (src[start-1] == '_' || src[start-1] >= '0' && src[start-1] <= '9' ||
+		src[start-1] >= 'A' && src[start-1] <= 'Z' || src[start-1] >= 'a' && src[start-1] <= 'z') {
+		start--
+	}
+	if name := string(src[start:end]); !isMojoKeyword(name) {
+		return name
+	}
+	return ""
 }
 
 func isMojoKeyword(s string) bool {

@@ -224,8 +224,41 @@ func (r *Resolver) preferScopeCandidate(e *graph.Edge, name string, candidates [
 		return r.preferJavaScopeCandidate(e, caller, name, candidates)
 	case "php":
 		return r.preferPhpScopeCandidate(e, caller, name, candidates)
+	case "mojo":
+		return r.preferMojoReceiverCandidate(e, caller, candidates)
 	}
 	return nil
+}
+
+// preferMojoReceiverCandidate picks the method of the type a call names, as in
+// `FPUtils[dtype].exponent_width()`. Mojo methods don't record their type, so
+// the match is the one candidate in a file that declares it; a type in the
+// caller's file hides an imported one.
+func (r *Resolver) preferMojoReceiverCandidate(e *graph.Edge, caller *graph.Node, candidates []*graph.Node) *graph.Node {
+	receiver := edgeReceiverType(e)
+	if receiver == "" || len(candidates) < 2 {
+		return nil
+	}
+	declares := map[string]bool{}
+	for _, n := range r.cachedFindNodesByNameInRepo(receiver, caller.RepoPrefix) {
+		if n.Kind == graph.KindType && n.Language == "mojo" {
+			declares[n.FilePath] = true
+		}
+	}
+	if declares[caller.FilePath] {
+		declares = map[string]bool{caller.FilePath: true}
+	}
+	var match *graph.Node
+	for _, c := range candidates {
+		if c.Kind != graph.KindFunction || c.Language != "mojo" || !declares[c.FilePath] {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = c
+	}
+	return match
 }
 
 // ABAP includes share the enclosing program's FORM definitions, even when
