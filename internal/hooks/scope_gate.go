@@ -38,9 +38,7 @@ func (lookup *hookRepoLookup) targetsTrackedRepo(toolName string, toolInput map[
 	}
 	// Only native file and search tools use the family fallback. Bash and
 	// other tools keep the cwd check with a fresh registry lookup.
-	switch toolName {
-	case "Read", "Grep", "Glob", "Edit", "Write":
-	default:
+	if !nativeFileTool(toolName) {
 		abs, ok := hookAbsScopePath(cwd, "")
 		if !ok {
 			return true
@@ -72,7 +70,7 @@ func (lookup *hookRepoLookup) targetsTrackedRepo(toolName string, toolInput map[
 func hookScopeTargetPath(toolName string, toolInput map[string]any) (string, bool) {
 	key := ""
 	switch toolName {
-	case "Read", "Edit", "Write":
+	case "Read", "Edit", "Write", "MultiEdit":
 		key = "file_path"
 	case "Grep", "Glob":
 		key = "path"

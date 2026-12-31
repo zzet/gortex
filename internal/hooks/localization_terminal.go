@@ -382,6 +382,12 @@ func preToolUsePolicyTool(tool string) bool {
 	return ok
 }
 
+// governsTool adds the one tool that only the deny posture answers. The
+// others have never seen MultiEdit and keep letting it through in silence.
+func (mode Mode) governsTool(tool string) bool {
+	return preToolUsePolicyTool(tool) || mode == ModeDeny && tool == "MultiEdit"
+}
+
 func localizationPreToolUpdatedInput(input HookInput, authToken, problemStatement string) map[string]any {
 	rewriteTask := localizationProblemTaskRewrite(input, problemStatement)
 	if authToken == "" && !rewriteTask {
