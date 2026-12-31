@@ -96,7 +96,8 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 		// keys the deletion did not poison. The importer of an added file has
 		// its confirmed links in the reuse and looks the others up again.
 		if stage.reuse == nil || stage.importsAdded ||
-			csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
+			csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) &&
+				!stage.importRestamp {
 			continue
 		}
 		fresh := make(map[string]*graph.Node, len(stage.result.Nodes))

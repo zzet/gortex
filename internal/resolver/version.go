@@ -184,9 +184,15 @@ import (
 // A call on a value whose type declares the method more than once binds to that type, not
 // to a class near the caller.
 // A Rust method overrides a trait method only where an impl block of that trait declares it.
+// A Java type that a file imports by name binds only to that type, not to another one of the name.
+// Every overload of a method overrides the overload that it matches, not only the last one.
+// A Lua or Luau require binds to its file also on a save, and only to a file of its
+// own repository.
+// A C++ call through a namespace alias, or on a temporary such as `T(1).c()`, binds inside the
+// namespace or class that it names.
 // A Kotlin type name follows the file's single, unaliased import of that name instead of a
 // same-named type in another package.
-const ResolutionSemanticsVersion = 49
+const ResolutionSemanticsVersion = 52
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

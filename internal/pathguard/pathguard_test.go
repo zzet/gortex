@@ -196,3 +196,75 @@ func TestResolutionFailureFallsBackForPlainPaths(t *testing.T) {
 		})
 	}
 }
+
+// TestRealPathEscapesAgreesWithResolution holds the shortcut for plain paths to
+// the answer full resolution gives, before and after a parent is replaced.
+func TestRealPathEscapesAgreesWithResolution(t *testing.T) {
+	base := t.TempDir()
+	root, outside := filepath.Join(base, "root"), filepath.Join(base, "outside")
+	for _, dir := range []string{filepath.Join(root, "pkg", "deep"), filepath.Join(root, "moved"), filepath.Join(outside, "deep")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{
+		filepath.Join(root, "a.go"), filepath.Join(root, "pkg", "deep", "b.go"), filepath.Join(root, "moved", "c.go"),
+		filepath.Join(outside, "c.go"), filepath.Join(base, "sibling.go"),
+	} {
+		if err := os.WriteFile(file, []byte("package app\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(name, path, root string, want bool) {
+		t.Helper()
+		if got, full := RealPathEscapes(path, root), resolvedPathEscapes(path, root); got != want || full != want {
+			t.Errorf("%s: RealPathEscapes = %v, by resolution %v, want %v", name, got, full, want)
+		}
+	}
+	moved := filepath.Join(root, "moved", "c.go")
+	check("a plain file", filepath.Join(root, "pkg", "deep", "b.go"), root, false)
+	check("a file in a directory about to be replaced", moved, root, false)
+	check("the root itself", root, root, false)
+	check("a missing root", filepath.Join(base, "absent"), filepath.Join(base, "absent"), false)
+	check("a missing file", filepath.Join(root, "absent.go"), root, true)
+	check("a file used as a directory", filepath.Join(root, "a.go", "x"), root, true)
+	check("a sibling of the root", filepath.Join(base, "sibling.go"), root, true)
+	check("a name that extends the root's", filepath.Join(base, "root-2", "a.go"), root, true)
+	check("dots that leave the root", root+string(filepath.Separator)+filepath.Join("..", "sibling.go"), root, true)
+
+	if err := os.Rename(filepath.Join(root, "moved"), filepath.Join(root, "kept")); err != nil {
+		t.Fatal(err)
+	}
+	check("a file moved away", moved, root, true)
+	check("a file at its new place", filepath.Join(root, "kept", "c.go"), root, false)
+	mustSymlink(t, outside, filepath.Join(root, "moved"))
+	check("a parent replaced by a link out of the root", moved, root, true)
+
+	alias := filepath.Join(base, "alias")
+	mustSymlink(t, root, alias)
+	check("a plain file under a linked root", filepath.Join(alias, "a.go"), alias, false)
+	check("the linked root's file against the real root", filepath.Join(alias, "a.go"), root, false)
+	check("a link out of a linked root", filepath.Join(alias, "moved", "c.go"), alias, true)
+
+	// The kernel takes ".." from a link's target; a cleaned spelling does not.
+	// "moved/.." is base there, so the path names base/sibling.go.
+	if runtime.GOOS != "windows" {
+		check("dots behind a link", root+"/moved/../sibling.go", root, true)
+	}
+}
+
+func BenchmarkRealPathEscapesPlainFile(b *testing.B) {
+	root := filepath.Join(b.TempDir(), "work", "repo")
+	path := filepath.Join(root, "internal", "indexer", "file.go")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("package indexer\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		if RealPathEscapes(path, root) {
+			b.Fatal("a plain file was refused")
+		}
+	}
+}

@@ -411,7 +411,7 @@ func (p *resolveAllPassIndexes) ensureDir(prefixes []string) {
 	touchedLast := make(map[string]struct{})
 	for file := range graph.FileNodeIdentitiesSeq(p.resolver.graph, missing) {
 		dir := filePathDir(file.FilePath)
-		p.resolver.indexNeluaModule(file)
+		p.resolver.indexLuaModule(file)
 		p.resolver.dirIndex[dir] = append(p.resolver.dirIndex[dir], file)
 		touchedDirs[dir] = struct{}{}
 		last := lastPathComponent(dir)

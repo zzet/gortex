@@ -74,6 +74,9 @@ const (
 	exploreBodyBudgetShare = 6
 )
 
+// Shared by the legacy field (options.path inherits it) and the facade top-level path.
+const explorePathParamDescription = "Facade only: one repo/worktree anchor (overrides repo); legacy callers use repo. Subpaths/globs: search options.path."
+
 // registerExploreTool wires the one-shot localization verb into the tool
 // surface. It ships eagerly in the coding-agent + core presets (see the
 // preset roster in tool_presets.go) so it is the first thing a task-shaped
@@ -83,10 +86,10 @@ func (s *Server) registerExploreTool() {
 		mcp.NewTool("explore",
 			mcp.WithDescription(exploreToolDescription),
 			mcp.WithString("task", mcp.Required(), mcp.Description("Natural-language description of the task, bug report, or question to localize (e.g. paste an issue body, or 'the retry backoff never triggers on a 429').")),
-			mcp.WithNumber("max_symbols", mcp.Description("Max ranked candidate symbols (default 10).")),
+			mcp.WithNumber("max_symbols", mcp.Description(fmt.Sprintf("Max ranked candidate symbols (default %d).", exploreDefaultMaxSymbols))),
 			mcp.WithNumber("token_budget", mcp.Description("Approximate source-packing budget in tokens (default 1600). Candidate locations and signatures are always listed and may exceed it; full source is reserved for the highest-ranked targets.")),
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
-			mcp.WithString("path", mcp.Description("Restrict the neighborhood to one or more sub-paths (comma-separated), anchored at the repo root — a monorepo-service slice.")),
+			mcp.WithString("path", mcp.Description(explorePathParamDescription)),
 		),
 		s.handleExplore,
 	)
@@ -3237,9 +3240,15 @@ func (s *Server) selectExploreTargets(
 	// while the index itself is fine. A one-shot verb must not answer
 	// "nothing matched" for an index that is merely re-warming, so relax in
 	// two steps — unscoped ranked, then unscoped BM25 — re-applying the
-	// repo boundary as a post-filter to preserve multi-repo hygiene.
+	// repo boundary as a post-filter to preserve multi-repo hygiene. A scope
+	// that names only a workspace is bounded by that workspace's repositories.
+	repos := resolved.RepoAllow
+	bounded := len(repos) > 0
+	if !bounded && resolved.WorkspaceID != "" && s.multiIndexer != nil {
+		repos, bounded = s.multiIndexer.ReposInWorkspace(resolved.WorkspaceID), true
+	}
 	repoAllowed := func(n *graph.Node) bool {
-		return len(resolved.RepoAllow) == 0 || repoNarrowAdmits(resolved.RepoAllow, n.RepoPrefix)
+		return !bounded || n.RepoPrefix == "" || repos[n.RepoPrefix]
 	}
 	if len(ranked) == 0 && ctx.Err() == nil {
 		var unscoped []*rerank.Candidate
@@ -3500,6 +3509,35 @@ func (s *Server) selectExploreTargets(
 	}, nil, nil
 }
 
+// exploreTaskJSONResult marshals the explicit-JSON task envelope, fitting it
+// to the caller's explicit byte cap (minus the known view rider) and refusing
+// via responseBudgetError when the mandatory identity floor cannot fit.
+func (s *Server) exploreTaskJSONResult(
+	ctx context.Context,
+	task string,
+	targets []exploreTarget,
+	budget, maxBytes int,
+	fields []string,
+	outlineProvider exploreTaskOutlineProvider,
+) *mcp.CallToolResult {
+	reserve, envMaxBytes := 0, maxBytes
+	if maxBytes > 0 {
+		reserve = exploreTaskReserveBytes(ctx, true)
+		// Never pass 0: the envelope builder reads it as uncapped. A floor
+		// of 1 surfaces the true mandatory minimum for the refusal.
+		envMaxBytes = max(maxBytes-reserve, 1)
+	}
+	payload := s.buildExploreTaskEnvelope(task, targets, budget, envMaxBytes, fields, outlineProvider)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return mcp.NewToolResultError("encode explore task result: " + err.Error())
+	}
+	if maxBytes > 0 && len(body) > maxBytes-reserve {
+		return responseBudgetError(len(body)+reserve, maxBytes)
+	}
+	return mcp.NewToolResultText(string(body))
+}
+
 // handleExplore is the one-shot localization verb: free text in, a ranked
 // neighborhood (symbols + source + call paths + file map + completeness
 // cue) out, bounded by a token budget, in a single response.
@@ -3519,6 +3557,9 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		defaultBudget = localizationDefaultBudgetTokens
 	}
 	budget := clampInt(req.GetInt("token_budget", defaultBudget), exploreMinBudgetTokens, exploreMaxBudgetTokens)
+	// maxBytes is the caller's explicit cap (0 = absent/opted out); task
+	// replies must fit it in bytes. Localize below is unchanged.
+	maxBytes := explicitBudget(ctx, req)
 
 	resolved, errResult := s.resolveScope(ctx, req, IntentLocate)
 	if errResult != nil {
@@ -3531,21 +3572,8 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 	if result, again, err := s.searchAgainAfterFirstLook(ctx, req, s.handleExplore); again {
 		return result, err
 	}
-	if len(selection.targets) == 0 {
-		if localize {
-			return s.completeEmptyLocalization(ctx, task, budget), nil
-		}
-		if explicitJSONRequested(req) {
-			payload := s.buildExploreTaskEnvelope(task, nil, budget, explicitBudget(ctx, req), parseFields(req.GetString("fields", "")), nil)
-			body, err := json.Marshal(payload)
-			if err != nil {
-				return mcp.NewToolResultError("encode explore task result: " + err.Error()), nil
-			}
-			return mcp.NewToolResultText(string(body)), nil
-		}
-		return mcp.NewToolResultText(fmt.Sprintf(
-			"EXPLORE — %s\n\nNo ranked symbols matched this request. Widen the wording, use search(operation:\"text\", query:\"<literal>\") for a literal lead, or search(operation:\"files\", query:\"<filename>\") for a path lead.",
-			truncateOneLine(task, 200))), nil
+	if len(selection.targets) == 0 && localize {
+		return s.completeEmptyLocalization(ctx, task, budget), nil
 	}
 	eng, opts, ringOpts := selection.engine, selection.opts, selection.ringOpts
 	queryClass, artifactLane, artifactTargets := selection.queryClass, selection.artifacts, selection.artifacts.targets
@@ -3557,16 +3585,35 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		outlineProvider := newExploreTaskPageOutlineProvider(
-			ctx, eng.Reader(), task, declarationScope,
-		)
+		// No engine access for a zero-target reply: the outline provider is
+		// only built when ranked targets exist to outline.
+		var outlineProvider exploreTaskOutlineProvider
+		if len(targets) > 0 {
+			outlineProvider = newExploreTaskPageOutlineProvider(
+				ctx, eng.Reader(), task, declarationScope,
+			)
+		}
+		if maxBytes > 0 {
+			markCappedExploreTask(ctx)
+		}
 		if explicitJSONRequested(req) {
-			payload := s.buildExploreTaskEnvelope(task, targets, budget, explicitBudget(ctx, req), parseFields(req.GetString("fields", "")), outlineProvider)
-			body, err := json.Marshal(payload)
-			if err != nil {
-				return mcp.NewToolResultError("encode explore task result: " + err.Error()), nil
+			return s.exploreTaskJSONResult(ctx, task, targets, budget, maxBytes, parseFields(req.GetString("fields", "")), outlineProvider), nil
+		}
+		emptyText := ""
+		if len(targets) == 0 {
+			emptyText = fmt.Sprintf(
+				"EXPLORE — %s\n\nNo ranked symbols matched this request. Widen the wording, use search(operation:\"text\", query:\"<literal>\") for a literal lead, or search(operation:\"files\", query:\"<filename>\") for a path lead.",
+				truncateOneLineSafe(task, 200))
+			if maxBytes == 0 {
+				return mcp.NewToolResultText(emptyText), nil
 			}
-			return mcp.NewToolResultText(string(body)), nil
+		}
+		if maxBytes > 0 {
+			text, minimum, ok := s.renderExploreTaskCapped(ctx, task, targets, budget, maxBytes, outlineProvider, emptyText)
+			if !ok {
+				return responseBudgetError(minimum, maxBytes), nil
+			}
+			return mcp.NewToolResultText(text), nil
 		}
 		return mcp.NewToolResultText(s.renderExploreTask(task, targets, budget, outlineProvider)), nil
 	}
@@ -5303,7 +5350,7 @@ func (s *Server) renderExplore(task string, targets []exploreTarget, budget int)
 		files[path] = append(files[path], sym)
 	}
 
-	fmt.Fprintf(&b, "EXPLORE — %s\n\n", truncateOneLine(task, 200))
+	fmt.Fprintf(&b, "EXPLORE — %s\n\n", truncateOneLineSafe(task, 200))
 	b.WriteString("RANKED LOCALIZATION: use the evidence below with stated uncertainty. Do not fan out or rerun broad exploration. Localization-only callers receive a separate completion contract; diagnosis and change callers continue from this evidence.\n\n")
 	draft := exploreAnswerDraft(task, targets)
 	b.WriteString("## Answer draft\n")

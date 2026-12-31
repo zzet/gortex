@@ -292,6 +292,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		})
 	}
 
+	funcRanges := buildFuncRanges(result)
 	// Companion-object properties (`companion object { const val NAME; val x }`)
 	// are statically accessible on the enclosing TYPE (`Foo.NAME`). Emit
 	// them as members of that type so the constant / property is
@@ -301,10 +302,15 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			continue
 		}
 		owner := kotlinResolveMemberOwner(p.defNode, src)
-		if !owner.companion || owner.name == "" {
+		if owner.companion && owner.name != "" {
+			emitKotlinCompanionProperty(p, owner, filePath, src, result, seen)
+		}
+		anns := kotlinCollectAnnotations(p.defNode, src)
+		if len(anns) == 0 {
 			continue
 		}
-		emitKotlinCompanionProperty(p, owner, filePath, src, result, seen)
+		id := kotlinPropertyAnnotationOwner(p, owner, src, fileID, funcRanges, seen)
+		emitKotlinAnnotationEdges(anns, id, filePath, result, annotationSeen)
 	}
 
 	// Type-name set for static (companion-object) dispatch. A call whose
@@ -319,9 +325,6 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	lambdaScopes := collectKotlinLambdaScopes(root, src)
 	callScopes := collectKotlinCallScopes(root, src)
 	funcOwners := kotlinFuncOwners(result)
-
-	// Resolve calls against funcRanges + tenv.
-	funcRanges := buildFuncRanges(result)
 
 	// Variable / property annotations (`val x: T` / `var x: T`) reference
 	// type T. Attribute each EdgeTypedAs to the enclosing function (so a
@@ -515,6 +518,15 @@ func (e *KotlinExtractor) emitClassOrInterface(m parser.QueryResult, filePath, f
 	})
 	emitKotlinAnnotationEdges(kotlinCollectAnnotations(def.Node, src), id, filePath, result, annotationSeen)
 	emitKotlinGenericParamNodes(id, def.Node, src, filePath, startLine, result)
+
+	// A val/var constructor parameter is also a property of this class.
+	if ctor := firstChildOfType(def.Node, "primary_constructor"); ctor != nil {
+		for param := range ctor.NamedChildren() {
+			if param.Type() == "class_parameter" && firstChildOfType(param, "binding_pattern_kind") != nil {
+				emitKotlinAnnotationEdges(kotlinCollectAnnotations(param, src), id, filePath, result, annotationSeen)
+			}
+		}
+	}
 
 	// A `data class` auto-generates one `componentN()` accessor per
 	// primary-constructor property (in order) plus a `copy()` returning the
@@ -1223,6 +1235,31 @@ func kotlinCollectTypeNames(result *parser.ExtractionResult) map[string]bool {
 		}
 	}
 	return names
+}
+
+// Use the primary property node, never a second edge for a companion
+// alias. Ordinary members, including those in enum bodies, have no node
+// of their own. Walk out to the closest declaration that owns one.
+func kotlinPropertyAnnotationOwner(p kotlinDeferredProperty, owner kotlinMemberOwner, src []byte, fileID string, funcs []funcRange, seen map[string]bool) string {
+	if p.atSourceTop {
+		return fileID + "::" + p.name
+	}
+	if owner.companion {
+		return fileID + "::" + owner.name + "." + p.name
+	}
+	for n := p.defNode.Parent(); n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "function_declaration":
+			if id := findEnclosingFunc(funcs, p.line); id != "" {
+				return id
+			}
+		case "class_declaration", "object_declaration":
+			if id := fileID + "::" + kotlinTypeIdentifierChild(n, src); seen[id] {
+				return id
+			}
+		}
+	}
+	return fileID
 }
 
 // emitKotlinCompanionProperty emits one member node for a property

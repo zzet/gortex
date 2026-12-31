@@ -153,6 +153,54 @@ func TestSearchText_PathScoping(t *testing.T) {
 	require.Contains(t, scopedOut.Matches[0].Path, "services/billing")
 }
 
+// TestSearchText_BracePathScoping confirms flat brace alternatives in the
+// path argument confine actual search_text hits — multiple groups,
+// mixed comma lists, and before the limit — while a nested group is a
+// tool error rather than an empty page.
+func TestSearchText_BracePathScoping(t *testing.T) {
+	dir := t.TempDir()
+	for _, rel := range []string{
+		"src/api/a.go", "src/api/b.go", "src/api/c.go",
+		"src/web/a.go", "src/web/b.go", "src/other/a.go",
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(rel)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)),
+			[]byte("package x\n\n// shared_marker here\n"), 0o644))
+	}
+
+	g := graph.New()
+	reg := testRegistry()
+	cfg := config.Default()
+	idx := indexer.New(g, reg, cfg.Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	eng := query.NewEngine(g)
+	srv := NewServer(eng, g, idx, nil, zap.NewNop(), nil)
+
+	matchPaths := func(args map[string]any) []string {
+		res := callTool(t, srv, "search_text", args)
+		require.False(t, res.IsError)
+		return searchTextMatchPaths(t, res)
+	}
+
+	// Two groups: directories x file stems. c.go and other/ stay out.
+	got := matchPaths(map[string]any{"query": "shared_marker", "path": "src/{api,web}/{a,b}.go"})
+	require.ElementsMatch(t, []string{"src/api/a.go", "src/api/b.go", "src/web/a.go", "src/web/b.go"}, got)
+
+	// Mixed comma list: the brace entry unions with a plain entry.
+	got = matchPaths(map[string]any{"query": "shared_marker", "path": "src/{api,web}/a.go,src/other/a.go"})
+	require.ElementsMatch(t, []string{"src/api/a.go", "src/web/a.go", "src/other/a.go"}, got)
+
+	// Expansion precedes the limit, so a page of one is filled from the
+	// expanded set.
+	got = matchPaths(map[string]any{"query": "shared_marker", "path": "src/{api,web}/a.go", "limit": 1})
+	require.Len(t, got, 1)
+	require.Contains(t, []string{"src/api/a.go", "src/web/a.go"}, got[0])
+
+	bad := callTool(t, srv, "search_text", map[string]any{"query": "shared_marker", "path": "src/{api,{web}}/a.go"})
+	require.True(t, bad.IsError)
+}
+
 // TestSearchText_MultiRepoFanout pins the multi-repo path: when the
 // server holds a MultiIndexer, search_text must fan out across every
 // tracked per-repo trigram searcher and re-prefix match paths so

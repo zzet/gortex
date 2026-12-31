@@ -36,6 +36,7 @@ type relationFreshness struct {
 	storeBusy         bool   // selected store sections were unavailable
 	publishing        bool   // a graph publication kept the walk waiting until its deadline
 	catchingUp        bool   // the impact walk may cross relations a recent edit still owes
+	workspacePending  bool   // workspace relations from startup or recovery have not published
 	fileReason        string // an observed reason the request deferred a file projection
 	scope             string
 	state             string   // Empty is fresh internally; explicit responses may render fresh or unknown.
@@ -367,13 +368,18 @@ func (f relationFreshness) line() string {
 	return fmt.Sprintf("%s: %s (%d files)", scope, f.state, len(f.files))
 }
 
-// requireFreshError is the answer to a require_fresh call whose wait ended
-// with relations in its scope still lagging.
+// requireFreshError names the blockers that remained when the wait ended.
 func (f relationFreshness) requireFreshError() *mcp.CallToolResult {
-	message := fmt.Sprintf("require_fresh: %s after waiting %d ms: %s",
-		f.line(), f.waited.Milliseconds(), strings.Join(f.files[:min(maxLabelledPendingFiles, len(f.files))], ", "))
+	message := fmt.Sprintf("require_fresh: %s after waiting %d ms",
+		f.line(), f.waited.Milliseconds())
+	if len(f.files) > 0 {
+		message += ": " + strings.Join(f.files[:min(maxLabelledPendingFiles, len(f.files))], ", ")
+	}
 	if f.state == "failed" {
 		message += "; " + mutationFreshnessRecoveryHint()
+	}
+	if f.workspacePending {
+		message += "; waiting for workspace relations from startup or recovery"
 	}
 	if f.publishing {
 		message += "; a graph publication held the impact walk's read until its deadline"
@@ -456,6 +462,7 @@ func (f relationFreshness) merge(other relationFreshness) relationFreshness {
 		f.scope = other.scope
 	}
 	f.waited += other.waited
+	f.workspacePending = f.workspacePending || other.workspacePending
 	if other.state == "" {
 		return f
 	}
