@@ -55,6 +55,34 @@ func TestWaitingMutationsBuildBeforeRebuildsOfAcknowledgedEdits(t *testing.T) {
 	}
 }
 
+// A cycle an edit waits for gets a lane that is only kept for another checkout's
+// finished layer; without the edit it waits until that layer is in use.
+func TestWaitingMutationsCycleTakesAKeptLane(t *testing.T) {
+	gate := NewViewBuildGate()
+	gate.Open()
+	finished := attemptFrom(gate.withAttempt(t.Context(), "poll", "finished", nil))
+	gate.keepLaneFor(finished)
+	defer gate.letLaneGo(finished)
+
+	lifecycle := &CheckoutLifecycle{}
+	entered := make(chan string, 2)
+	start := func(name string) (*CheckoutCoordinator, func()) {
+		return startCheckoutSelectionCycle(t, gate, entered, name, true, func(c *CheckoutCoordinator) {
+			c.mutationWaiting = func() bool { return lifecycle.MutationRouteWaiting(name) }
+		})
+	}
+	other, cancelOther := start("other")
+	awaitCheckoutSelectionQueues(t, gate, 1, 0)
+	defer lifecycle.BeginMutationRouteWait("edited")()
+	edited, cancelEdited := start("edited")
+	awaitCheckoutSelectionName(t, entered, "edited")
+	cancelEdited()
+	awaitCheckoutSelectionStopped(t, edited)
+	require.Empty(t, entered)
+	cancelOther()
+	awaitCheckoutSelectionStopped(t, other)
+}
+
 func TestMutationRouteWaitRanksTheLifecyclesCoordinator(t *testing.T) {
 	f := newFamilyFixture(t, "mutation-route-rank")
 	defer f.close()

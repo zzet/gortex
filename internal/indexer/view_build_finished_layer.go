@@ -11,6 +11,11 @@ import "context"
 // its own checkout waits behind it (AcquireFlipForFamily). What its cycle has left
 // after the flip is one again, and waits like the others.
 //
+// While an edit waits for the finished layer, or for a build that wants the lane,
+// that edit goes first: the build it waits for gets the kept lane as well, and
+// saves and tickets wait until the layer is in use. A ticket's edit is on disk
+// already, and its rebuild takes many times as long as what is left here.
+//
 // What is left is two route writes and a working-tree build, and it belongs to the
 // turn the cycle already had (recordPriorityLocked). Every waiting build has its
 // chance again when it ends, so a stream of finished layers starves no one. For the
@@ -42,9 +47,12 @@ func (g *ViewBuildGate) letLaneGo(build *buildAttempt) {
 }
 
 // waitsForKeptLocked reports a build that has to wait because the lane is kept for
-// another one. Caller holds g.mu.
+// another one (keepLaneFor). Caller holds g.mu.
 func (g *ViewBuildGate) waitsForKeptLocked(build *buildAttempt) bool {
-	return g.keptFor != nil && g.keptFor != build && !build.servesEdit()
+	if g.keptFor == nil || g.keptFor == build || build.awaitedByEdit() {
+		return false
+	}
+	return g.keptFor.awaitedByEdit() || !build.servesEdit()
 }
 
 // servesEdit reports a build that an edit waits for, a save on disk, or a question
@@ -53,6 +61,12 @@ func (g *ViewBuildGate) waitsForKeptLocked(build *buildAttempt) bool {
 func (a *buildAttempt) servesEdit() bool {
 	return a != nil && (a.request.Kind == "checkout_mutation" || a.request.Kind == "save" || a.request.Kind == "refresh_ticket" ||
 		a.request.PromotedBy == "refresh_ticket")
+}
+
+// awaitedByEdit reports a build that an edit cannot start without: the edit's own
+// one, or one whose checkout a source mutation is waiting for.
+func (a *buildAttempt) awaitedByEdit() bool {
+	return a != nil && (a.request.Kind == "checkout_mutation" || a.editWaiting != nil && a.editWaiting())
 }
 
 // keepLane keeps the lane for this cycle's finished layers. A ticket's cycle holds

@@ -67,6 +67,10 @@ type buildAttempt struct {
 	// Demand is the same one-place, coalescing token consumed by the gate.
 	// The token itself carries the source, so a later ticket cannot relabel it.
 	demand <-chan string
+	// editWaiting reports whether a source mutation waits for the checkout's
+	// route right now. It is set before the gate sees the attempt and called
+	// under the gate's mutex.
+	editWaiting func() bool
 	// Set under the gate lock. Reacquisition can refresh promotion evidence.
 	request BuildLaneRequest
 	granted int64

@@ -1867,6 +1867,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		demand = nil
 	}
 	ctx = c.gate.withAttempt(ctx, kind, c.checkoutID, demand)
+	if attempt := attemptFrom(ctx); attempt != nil {
+		attempt.editWaiting = c.mutationWaiting
+	}
 	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
 	var release func()
 	var err error

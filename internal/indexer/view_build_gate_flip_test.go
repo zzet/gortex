@@ -148,6 +148,60 @@ func TestViewBuildGateKeptLaneTakesAnotherFlip(t *testing.T) {
 	semanticMotionReceive(t, other.granted)()
 }
 
+// Between its two layers a checkout gives the lane back for a moment. Rebuilds of
+// edits already on disk took it then, while the build another edit waited for was
+// refused, so the last of several cold checkouts waited out most of the rebuilds.
+func TestViewBuildGateKeptLaneServesWaitingEditsFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		keptAwaited bool
+		ticketWaits bool
+	}{
+		{name: "no edit waits for the finished layer"},
+		{name: "an edit waits for the finished layer", keptAwaited: true, ticketWaits: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := openTestViewBuildGate()
+			build := func(kind, name string, awaited bool) context.Context {
+				ctx := g.withAttempt(t.Context(), kind, name, nil)
+				attemptFrom(ctx).editWaiting = func() bool { return awaited }
+				return ctx
+			}
+			queue := func(ctx context.Context) queuedBuild {
+				return queueOnGate(t, g, func(wait context.Context) (func(), error) {
+					return g.Acquire(context.WithValue(wait, buildAttemptKey{}, attemptFrom(ctx)), ViewBuildInteractive)
+				})
+			}
+			finished := build("selection", "finished", tc.keptAwaited)
+			release, err := g.Acquire(finished, ViewBuildInteractive)
+			require.NoError(t, err)
+			g.keepLaneFor(attemptFrom(finished))
+			selected := queue(build("selection", "selected", false))
+			awaited := queue(build("selection", "awaited", true))
+			ticket := queue(build("refresh_ticket", "acknowledged", false))
+
+			release()
+			release = semanticMotionReceive(t, awaited.granted)
+			ticket.waits(t)
+			release()
+			if !tc.ticketWaits {
+				semanticMotionReceive(t, ticket.granted)()
+			}
+			g.mu.Lock()
+			idle := !g.active
+			g.mu.Unlock()
+			require.True(t, idle)
+			ticket.waits(t)
+			selected.waits(t)
+			g.letLaneGo(attemptFrom(finished))
+			semanticMotionReceive(t, selected.granted)()
+			if tc.ticketWaits {
+				semanticMotionReceive(t, ticket.granted)()
+			}
+		})
+	}
+}
+
 // A cycle that builds under its flip's grant has taken a build turn after all,
 // so the next background turn goes to retirement and interactive builds get
 // their full burst back.
