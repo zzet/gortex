@@ -267,20 +267,17 @@ func retryUnavailableReposLoop(
 				stopped[load.root] = true
 				state.multiIndexer.MarkRepoLoadRetryStopped(load.root)
 			} else if !rec.State.Ready() {
+				// Keep both failure counters until a load actually recovers so
+				// alternating transient and non-transient failures remain bounded.
 				if isTransientUnavailableLoad(rec, err) {
-					delete(nonTransientFailures, load.root)
 					transientFailures[load.root]++
-					if transientFailures[load.root] >= maxTransientRepoRetries {
-						stopped[load.root] = true
-						state.multiIndexer.MarkRepoLoadRetryStopped(load.root)
-					}
 				} else {
-					delete(transientFailures, load.root)
 					nonTransientFailures[load.root]++
-					if nonTransientFailures[load.root] >= maxNonTransientRepoRetries {
-						stopped[load.root] = true
-						state.multiIndexer.MarkRepoLoadRetryStopped(load.root)
-					}
+				}
+				totalFailures := transientFailures[load.root] + nonTransientFailures[load.root]
+				if nonTransientFailures[load.root] >= maxNonTransientRepoRetries || totalFailures >= maxTransientRepoRetries {
+					stopped[load.root] = true
+					state.multiIndexer.MarkRepoLoadRetryStopped(load.root)
 				}
 			}
 			if !rec.State.Ready() {

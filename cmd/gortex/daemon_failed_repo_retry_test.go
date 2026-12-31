@@ -191,8 +191,9 @@ func TestFailedRepoRetryResetsTransientCountAfterRecovery(t *testing.T) {
 		calls = call
 		n := calls
 		mu.Unlock()
-		// The fourth background attempt (call 6: two warmup, then four retries)
-		// recovers; everything after it fails again.
+		// The fourth background attempt (call 6: two warmup, then three failed
+		// retries, then recovery on the fourth) succeeds; every later attempt
+		// fails again.
 		if n == 6 {
 			return real(ctx)
 		}
@@ -201,10 +202,31 @@ func TestFailedRepoRetryResetsTransientCountAfterRecovery(t *testing.T) {
 
 	runWarmup(t, context.Background(), f)
 	repoPath := f.repos["repo"]
+	entry := config.RepoEntry{Path: repoPath, Name: "repo"}
+
+	// Simulate the repository failing again right after a real recovery while
+	// the same retryUnavailableReposLoop invocation is still running, so the
+	// reset of the in-loop failure counter is actually exercised.
+	prevHook := afterRecoveredRepoFinishHook
+	var reFailed bool
+	afterRecoveredRepoFinishHook = func(ctx context.Context, rec indexer.RepoLoad) {
+		if rec.Prefix != "repo" || reFailed {
+			return
+		}
+		reFailed = true
+		_, _, err := f.mi.UntrackRepoChecked(ctx, rec.Prefix)
+		require.NoError(t, err)
+		f.mi.ExpectRepos([]config.RepoEntry{entry})
+		f.mi.StartRepoLoad(repoPath)
+		f.mi.FinishRepoLoad(repoPath, walRefusal(entry))
+	}
+	t.Cleanup(func() { afterRecoveredRepoFinishHook = prevHook })
+
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	retryUnavailableReposLoop(ctx, f.state, nil, zap.NewNop(), []time.Duration{time.Millisecond})
 	require.NoError(t, ctx.Err(), "the loop must exit after the second run of failures is bounded")
+	require.True(t, reFailed, "post-recovery failure must have been induced after a real recovery")
 
 	mu.Lock()
 	gotCalls := calls
@@ -214,6 +236,47 @@ func TestFailedRepoRetryResetsTransientCountAfterRecovery(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, indexer.RepoLoadFailed, load.State)
 	assert.True(t, load.RetryStopped)
+}
+
+// Alternating transient (WAL refusal) and non-transient load errors on a
+// continuously unavailable repository must still stop retrying and mark retries
+// stopped instead of clearing each other's counter forever.
+func TestFailedRepoRetryBoundsAlternatingFailures(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "repo")
+	var mu sync.Mutex
+	calls := 0
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		mu.Lock()
+		calls = call
+		n := calls
+		mu.Unlock()
+		if n%2 == 1 {
+			return "reconcile", walRefusal(entry)
+		}
+		return "track", errors.New("temporary load error")
+	})
+
+	runWarmup(t, context.Background(), f)
+	repoPath := f.repos["repo"]
+	load, ok := f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	require.Equal(t, indexer.RepoLoadFailed, load.State)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, nil, zap.NewNop(), []time.Duration{time.Millisecond})
+	require.NoError(t, ctx.Err(), "the loop must exit even when failure causes alternate")
+
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	assert.Greater(t, gotCalls, 2)
+	assert.LessOrEqual(t, gotCalls, 2+maxTransientRepoRetries, "alternating failures must remain bounded")
+	load, ok = f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadFailed, load.State)
+	assert.True(t, load.RetryStopped)
+	assert.NotContains(t, gortexmcp.RepoUnavailableSuggestion(load), "will retry")
 }
 
 // Non-transient failures (e.g. parse/permission errors) stop after
