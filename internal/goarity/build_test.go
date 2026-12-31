@@ -112,6 +112,8 @@ func TestBuiltHere(t *testing.T) {
 		"many tags elsewhere":  {a: file("a.go", "one && two"), b: file("b_"+elsewhere+".go", "three && four")},
 		"tag set by GOFLAGS":   {a: file("a.go", ""), b: file("b.go", "special"), goflags: "-mod=mod -tags=other,special", plain: true, tagged: true},
 		"tag unset by GOFLAGS": {a: file("a.go", ""), b: file("b.go", "!special"), goflags: "--tags=special", tagged: true},
+		"tag in quotes":        {a: file("a.go", ""), b: file("b.go", "special"), goflags: "'-tags=other,special'", plain: true, tagged: true},
+		"tag unset in quotes":  {a: file("a.go", ""), b: file("b.go", "!special"), goflags: "'-tags=other,special'", tagged: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("GOFLAGS", tc.goflags)
@@ -119,6 +121,26 @@ func TestBuiltHere(t *testing.T) {
 			assert.Equal(t, tc.plain, plain, "plain")
 			assert.Equal(t, tc.tagged, tagged, "tagged")
 		})
+	}
+}
+
+// The expected tags are those of go list with the same GOFLAGS.
+func TestGoflagsTags(t *testing.T) {
+	for goflags, want := range map[string][]string{
+		"":                                    nil,
+		"-mod=mod":                            nil,
+		"-tags=alpha,beta":                    {"alpha", "beta"},
+		"'-tags=alpha,beta'":                  {"alpha", "beta"},
+		`"-tags=alpha,beta"`:                  {"alpha", "beta"},
+		"'-tags=alpha beta'":                  {"alpha", "beta"},
+		`"-tags='alpha' 'beta'"`:              {"alpha", "beta"},
+		"-tags='alpha'":                       {"alpha"},
+		"-v\t'-ldflags=-X a.b=c' --tags=beta": {"beta"},
+		"'-ldflags=-X a.b=-tags=x -tags=y'":   nil,
+		"-tags=alpha '-tags=beta'":            {"beta"},
+		"-tags=alpha '-tags=beta":             nil,
+	} {
+		assert.Equal(t, want, goflagsTags(goflags), goflags)
 	}
 }
 

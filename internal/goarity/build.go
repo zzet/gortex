@@ -103,15 +103,47 @@ func NameLimitsBuild(name string) bool {
 	return !includes(build.Context{GOOS: "none", GOARCH: "none"}, Source{Name: name, Text: []byte("package p\n")})
 }
 
-// goflagsTags returns the tags that a GOFLAGS value sets for every build.
+// goflagsTags returns the tags that a GOFLAGS value sets for every build. As in
+// the go command, the last -tags counts, and it separates the tags with commas,
+// or with spaces when it holds a space or a single quote.
 func goflagsTags(goflags string) []string {
 	var tags []string
-	for _, flag := range strings.Fields(goflags) {
-		if list, ok := strings.CutPrefix(strings.TrimLeft(flag, "-"), "tags="); ok {
+	for _, flag := range splitQuoted(goflags) {
+		list, ok := strings.CutPrefix(strings.TrimLeft(flag, "-"), "tags=")
+		switch {
+		case !ok:
+		case strings.ContainsAny(list, " '"):
+			tags = splitQuoted(list)
+		default:
 			tags = strings.Split(list, ",")
 		}
 	}
 	return tags
+}
+
+// splitQuoted splits s at spaces as the go command splits GOFLAGS: a field that
+// starts with a single or double quote runs to the next one, without escapes,
+// and a quote further inside a field is an ordinary character. It returns nil
+// for a quote that never closes, which the go command refuses.
+func splitQuoted(s string) []string {
+	const space = " \t\r\n"
+	var fields []string
+	for s = strings.TrimLeft(s, space); s != ""; s = strings.TrimLeft(s, space) {
+		var field string
+		if s[0] == '"' || s[0] == '\'' {
+			end := strings.IndexByte(s[1:], s[0])
+			if end < 0 {
+				return nil
+			}
+			field, s = s[1:1+end], s[end+2:]
+		} else if end := strings.IndexAny(s, space); end >= 0 {
+			field, s = s[:end], s[end:]
+		} else {
+			field, s = s, ""
+		}
+		fields = append(fields, field)
+	}
+	return fields
 }
 
 // Constraint returns the condition that a Go file sets for its build besides
