@@ -19,6 +19,9 @@ static Store store;
 struct Table::Rep {
   Batch block;
   Rep* next;
+  Batch& Find();
+  Stats own;
+  const Batch& Find() const;
 };
 
 class Writer : public Base {
@@ -42,6 +45,17 @@ class Writer : public Base {
     r->block.Add(1);                  // Batch
     r->next->Add(1);                  // Rep
     options->env->Now();              // ns::Options/env->
+    r->next->block.Add(1);            // Batch
+    options->cursor()->key().Size();  // ns::Options/cursor()->/key().
+    plain_[0].own.Add(1);             // /plain_[]./own.
+    logs_[0]->Write();                // /logs_[]->
+    guarded_.Put(1);                  // /guarded_.
+    batch.Copy().Put(1);              // Batch/Copy().
+    Copy().Put(1);                    // /Copy().
+    this->Last()->Put(1);             // /Last()->
+    Env::Default()->Now();            // Env/Default()->
+    Build<Batch>().Put(1);            // ?
+    r->Find().Put(1);                 // Batch
     Log log(options);
     log.Write();                      // Log
     auto made = new Batch();
@@ -50,6 +64,10 @@ class Writer : public Base {
     found->Put(1);                    // ?
     Batch many[2];
     many->Put(1);                     // ?
+    r[0].own.Add(1);                  // Stats
+    ns::Log* line = Open();
+    line[1].Write();                  // ns Log
+    many[1].Put(1);                   // Batch
     Batch** deep = nullptr;
     deep->Put(1);                     // ?
     {
@@ -76,8 +94,31 @@ class Writer : public Base {
   Log extra_, *other_;
 #endif
   std::string name_;
+  typedef SkipList<const char*, Less> Table;
+  using Lines = std::vector<Log>;
+  Table table_;
+  Lines lines_;
   Batch Copy() const;
+  virtual Batch* Last() { return nullptr; }
+  Batch& At(int i);
+  const Batch& At(int i) const;
+  void (*done_)(int);
+  Log* logs_[4];
+  Batch guarded_ GUARDED_BY(mutex_);
+  Rep* const shared_ GUARDED_BY(mutex_), *plain_;
+  Log Locked(int a) LOCKS_REQUIRED(mutex_);
 };
+
+TEST_F(Writer, Runs) {
+  guarded_.Put(1);                    // Batch
+  Copy().Put(1);                      // Batch
+  this->Flush();                      // Writer
+  logs_[0]->Write();                  // Log
+  plain_[0].own.Add(1);               // Stats
+  other_thing_.Put(1);                // Writer::/other_thing_.
+  Drop(1).ok();                       // Writer::/Drop().
+  table_.Insert(1);                   // SkipList
+}
 `
 	res, err := NewCppExtractor().Extract("w.cc", []byte(src))
 	require.NoError(t, err)
@@ -101,5 +142,6 @@ class Writer : public Base {
 	}
 	require.Equal(t, want, got)
 	members := fmt.Sprint(cppNodeByID(res)["w.cc::Writer"].Meta["cpp_member_types"])
-	require.Equal(t, "block_.Batch,db_.std::shared_ptr,db_->DB,extra_.Log,other_->Log,name_.std::string", members)
+	require.Equal(t, "block_.Batch,db_.std::shared_ptr,db_->DB,extra_.Log,other_->Log,name_.std::string,table_.SkipList,lines_.std::vector,Copy().Batch,Last()->Batch,At().Batch,logs_[]->Log,guarded_.Batch,shared_->Rep,plain_->Rep,Locked().Log", members)
+	require.Equal(t, "Rep/block.Batch,Rep/next->Rep,Rep/Find().Batch,Rep/own.Stats", cppNodeByID(res)["w.cc"].Meta["cpp_nested_members"])
 }

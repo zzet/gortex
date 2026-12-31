@@ -8,8 +8,8 @@ import (
 )
 
 // A member call in C++ goes to the class of its object. The extractor records that class for a
-// variable or parameter, and names the member for `block_.Add()` (cpp_receiver.go there). Without
-// either, a name that several classes have says nothing, wherever they are.
+// variable or parameter, and names the members for `block_.Add()` or `it->key().size()`
+// (cpp_receiver.go there). Without either, a name that several classes have says nothing, wherever they are.
 
 // resolveCppMemberCall links a member call in C++ by the class of its object, or leaves it open if
 // that class rules the candidates out or isn't known and there are several to choose from. It
@@ -24,13 +24,23 @@ func (r *Resolver) resolveCppMemberCall(e *graph.Edge, candidates []*graph.Node,
 	}
 	class := cppClassRef{edgeReceiverType(e), scopeMetaString(e.Meta, "receiver_scope")}
 	if owner, member, ok := strings.Cut(scopeMetaString(e.Meta, "cpp_receiver"), "/"); ok && class.name == "" {
+		owner, within := strings.CutSuffix(owner, "::")
 		if owner == "" {
-			owner = callerEnclosingClass(caller)
+			owner, within = callerEnclosingClass(caller), true
 		}
-		class = r.cppMemberType(e, caller, cppClassRefOf(owner), member)
+		class = cppClassRefOf(owner)
+		for i, step := range strings.Split(member, "/") {
+			class = r.cppMemberType(e, caller, class, step)
+			if i == 0 && within && class.name == "" {
+				class = r.cppReturnedBy(e, step)
+			}
+			if class.name == "" || class.std() {
+				break
+			}
+		}
 	}
 	if class.name != "" {
-		if class.ns == "std" || strings.HasPrefix(class.ns, "std::") {
+		if class.std() {
 			stats.Unresolved++
 			return true
 		}
@@ -65,6 +75,11 @@ func (r *Resolver) resolveCppMemberCall(e *graph.Edge, candidates []*graph.Node,
 		}
 	}
 	return false
+}
+
+// std reports a class of the standard library.
+func (c cppClassRef) std() bool {
+	return c.ns == "std" || strings.HasPrefix(c.ns, "std::")
 }
 
 func cppClassRefOf(written string) cppClassRef {
@@ -193,21 +208,57 @@ func (r *Resolver) cppMethodOfLostClass(e *graph.Edge, class string, candidates 
 	return methods[0]
 }
 
+// cppReturnedBy returns the class that a function returns, written as in `Open().`: one of the file
+// of e or of what it includes.
+func (r *Resolver) cppReturnedBy(e *graph.Edge, call string) cppClassRef {
+	name, _, ok := strings.Cut(call, "()")
+	if !ok {
+		return cppClassRef{}
+	}
+	returned, included := "", r.includedBy(e.FilePath)
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, r.callerRepoPrefix(e), e) {
+		if n.Kind != graph.KindFunction || n.Language != "cpp" || n.FilePath != e.FilePath && !included.sees(n.FilePath) {
+			continue
+		}
+		class := scopeMetaString(n.Meta, "return_type")
+		if class == "" || returned != "" && returned != class {
+			return cppClassRef{}
+		}
+		returned = class
+	}
+	return cppClassRefOf(returned)
+}
+
 // cppMemberType returns the class of a data member, written with the operator behind it as in
-// `block_.` or `db_->`, of a class or of its nearest base that has it.
+// `block_.` or `db_->`, or the one that a method returns, as in `key().`. The member is one of class
+// or of its nearest base that has it.
 func (r *Resolver) cppMemberType(e *graph.Edge, caller *graph.Node, class cppClassRef, member string) cppClassRef {
+	if ref := r.cppNestedMemberType(e, class.name, member); ref.name != "" {
+		return ref
+	}
 	level := []cppClassRef{class}
 	for hops := 0; hops < 8 && len(level) > 0; hops++ {
 		var bases []cppClassRef
-		var found []string
+		var found []cppClassRef
 		for _, ref := range level {
 			n, _ := r.cppClassMeant(e, caller, ref)
 			if n == nil {
 				continue
 			}
-			for _, declared := range strings.Split(scopeMetaString(n.Meta, "cpp_member_types"), ",") {
-				if typ, ok := strings.CutPrefix(declared, member); ok {
-					found = append(found, typ)
+			for declared := range strings.SplitSeq(scopeMetaString(n.Meta, "cpp_member_types"), ",") {
+				typ, ok := strings.CutPrefix(declared, member)
+				if list, element := strings.CutSuffix(member, "[]."); element && !ok {
+					typ, ok = strings.CutPrefix(declared, list+"->") // a pointer
+				}
+				if ok {
+					meant := cppClassRefOf(typ)
+					if _, known := r.cppClassMeant(e, caller, meant); !known && meant.ns == "" {
+						// It is written for the namespace of the class, not for the caller's.
+						meant.ns = scopeMetaString(n.Meta, MetaScopeNamespace)
+					}
+					if !slices.Contains(found, meant) {
+						found = append(found, meant)
+					}
 				}
 			}
 			bases = append(bases, cppBases(n)...)
@@ -215,11 +266,31 @@ func (r *Resolver) cppMemberType(e *graph.Edge, caller *graph.Node, class cppCla
 		switch len(found) {
 		case 0:
 		case 1:
-			return cppClassRefOf(found[0])
+			return found[0]
 		default:
 			return cppClassRef{}
 		}
 		level = bases
 	}
 	return cppClassRef{}
+}
+
+// cppNestedMemberType is cppMemberType for a struct like Table::Rep that the file of e defines, but
+// a class in another file declares.
+func (r *Resolver) cppNestedMemberType(e *graph.Edge, class, member string) cppClassRef {
+	file := r.cachedGetNode(e.FilePath)
+	if file == nil || class == "" {
+		return cppClassRef{}
+	}
+	found := cppClassRef{}
+	for declared := range strings.SplitSeq(scopeMetaString(file.Meta, "cpp_nested_members"), ",") {
+		if typ, ok := strings.CutPrefix(declared, class+"/"+member); ok {
+			ref := cppClassRefOf(typ)
+			if found.name != "" && found != ref {
+				return cppClassRef{}
+			}
+			found = ref
+		}
+	}
+	return found
 }

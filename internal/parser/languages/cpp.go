@@ -300,7 +300,12 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	})
 
 	var variables cppVariables
-	root.WithScratch(func() { variables = collectCppVariables(root, src) })
+	root.WithScratch(func() {
+		var nested []string
+		if variables, nested = collectCppVariables(root, src); len(nested) > 0 {
+			fileNode.Meta = map[string]any{"cpp_nested_members": strings.Join(nested, ",")}
+		}
+	})
 
 	methods := make(map[string]bool)
 	classes := make(map[string]string)

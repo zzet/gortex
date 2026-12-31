@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -289,20 +290,34 @@ func TestMemberCallsGoByTheDeclaredClass(t *testing.T) {
 		"db/batch_test.cc":  "#include \"inserter.h\"\nnamespace db {\nclass Batch;\nvoid Build(Batch& batch, std::string& text) {\n  batch.Put(1);\n  Find()->Put(1);\n  text.Put(1);\n}\n}\n",
 		"include/queue.h":   "namespace db {\nDB_NAMESPACE_BEGIN\n\ntemplate <typename T, int Low = 0>\nclass Queue {\n public:\n  static constexpr int kLow = 1;\n  Queue() : Queue(Low) {}\n  void Put(int key) { ++size_; }\n};\n}\n",
 		"db/queue_test.cc":  "#include \"queue.h\"\n#include \"inserter.h\"\nvoid Fill(db::Queue<int>& queue) {\n  queue.Put(1);\n}\n",
+		"include/slice.h":   "namespace db {\nclass Slice {\n public:\n  int Text() const { return 1; }\n};\nclass Status {\n public:\n  int Text() const { return 2; }\n};\n}\n",
+		"include/cursor.h":  "#include \"slice.h\"\nnamespace db {\nclass Cursor {\n public:\n  virtual Slice key() const = 0;\n  virtual const Status& state() const = 0;\n};\nclass Walker : public Cursor {\n};\n}\n",
+		"db/compact.cc":     "#include \"cursor.h\"\nnamespace db {\nCursor* Open();\nvoid Compact() {\n  Cursor* it = Open();\n  it->key().Text();\n  it->state().Text();\n}\n}\nvoid Dump(db::Walker& walker) {\n  walker.key().Text();\n}\n",
+		"db/lookup.h":       "#include \"slice.h\"\nnamespace db {\nclass Lookup {\n public:\n  int Get();\n private:\n  struct Rep;\n  Rep* const rep_;\n  Slice last_ GUARDED_BY(mu_);\n};\nStatus Check(int key);\n}\n",
+		"db/lookup.cc":      "#include \"lookup.h\"\nnamespace db {\nStatus Check(int key) { return Status(); }\nstruct Lookup::Rep {\n  Slice first;\n};\nint Lookup::Get() {\n  rep_->first.Text();\n  return last_.Text();\n}\n}\n",
+		"db/lookup_test.cc": "#include \"lookup.h\"\nnamespace db {\nclass LookupTest {\n public:\n  Slice text_;\n};\nTEST_F(LookupTest, Reads) {\n  text_.Text();\n  Check(1).Text();\n}\n}\n",
 		"admin/screen.php":  "<?php\nrequire 'admin/boot.php';\n$table = make_table();\n$table->action();\n",
 		"admin/boot.php":    "<?php\nfunction boot() {}\n",
 		"admin/tables.php":  "<?php\nclass Table { function action() {} }\nclass Terms extends Table { function action() {} }\n",
 		"admin/screens.php": "<?php\nclass Posts extends Table { function action() {} }\n",
 	}
 	want := map[string][]string{
-		"db/writer.cc:5":     {"db/batch.cc::Batch.Put"},
-		"db/writer.cc:6":     {"db/batch.cc::Batch.Put"},
-		"db/batch_test.cc:5": {"db/batch.cc::Batch.Put"},
-		"db/batch_test.cc:6": {"unresolved::*.Put"},
-		"db/batch_test.cc:7": {"unresolved::*.Put"},
-		"db/queue_test.cc:4": {"include/queue.h::Put"},
-		"admin/screen.php:4": {"admin/screens.php::Posts.action", "admin/tables.php::Table.action", "admin/tables.php::Terms.action"},
+		"db/writer.cc:5":      {"db/batch.cc::Batch.Put"},
+		"db/writer.cc:6":      {"db/batch.cc::Batch.Put"},
+		"db/batch_test.cc:5":  {"db/batch.cc::Batch.Put"},
+		"db/batch_test.cc:6":  {"unresolved::*.Put"},
+		"db/batch_test.cc:7":  {"unresolved::*.Put"},
+		"db/compact.cc:6":     {"include/slice.h::Slice.Text"},
+		"db/compact.cc:7":     {"include/slice.h::Status.Text"},
+		"db/compact.cc:11":    {"include/slice.h::Slice.Text"},
+		"db/lookup.cc:8":      {"include/slice.h::Slice.Text"},
+		"db/lookup.cc:9":      {"include/slice.h::Slice.Text"},
+		"db/lookup_test.cc:8": {"include/slice.h::Slice.Text"},
+		"db/lookup_test.cc:9": {"include/slice.h::Status.Text"},
+		"db/queue_test.cc:4":  {"include/queue.h::Put"},
+		"admin/screen.php:4":  {"admin/screens.php::Posts.action", "admin/tables.php::Table.action", "admin/tables.php::Terms.action"},
 	}
+	method := regexp.MustCompile(`\b(Put|Text|action)$`)
 	for _, prefix := range []string{"", "repo"} {
 		t.Run("prefix="+prefix, func(t *testing.T) {
 			root := includeTree(t, files)
@@ -314,7 +329,7 @@ func TestMemberCallsGoByTheDeclaredClass(t *testing.T) {
 					for _, n := range store.GetFileNodes(builderGraphPath(prefix, file)) {
 						for _, e := range store.GetOutEdges(n.ID) {
 							site := file + ":" + strconv.Itoa(e.Line)
-							if e.Kind == graph.EdgeCalls && want[site] != nil && !strings.HasSuffix(e.To, "Find") {
+							if e.Kind == graph.EdgeCalls && want[site] != nil && method.MatchString(e.To) {
 								to := strings.TrimPrefix(e.To, builderGraphPath(prefix, ""))
 								got[site] = append(got[site], to[max(0, strings.Index(to, "unresolved::")):])
 							}
@@ -336,11 +351,13 @@ func TestMemberCallsGoByTheDeclaredClass(t *testing.T) {
 				read(abs)
 				check("a save of " + file)
 			}
-			for _, file := range []string{"db/inserter.h", "admin/boot.php"} {
+			for _, file := range []string{"db/inserter.h", "include/slice.h", "admin/boot.php"} {
 				abs := filepath.Join(root, filepath.FromSlash(file))
 				require.NoError(t, os.Remove(abs))
 				read(abs)
-				check(file + " deleted")
+				if file != "include/slice.h" { // its own methods are gone
+					check(file + " deleted")
+				}
 				writeFileMk(t, abs, files[file])
 				read(abs)
 				check(file + " restored")

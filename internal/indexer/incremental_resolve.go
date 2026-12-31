@@ -1223,9 +1223,12 @@ func edgeReceiverType(e *graph.Edge) string {
 	if v, _ := e.Meta["py_object_receiver"].(bool); v {
 		return "py:object"
 	}
-	// A C++ call on a data member looks in the class of that member.
+	// A C++ call on a data member, or on what a method returns, looks in the class of that. In
+	// `make().size()`, make can also be a class.
 	if member, _ := e.Meta["cpp_receiver"].(string); member != "" {
-		return "cpp:member:" + member
+		made, _ := e.Meta["scope_temporary"].(string)
+		around, _ := e.Meta["scope_lookup"].(string)
+		return "cpp:member:" + member + "|" + made + "|" + around
 	}
 	// A bare C++ call in a method looks in the caller's class first, so its key
 	// must not share the binding of `::size()` or `other.size()`.
