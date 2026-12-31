@@ -545,7 +545,9 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	MaybeEnrichDatabricks(filePath, fileID, src, result)
 
 	captureValueRefCandidates(result, root, filePath, src)
-	captureFnValueCandidates(result, root, filePath, src)
+	captureFnValueCandidatesExcept(result, root, filePath, src, func(n *sitter.Node) bool {
+		return scopes.meansNoFunction(n, src)
+	})
 	captureCeleryDispatch(result, root, filePath, src)
 	captureDjangoDescriptors(result, root, filePath, src)
 	captureFastAPIRouterRefs(result, root, filePath, src)
@@ -627,6 +629,7 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	if isOverload {
 		meta["py_overload"] = true
 	}
+	markPyConditionalDef(def.Node, meta)
 	ApplyComplexityMeta(meta, complexity, cognitive, loopDepth)
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
@@ -639,6 +642,35 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	emitPyAnnotationEdges(decorators, id, filePath, src, result, annotationSeen)
 	emitPyThrowsEdges(def.Node, src, id, filePath, startLine1, result)
 	emitPyFunctionShape(id, def.Node, src, filePath, startLine1, result)
+}
+
+// markPyConditionalDef records on a function where its definition runs, if that
+// is a branch or a loop: the end of that block and the start of the loop.
+func markPyConditionalDef(def *sitter.Node, meta map[string]any) {
+	if def == nil {
+		return
+	}
+	block := def.Parent()
+	if block != nil && block.Type() == "decorated_definition" {
+		block = block.Parent()
+	}
+	if block == nil || block.Type() != "block" {
+		return
+	}
+	loop := 0
+	around := block.Parent()
+	for ; around != nil; around = around.Parent() {
+		switch around.Type() {
+		case "function_definition", "class_definition", "module":
+			if loop > 0 {
+				meta[graph.PyLoopStartMeta] = loop
+			}
+			return
+		case "for_statement", "while_statement":
+			loop = int(around.StartPoint().Row) + 1
+		}
+		meta[graph.PyBlockEndMeta] = int(block.EndPoint().Row) + 1
+	}
 }
 
 // emitPyThrowsEdges walks a function/method body for raise_statement

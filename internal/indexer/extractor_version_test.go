@@ -358,7 +358,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "lua", "luau")), []string{"lua", "luau"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("stale languages of a store without Lua versions = %v, want %v", got, want)
 		}
-		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@4"; got != want {
+		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@5"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@4"; got != want {
@@ -387,8 +387,8 @@ func TestStaleLangsDetection(t *testing.T) {
 			"App.vue":      policySalt + "|vue@13",
 			"App.svelte":   policySalt + "|svelte@12",
 			"App.astro":    policySalt + "|astro@12",
-			"model.py":     policySalt + "|python@19",
-			"model.pyi":    policySalt + "|python@19",
+			"model.py":     policySalt + "|python@20",
+			"model.pyi":    policySalt + "|python@20",
 			"Model.java":   policySalt + "|java@10",
 			"Client.kt":    policySalt + "|kotlin@8",
 			"app.dart":     policySalt + "|dart@3",
@@ -704,7 +704,7 @@ func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
 		t.Fatalf("language of a .sol file: got %q", got)
 	}
-	if got := merkleSaltFor("src/Vault.sol"); !strings.Contains(got, "|solidity@4") {
+	if got := merkleSaltFor("src/Vault.sol"); !strings.Contains(got, "|solidity@5") {
 		t.Fatalf("salt of a .sol file: got %q", got)
 	}
 	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "solidity"))
@@ -846,7 +846,7 @@ func TestTclAndTactExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		}
 		want := "|" + lang + "@2"
 		if lang == "tcl" {
-			want = "|tcl@3"
+			want = "|tcl@4"
 		}
 		if got := merkleSaltFor(path); !strings.Contains(got, want) {
 			t.Fatalf("salt of %s: got %q", path, got)
@@ -903,7 +903,7 @@ func TestVimExtractorVersionReachesUnchangedFiles(t *testing.T) {
 
 func TestContractLanguageVersionsReachUnchangedFiles(t *testing.T) {
 	for path, want := range map[string]string{
-		"dir/file.sol":   "solidity@4",
+		"dir/file.sol":   "solidity@5",
 		"dir/file.move":  "move@3",
 		"dir/file.cairo": "cairo@3",
 		"dir/file.nr":    "noir@3",

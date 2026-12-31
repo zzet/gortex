@@ -50,6 +50,27 @@ func TestContentFTS_BasicAndFileWipe(t *testing.T) {
 	require.Len(t, hits, 1)
 }
 
+func TestContentBodies_PointReadByNodeID(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "c.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	require.NoError(t, s.AppendContent("repoA", []graph.ContentFTSItem{
+		{NodeID: "a.txt::doc:section-0", FilePath: "a.txt", Ordinal: 0, Body: "first full body"},
+		{NodeID: "a.txt::doc:section-1", FilePath: "a.txt", Ordinal: 1, Body: "second full body"},
+	}))
+
+	var br graph.ContentBodyReader = s
+	bodies, err := br.ContentBodies([]string{"a.txt::doc:section-1", "missing::doc:0"})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"a.txt::doc:section-1": "second full body"}, bodies,
+		"point reads return stored bodies by ID; unknown IDs are absent")
+
+	bodies, err = br.ContentBodies(nil)
+	require.NoError(t, err)
+	require.Empty(t, bodies)
+}
+
 func TestContentFTS_RepoScoping(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "c.sqlite"))
 	require.NoError(t, err)
