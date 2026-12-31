@@ -2776,11 +2776,13 @@ func (s *Server) handleFindHotspots(ctx context.Context, req mcp.CallToolRequest
 		entries = kept
 	}
 
-	limit := 20
-	if v, ok := req.GetArguments()["limit"].(float64); ok && v > 0 {
-		limit = int(v)
-	}
 	totalCount := len(entries)
+	// Anything below one row, NaN included, keeps the default. Bounding by the
+	// row count before converting keeps a huge value inside the integer range.
+	limit := 20
+	if v, ok := req.GetArguments()["limit"].(float64); ok && v >= 1 {
+		limit = int(min(v, float64(totalCount)))
+	}
 	truncated := false
 	if len(entries) > limit {
 		entries = entries[:limit]

@@ -5,6 +5,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"math"
 	"path/filepath"
 	"testing"
 
@@ -215,6 +216,12 @@ func TestHotspotsHonoursLimit(t *testing.T) {
 		{"above the total", float64(1000), len(ranked)},
 		{"zero", float64(0), 20},
 		{"negative", float64(-1), 20},
+		{"fraction below one", 0.5, 20},
+		{"fraction above one", 5.9, 5},
+		{"beyond the integer range", 1e300, len(ranked)},
+		{"below the integer range", -1e300, 20},
+		{"infinite", math.Inf(1), len(ranked)},
+		{"not a number", math.NaN(), 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := map[string]any{"kind": "hotspots", "format": "json", "max_bytes": float64(0)}
