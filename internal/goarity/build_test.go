@@ -2,6 +2,7 @@ package goarity
 
 import (
 	"go/build"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -35,6 +36,14 @@ func TestBuildTogether(t *testing.T) {
 		{"custom tag negated", "a.go", "//go:build llama", "b.go", "//go:build !llama", false},
 		{"two custom tags", "a.go", "//go:build llama", "b.go", "//go:build onnx && !cuda", true},
 		{"more custom tags than are tried", "a.go", "//go:build a && b", "b.go", "//go:build c && d", true},
+		{"many tags and two systems by name", "a_linux.go", "//go:build a && b", "b_windows.go", "//go:build c && d", false},
+		{"many tags and two systems by tag", "a.go", "//go:build linux && (a || b)", "b.go", "//go:build !linux && !(c && d)", false},
+		{"many tags and one system", "a_linux.go", "//go:build a && b", "b.go", "//go:build linux && c && d", true},
+		{"many tags that may replace the system", "a_linux.go", "//go:build a && b", "b.go", "//go:build windows || c || d", true},
+		{"many tags and a negated group", "a_linux.go", "//go:build a && b", "b.go", "//go:build !(linux || c || d)", false},
+		{"many tags and two releases", "a.go", "//go:build go1.25 && a && b", "b.go", "//go:build !go1.21 && c && d", false},
+		{"many tags and cgo", "a.go", "//go:build a && b && c && d\n\n" + cgo, "b.go", "//go:build !cgo", false},
+		{"many tags in the old syntax", "a.go", "// +build linux\n// +build a b", "b_windows.go", "// +build c d", false},
 		{"old syntax", "a.go", "// +build linux", "b.go", "// +build windows", false},
 		{"release", "a.go", "//go:build go1.22", "b.go", "//go:build !go1.22", false},
 		{"releases that cannot both hold", "a.go", "//go:build go1.25", "b.go", "//go:build !go1.21", false},
@@ -43,7 +52,7 @@ func TestBuildTogether(t *testing.T) {
 		{"cgo by tag", "a.go", "//go:build cgo", "b.go", cgo, true},
 	}
 	source := func(name, text string) Source {
-		if text != cgo {
+		if !strings.HasSuffix(text, cgo) {
 			text += "\n\npackage p\n"
 		}
 		return Source{Name: "/repo/p/" + name, Text: []byte(text)}
@@ -99,6 +108,8 @@ func TestBuiltHere(t *testing.T) {
 		"without a tag":        {a: file("a.go", ""), b: file("b.go", "!special"), plain: true, tagged: true},
 		"tag of both":          {a: file("a.go", "special"), b: file("b.go", "special && "+here), tagged: true},
 		"tags that exclude":    {a: file("a.go", "special"), b: file("b.go", "!special")},
+		"many tags":            {a: file("a.go", "one && two"), b: file("b_"+here+".go", "three && four"), tagged: true},
+		"many tags elsewhere":  {a: file("a.go", "one && two"), b: file("b_"+elsewhere+".go", "three && four")},
 		"tag set by GOFLAGS":   {a: file("a.go", ""), b: file("b.go", "special"), goflags: "-mod=mod -tags=other,special", plain: true, tagged: true},
 		"tag unset by GOFLAGS": {a: file("a.go", ""), b: file("b.go", "!special"), goflags: "--tags=special", tagged: true},
 	} {

@@ -32,8 +32,9 @@ var ports = strings.Fields(`linux/amd64 linux/386 linux/arm linux/arm64 linux/lo
 	openbsd/amd64 openbsd/386 openbsd/arm openbsd/arm64 openbsd/ppc64 openbsd/riscv64
 	dragonfly/amd64 solaris/amd64 illumos/amd64 aix/ppc64 plan9/amd64 plan9/386 plan9/arm`)
 
-// maxCustomTags bounds the combinations BuildTogether tries. Files that name
-// more tags than this count as built together, so that no broken call is hidden.
+// maxCustomTags bounds the combinations of tags to try. For files that name more,
+// each use of such a tag counts as met, so that no broken call is hidden. What
+// the files say about the platform, cgo and the Go version still holds.
 const maxCustomTags = 3
 
 // BuildTogether reports whether some build includes both files, so that a
@@ -42,7 +43,7 @@ const maxCustomTags = 3
 func BuildTogether(a, b Source) bool {
 	custom, releases, needsCgo := mentionedTags(a, b)
 	if len(custom) > maxCustomTags {
-		return true
+		a, b, custom = withoutTags(a, custom), withoutTags(b, custom), nil
 	}
 	for _, port := range ports {
 		goos, goarch, _ := strings.Cut(port, "/")
@@ -70,7 +71,8 @@ func BuildTogether(a, b Source) bool {
 
 // BuiltHere reports whether the build for this system includes both files:
 // plain with no tags but those of GOFLAGS, tagged with some set of the tags that
-// the files name. A plain build counts as tagged, too.
+// the files name. A plain build counts as tagged, too. With more tags than
+// maxCustomTags, tagged can be true for files whose tags contradict each other.
 func BuiltHere(a, b Source) (plain, tagged bool) {
 	ctx := build.Default
 	ctx.BuildTags = slices.Concat(ctx.BuildTags, goflagsTags(os.Getenv("GOFLAGS")))
@@ -79,7 +81,7 @@ func BuiltHere(a, b Source) (plain, tagged bool) {
 	}
 	custom, _, _ := mentionedTags(a, b)
 	if len(custom) > maxCustomTags {
-		return false, false
+		a, b, custom = withoutTags(a, custom), withoutTags(b, custom), nil
 	}
 	for set := range 1 << len(custom) {
 		ctx.BuildTags = nil
@@ -124,18 +126,12 @@ func Constraint(src []byte) string {
 		return ""
 	}
 	var all constraint.Expr
-	add := func(expr constraint.Expr) {
-		if all != nil {
-			expr = &constraint.AndExpr{X: all, Y: expr}
-		}
-		all = expr
-	}
 	for _, expr := range constraints(file) {
-		add(expr)
+		all = both(all, expr)
 	}
 	for _, spec := range file.Imports {
 		if spec.Path.Value == `"C"` {
-			add(&constraint.TagExpr{Tag: "cgo"})
+			all = both(all, &constraint.TagExpr{Tag: "cgo"})
 			break
 		}
 	}
@@ -143,6 +139,70 @@ func Constraint(src []byte) string {
 		return ""
 	}
 	return all.String()
+}
+
+// withoutTags returns a file that every build with src includes, whatever tags it
+// sets, and that names none of the tags.
+func withoutTags(src Source, tags []string) Source {
+	file, err := parser.ParseFile(token.NewFileSet(), "", src.Text, parser.ImportsOnly|parser.ParseComments)
+	if err != nil {
+		return src
+	}
+	var all constraint.Expr
+	for _, expr := range constraints(file) {
+		all = both(all, dropTags(expr, true, tags))
+	}
+	src.Text = []byte("package p\n")
+	if all != nil {
+		src.Text = []byte("//go:build " + all.String() + "\n\npackage p\n")
+	}
+	return src
+}
+
+// dropTags returns what remains of the condition that expr has the value want
+// when each use of the tags can have the value it needs. It is nil if nothing does.
+func dropTags(expr constraint.Expr, want bool, tags []string) constraint.Expr {
+	either := func(x, y constraint.Expr) constraint.Expr {
+		if x == nil || y == nil {
+			return nil
+		}
+		return &constraint.OrExpr{X: x, Y: y}
+	}
+	switch expr := expr.(type) {
+	case *constraint.NotExpr:
+		return dropTags(expr.X, !want, tags)
+	case *constraint.AndExpr:
+		x, y := dropTags(expr.X, want, tags), dropTags(expr.Y, want, tags)
+		if want {
+			return both(x, y)
+		}
+		return either(x, y)
+	case *constraint.OrExpr:
+		x, y := dropTags(expr.X, want, tags), dropTags(expr.Y, want, tags)
+		if want {
+			return either(x, y)
+		}
+		return both(x, y)
+	case *constraint.TagExpr:
+		if slices.Contains(tags, expr.Tag) {
+			return nil
+		}
+	}
+	if want {
+		return expr
+	}
+	return &constraint.NotExpr{X: expr}
+}
+
+// both joins two conditions, of which nil is always met.
+func both(x, y constraint.Expr) constraint.Expr {
+	if x == nil {
+		return y
+	}
+	if y == nil {
+		return x
+	}
+	return &constraint.AndExpr{X: x, Y: y}
 }
 
 func includes(ctx build.Context, src Source) bool {

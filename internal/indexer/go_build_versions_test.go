@@ -22,6 +22,7 @@ import (
 // system or per build tag. The parameter of each version has a name of its own.
 func goVersionFiles() map[string]string {
 	const other = "//go:build !darwin && !linux && !windows\n\n"
+	const many = "//go:build one && two && three && four\n\n" // more tags than are tried
 	files := map[string]string{
 		"app/go.mod": "module example.org/app\n\ngo 1.24\n",
 		// Lines 6 to 10 pass a field, line 11 a parameter.
@@ -49,8 +50,11 @@ func (p process) Use(n int) int {
 		"app/native_a.go": "// +build ignore\n\npackage app\n\nfunc native(a int) {}\n",
 		"app/native_b.go": "package app\n\nfunc native(b int) {}\n",
 		// No build without tags has either, and none has both.
-		"app/open_a.go": "//go:build one\n\npackage app\n\nfunc open(a int) {}\n",
-		"app/open_b.go": "//go:build two\n\npackage app\n\nfunc open(b int) {}\n",
+		"app/open_a.go":         "//go:build one\n\npackage app\n\nfunc open(a int) {}\n",
+		"app/open_b.go":         "//go:build two\n\npackage app\n\nfunc open(b int) {}\n",
+		"app/use_many_linux.go": many + "package app\n\nfunc ManyOnLinux(p process) { many(p.pid) }\n",
+		"app/many_windows.go":   many + "package app\n\nfunc many(windows int) {}\n",
+		"app/many_linux.go":     many + "package app\n\nfunc many(linux int) {}\n",
 		// No constraint tells these two apart, so they are no versions.
 		"app/pair_a.go": "package app\n\nfunc pair(a int) {}\n",
 		"app/pair_b.go": "package app\n\nfunc pair(b int) {}\n",
@@ -120,6 +124,7 @@ func goVersionLinks(here string) []string {
 	link("app/use_windows.go::OnWindows", field, "app/birth_windows.go::birth", "windows", "app/use_windows.go:3")
 	link("app/use_darwin.go::OnDarwin", field, "app/birth_darwin.go::birth", "darwin", "app/use_darwin.go:3")
 	link("app/use_special.go::Special", field, "app/tagged_a.go::tagged", "a", "app/use_special.go:5")
+	link("app/use_many_linux.go::ManyOnLinux", field, "app/many_linux.go::many", "linux", "app/use_many_linux.go:5")
 	link("app/cmd/main.go::run", "app/cmd/main.go::process.pid", "app/plat/alive_"+here+".go::Alive", here, "app/cmd/main.go:8")
 	link(use, field, "app/pair_a.go::pair", "a", "app/use.go:10")
 	return append(want,
