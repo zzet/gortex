@@ -132,16 +132,28 @@ func matchingReloadErrors(reloadErrors []string, scope string, repos []daemon.Tr
 	return matched
 }
 
+var reloadErrorPrefixes = []string{
+	"recover configured bare repository ",
+	"reconcile recovered bare repository ",
+	"stage configured bare repository ",
+	"read tracking intents of ",
+	"read checkout of ",
+	"retire ",
+	"recover ",
+}
+
 func reloadErrorTarget(msg string) string {
 	head, _, ok := strings.Cut(msg, ":")
 	if !ok {
 		return ""
 	}
-	fields := strings.Fields(head)
-	if len(fields) == 0 {
-		return ""
+	head = strings.TrimSpace(head)
+	for _, verb := range reloadErrorPrefixes {
+		if target, found := strings.CutPrefix(head, verb); found {
+			return strings.TrimSpace(target)
+		}
 	}
-	return fields[len(fields)-1]
+	return head
 }
 
 // waitForReloadReady polls the daemon until the graph for scope is ready or

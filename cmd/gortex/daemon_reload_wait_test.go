@@ -111,6 +111,31 @@ func TestDaemonReloadWaitRespectsReloadErrorsByScope(t *testing.T) {
 
 	err = runReloadWaitTest(t, appCtrl, time.Second, "lib")
 	require.NoError(t, err)
+
+	// Repository prefixes containing spaces keep their full identity so an error
+	// for "team app" fails waits for "team app" (by name or path) without failing
+	// an unrelated repository named "app".
+	const spacedReason = "read tracking intents of team app: temporary catalog error"
+	spacedCtrl := &reloadStatusTestController{
+		reloadResult: json.RawMessage(`{"errors":["` + spacedReason + `"]}`),
+		status: daemon.StatusResponse{
+			TrackedRepos: []daemon.TrackedRepoStatus{
+				{Prefix: "team app", Name: "team app", Path: "/work/team app"},
+				{Prefix: "app", Name: "app", Path: "/work/app"},
+			},
+		},
+	}
+	err = runReloadWaitTest(t, spacedCtrl, time.Second, "team app")
+	require.ErrorContains(t, err, spacedReason)
+
+	err = runReloadWaitTest(t, spacedCtrl, time.Second, "/work/team app")
+	require.ErrorContains(t, err, spacedReason)
+
+	err = runReloadWaitTest(t, spacedCtrl, time.Second, "app")
+	require.NoError(t, err)
+
+	err = runReloadWaitTest(t, spacedCtrl, time.Second, "/work/app")
+	require.NoError(t, err)
 }
 
 func TestDaemonReloadWaitBoundsDelayedStatusHandshake(t *testing.T) {
