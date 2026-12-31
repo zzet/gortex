@@ -157,3 +157,50 @@ func TestLuaCallFollowsRequiredModule(t *testing.T) {
 		})
 	}
 }
+
+func TestLuaWatcherRestoresRegisteredMember(t *testing.T) {
+	root := t.TempDir()
+	registration := "spec/util/test_env.lua"
+	body := "local lfs = require(\"lfs\")\nlfs.chdir = function(d) end\nreturn {}\n"
+	writeFileMk(t, filepath.Join(root, registration), body)
+	callers := []string{"spec/unit/fs_spec.lua", "spec/unit/tools_spec.lua"}
+	for _, file := range callers {
+		writeFileMk(t, filepath.Join(root, file), "local env = require(\"spec.util.test_env\")\nlocal lfs = require(\"lfs\")\nlocal function enter(d)\n lfs.chdir(d)\nend\n")
+	}
+	store := openTestSqlite(t)
+	registry := newTestRegistry()
+	registry.Register(languages.NewLuaExtractor())
+	idx := New(store, registry, config.Default().Index, zap.NewNop())
+	idx.SetRootPath(root)
+	_, err := idx.IndexCtx(context.Background(), root)
+	require.NoError(t, err)
+	w, err := NewWatcher(idx, config.WatchConfig{Enabled: true, DebounceMs: 10}, zap.NewNop())
+	require.NoError(t, err)
+	check := func(restored bool) {
+		t.Helper()
+		for _, file := range callers {
+			var targets []string
+			for _, n := range store.GetFileNodes(file) {
+				for _, e := range store.GetOutEdges(n.ID) {
+					if e.Kind == graph.EdgeCalls && e.Line == 4 {
+						targets = append(targets, e.To)
+					}
+				}
+			}
+			require.Len(t, targets, 1, "%s", file)
+			if restored {
+				require.Equal(t, registration+"::lfs.chdir", targets[0], "%s", file)
+			} else {
+				require.True(t, graph.IsUnresolvedTarget(targets[0]), "%s", targets[0])
+			}
+		}
+	}
+	check(true)
+	path := filepath.Join(root, registration)
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, w.patchGraph(path, ChangeDeleted))
+	check(false)
+	writeFileMk(t, path, body)
+	require.NoError(t, w.patchGraph(path, ChangeCreated))
+	check(true)
+}
