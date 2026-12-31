@@ -3746,6 +3746,7 @@ func (w *Watcher) failMutationWaiters(err error) {
 	w.mutationWaiters = nil
 	w.heldNative = nil
 	w.observedMutationGeneration = nil
+	w.wakeRelationReadersLocked()
 	w.mu.Unlock()
 	for _, byGeneration := range waiters {
 		for generation, waiter := range byGeneration {
@@ -4722,7 +4723,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	}
 	if observe != nil && w.relations.active.Load() && !result.FullRetrack && !result.ResolutionWriteRefused &&
 		result.resolutionErr == nil && len(result.Errors) == 0 && result.QuarantinedFiles == 0 {
-		content := outputSourceContentFor(idx.rootPath, []string{idx.relKey(path)}, result, nil)
+		content := outputSourceContentFor(idx.rootPath, []string{before.callbackPath}, result, nil)
 		content.relationJournal = &w.relations
 		observe(content)
 	}

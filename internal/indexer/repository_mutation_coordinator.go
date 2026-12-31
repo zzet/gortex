@@ -2041,7 +2041,10 @@ func gen0SourceFingerprint(source *graphview.RawRepositoryMutationLease, content
 	h := newFingerprintHasher()
 	writeFingerprintString(h, "gortex.gen0.source.v1")
 	writeFingerprintString(h, prior)
-	if content == nil {
+	// A changed watcher point reports its path only to advance the relation
+	// journal. Keep the same revision witness as an unobserved point: do not
+	// stat the path again (it may already contain the next save).
+	if content == nil || content.relationJournal != nil {
 		writeFingerprintString(h, "revision")
 		writeFingerprintUint(h, source.Revision())
 		return "gen0:" + hex.EncodeToString(h.Sum(nil))

@@ -23,12 +23,27 @@ func TestReceiptTierTimestampsAreOrdered(t *testing.T) {
 			<-release
 		}
 	}
+	claimed, resume := make(chan struct{}), make(chan struct{})
+	watcher.pointMutationClaimed = func(string) { close(claimed); <-resume }
 	ticket, err := watcher.EnqueueToolMutation(t.Context(), path)
 	require.NoError(t, err)
+	select {
+	case <-claimed:
+	case <-time.After(2 * time.Second):
+		close(resume)
+		t.Fatal("save was not claimed")
+	}
+	changed := watcher.TierPaths()[path].RelationsChanged
+	close(resume)
 	select {
 	case <-derived:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the real patch did not reach its derived pass")
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("readers still waiting while only derived work remains")
 	}
 	tiers := ticket.TierState()
 	require.False(t, tiers.AckAt.IsZero(), "admission must stamp the live ticket")

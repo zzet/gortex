@@ -729,14 +729,16 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		key, ok := scopedKey(path)
 		return key, ok && (scope != "file" || !s.hasRequestProjectionFact(ctx, path))
 	}
-	put := func(path, state string, generation uint64) {
+	put := func(path, state string, generation uint64) bool {
 		key, ok := unprojectedKey(path)
 		if !ok {
-			return
+			return false
 		}
 		if prior, exists := states[key]; !exists || generation >= prior.generation {
 			states[key] = pathState{state, generation}
+			return true
 		}
+		return false
 	}
 	putReconcile := func(path, state string) {
 		if key, ok := unprojectedKey(path); ok {
@@ -791,8 +793,11 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		} else if at.IsZero() || scope == "derived" && tiers.Partial {
 			state = "pending"
 		}
-		if state != "" {
-			put(path, state, tiers.Generation)
+		if state == "" || !put(path, state, tiers.Generation) {
+			return
+		}
+		if state == "pending" && scope == "relations" && label.changed == nil {
+			label.changed = tiers.RelationsChanged
 		}
 	}
 	if len(snapshots) > 0 {
@@ -2138,6 +2143,7 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 			hook()
 		}
 		select {
+		case <-label.changed:
 		case <-ticker.C:
 		case <-ctx.Done():
 			return end(label)

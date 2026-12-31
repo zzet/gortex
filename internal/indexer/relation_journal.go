@@ -155,10 +155,7 @@ func (w *Watcher) settleRelationPoints(ctx context.Context) error {
 			w.mu.Unlock()
 			return ctx.Err()
 		}
-		if w.relationWake == nil {
-			w.relationWake = make(chan struct{})
-		}
-		wake := w.relationWake
+		wake := w.relationWakeLocked()
 		w.mu.Unlock()
 		select {
 		case <-wake:
@@ -168,6 +165,13 @@ func (w *Watcher) settleRelationPoints(ctx context.Context) error {
 			return errWatcherStopped
 		}
 	}
+}
+
+func (w *Watcher) relationWakeLocked() <-chan struct{} {
+	if w.relationWake == nil {
+		w.relationWake = make(chan struct{})
+	}
+	return w.relationWake
 }
 
 func (w *Watcher) wakeRelationReadersLocked() {
