@@ -370,6 +370,7 @@ type goDeferredValueSel struct {
 	field    string
 	receiver string
 	line     int
+	pos      uint32
 	kind     graph.EdgeKind
 }
 
@@ -439,6 +440,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// Function parameters and method receivers shadow file-wide tenv at
 	// call resolution time so each function's locals stay sandboxed.
 	paramsByFunc := map[string]typeEnv{}
+	// paramImportsByFunc: function/method ID → (param name → import path of its
+	// type), for the parameters whose type is from another package.
+	paramImportsByFunc := map[string]map[string]string{}
 	// paramNamesByFunc: function/method ID → set of ALL its parameter
 	// names (paramsByFunc only keeps params with non-builtin types). Used
 	// by the Temporal wrapper detector to recognise a dispatch whose name
@@ -488,12 +492,12 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["func.def"] != nil:
 			root.WithScratch(func() {
-				e.emitFunction(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
+				e.emitFunction(m, filePath, fileID, src, result, paramsByFunc, paramImportsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
 			})
 
 		case m.Captures["method.def"] != nil:
 			root.WithScratch(func() {
-				e.emitMethod(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
+				e.emitMethod(m, filePath, fileID, src, result, paramsByFunc, paramImportsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
 			})
 
 		case m.Captures["typedef.def"] != nil:
@@ -813,6 +817,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["selarg.field"].Text,
 				receiver: m.Captures["selarg.receiver"].Text,
 				line:     list.StartLine + 1,
+				pos:      list.Node.StartByte(),
 				kind:     graph.EdgeReads,
 			})
 
@@ -851,6 +856,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["assign.field"].Text,
 				receiver: m.Captures["assign.receiver"].Text,
 				line:     def.StartLine + 1,
+				pos:      def.Node.StartByte(),
 				kind:     graph.EdgeWrites,
 			})
 
@@ -860,6 +866,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["incsel.field"].Text,
 				receiver: m.Captures["incsel.receiver"].Text,
 				line:     def.StartLine + 1,
+				pos:      def.Node.StartByte(),
 				kind:     graph.EdgeWrites,
 			})
 
@@ -869,6 +876,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["decsel.field"].Text,
 				receiver: m.Captures["decsel.receiver"].Text,
 				line:     def.StartLine + 1,
+				pos:      def.Node.StartByte(),
 				kind:     graph.EdgeWrites,
 			})
 
@@ -878,6 +886,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["fieldsel.method"].Text,
 				receiver: m.Captures["fieldsel.receiver"].Text,
 				line:     elem.StartLine + 1,
+				pos:      elem.Node.StartByte(),
 				kind:     graph.EdgeReads,
 			})
 
@@ -887,6 +896,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["retsel.field"].Text,
 				receiver: m.Captures["retsel.receiver"].Text,
 				line:     list.StartLine + 1,
+				pos:      list.Node.StartByte(),
 				kind:     graph.EdgeReads,
 			})
 
@@ -929,8 +939,8 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// constructor name also keeps the constructor, so the resolver can read the
 	// type it returns. Both may come from a variable of this name in another
 	// function. The import of the constructor never does, so the resolver can rely
-	// on it.
-	stampRecvType := func(edge *graph.Edge, callerID, name string) bool {
+	// on it, and neither does the import of a parameter's type.
+	stampRecvType := func(edge *graph.Edge, callerID, name string, pos uint32) bool {
 		recvType, ok := lookupRecvType(callerID, name)
 		if !ok {
 			return false
@@ -940,6 +950,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		}
 		edge.Meta["receiver_type"] = recvType
 		if _, isParam := paramsByFunc[callerID][name]; isParam {
+			if path := paramImportsByFunc[callerID][name]; path != "" && localsByFunc[callerID].isParam(name, pos) {
+				edge.Meta["receiver_import"] = path
+			}
 			return true
 		}
 		if ctorByVar[name] != "" {
@@ -1173,7 +1186,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				edge.Meta = map[string]any{"recv_field": f}
 			}
 		}
-		if !stampRecvType(edge, callerID, c.receiver) && (strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(")) {
+		if !stampRecvType(edge, callerID, c.receiver, c.callNode.StartByte()) && (strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(")) {
 			// Chain walk needs both the file-wide tenv and the
 			// enclosing function's parameter scope as one map. Compose
 			// without mutating either.
@@ -1201,6 +1214,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		methodCalls.add(c, target, src)
 	}
 	methodCalls.markArguments(result.Edges)
+	stampGoArgReceiverImport(result.Edges)
 
 	// --- Observability events ---
 	emitGoObservabilityEvents(observabilityEvents,
@@ -1274,7 +1288,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		stampRecvType(edge, callerID, v.receiver)
+		stampRecvType(edge, callerID, v.receiver, v.pos)
 		result.Edges = append(result.Edges, edge)
 	}
 
@@ -1318,7 +1332,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		stampRecvType(edge, callerID, v.receiver)
+		stampRecvType(edge, callerID, v.receiver, v.pos)
 		result.Edges = append(result.Edges, edge)
 	}
 
@@ -1361,7 +1375,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		stampRecvType(edge, callerID, v.receiver)
+		stampRecvType(edge, callerID, v.receiver, v.pos)
 		result.Edges = append(result.Edges, edge)
 	}
 
@@ -1439,7 +1453,7 @@ func dedupeGoFieldEdges(result *parser.ExtractionResult) {
 
 // --- Per-match emit helpers -----------------------------------------
 
-func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
+func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramImportsByFunc map[string]map[string]string, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
 	name := m.Captures["func.name"].Text
 	def := m.Captures["func.def"]
 	id, ok := disambiguateID(seenIDs, filePath+"::"+name, def.StartLine+1)
@@ -1465,6 +1479,9 @@ func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string
 	if paramsCap, ok := m.Captures["func.params"]; ok && paramsCap != nil {
 		if scope := extractGoParamTypes(paramsCap.Node, src); len(scope) > 0 {
 			paramsByFunc[id] = scope
+		}
+		if paths := extractGoParamImports(paramsCap.Node, src, imports); paths != nil {
+			paramImportsByFunc[id] = paths
 		}
 	}
 	if resultCap, ok := m.Captures["func.result"]; ok && resultCap.Text != "" {
@@ -1538,7 +1555,7 @@ func ownReceiverField(receiver, recvName string) (string, bool) {
 	return rest, true
 }
 
-func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
+func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramImportsByFunc map[string]map[string]string, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
 	name := m.Captures["method.name"].Text
 	def := m.Captures["method.def"]
 	receiverText := m.Captures["method.receiver"].Text
@@ -1566,6 +1583,9 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 	if paramsCap, ok := m.Captures["method.params"]; ok && paramsCap != nil {
 		for k, v := range extractGoParamTypes(paramsCap.Node, src) {
 			scope[k] = v
+		}
+		if paths := extractGoParamImports(paramsCap.Node, src, imports); paths != nil {
+			paramImportsByFunc[id] = paths
 		}
 	}
 	if len(scope) > 0 {
@@ -3017,6 +3037,77 @@ func extractGoParamTypes(paramList *sitter.Node, src []byte) typeEnv {
 					continue
 				}
 				out[name] = typeName
+			}
+		}
+	}
+	return out
+}
+
+// stampGoArgReceiverImport copies the import of a call's receiver to the edges of
+// its arguments, which otherwise go to the only method of that name. Calls of one
+// name that share a line but not the import are left alone.
+func stampGoArgReceiverImport(edges []*graph.Edge) {
+	type site struct {
+		line   int
+		callee string
+	}
+	receiverImport := func(e *graph.Edge) string {
+		if path, _ := e.Meta["receiver_import"].(string); path != "" {
+			return path
+		}
+		path, _ := e.Meta["receiver_ctor_import"].(string)
+		return path
+	}
+	imports := map[site]string{}
+	for _, e := range edges {
+		if e.Kind == graph.EdgeCalls {
+			if path := receiverImport(e); path != "" {
+				imports[site{e.Line, e.To}] = path
+			}
+		}
+	}
+	if len(imports) == 0 {
+		return
+	}
+	for _, e := range edges {
+		if e.Kind == graph.EdgeCalls {
+			at := site{e.Line, e.To}
+			if path, found := imports[at]; found && path != receiverImport(e) {
+				imports[at] = ""
+			}
+		}
+	}
+	for _, e := range edges {
+		if e.Kind == graph.EdgeArgOf {
+			if path := imports[site{e.Line, e.To}]; path != "" {
+				e.Meta["receiver_import"] = path
+			}
+		}
+	}
+}
+
+// extractGoParamImports returns the import path of the type of each parameter
+// that has one, or nil.
+func extractGoParamImports(paramList *sitter.Node, src []byte, imports map[string]string) map[string]string {
+	if paramList == nil {
+		return nil
+	}
+	var out map[string]string
+	for decl := range paramList.NamedChildren() {
+		typeNode := decl.ChildByFieldName("type")
+		if typeNode == nil {
+			continue
+		}
+		path, _ := goParamTypeImport(typeNode, src, normalizeGoTypeName(typeNode.Content(src)), imports)
+		if path == "" {
+			continue
+		}
+		for c := range decl.NamedChildren() {
+			if c.Type() == "identifier" {
+				if out == nil {
+					out = map[string]string{}
+				}
+				out[c.Content(src)] = path
 			}
 		}
 	}

@@ -47,3 +47,37 @@ func TestGoExtractor_ReceiverConstructor(t *testing.T) {
 		})
 	}
 }
+
+func TestGoExtractor_ReceiverParameterImport(t *testing.T) {
+	tests := []struct {
+		name, body string
+		want       any
+	}{
+		{"parameter", "t.Stop()", "time"},
+		{"in a closure", "func() { t.Stop() }()", "time"},
+		{"of an imported package", "o.Stop()", "example.com/shop/pb"},
+		{"of this package", "own.Stop()", nil},
+		{"hidden by a loop variable", "for _, t := range all { t.Stop() }", nil},
+		{"hidden by a closure's parameter", "func(t *Timer) { t.Stop() }(own)", nil},
+		{"hidden by the first of a closure's parameters", "func(t, u *Timer) { t.Stop() }(own, own)", nil},
+		{"hidden without gofmt", "if t:=own; t != nil { t.Stop() }", nil},
+		{"passed on before", "use(t, own); t.Stop()", "time"},
+		{"after a loop that hid it", "for _, t := range all { _ = t }\nt.Stop()", "time"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := "package p\n\nimport (\n\t\"time\"\n\n\t\"example.com/shop/pb\"\n)\n\nfunc run(t *time.Timer, o *pb.Timer, own *Timer, all []*Timer) {\n" + tt.body + "\n}\n"
+			result, err := NewGoExtractor().Extract("p/file.go", []byte(src))
+			require.NoError(t, err)
+			var call *graph.Edge
+			for _, e := range result.Edges {
+				if e.Kind == graph.EdgeCalls && e.To == "unresolved::*.Stop" {
+					call = e
+				}
+			}
+			require.NotNil(t, call)
+			assert.Equal(t, "Timer", call.Meta["receiver_type"])
+			assert.Equal(t, tt.want, call.Meta["receiver_import"])
+		})
+	}
+}

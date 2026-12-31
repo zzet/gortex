@@ -14,6 +14,7 @@ type goLocalNames struct {
 	decl       *sitter.Node
 	src        []byte
 	mayDeclare map[string]bool
+	mayHide    map[string]bool
 	scopes     map[string][]goNameScope
 }
 
@@ -26,16 +27,63 @@ func (l *goLocalNames) declared(name string, pos uint32) bool {
 	if l == nil || name == "" || !l.mayBeDeclared(name) {
 		return false
 	}
+	return l.declarations(name, pos) > 0
+}
+
+// isParam reports whether a parameter of the function, used at byte pos, is not
+// hidden there by another declaration of its name.
+func (l *goLocalNames) isParam(name string, pos uint32) bool {
+	return l != nil && (!l.mayBeHidden(name) || l.declarations(name, pos) == 1)
+}
+
+// mayBeHidden reports whether the text of the body has a parameter's name where a
+// declaration could be. Most parameters are only used, as in `t.Stop()`, `f(t)`
+// and `f(t, x)`, and then the scopes need not be read.
+func (l *goLocalNames) mayBeHidden(name string) bool {
+	if may, known := l.mayHide[name]; known {
+		return may
+	}
+	if l.mayHide == nil {
+		l.mayHide = map[string]bool{}
+	}
+	may := false
+	if body := l.decl.ChildByFieldName("body"); body != nil {
+		text := l.src[body.StartByte():body.EndByte()]
+		for at := 0; !may; {
+			i := bytes.Index(text[at:], []byte(name))
+			if i < 0 {
+				break
+			}
+			start := at + i
+			at = start + len(name)
+			if start == 0 || at == len(text) || text[start-1] == '.' || isGoIdentByte(text[start-1]) {
+				continue
+			}
+			switch text[at] {
+			case ' ', '\t', '\n', ':':
+				may = true
+			case ',':
+				may = text[start-1] != '(' || bytes.HasSuffix(text[:start], []byte("func("))
+			}
+		}
+	}
+	l.mayHide[name] = may
+	return may
+}
+
+// declarations counts the declarations of name that apply at byte pos.
+func (l *goLocalNames) declarations(name string, pos uint32) int {
 	if l.scopes == nil {
 		l.scopes = map[string][]goNameScope{}
 		l.decl.WithScratch(func() { l.function(l.decl) })
 	}
+	n := 0
 	for _, s := range l.scopes[name] {
 		if s.from <= pos && pos < s.end {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // mayBeDeclared reports whether the text of the function has name without a

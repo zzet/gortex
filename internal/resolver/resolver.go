@@ -7597,7 +7597,7 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)
 	}
 	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
-	if len(candidates) == 0 {
+	if len(candidates) == 0 || r.goOutsideRepo(e, r.goParamImport(e), candidates) {
 		stats.Unresolved++
 		return
 	}
@@ -7734,7 +7734,7 @@ func (r *Resolver) importedParentTypes(file, repo, spec string, candidates []*gr
 func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *ResolveStats) bool {
 	receiverType := edgeReceiverType(e)
 	candidates := r.cachedFindNodesByNameInRepoForEdge(fieldName, r.callerRepoPrefix(e), e)
-	if len(candidates) == 0 {
+	if len(candidates) == 0 || r.goOutsideRepo(e, goReceiverImport(e), candidates) {
 		return false
 	}
 	callerDir := r.dirFor(e.FilePath)
@@ -7986,7 +7986,7 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	typeHasMethod := false
 	if constructed := r.goConstructedType(e); constructed != "" {
 		receiverType = constructed
-	} else if goStdlibReceiver(e) {
+	} else if r.goOutsideRepo(e, goReceiverImport(e), rawCandidates) {
 		if !r.applyBuiltinIfKnown(e, methodName, stats) {
 			stats.Unresolved++
 		}
