@@ -67,16 +67,19 @@ type batchFileBuffer struct {
 }
 
 type batchTransactionFile struct {
-	Path              string      `json:"path"`
-	RelativePath      string      `json:"relative_path,omitempty"`
-	Mode              os.FileMode `json:"mode"`
-	BeforeSHA256      string      `json:"before_sha256,omitempty"`
-	AfterSHA256       string      `json:"after_sha256,omitempty"`
-	BeforeAbsent      bool        `json:"before_absent,omitempty"`
-	AfterAbsent       bool        `json:"after_absent,omitempty"`
-	Backup            string      `json:"backup,omitempty"`
-	ReindexReceipt    string      `json:"reindex_receipt,omitempty"`
-	ReindexGeneration uint64      `json:"reindex_generation,omitempty"`
+	Path         string      `json:"path"`
+	RelativePath string      `json:"relative_path,omitempty"`
+	Mode         os.FileMode `json:"mode"`
+	BeforeSHA256 string      `json:"before_sha256,omitempty"`
+	AfterSHA256  string      `json:"after_sha256,omitempty"`
+	BeforeAbsent bool        `json:"before_absent,omitempty"`
+	AfterAbsent  bool        `json:"after_absent,omitempty"`
+	// DestinationTaken marks a file that someone else put at a path this batch
+	// was about to create. The batch wrote nothing there, and never will.
+	DestinationTaken  bool   `json:"destination_taken,omitempty"`
+	Backup            string `json:"backup,omitempty"`
+	ReindexReceipt    string `json:"reindex_receipt,omitempty"`
+	ReindexGeneration uint64 `json:"reindex_generation,omitempty"`
 }
 
 // batchParseGateFile is one file's overridden parse-gate verdict, in the
@@ -498,10 +501,12 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 		}
 		for j := range plans {
 			child, _, _ := plans[j].createdPath()
-			if child == "" || child == parent || (plans[i].op != "create_file" && plans[j].op != "create_file") {
+			if child == "" || (plans[i].op != "create_file" && plans[j].op != "create_file") {
 				continue
 			}
-			if pathContainedIn(child, parent) {
+			// Only what lies below it: two names for one path contain each
+			// other, and the duplicate-name check answers for those.
+			if pathContainedIn(child, parent) && !pathContainedIn(parent, child) {
 				plans[i].err = fmt.Sprintf("%s is a parent directory of the path batch item %d creates", role, plans[j].idx+1)
 				break
 			}
@@ -1421,6 +1426,8 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		status, rollbackErr := s.rollbackBatchReceipt(receipt, ctx)
 		if rollbackErr != nil {
 			message += "; " + rollbackErr.Error()
+		} else if slices.ContainsFunc(receipt.Files, func(f batchTransactionFile) bool { return f.DestinationTaken }) {
+			message += "; that file was left as it is, and every other file was restored"
 		}
 		diskStatus := "rolled_back"
 		if status == "recovery_conflict" {
@@ -1445,6 +1452,9 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		if !buffer.existsBefore {
 			if targetErr := s.validateBatchCreateTarget(ctx, buffer.createdAs, path, buffer.relPath); targetErr != nil {
 				commitErr = targetErr
+				if errors.Is(targetErr, errBatchDestinationExists) {
+					s.recordTakenBatchDestination(&receipt, path)
+				}
 			} else {
 				_, commitErr = s.commitFileMutation(ctx, "batch_edit", "", "", buffer.relPath, path, buffer.content, buffer.mode, sourceMutationOperation{kind: batchForwardWrite, observation: fileObservations[path]})
 			}

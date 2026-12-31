@@ -27,6 +27,25 @@ func requireAbsentPath(t *testing.T, path string) {
 	}
 }
 
+// isBatchFixture reports whether a write hook was called for a fixture. Hooks
+// get the write target, whose directory is resolved: a short Windows name or a
+// symlinked temp directory is spelled out there, but not in the fixture path.
+func isBatchFixture(t *testing.T, target, fixture string) bool {
+	t.Helper()
+	if filepath.Base(target) != filepath.Base(fixture) {
+		return false
+	}
+	targetDir, err := os.Stat(filepath.Dir(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixtureDir, err := os.Stat(filepath.Dir(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return os.SameFile(targetDir, fixtureDir)
+}
+
 func batchReceiptFile(t *testing.T, receipt batchTransactionReceipt, path string) batchTransactionFile {
 	t.Helper()
 	for _, file := range receipt.Files {
@@ -147,8 +166,10 @@ func TestAtomicBatchCreateRollsBackWhenALaterStepFails(t *testing.T) {
 	empty := filepath.Join(dir, "bbb-empty.txt")
 	edited := writeAtomicBatchFixture(t, dir, "edited.txt", "before\n")
 	last := writeAtomicBatchFixture(t, dir, "last.txt", "before\n")
+	var failed atomic.Bool
 	s.batchWriteOverride = func(path string, content []byte, mode os.FileMode) error {
-		if path == last {
+		if isBatchFixture(t, path, last) {
+			failed.Store(true)
 			// Everything ahead of the failure has to be on disk already, or
 			// this would not exercise the rollback of a create.
 			if readAtomicBatchFixture(t, created) != "created\n" || readAtomicBatchFixture(t, empty) != "" {
@@ -168,6 +189,9 @@ func TestAtomicBatchCreateRollsBackWhenALaterStepFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !failed.Load() {
+		t.Fatal("the last write was never attempted")
+	}
 	if receipt.Status != "aborted" || receipt.DiskStatus != "rolled_back" {
 		t.Fatalf("receipt = %+v", receipt)
 	}
@@ -179,31 +203,138 @@ func TestAtomicBatchCreateRollsBackWhenALaterStepFails(t *testing.T) {
 }
 
 // A file that appears between the locked snapshot and the write belongs to
-// someone else. The create must neither overwrite it nor remove it on rollback.
-func TestAtomicBatchCreateKeepsAFileThatAppearsDuringTheCommit(t *testing.T) {
+// someone else. The batch leaves it alone and still undoes its own changes, and
+// the receipt tells the two apart.
+func TestAtomicBatchKeepsAFileThatAppearsAndRestoresTheRest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		racer string // what the other writer puts at the destination
+		move  bool   // the destination is one of a move
+	}{
+		"create":                     {racer: "racer\n"},
+		"create of the same content": {racer: "planned\n"},
+		"create of an empty file":    {racer: ""},
+		"destination of a move":      {racer: "racer\n", move: true},
+		"move of the same content":   {racer: "planned\n", move: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newAtomicBatchTestServer(t, mutationTestWatcher{})
+			dir := t.TempDir()
+			first := writeAtomicBatchFixture(t, dir, "aaa.txt", "before\n")
+			taken := filepath.Join(dir, "taken.txt")
+			edits := []batchEditItem{atomicFileEdit(first, "before", "after"), atomicFileCreate(taken, "planned\n")}
+			if tc.move {
+				source := writeAtomicBatchFixture(t, dir, "zzz.txt", "planned\n")
+				edits[1] = batchEditItem{Op: "move_file", SourcePath: source, DestinationPath: taken}
+			}
+			var raced atomic.Bool
+			s.batchWriteOverride = func(path string, content []byte, mode os.FileMode) error {
+				if isBatchFixture(t, path, first) {
+					raced.Store(true)
+					writeAtomicBatchFixture(t, dir, "taken.txt", tc.racer)
+				}
+				return agents.AtomicWriteFile(path, content, mode)
+			}
+
+			receipt, err := s.runBatchTransaction(context.Background(), edits, "taken-destination")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !raced.Load() {
+				t.Fatal("the other writer never ran")
+			}
+			if receipt.Status != "aborted" || receipt.DiskStatus != "rolled_back" || !strings.Contains(receipt.Error, errBatchDestinationExists.Error()) {
+				t.Fatalf("receipt = %+v", receipt)
+			}
+			if got := readAtomicBatchFixture(t, first); got != "before\n" {
+				t.Errorf("the earlier edit was not undone: %q", got)
+			}
+			if got := readAtomicBatchFixture(t, taken); got != tc.racer {
+				t.Errorf("the other writer's file = %q, want %q", got, tc.racer)
+			}
+			if tc.move && readAtomicBatchFixture(t, filepath.Join(dir, "zzz.txt")) != "planned\n" {
+				t.Error("the source of the move is gone")
+			}
+			if len(receipt.Files) != len(edits)+map[bool]int{true: 1}[tc.move] {
+				t.Fatalf("files = %+v", receipt.Files)
+			}
+			for _, file := range receipt.Files {
+				if file.DestinationTaken != (file.Path == taken) {
+					t.Errorf("%s: destination_taken = %v", file.RelativePath, file.DestinationTaken)
+				}
+			}
+			for i, want := range []string{"skipped", "failed"} {
+				if receipt.Results[i].Status != want {
+					t.Errorf("result %d = %+v, want %s", i, receipt.Results[i], want)
+				}
+			}
+
+			// The same call after a lost reply gets the same answer.
+			s.batchWriteOverride = nil
+			replay, err := s.runBatchTransaction(context.Background(), edits, "taken-destination")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replay.Status != receipt.Status || replay.DiskStatus != receipt.DiskStatus || replay.Error != receipt.Error {
+				t.Fatalf("replay = %+v", replay)
+			}
+			if readAtomicBatchFixture(t, first) != "before\n" || readAtomicBatchFixture(t, taken) != tc.racer {
+				t.Fatal("the replay changed the files")
+			}
+		})
+	}
+}
+
+// A restart in the middle of that rollback finishes it, because the journal
+// says that the file at the destination is not the batch's own.
+func TestAtomicBatchRestartFinishesTheRollbackAroundATakenDestination(t *testing.T) {
+	const id = "taken-restart"
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
-	dir := t.TempDir()
+	dir, saved := t.TempDir(), filepath.Join(t.TempDir(), "journal")
 	first := writeAtomicBatchFixture(t, dir, "aaa.txt", "before\n")
-	created := filepath.Join(dir, "created.txt")
+	taken := filepath.Join(dir, "taken.txt")
+	edits := []batchEditItem{atomicFileEdit(first, "before", "after"), atomicFileCreate(taken, "planned\n")}
 	s.batchWriteOverride = func(path string, content []byte, mode os.FileMode) error {
-		if path == first {
-			writeAtomicBatchFixture(t, dir, "created.txt", "racer\n")
-		}
+		writeAtomicBatchFixture(t, dir, "taken.txt", "racer\n")
 		return agents.AtomicWriteFile(path, content, mode)
 	}
+	// Keep the journal as it is right before the edit is restored.
+	var restoring atomic.Bool
+	s.batchDurabilityOverride = &batchDurabilityOps{writeFile: func(path string, content []byte, mode os.FileMode) error {
+		if isBatchFixture(t, path, first) {
+			restoring.Store(true)
+			if err := os.CopyFS(saved, os.DirFS(batchTransactionDir(id))); err != nil {
+				t.Error(err)
+			}
+		}
+		return durableAtomicWriteFile(path, content, mode)
+	}}
+	if _, err := s.runBatchTransaction(context.Background(), edits, id); err != nil {
+		t.Fatal(err)
+	}
 
-	receipt, err := s.runBatchTransaction(context.Background(), []batchEditItem{
-		atomicFileEdit(first, "before", "after"),
-		atomicFileCreate(created, "created\n"),
-	}, "file-create-race")
+	if !restoring.Load() {
+		t.Fatal("the edit was never restored")
+	}
+
+	// Go back to that moment, and restart there.
+	if err := os.RemoveAll(batchTransactionDir(id)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CopyFS(batchTransactionDir(id), os.DirFS(saved)); err != nil {
+		t.Fatal(err)
+	}
+	writeAtomicBatchFixture(t, dir, "aaa.txt", "after\n")
+	restarted := &Server{watcher: mutationTestWatcher{}, session: newSessionState()}
+	t.Cleanup(restarted.DrainBackground)
+	receipt, err := restarted.runBatchTransaction(context.Background(), edits, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt.Status == "committed" || !strings.Contains(receipt.Error, errBatchDestinationExists.Error()) {
+	if !receipt.Recovered || receipt.Status != "aborted" || receipt.DiskStatus != "rolled_back" {
 		t.Fatalf("receipt = %+v", receipt)
 	}
-	if got := readAtomicBatchFixture(t, created); got != "racer\n" {
-		t.Fatalf("the other writer's file = %q", got)
+	if readAtomicBatchFixture(t, first) != "before\n" || readAtomicBatchFixture(t, taken) != "racer\n" {
+		t.Fatal("the restart did not finish the rollback, or touched the other writer's file")
 	}
 }
 
