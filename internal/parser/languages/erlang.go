@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"path"
 	"regexp"
 	"strings"
 
@@ -112,8 +113,8 @@ func (e *ErlangExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 // function, a type and a record may share a name, so a type has the id `t()`
 // and a record `#t`, as Erlang writes them. Every
 // call in a function body is an EdgeCalls: `f(X)` calls f and `lists:map(F, L)`
-// calls any map. A module or function that is a variable is a call nobody can
-// name and gives none. Types and specs hold `integer()` and the like, which are
+// calls the map of lists, which the edge keeps in Meta["erlang_module"]. A function
+// that is a variable is a call nobody can name and gives none. Types and specs hold `integer()` and the like, which are
 // no calls, and stand outside a function.
 func extractErlangTree(root *sitter.Node, filePath string, src []byte, res *parser.ExtractionResult, seen map[string]bool) {
 	declare := func(n *sitter.Node, kind graph.NodeKind, id, name string, meta map[string]any) *graph.Node {
@@ -170,10 +171,14 @@ func extractErlangTree(root *sitter.Node, filePath string, src []byte, res *pars
 			}
 		case "call":
 			if to := erlangCallTarget(n, src); to != "" && caller != "" {
-				res.Edges = append(res.Edges, &graph.Edge{
+				edge := &graph.Edge{
 					From: caller, To: to, Kind: graph.EdgeCalls,
 					FilePath: filePath, Line: int(n.StartPoint().Row) + 1,
-				})
+				}
+				if module := erlangCallModule(n, filePath, src); module != "" {
+					edge.Meta = map[string]any{"erlang_module": module}
+				}
+				res.Edges = append(res.Edges, edge)
 			}
 		}
 		for c := range n.NamedChildren() {
@@ -194,6 +199,31 @@ func erlangCallTarget(call *sitter.Node, src []byte) string {
 		return "unresolved::*." + name.Content(src)
 	}
 	return "unresolved::" + name.Content(src)
+}
+
+// erlangCallModule returns the module in front of a call, or "" for a local call.
+// ?MODULE in a source file is the module of that file. Any other expression is
+// kept as written: it names no module, so the call stays open.
+func erlangCallModule(call *sitter.Node, filePath string, src []byte) string {
+	p := call.Parent()
+	if p == nil || p.Type() != "remote" {
+		return ""
+	}
+	module := p.ChildByFieldName("module")
+	if module == nil {
+		return ""
+	}
+	if inner := module.ChildByFieldName("module"); inner != nil {
+		module = inner
+	}
+	text := module.Content(src)
+	if module.Type() == "atom" {
+		return strings.Trim(text, "'")
+	}
+	if own, isSource := strings.CutSuffix(path.Base(filePath), ".erl"); isSource && text == "?MODULE" {
+		return own
+	}
+	return text
 }
 
 var _ parser.Extractor = (*ErlangExtractor)(nil)

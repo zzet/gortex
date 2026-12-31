@@ -200,3 +200,24 @@ k(M, F) -> M:run(1), erlang:F(1), Fn = fun() -> z() end, Fn().
 	assert.Equal(t, []int{3, 12}, []int{res.Nodes[1].StartLine, res.Nodes[1].EndLine})
 	assert.Equal(t, "f", res.Nodes[1].Name)
 }
+
+// The module in front of a call stays on its edge, so the resolver can tell
+// emqx:is_running() from is_running() of another module.
+func TestErlangExtractor_CallModule(t *testing.T) {
+	src := []byte("-module(m).\nf(M) ->\n    a:one(),\n    'b.c':two(),\n    ?MODULE:three(),\n    ?OTHER:four(),\n    M:five(),\n    six().\n")
+	modules := func(file string) map[string]any {
+		res, err := NewErlangExtractor().Extract(file, src)
+		require.NoError(t, err)
+		got := map[string]any{}
+		for _, e := range edgesOfKind(res.Edges, graph.EdgeCalls) {
+			got[strings.TrimPrefix(e.To, "unresolved::")] = e.Meta["erlang_module"]
+		}
+		return got
+	}
+	want := map[string]any{"*.one": "a", "*.two": "b.c", "*.three": "m", "*.four": "?OTHER", "*.five": "M", "six": nil}
+	assert.Equal(t, want, modules("src/m.erl"))
+
+	// ?MODULE in a header is the module that includes it.
+	want["*.three"] = "?MODULE"
+	assert.Equal(t, want, modules("include/m.hrl"))
+}
