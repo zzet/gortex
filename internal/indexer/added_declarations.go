@@ -61,9 +61,10 @@ type declarationKey struct {
 // addFile notes every name that fresh declares more often than prior does for
 // one kind, receiver, place and language, and returns those declarations
 // without their place, for rebindIntroducedNames. It ignores IDs, because some
-// contain a line and change when the declaration only moves. Of several
-// declarations with one ID, such as a field and a method of the same name in
-// Rust, the store has only the last one, so only that one counts in fresh.
+// contain a line and change when the declaration only moves, and the line in the
+// name of an anonymous Java class. Of several declarations with one ID, such as
+// a field and a method of the same name in Rust, the store has only the last
+// one, so only that one counts in fresh.
 // graphPath is the file's path in the store; the fresh nodes and edges may
 // still lack the repository prefix.
 //
@@ -80,7 +81,7 @@ func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node
 	count := func(nodes []*graph.Node, step int) {
 		for _, n := range nodes {
 			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name, typePlace(n), n.Language}] += step
+				counts[declaration{n.Kind, withoutAnonymousLines(stringMeta(n.Meta, "receiver")), withoutAnonymousLines(n.Name), typePlace(n), n.Language}] += step
 			}
 		}
 	}
@@ -177,7 +178,7 @@ func (a *addedDeclarations) dropLineReuse(lines map[lineReuseKey]*reuseVal) {
 	}
 	for lineKey := range lines {
 		for _, key := range a.dropped {
-			if lineKey.from == key.from && lineKey.kind == key.kind && lineKey.name == key.name {
+			if withoutAnonymousLines(lineKey.from) == key.from && lineKey.kind == key.kind && lineKey.name == key.name {
 				delete(lines, lineKey)
 				break
 			}

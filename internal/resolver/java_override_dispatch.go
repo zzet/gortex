@@ -83,12 +83,18 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 		}
 		n++
 		for _, o := range j.others {
+			meta := map[string]any{graph.MetaSpeculative: true, "dispatch": "override"}
+			// The type analysis may confirm any of these links. A save finds the
+			// confirmed one by what the call is made on.
+			if on := scopeMetaString(j.edge.Meta, graph.JavaReceiverMeta); on != "" {
+				meta[graph.JavaReceiverMeta] = on
+			}
 			g.AddEdge(&graph.Edge{
 				From: j.edge.From, To: o.ID, Kind: graph.EdgeCalls,
 				FilePath: j.edge.FilePath, Line: j.edge.Line,
 				Origin:     graph.OriginSpeculative,
 				Confidence: 0.3,
-				Meta:       map[string]any{graph.MetaSpeculative: true, "dispatch": "override"},
+				Meta:       meta,
 			})
 			n++
 		}

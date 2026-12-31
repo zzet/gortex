@@ -914,7 +914,7 @@ func (idx *Indexer) linksOfDeletionImporter(stage *incrementalBatchStage) map[re
 func keepOpenLines(reuse map[reuseKey]*reuseVal, pending []*graph.Edge, prior map[string][]*graph.Edge) {
 	for _, open := range pending {
 		name := reuseIdentifier(graph.UnresolvedName(open.To))
-		val := reuse[reuseKey{from: open.From, kind: open.Kind, recv: edgeReceiverType(open), qualifier: edgeBindingQualifier(open).reuseKey(), name: name}]
+		val := reuse[reuseKey{from: withoutAnonymousLines(open.From), kind: open.Kind, recv: edgeReceiverType(open), qualifier: edgeBindingQualifier(open).reuseKey(), name: name}]
 		if val != nil && !slices.ContainsFunc(prior[open.From], func(e *graph.Edge) bool {
 			return e != nil && e.Kind == open.Kind && e.Line == open.Line && e.To == val.to
 		}) {

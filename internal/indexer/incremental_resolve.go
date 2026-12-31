@@ -361,7 +361,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	q := edgeBindingQualifier(e)
-	key := reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: q.reuseKey(), name: name}
+	key := reuseKey{from: withoutAnonymousLines(e.From), kind: e.Kind, recv: recv, qualifier: q.reuseKey(), name: name}
 	v, known := reuse[key]
 	if !known && q.pythonImport != "" {
 		// The type check adds the method that `Class.method()` calls as a link
@@ -461,11 +461,26 @@ func applyReuseResolutionTag(e *graph.Edge, res string) {
 	e.Meta["resolution"] = res
 }
 
+// withoutAnonymousLines drops the lines of anonymous Java classes from an ID or
+// a name, such as `TypeAdapter$anon@93.read`. An edit above such a class moves
+// it, and its calls keep their links as those of a named class do. Classes that
+// differ in nothing but the line share their reuse keys, so a link holds only if
+// all of them have it.
+func withoutAnonymousLines(id string) string {
+	const mark = "$anon@"
+	at := strings.Index(id, mark)
+	if at < 0 {
+		return id
+	}
+	at += len(mark)
+	return id[:at] + withoutAnonymousLines(strings.TrimLeft(id[at:], "0123456789"))
+}
+
 // plainReuseKey is the source-side shape both recordReuseEdge and
 // recordDeletedReuseKeys claim for a resolved edge.
 func plainReuseKey(e *graph.Edge, target *graph.Node) reuseKey {
 	return reuseKey{
-		from:      e.From,
+		from:      withoutAnonymousLines(e.From),
 		kind:      e.Kind,
 		recv:      edgeReceiverType(e),
 		qualifier: edgeBindingQualifier(e).reuseKey(),

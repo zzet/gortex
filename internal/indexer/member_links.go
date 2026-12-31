@@ -607,7 +607,7 @@ func keepMethodOwners(edges []*graph.Edge, reuse map[reuseKey]*reuseVal, known f
 		if !own {
 			continue
 		}
-		prior := reuse[reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
+		prior := reuse[reuseKey{from: withoutAnonymousLines(e.From), kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
 		if prior != nil && prior.to != e.To {
 			owners[e] = prior
 			ids = append(ids, e.To, prior.to)

@@ -443,3 +443,164 @@ public class BooleanUtils {
 		check("after saving " + name)
 	}
 }
+
+// Gson's GraphAdapterBuilder calls in.nextString() on its declared JsonReader
+// in an anonymous TypeAdapter. The type analysis confirms the link to
+// JsonReader, and an ordinary save must keep it, also if it moves the class and
+// with it the line in the ID of the caller.
+func TestJavaAnonymousClassKeepsConfirmedCallsAfterSave(t *testing.T) {
+	const (
+		dir     = "com/google/gson/"
+		builder = dir + "graph/GraphAdapterBuilder.java"
+		reader  = dir + "stream/JsonReader.java::JsonReader."
+	)
+	files := map[string]string{
+		dir + "stream/JsonReader.java": `package com.google.gson.stream;
+
+public class JsonReader {
+  public String nextString() { return ""; }
+  public String nextName() { return ""; }
+  public String nextName(int depth) { return ""; }
+  public void close() {}
+  @Override public String toString() { return ""; }
+}
+`,
+		// It overrides nextString, so the call alone may mean either.
+		dir + "internal/bind/JsonTreeReader.java": `package com.google.gson.internal.bind;
+
+import com.google.gson.stream.JsonReader;
+
+public final class JsonTreeReader extends JsonReader {
+  @Override public String nextString() { return ""; }
+  @Override public void close() {}
+}
+`,
+		dir + "TypeAdapter.java": `package com.google.gson;
+
+import com.google.gson.stream.JsonReader;
+
+public abstract class TypeAdapter<T> {
+  public abstract T read(JsonReader in);
+  @Override public String toString() { return ""; }
+}
+`,
+		builder: `package com.google.gson.graph;
+
+import com.google.gson.TypeAdapter;
+import com.google.gson.internal.bind.JsonTreeReader; import com.google.gson.stream.JsonReader;
+
+public final class GraphAdapterBuilder {
+  <T> TypeAdapter<T> create() {
+    return new TypeAdapter<T>() {
+      @Override public T read(JsonReader in) {
+        String currentName = in.nextString();
+        in.nextName(1);
+        close();
+        return null;
+      }
+
+      void close() {}
+      @Override public String toString() { return ""; }
+      String readTree(JsonTreeReader tree) { return tree.nextString(); }
+    };
+  }
+}
+`,
+		// It stays as it is. A class that only moves declares no toString for it.
+		dir + "Types.java": `package com.google.gson;
+
+import com.google.gson.stream.JsonReader;
+
+final class Types {
+  String describe(JsonReader reader) { return "for " + reader.toString(); }
+}
+`,
+	}
+	calls := func(g graph.Store) []string {
+		var out []string
+		for _, e := range g.AllEdges() {
+			if e.Kind == graph.EdgeCalls && (e.FilePath == builder || e.FilePath == dir+"Types.java") && e.Origin != graph.OriginSpeculative {
+				_, caller, _ := strings.Cut(e.From, "::")
+				out = append(out, fmt.Sprintf("%s:%d -> %s", caller, e.Line, e.To))
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	want := func(above int) []string {
+		class := fmt.Sprintf("TypeAdapter$anon@%d", 8+above)
+		out := []string{
+			fmt.Sprintf("%s.read:%d -> %snextString", class, 10+above, reader),
+			fmt.Sprintf("%s.readTree:%d -> %sinternal/bind/JsonTreeReader.java::JsonTreeReader.nextString", class, 18+above, dir),
+			fmt.Sprintf("%s.read:%d -> %snextName_L6", class, 11+above, reader),
+			fmt.Sprintf("%s.read:%d -> %s::%s.close", class, 12+above, builder, class),
+			fmt.Sprintf("Types.describe:6 -> %stoString", reader),
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	root := t.TempDir()
+	for name, body := range files {
+		writeFileMk(t, filepath.Join(root, filepath.FromSlash(name)), body)
+	}
+	idx, _ := newSQLiteIndexer(t)
+	// By default, a save does not run the type analysis again.
+	mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+	mgr.RegisterProvider(tstypes.NewProvider(tstypes.JavaSpec(), zap.NewNop()))
+	idx.SetSemanticManager(mgr)
+	idx.SetRootPath(root)
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	fresh := calls(idx.Graph())
+	for _, call := range want(0) {
+		require.Contains(t, fresh, call, "fresh index")
+	}
+
+	for _, save := range []struct {
+		name, path, body string
+		above            int
+	}{
+		{"the other caller", dir + "Types.java", files[dir+"Types.java"] + "// saved\n", 0},
+		{"a comment at the end", builder, files[builder] + "// saved\n", 0},
+		{"two lines above the class", builder, "// one\n// two\n" + files[builder], 2},
+		{"the lines removed again", builder, files[builder], 0},
+	} {
+		file := filepath.Join(root, filepath.FromSlash(save.path))
+		writeFile(t, file, save.body)
+		_, err = idx.IncrementalReindexPaths(root, []string{file})
+		require.NoError(t, err)
+		got := calls(idx.Graph())
+		for _, call := range want(save.above) {
+			require.Contains(t, got, call, "after saving "+save.name)
+		}
+	}
+}
+
+// Two anonymous classes of one type share the links that a save keeps. A call
+// that does not have the same target in both is open until the next analysis.
+func TestAnonymousClassesShareReuseKeys(t *testing.T) {
+	for id, want := range map[string]string{
+		"a/B.java::B.read":                            "a/B.java::B.read",
+		"a/B.java::TypeAdapter$anon@93.read":          "a/B.java::TypeAdapter$anon@.read",
+		"a/B.java::TypeAdapter$anon@93":               "a/B.java::TypeAdapter$anon@",
+		"a/B.java::T$anon@9.read#param:x$anon@12.get": "a/B.java::T$anon@.read#param:x$anon@.get",
+	} {
+		require.Equal(t, want, withoutAnonymousLines(id))
+	}
+
+	link := func(line int, to string) *graph.Edge {
+		return &graph.Edge{From: fmt.Sprintf("B.java::T$anon@%d.read", line), To: "R.java::" + to + ".next", Kind: graph.EdgeCalls, FilePath: "B.java", Line: line + 1}
+	}
+	open := &graph.Edge{From: "B.java::T$anon@10.read", To: "unresolved::*.next", Kind: graph.EdgeCalls, FilePath: "B.java", Line: 11}
+	next := &graph.Node{Name: "next", Kind: graph.KindMethod}
+
+	reuse := map[reuseKey]*reuseVal{}
+	recordReuseEdge(reuse, link(8, "Reader"), next, false)
+	recordReuseEdge(reuse, link(20, "Reader"), next, false)
+	require.NotNil(t, lookupReuseVal(reuse, open))
+	require.Equal(t, "R.java::Reader.next", lookupReuseVal(reuse, open).to)
+
+	recordReuseEdge(reuse, link(30, "Iterator"), next, false)
+	require.Nil(t, lookupReuseVal(reuse, open))
+}
