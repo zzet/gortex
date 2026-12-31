@@ -213,7 +213,7 @@ and cover the infrastructure behind our benchmarks, automated testing, and relea
 
 [♥ Sponsor Gortex on GitHub](https://github.com/sponsors/zzet?metadata_campaign=gortex_readme)
 
-[![Gortex sponsors](https://zzet-sponsor-credits.devtuckso.workers.dev/readme.svg)](https://zzet-sponsor-credits.devtuckso.workers.dev/readme)
+[![Gortex sponsors](https://sponsor-credits.zzet.org/readme.svg)](https://sponsor-credits.zzet.org/readme)
 
 ## License
 
