@@ -236,7 +236,17 @@ type ContractActorStatus struct {
 	Seq            uint64
 	State          string
 	Stalled        bool
-	RetryAfter     time.Duration
+	// RetryAfter is about how long a job takes, zero while that isn't known.
+	RetryAfter time.Duration
+	// Build is set while the actor's contracts are built from scratch.
+	Build *ContractBuildProgress
+}
+
+// ContractBuildProgress is how far a build of every file's contracts is: how
+// long ago it started, and the files read out of all of them.
+type ContractBuildProgress struct {
+	Elapsed     time.Duration
+	Done, Total int
 }
 
 type contractActorState int
@@ -315,6 +325,10 @@ type contractActor struct {
 		contractActorKeySeq
 		cancel context.CancelFunc
 	}
+	// build counts the running job's files, or the last job's while its fill
+	// waits to go on; buildStartedAt is when the first of its jobs started.
+	build          *contractBuildCount
+	buildStartedAt time.Time
 	// lastPublished is the key and seq the actor last published.
 	lastPublished contractActorKeySeq
 	// lastCohort is immutable after installation; readers retain its pointer
@@ -943,9 +957,36 @@ func (c *ContractAnalysisCoordinator) Status(actor ContractActor) ContractActorS
 	if a == nil {
 		return ContractActorStatus{State: contractActorIdle.String()}
 	}
-	status := ContractActorStatus{Result: a.resolvedResult, Seq: a.resolved, State: a.state.String(), FillCheckpoint: a.fillCheckpoint, Stalled: a.stalled.cycles > 0, RetryAfter: c.retryAfterLocked()}
+	status := c.statusLocked(a, a.resolved)
+	status.Result = a.resolvedResult
 	if a.resolved == a.want.seq && a.resolved > a.lastPublished.seq {
 		status.FailureReason = a.resolvedReason
+	}
+	return status
+}
+
+// statusLocked is an actor's state at seq, without how seq resolved. The mean
+// job says nothing of a build from scratch, nor does the default before any
+// job ended: neither gets a retry hint.
+func (c *ContractAnalysisCoordinator) statusLocked(a *contractActor, seq uint64) ContractActorStatus {
+	status := ContractActorStatus{Seq: seq, State: a.state.String(), FillCheckpoint: a.fillCheckpoint, Stalled: a.stalled.cycles > 0}
+	if a.build != nil {
+		if total := a.build.total.Load(); total > 0 {
+			status.Build = &ContractBuildProgress{Elapsed: c.now().Sub(a.buildStartedAt), Done: int(min(a.build.done.Load(), total)), Total: int(total)}
+		}
+	}
+	if status.Build == nil && c.meanJob > 0 {
+		status.RetryAfter = c.retryAfterLocked()
+	}
+	return status
+}
+
+// waitedStatus is status with the progress made while a caller waited.
+func (c *ContractAnalysisCoordinator) waitedStatus(actor ContractActor, status ContractActorStatus) ContractActorStatus {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if a := c.actors[actor]; a != nil {
+		return c.statusLocked(a, status.Seq)
 	}
 	return status
 }
@@ -974,7 +1015,7 @@ func (c *ContractAnalysisCoordinator) WaitActor(ctx context.Context, actor Contr
 			// An evicted actor had no work: ask again.
 			return ContractActorStatus{Result: ContractActorKeyMoved, Seq: seq}, nil
 		}
-		status := ContractActorStatus{Seq: seq, State: a.state.String(), FillCheckpoint: a.fillCheckpoint, Stalled: a.stalled.cycles > 0, RetryAfter: c.retryAfterLocked()}
+		status := c.statusLocked(a, seq)
 		switch {
 		case a.lastPublished.seq >= seq:
 			status.Result = ContractActorPublished
@@ -991,7 +1032,7 @@ func (c *ContractAnalysisCoordinator) WaitActor(ctx context.Context, actor Contr
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			return status, ctx.Err()
+			return c.waitedStatus(actor, status), ctx.Err()
 		case <-c.ctx.Done():
 			return status, ErrContractSchedulerClosed
 		}
@@ -1017,7 +1058,7 @@ func (c *ContractAnalysisCoordinator) WaitTarget(ctx context.Context, actor Cont
 		status := ContractActorStatus{Result: ContractActorKeyMoved, Seq: seq}
 		var changed <-chan struct{}
 		if a := c.actors[actor]; a != nil {
-			status = ContractActorStatus{Seq: seq, State: a.state.String(), FillCheckpoint: a.fillCheckpoint, Stalled: a.stalled.cycles > 0, RetryAfter: c.retryAfterLocked()}
+			status = c.statusLocked(a, seq)
 			switch {
 			case a.lastPublished.seq >= seq:
 				status.Result = ContractActorPublished
@@ -1045,7 +1086,7 @@ func (c *ContractAnalysisCoordinator) WaitTarget(ctx context.Context, actor Cont
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			return status, ctx.Err()
+			return c.waitedStatus(actor, status), ctx.Err()
 		case <-c.ctx.Done():
 			return status, ErrContractSchedulerClosed
 		}
@@ -1930,7 +1971,7 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 		c.endCapture(a, want, ContractActorPending)
 		return
 	}
-	session.cacheBudget = cacheBudget
+	session.cacheBudget, session.build = cacheBudget, &contractBuildCount{}
 	job.delta = session
 	if (a.primary() || c.options.LinkedInputs != nil) && canContinueFill {
 		job.otherActorWaiting = func() bool { return c.otherActorWaiting(a) }
@@ -1989,6 +2030,10 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 		return
 	}
 	c.setStateLocked(a, contractActorRunning)
+	a.build = session.build
+	if a.buildStartedAt.IsZero() {
+		a.buildStartedAt = c.now()
+	}
 	c.countLinkedStartLocked(a, job)
 	// The job's yield looks for demand past what its start already saw.
 	job.demandSeq.Store(c.demandSeq)
@@ -2085,6 +2130,9 @@ func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActo
 		contractActorKeySeq
 		cancel context.CancelFunc
 	}{}
+	if outcome != viewmetrics.ContractJobFillContinued {
+		a.build, a.buildStartedAt = nil, time.Time{}
+	}
 	if outcome != "" && outcome != viewmetrics.ContractJobPanic {
 		if c.meanJob == 0 {
 			c.meanJob = elapsed

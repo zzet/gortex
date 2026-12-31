@@ -506,7 +506,7 @@ func TestContractConsumerYieldCountsOrdinaryWorkAndBalancesFailure(t *testing.T)
 		return scheduledAt(1)(ctx, req)
 	}
 	f.srv.SetContractAnalysisRuntime(fake.runtime())
-	_, _, err := f.srv.scheduleAndWaitContractAnalysis(t.Context(), indexer.NewContractActor("", []string{"repo"}), nil, &pendingContractBinding{}, 0, nil)
+	_, err := f.srv.scheduleAndWaitContractAnalysis(t.Context(), indexer.NewContractActor("", []string{"repo"}), nil, &pendingContractBinding{}, 0, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, f.srv.contractAnalysisWaiters.Load())
 	ctx, cancel := context.WithCancel(t.Context())
@@ -914,4 +914,22 @@ func TestContractReadsWaitOnlyForTheirOwnSessionsEdit(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the editing session's read did not answer after its edit reported")
 	}
+}
+
+// TestContractConsumerSaysABuildFromScratchIsRunning: a call refused during
+// the first build gets its progress and no retry time, which would be a guess.
+func TestContractConsumerSaysABuildFromScratchIsRunning(t *testing.T) {
+	f := newContractConsumerFixture(t)
+	fake := &contractRuntimeFake{t: t, schedule: scheduledAt(1), waitActor: func(ctx context.Context, _ indexer.ContractActor, seq uint64) (indexer.ContractActorStatus, error) {
+		<-ctx.Done()
+		return indexer.ContractActorStatus{Seq: seq, Build: &indexer.ContractBuildProgress{Elapsed: 130 * time.Second, Done: 1200, Total: 3844}}, ctx.Err()
+	}}
+	f.srv.SetContractAnalysisRuntime(fake.runtime())
+	result, err := f.strictList(t.Context(), time.Second)
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	text := viewResultText(t, result)
+	require.Contains(t, text, "required_capability_incomplete")
+	require.Contains(t, text, "built from scratch in the background: 1200 of 3844 files read after 2m10s")
+	require.NotContains(t, text, "retry after")
 }

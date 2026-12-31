@@ -1032,3 +1032,31 @@ func TestContractSchedulerNewSequenceRetainsSuccessfulContinuation(t *testing.T)
 	p.wait(newer)
 	require.True(t, <-observed, "a new actor sequence alone does not erase an already proven obligation anchor")
 }
+
+// TestContractSchedulerReportsABuildFromScratch: a caller that gives up on a
+// build of every file learns how far it is, not a mean of other jobs, and a
+// hint returns once it is over.
+func TestContractSchedulerReportsABuildFromScratch(t *testing.T) {
+	p := newSchedulerProbe(t, nil)
+	p.hold("a/@k")
+	p.c.run = func(job *contractAnalysisJob) string {
+		job.delta.build.total.Store(3844)
+		job.delta.countBuilt(1200)
+		return p.run(job)
+	}
+	a := p.schedule("", []string{"a"}, "a", "k")
+	require.Zero(t, p.c.Status(a.Actor).RetryAfter, "no job has ended yet: nothing is known of how long one takes")
+	p.waitStarts(1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	status, err := p.c.WaitActor(ctx, a.Actor, a.ArrivalSeq)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotNil(t, status.Build)
+	require.Equal(t, [2]int{1200, 3844}, [2]int{status.Build.Done, status.Build.Total})
+	require.Zero(t, status.RetryAfter)
+	p.release("a/@k")
+	p.wait(a)
+	status = p.c.Status(a.Actor)
+	require.Nil(t, status.Build)
+	require.GreaterOrEqual(t, status.RetryAfter, time.Second)
+}
