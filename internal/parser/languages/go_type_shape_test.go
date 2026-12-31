@@ -30,8 +30,8 @@ type ID = uuid.UUID
 	if aliases[0].From != "pkg/foo.go::ID" {
 		t.Errorf("alias edge from = %q", aliases[0].From)
 	}
-	if aliases[0].To != "unresolved::UUID" {
-		t.Errorf("alias edge to = %q (canonicalised to last segment)", aliases[0].To)
+	if aliases[0].To != "unresolved::extern::github.com/google/uuid::UUID" {
+		t.Errorf("alias edge to = %q (qualified by import path)", aliases[0].To)
 	}
 }
 

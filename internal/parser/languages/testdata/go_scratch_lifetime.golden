@@ -21,6 +21,7 @@ edge {"from":"parity.go","to":"parity.go::handler","kind":"defines","file_path":
 edge {"from":"parity.go","to":"parity.go::import::context","kind":"contains","file_path":"parity.go","line":4,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"parity.go::import::example.com/proto","kind":"contains","file_path":"parity.go","line":5,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"parity.go::import::go.temporal.io/sdk/workflow","kind":"contains","file_path":"parity.go","line":6,"confidence":0,"meta":null}
+edge {"from":"parity.go","to":"unresolved::Meta","kind":"references","file_path":"parity.go","line":22,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"unresolved::T","kind":"references","file_path":"parity.go","line":19,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"unresolved::import::context","kind":"imports","file_path":"parity.go","line":4,"confidence":0,"meta":null}
 edge {"from":"parity.go","to":"unresolved::import::example.com/proto","kind":"imports","file_path":"parity.go","line":5,"confidence":0,"meta":null}
