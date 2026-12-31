@@ -42,10 +42,18 @@ func TestGrepTextPathsRepeatedScopeDoesNotWarmOrEvictTrigramCache(t *testing.T) 
 	}
 	require.Equal(t, want[:2], idx.GrepTextPaths(t.Context(), "needle", []string{"scope"}, 2))
 	require.Equal(t, want, idx.GrepTextPaths(t.Context(), "needle", []string{"scope/*.txt"}, 0))
-	require.Len(t, idx.GrepTextPaths(t.Context(), "needle", []string{"**/*.txt"}, 0), 5)
 	require.False(t, released, "a scoped search must not evict another repository's cache")
 	require.Equal(t, 1, budget.live())
-	require.NotContains(t, budget.demand, idx, "scoped requests must not promote whole-repository demand")
+	require.NotContains(t, budget.demand, idx, "narrow scoped requests must not promote whole-repository demand")
+
+	// A single cold broad-glob search counts toward demand but must not build
+	// the repository cache or evict another repository's cache yet.
+	require.Len(t, idx.GrepTextPaths(t.Context(), "needle", []string{"**/*.txt"}, 0), 5)
+	require.Nil(t, idx.trigramSearcher)
+	require.False(t, released, "a single cold broad-glob search must not evict another repository's cache")
+	require.Equal(t, 1, budget.live())
+	require.Contains(t, budget.demand, idx)
+	require.Equal(t, 1, budget.demand[idx].count)
 
 	writeTestFile(t, root+"/scope/a.txt", "needle changed\n")
 	require.Equal(t, []trigram.Match{
@@ -53,6 +61,37 @@ func TestGrepTextPathsRepeatedScopeDoesNotWarmOrEvictTrigramCache(t *testing.T) 
 		{Path: "scope/b.txt", Line: 2, Text: "needle third"},
 	}, idx.GrepTextPaths(t.Context(), "needle", []string{"scope"}, 0))
 	require.Nil(t, idx.trigramSearcher)
+}
+
+func TestGrepTextPathsBroadGlobPromotesTrigramAfterDemand(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(root+"/scope", 0o755))
+	writeTestFile(t, root+"/outside.txt", "needle outside\n")
+	writeTestFile(t, root+"/scope/a.txt", "needle first\n")
+	writeTestFile(t, root+"/scope/b.txt", "needle second\n")
+	paths := []string{"outside.txt", "scope/a.txt", "scope/b.txt"}
+	known := make(map[string]int64, len(paths))
+	for _, path := range paths {
+		known[path] = 1
+	}
+	now := time.Now()
+	budget := newTestTrigramBudget(time.Hour, 1, &now)
+	budget.promoteAfter = 3
+	idx := &Indexer{rootPath: root, fileMtimes: known, trigramBudgetOverride: budget}
+
+	// Narrow scopes never count toward whole-repository demand.
+	require.Len(t, idx.GrepTextPaths(t.Context(), "needle", []string{"scope"}, 0), 2)
+	require.NotContains(t, budget.demand, idx)
+	require.Nil(t, idx.trigramSearcher)
+
+	// Repeated cold broad-glob searches count toward promoteAfter (3).
+	for attempt := 1; attempt < budget.promoteAfter; attempt++ {
+		require.Len(t, idx.GrepTextPaths(t.Context(), "needle", []string{"**/*.txt"}, 0), 3)
+		require.Nil(t, idx.trigramSearcher, "broad glob attempt %d must not build before threshold", attempt)
+		require.Equal(t, attempt, budget.demand[idx].count)
+	}
+	require.Len(t, idx.GrepTextPaths(t.Context(), "needle", []string{"**/*.txt"}, 0), 3)
+	require.NotNil(t, idx.trigramSearcher, "broad glob should promote the trigram cache on attempt %d", budget.promoteAfter)
 }
 
 func TestGrepTextPathsUsesCurrentCacheForBroadGlobs(t *testing.T) {

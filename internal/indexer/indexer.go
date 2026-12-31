@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -846,6 +847,11 @@ type Indexer struct {
 	// between the probe and graph patch.
 	preparedMu sync.Mutex
 	prepared   map[string]*preparedExtraction
+
+	// Only root npm and pnpm inputs. A warm save can compare with the
+	// prior parse only while the store still certifies its exact bytes.
+	npmInputs      map[string]*npmInput
+	npmImportIndex *npmImportIndex
 
 	// repositoryMutation is the single discovery/parse/resolve/derived lane
 	// for this repository. It is lazy so focused Indexer fixtures do not need
@@ -3262,7 +3268,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	recordFileOutcome := func(path string, err error) {
 		if err != nil {
-			if idx.contentSource() == nil && idx.isIncrementalContractManifest(path) {
+			if idx.contentSource() == nil && (idx.isIncrementalContractManifest(path) || idx.isRootModuleManifest(path)) {
 				if _, ok := idx.effectiveLanguage(path, nil); !ok {
 					idx.captureColdManifest(&coldManifests, ctx, path, err)
 				}
@@ -8908,6 +8914,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	failedFiles = appendUniqueSorted(failedFiles, manifestFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, discoveryFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, missingRetry...)
+	idx.refreshParsedManifests(markerBatch, reparsedFiles, deletedFiles, &invalidation)
 	invalidation.TypeIDs = appendUniqueSorted(invalidation.TypeIDs, markerBatch.methodOwners...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.structuralFiles = appendUniqueSorted(invalidation.structuralFiles, idx.graphFilePaths(reparsedFiles)...)
@@ -11439,6 +11446,42 @@ func rootManifests() []rootManifest {
 	}
 }
 
+func rootManifestForRelPath(relPath string) (rootManifest, bool) {
+	rel := filepath.ToSlash(relPath)
+	for _, spec := range rootManifests() {
+		if spec.path == rel {
+			return spec, true
+		}
+	}
+	return rootManifest{}, false
+}
+
+func isRootModuleManifestRelPath(relPath string) bool {
+	_, ok := rootManifestForRelPath(relPath)
+	return ok
+}
+
+func (idx *Indexer) repoRelSlash(absPath string) (string, bool) {
+	if idx == nil || idx.rootPath == "" {
+		return "", false
+	}
+	relPath, err := filepath.Rel(idx.rootPath, absPath)
+	if err != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(relPath), true
+}
+
+func (idx *Indexer) isRootModuleManifest(absPath string) bool {
+	relPath, ok := idx.repoRelSlash(absPath)
+	return ok && isRootModuleManifestRelPath(relPath)
+}
+
+func (idx *Indexer) isRootWorkspaceManifest(absPath string) bool {
+	relPath, ok := idx.repoRelSlash(absPath)
+	return ok && isRootWorkspaceManifestRelPath(relPath)
+}
+
 // extractExternalModules restores deferred module links on restart.
 func (idx *Indexer) extractExternalModules() error {
 	if !idx.config.Coverage.IsEnabled("modules") {
@@ -11506,36 +11549,27 @@ func (idx *Indexer) extractOneModuleManifestSource(
 ) {
 	specs := parse(src)
 	nodes, edges := modules.BuildGraphArtifacts(relPath, specs)
-	// Synthetic file node for the manifest — it isn't represented
-	// through the language-extractor pipeline (no extractor is
-	// registered for the .mod extension; package.json may have one
-	// but the JSON walker doesn't emit a synthetic file node we
-	// can reuse), so the EdgeDependsOnModule edges would otherwise
-	// dangle from a missing source endpoint after applyRepoPrefix
-	// runs in multi-repo mode.
-	manifestNode := &graph.Node{
-		ID:       relPath,
-		Kind:     graph.KindFile,
-		Name:     filepath.Base(relPath),
-		FilePath: relPath,
-		Language: manifestLanguage(relPath),
+	idx.applyRepoPrefix(nodes, edges)
+	// A parsed manifest already owns a file node with extractor fingerprints.
+	// Only parserless manifests need a synthetic file node.
+	existing := idx.graph.GetNode(idx.prefixPath(relPath))
+	if existing == nil || existing.Kind != graph.KindFile {
+		existing = &graph.Node{ID: relPath, Kind: graph.KindFile, Name: filepath.Base(relPath), FilePath: relPath, Language: manifestLanguage(relPath)}
+		idx.applyRepoPrefix([]*graph.Node{existing}, nil)
+	} else if relPath != "composer.json" && relPath != "Cargo.toml" {
+		existing = nil
 	}
-	// composer.json's autoload map is the only statement a PHP repo makes
-	// about which namespaces are its own. Carried on the manifest node so the
-	// resolver can tell a first-party `use` from a dependency's without
-	// re-reading the file.
-	if filepath.Base(relPath) == "composer.json" {
-		if roots := modules.ComposerAutoloadRoots(src); len(roots) > 0 {
-			manifestNode.Meta = map[string]any{"php_autoload_roots": encodeComposerAutoloadRoots(roots)}
-		}
+	if existing != nil {
+		file := *existing
+		file.Meta = maps.Clone(existing.Meta)
+		applyManifestMetadata(&file, relPath, src)
+		nodes = append(nodes, &file)
 	}
-	// Preserve the same Cargo targets as the TOML extractor on replacement.
-	if filepath.Base(relPath) == "Cargo.toml" {
-		modules.ApplyCargoTargets(manifestNode, src)
+	idx.graph.AddBatch(nodes, edges)
+	idx.rememberNPM(relPath, src, specs)
+	if len(specs) == 0 {
+		return
 	}
-	allNodes := append([]*graph.Node{manifestNode}, nodes...)
-	idx.applyRepoPrefix(allNodes, edges)
-	idx.graph.AddBatch(allNodes, edges)
 
 	// Connect each KindImport node to its matching module via
 	// longest-prefix path resolution. Repo-internal imports (the
@@ -11546,7 +11580,29 @@ func (idx *Indexer) extractOneModuleManifestSource(
 	if ownPathFromSrc != nil {
 		ownModulePath = ownPathFromSrc(src)
 	}
-	modules.LinkImportsIn(idx.graph, idx.repoImportNodes(), specs, ownModulePath)
+	modules.LinkImportsIn(idx.graph, idx.manifestImports(relPath), specs, ownModulePath)
+}
+
+func applyManifestMetadata(file *graph.Node, relPath string, src []byte) {
+	switch relPath {
+	case "composer.json":
+		delete(file.Meta, "php_autoload_roots")
+		if roots := modules.ComposerAutoloadRoots(src); len(roots) > 0 {
+			if file.Meta == nil {
+				file.Meta = make(map[string]any)
+			}
+			file.Meta["php_autoload_roots"] = encodeComposerAutoloadRoots(roots)
+		}
+	case "Cargo.toml":
+		for _, key := range []string{"cargo_library_name", "cargo_library_path", "cargo_autotests", "cargo_test_paths"} {
+			delete(file.Meta, key)
+		}
+		modules.ApplyCargoTargets(file, src)
+		if file.Meta == nil {
+			file.Meta = make(map[string]any)
+		}
+		file.Meta[cargoManifestInputs] = cargoManifestDigest(src)
+	}
 }
 
 // repoImportNodes returns this repo's own import nodes. An unscoped import

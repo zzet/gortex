@@ -220,7 +220,8 @@ func (a cppScopeAliases) expand(scopes []string, pos uint32) []string {
 }
 
 // lookup returns the target of the innermost alias around pos, unless a class
-// further in has the same name. A method defined outside its class is not in the
+// further in has the same name. That goes for code in front of the class too,
+// where C++ still finds the alias. A method defined outside its class is not in the
 // block of the class's aliases, so one that is declared once applies there too.
 func (a cppScopeAliases) lookup(name string, pos uint32) []string {
 	named := a.names[name]
