@@ -46,11 +46,16 @@ func (s *Server) allIncompleteRepoIndexes() []incompleteRepoInfo {
 	if !ok || ws == nil {
 		return nil
 	}
-	scopeFn := s.workOutstandingScope()
+	var scopeFn func(string) bool
+	scopeComputed := false
 	var out []incompleteRepoInfo
 	for _, row := range ws.AllRepoWork() {
 		if row.Kind != graph.RepoWorkRetrack || row.RepoPrefix == "" {
 			continue
+		}
+		if !scopeComputed {
+			scopeFn = s.workOutstandingScope()
+			scopeComputed = true
 		}
 		if scopeFn != nil && !scopeFn(row.RepoPrefix) {
 			continue
@@ -140,6 +145,13 @@ func isCrossRepoTraversalTool(name string) bool {
 // targets depend on.
 func (s *Server) incompleteReposForTargets(ctx context.Context, resolved ResolvedScope, ids, files []string, crossRepo bool) []incompleteRepoInfo {
 	all := s.allIncompleteRepoIndexes()
+	if len(all) == 0 {
+		return nil
+	}
+	return s.filterIncompleteReposForTargets(ctx, all, resolved, ids, files, crossRepo)
+}
+
+func (s *Server) filterIncompleteReposForTargets(ctx context.Context, all []incompleteRepoInfo, resolved ResolvedScope, ids, files []string, crossRepo bool) []incompleteRepoInfo {
 	if len(all) == 0 {
 		return nil
 	}
@@ -250,7 +262,7 @@ func (s *Server) incompleteIndexWarningForRequest(ctx context.Context, name stri
 			files = append(files, p)
 		}
 	}
-	matched := s.incompleteReposForTargets(ctx, resolved, ids, files, crossRepo)
+	matched := s.filterIncompleteReposForTargets(ctx, all, resolved, ids, files, crossRepo)
 	return incompleteRepoWarningPayload(matched)
 }
 
