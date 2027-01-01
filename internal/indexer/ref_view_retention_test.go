@@ -374,6 +374,154 @@ func TestRefViewRetentionSharedParentDedicatedBaseAndConcurrentGuards(t *testing
 	}
 }
 
+func (f *retentionFixture) requireAlias(refViewID string, generationID int64) {
+	f.t.Helper()
+	v, found, err := f.catalog.GetRefView(f.t.Context(), refViewID)
+	require.NoError(f.t, err)
+	require.Equal(f.t, generationID != 0, found, "selector %s", refViewID)
+	if found {
+		require.Equal(f.t, generationID, v.ActiveGenerationID, "selector %s", refViewID)
+	}
+}
+
+func TestRefViewRetentionAliasProtection(t *testing.T) {
+	ctx := t.Context()
+	f := newRetentionFixture(t, RefViewRetention{RetainInactive: time.Hour, MaxCachedGenerations: 3})
+	f.ensureRowCounters()
+	l := f.lifecycle
+	l.refViewRetentionPageSize = 1
+	parent := f.publishLayer(retentionGraphID, "parent", CommitLayerGenerationKind, 0, 3)
+	child := f.publishLayer(retentionGraphID, "child", CommitLayerGenerationKind, parent, 2)
+	other := f.failedGeneration("other")
+	stale := f.now.Add(-2 * time.Hour)
+	f.serve("parent-a", parent, stale)
+	f.serve("parent-b", parent, stale)
+	f.serveInGraphAtEpoch(retentionGraphID, "old", child, stale, 4)
+	f.serve("older", child, stale.Add(-time.Hour))
+	f.serve("recent", child, f.now)
+	f.serve("boundary", child, f.now.Add(-time.Hour))
+
+	// At exactly both limits the failed payload still fits beside the two
+	// protected generations. Detaching selectors earns no payload credit.
+	costs := f.costs(parent, child, other)
+	protected := costs[parent].IndexedBytesEstimate + costs[child].IndexedBytesEstimate
+	l.refViewRetention.MaxBytesPerGraph = protected + costs[other].IndexedBytesEstimate
+	inv, err := l.collectRefViewInventory(ctx)
+	require.NoError(t, err)
+	retired, result := l.applyRefViewEvictions(ctx, inv[0], retireRefViewsNow)
+	require.Zero(t, retired)
+	require.Equal(t, 2, result.protected.Generations)
+	require.Equal(t, protected, result.protected.IndexedBytesEstimate)
+	require.Equal(t, 3, result.remaining.Generations)
+	require.Equal(t, l.refViewRetention.MaxBytesPerGraph, result.remaining.IndexedBytesEstimate)
+	for _, name := range []string{"parent-a", "parent-b", "old", "older"} {
+		f.requireAlias(name, 0)
+	}
+	f.requireAlias("recent", child)
+	f.requireAlias("boundary", child)
+
+	// On the next pass the now-unpointed parent is still pinned, once.
+	l.refViewRetention.MaxBytesPerGraph = protected - 1
+	inv, err = l.collectRefViewInventory(ctx)
+	require.NoError(t, err)
+	retired, result = l.applyRefViewEvictions(ctx, inv[0], retireRefViewsNow)
+	require.Equal(t, 1, retired)
+	require.EqualValues(t, 1, result.protectedOverBudgetBytes)
+	require.Equal(t, map[int64]bool{parent: true, child: true}, f.liveGenerations())
+	requireGenerationStateWithPayload(t, f.store, parent, store_sqlite.ViewGenerationReady)
+	requireGenerationStateWithPayload(t, f.store, child, store_sqlite.ViewGenerationReady)
+}
+
+func TestRefViewRetentionAliasLastRelease(t *testing.T) {
+	for _, mode := range []string{"sync", "deferred"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			f := newRetentionFixture(t, RefViewRetention{RetainInactive: time.Hour})
+			f.registerGraph(t)
+			id := f.publishGeneration("shared")
+			aliases := []string{"branch", "tag", "commit"}
+			for _, name := range aliases {
+				f.serve(name, id, f.now.Add(-2*time.Hour))
+			}
+			lease := f.lifecycle.leases.Acquire(id)
+			before := viewmetrics.Read()
+			if mode == "sync" {
+				require.Zero(t, f.lifecycle.sweepRefViewRetention(ctx))
+			} else {
+				f.lifecycle.queueRefViewRetirements(ctx)
+				require.Equal(t, map[int64]struct{}{id: {}}, f.lifecycle.owedRetirementSet())
+			}
+			for _, name := range aliases {
+				f.requireAlias(name, 0)
+			}
+			requireGenerationStateWithPayload(t, f.store, id, store_sqlite.ViewGenerationSuperseded)
+			after := viewmetrics.Read()
+			require.EqualValues(t, 3, counterDeltaKey(before, after, viewmetrics.RefViewEvictedTotal+"{reason=stale}"))
+			require.EqualValues(t, 2, counterDeltaKey(before, after, heldKey))
+			require.Zero(t, counterDeltaKey(before, after, retiredKey))
+			lease.Release()
+			drainDisplacedRef(t, f.lifecycle, id)
+			require.EqualValues(t, 1, counterDeltaKey(before, viewmetrics.Read(), retiredKey))
+		})
+	}
+}
+
+func TestRefViewRetentionAliasReselection(t *testing.T) {
+	for _, touched := range []string{"oldest", "newest"} {
+		t.Run(touched, func(t *testing.T) {
+			ctx := t.Context()
+			f := newRetentionFixture(t, RefViewRetention{RetainInactive: time.Hour, MaxCachedGenerations: 1})
+			id := f.publishGeneration("shared")
+			f.serve("oldest", id, f.now.Add(-3*time.Hour))
+			f.serve("newest", id, f.now.Add(-2*time.Hour))
+			other := f.failedGeneration("other")
+			inv, err := f.lifecycle.collectRefViewInventory(ctx)
+			require.NoError(t, err)
+			require.NoError(t, f.catalog.TouchRefViewSelection(ctx, store_sqlite.TouchRefViewSelectionRequest{
+				RefViewID: touched, ActiveRef: "refs/heads/" + touched, ActiveCommit: "commit",
+				LastResolved: f.now.Unix(), LastSelected: f.now.Unix(),
+			}))
+			retired, result := f.lifecycle.applyRefViewEvictions(ctx, inv[0], retireRefViewsNow)
+			require.Equal(t, 1, retired)
+			require.Equal(t, 1, result.remaining.Generations)
+			requireGenerationRetired(t, f.store, other)
+			requireGenerationStateWithPayload(t, f.store, id, store_sqlite.ViewGenerationReady)
+			f.requireAlias(touched, id)
+			if touched == "oldest" {
+				f.requireAlias("newest", 0)
+			} else {
+				f.requireAlias("oldest", 0)
+			}
+		})
+	}
+}
+
+func TestRefViewRetentionAliasMoveAcrossPages(t *testing.T) {
+	ctx := t.Context()
+	f := newRetentionFixture(t, RefViewRetention{RetainInactive: time.Hour})
+	older := f.publishGeneration("older")
+	newer := f.publishGeneration("newer")
+	f.serve("left", newer, f.now.Add(-2*time.Hour))
+	f.serve("right", older, f.now.Add(-2*time.Hour))
+	f.serveInGraphAtEpoch(retentionGraphID, "moving", newer, f.now, 5)
+	inv, err := f.lifecycle.collectRefViewInventoryWith(ctx, 1, f.catalog.ListRefViewRetentionPage,
+		func(ctx context.Context, ids []int64) ([]store_sqlite.RefViewPointer, error) {
+			pointers, err := f.catalog.ListRefViewPointersByGenerations(ctx, ids)
+			if ids[0] == newer {
+				f.serve("moving", older, f.now)
+			}
+			return pointers, err
+		})
+	require.NoError(t, err)
+	retired, result := f.lifecycle.applyRefViewEvictions(ctx, inv[0], retireRefViewsNow)
+	require.Equal(t, 1, retired)
+	require.Equal(t, 1, result.protected.Generations)
+	requireGenerationRetired(t, f.store, newer)
+	f.requireAlias("left", 0)
+	f.requireAlias("right", 0)
+	f.requireAlias("moving", older)
+}
+
 func TestRefViewRetentionMissingAccountingDoesNotEvictOverBytes(t *testing.T) {
 	for _, mode := range []string{"pre-seed", "disabled", "drift"} {
 		t.Run(mode, func(t *testing.T) {
@@ -434,8 +582,7 @@ func TestRefViewRetentionBlocksBrokenChains(t *testing.T) {
 			inv.entries = inv.entries[:2]
 			inv.entries[0].baseGenerationID = 2
 		}
-		inv.entries[0].refViewID = "fresh"
-		inv.entries[0].lastSelected = now.Unix()
+		inv.entries[0].selectors = []store_sqlite.RefViewPointer{{RefViewID: "fresh", LastSelected: now.Unix()}}
 		inv.entries = append(inv.entries, refViewInventoryEntry{generationID: 1000})
 		inv.entries[0].priced, inv.entries[0].indexedBytes = true, 1000
 		offers, p := acceptedRefViewEvictions(t.Context(), l, inv)
@@ -865,7 +1012,7 @@ func TestRefViewRetentionPagedDiscoveryBothJanitorsAndCrossGraphIsolation(t *tes
 			}
 			var sawOldA bool
 			for _, e := range inventories[0].entries {
-				if e.generationID == oldA && e.refViewID == "old-a" && e.routeEpoch == 5 {
+				if e.generationID == oldA && len(e.selectors) == 1 && e.selectors[0].RefViewID == "old-a" && e.selectors[0].RouteEpoch == 5 {
 					sawOldA = true
 				}
 			}
@@ -874,7 +1021,8 @@ func TestRefViewRetentionPagedDiscoveryBothJanitorsAndCrossGraphIsolation(t *tes
 			}
 			if len(inventories[1].entries) != 1 ||
 				inventories[1].entries[0].generationID != controlB ||
-				inventories[1].entries[0].refViewID != "control-b" ||
+				len(inventories[1].entries[0].selectors) != 1 ||
+				inventories[1].entries[0].selectors[0].RefViewID != "control-b" ||
 				inventories[1].entries[0].state != store_sqlite.ViewGenerationReady {
 				t.Fatalf("graph-b inventory = %+v, want pointed ready controlB=%d", inventories[1].entries, controlB)
 			}
@@ -976,7 +1124,7 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 			}
 			return rows, err
 		},
-		func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
+		func(callCtx context.Context, ids []int64) ([]store_sqlite.RefViewPointer, error) {
 			ptrCalls++
 			return f.catalog.ListRefViewPointersByGenerations(callCtx, ids)
 		},
@@ -1018,7 +1166,7 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 			cancelGenCalls++
 			return f.catalog.ListRefViewRetentionPage(callCtx, before, limit)
 		},
-		func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
+		func(callCtx context.Context, ids []int64) ([]store_sqlite.RefViewPointer, error) {
 			cancelPtrCalls++
 			ptrs, err := f.catalog.ListRefViewPointersByGenerations(callCtx, ids)
 			if cancelPtrCalls == 1 {
@@ -1078,7 +1226,7 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 		movedInv, err := moveFixture.lifecycle.collectRefViewInventoryWith(
 			ctx, 2,
 			moveFixture.catalog.ListRefViewRetentionPage,
-			func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
+			func(callCtx context.Context, ids []int64) ([]store_sqlite.RefViewPointer, error) {
 				movePage++
 				ptrs, err := moveFixture.catalog.ListRefViewPointersByGenerations(callCtx, ids)
 				if movePage == 1 {
@@ -1095,11 +1243,11 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 		}
 		pointedCount := 0
 		for _, entry := range movedInv[0].entries {
-			if entry.refViewID != "" {
+			for _, p := range entry.selectors {
 				pointedCount++
-				if entry.generationID != oldGen || entry.routeEpoch != tc.nextEpoch {
+				if entry.generationID != oldGen || p.RouteEpoch != tc.nextEpoch {
 					t.Fatalf("%s: kept pointer on generation %d epoch %d, want oldGen=%d epoch=%d",
-						tc.name, entry.generationID, entry.routeEpoch, oldGen, tc.nextEpoch)
+						tc.name, entry.generationID, p.RouteEpoch, oldGen, tc.nextEpoch)
 				}
 			}
 		}

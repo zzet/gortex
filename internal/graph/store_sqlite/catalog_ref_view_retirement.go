@@ -106,14 +106,14 @@ func refViewGenerationParams(ids []int64, tail ...any) (string, []any, error) {
 	return strings.TrimSuffix(strings.Repeat("?,", len(ids)), ","), append(args, tail...), nil
 }
 
-// ListRefViewPointersByGenerations returns the active ref-view pointer for each
-// positive generationID in one bounded readPool() query (at most
-// maxViewGenerationListing IDs). If multiple views ever name one generation,
-// the most recently selected view (tie-broken by smallest RefViewID) wins.
+// ListRefViewPointersByGenerations returns every active selector on a page of
+// at most maxViewGenerationListing generation IDs. The active-generation index
+// supplies the same descending order as ListRefViewRetentionPage, so callers
+// can group selectors without a map or an allocation per generation.
 func (c *Catalog) ListRefViewPointersByGenerations(
 	ctx context.Context,
 	generationIDs []int64,
-) (map[int64]RefViewPointer, error) {
+) ([]RefViewPointer, error) {
 	if len(generationIDs) == 0 {
 		return nil, nil
 	}
@@ -124,22 +124,22 @@ func (c *Catalog) ListRefViewPointersByGenerations(
 	rows, err := c.store.readPool().QueryContext(ctx, `
 SELECT ref_view_id, active_generation_id, route_epoch, last_selected
   FROM ref_views
- WHERE active_generation_id IN (`+placeholders+`)`, args...)
+ WHERE active_generation_id IN (`+placeholders+`)
+ ORDER BY active_generation_id DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[int64]RefViewPointer, len(generationIDs))
+	var out []RefViewPointer
+	var ptr RefViewPointer
 	for rows.Next() {
-		var ptr RefViewPointer
 		if err := rows.Scan(&ptr.RefViewID, &ptr.GenerationID, &ptr.RouteEpoch, &ptr.LastSelected); err != nil {
 			return nil, err
 		}
-		if prev, ok := out[ptr.GenerationID]; !ok ||
-			ptr.LastSelected > prev.LastSelected ||
-			(ptr.LastSelected == prev.LastSelected && ptr.RefViewID < prev.RefViewID) {
-			out[ptr.GenerationID] = ptr
+		if out == nil {
+			out = make([]RefViewPointer, 0, len(generationIDs))
 		}
+		out = append(out, ptr)
 	}
 	return out, rows.Err()
 }
@@ -238,6 +238,9 @@ func (c *Catalog) UnheldRefViewGenerations(
 func (c *Catalog) supersedeUnreferencedRefViewGenerationTx(
 	ctx context.Context, tx *sql.Tx, generationID, activeBuildSince int64,
 ) (bool, error) {
+	if c.store.refFlights.hold(generationID) {
+		return false, nil
+	}
 	result, err := tx.StmtContext(ctx, c.store.stmtSupersedeRefView).ExecContext(ctx,
 		string(ViewGenerationSuperseded), generationID, refViewGenerationOwnerKind, string(ViewGenerationReady),
 		generationID, generationID, generationID, generationID, generationID, generationID, generationID,
@@ -340,6 +343,9 @@ func (c *Catalog) ReleaseRefViewGeneration(
 	var outcome ReleaseRefViewGenerationOutcome
 	var transitioned bool
 	err := c.withTx(ctx, func(tx *sql.Tx) error {
+		if c.store.refFlights.selecting(req.RefViewID) {
+			return nil
+		}
 		result, err := tx.ExecContext(ctx, `
 DELETE FROM ref_views
  WHERE ref_view_id = ?
