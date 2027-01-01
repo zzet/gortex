@@ -4201,6 +4201,13 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 			graphPaths[i] = idx.prefixPath(relPath)
 		}
 		nodesByFile := idx.graph.GetFileNodesByPaths(graphPaths)
+		if idx.resolver != nil {
+			callers, err := idx.resolver.ParkKotlinLambdaCalls(nodesByFile)
+			parked = append(parked, callers...)
+			if err != nil {
+				return nodesRemoved, edgesRemoved, parked, renamedCallers, err
+			}
+		}
 		stages := make([]*incrementalBatchStage, 0, len(graphPaths))
 		var nodeIDs, ftsNodeIDs []string
 		for _, graphPath := range graphPaths {

@@ -310,6 +310,19 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	lambdaScopes := collectKotlinLambdaScopes(root, src)
 	callScopes := collectKotlinCallScopes(root, src)
 	funcOwners := kotlinFuncOwners(result)
+	stampKotlinImportedTypes(result, imports)
+	importedNames := map[string][]*graph.Node{} // the functions of the file with the name of an import
+	types := map[string]*graph.Node{}
+	for _, n := range result.Nodes {
+		switch n.Kind {
+		case graph.KindFunction, graph.KindMethod:
+			if imports[n.Name] != nil {
+				importedNames[n.Name] = append(importedNames[n.Name], n)
+			}
+		case graph.KindType, graph.KindInterface:
+			types[n.Name] = n
+		}
+	}
 
 	// Variable / property annotations (`val x: T` / `var x: T`) reference
 	// type T. Attribute each EdgeTypedAs to the enclosing function (so a
@@ -400,7 +413,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				edge.Meta = map[string]any{"receiver_type": recv}
 			}
 			// A function of the file or a variable can hide the import.
-			_, declared := funcOwners[c.name]
+			declared := kotlinFunctionHidesImport(imports[c.name], importedNames[c.name], types, c.line)
 			_, variable := scope.lookup(c.name, at)
 			if paths := imports[c.name]; len(paths) > 0 && !declared && !variable {
 				if len(paths) == 1 {
@@ -417,6 +430,10 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				}
 			}
 			if lambdas := scope.lambdasAround(describeLambda); len(lambdas) > 0 && !variable {
+				for i := range lambdas {
+					lambdas[i].On = kotlinImportedType(lambdas[i].On, imports)
+					lambdas[i].Receiver = kotlinImportedType(lambdas[i].Receiver, imports)
+				}
 				if edge.Meta == nil {
 					edge.Meta = map[string]any{}
 				}

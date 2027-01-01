@@ -4,6 +4,8 @@ package indexer
 
 import (
 	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -212,5 +214,93 @@ func TestKotlinLambdaCallsInTheSavedFile(t *testing.T) {
 		require.Equal(t, []string{tc.want}, kotlinTargetsOf(g, "single"))
 		fresh, _ := kotlinLambdaIndex(t, root)
 		require.Equal(t, callRows(fresh), callRows(g))
+	}
+}
+
+// A receiver goes with the file that gives it, and comes back with that file.
+func TestKotlinLambdaCallsFollowDeletion(t *testing.T) {
+	const main = "package app\n\nimport lib.dsl.module\nimport lib.core.Module\nimport lib.core.factory\n\nfun main() {\n    module {\n        single { get() }\n        factory { get() }\n        size()\n    }\n    Module().apply { size() }\n}\n"
+	files := maps.Clone(kotlinLambdaFiles)
+	files["app/Main.kt"] = main
+	files["core/Registry.kt"] = "package lib.core\n\ninterface Registry { fun size(): Int = 0 }\n"
+	files["core/Module.kt"] = strings.NewReplacer("interface Registry { fun size(): Int }\n\n", "", "    override fun size() = 0\n", "").Replace(files["core/Module.kt"])
+	linked := map[string][]string{
+		"single": {"core/Module.kt::Module.single"}, "size": {"core/Registry.kt::Registry.size", "core/Registry.kt::Registry.size"},
+		"get": {"core/Module.kt::Scope.get", "core/Module.kt::Scope.get"},
+	}
+	for file, away := range map[string]map[string][]string{
+		"dsl/Dsl.kt":       {"single": {""}, "size": {"", "core/Registry.kt::Registry.size"}, "get": {"", ""}},
+		"core/Aliases.kt":  {"single": {""}, "size": {"", "core/Registry.kt::Registry.size"}},
+		"core/Module.kt":   {"single": {"other/Other.kt::Cache.single"}, "size": {"", ""}},
+		"core/Registry.kt": {"single": {"core/Module.kt::Module.single"}},
+		"other/Other.kt":   linked,
+	} {
+		for how, remove := range map[string]func(*Indexer, string, string) error{
+			"save": func(idx *Indexer, root, file string) error {
+				_, err := idx.IncrementalReindexPaths(root, []string{file})
+				return err
+			},
+			"evict": func(idx *Indexer, _, file string) error { idx.EvictFile(file); return nil },
+			"whole": func(idx *Indexer, root, _ string) error { _, err := idx.IncrementalReindexPaths(root, nil); return err },
+		} {
+			t.Run(file+"/"+how, func(t *testing.T) {
+				root := t.TempDir()
+				builderWriteTree(t, root, files)
+				g, idx := kotlinLambdaIndex(t, root)
+				check := func(want map[string][]string) {
+					t.Helper()
+					fresh, _ := kotlinLambdaIndex(t, root)
+					require.Equal(t, callRows(fresh), callRows(g))
+					for name, targets := range want {
+						require.ElementsMatch(t, targets, kotlinTargetsOf(g, name), name)
+					}
+				}
+				check(linked)
+				path := filepath.Join(root, filepath.FromSlash(file))
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, remove(idx, root, path))
+				check(away)
+				writeFileMk(t, path, files[file])
+				_, err := idx.IncrementalReindexPaths(root, []string{path})
+				require.NoError(t, err)
+				check(linked)
+			})
+		}
+	}
+}
+
+// Two packages with a type of the same name, as in Arrow.
+func TestKotlinLambdaReceiverPackage(t *testing.T) {
+	files := map[string]string{
+		"p/Effect.kt": "package p\n\nclass Effect\n\nfun Effect.bind() = \"p\"\n\nfun pScope(block: Effect.() -> String) {}\n",
+		"q/Effect.kt": "package q\n\nclass Effect\n\nfun qScope(block: Effect.() -> String) {}\n",
+		// Extensions and functions for the types of other packages.
+		"r/Imported.kt": "package r\n\nimport p.Effect\n\nfun Effect.raise() {}\n\nfun imported(block: Effect.() -> Unit) {}\n\nfun written(block: q.Effect.() -> Unit) {}\n",
+		"s/Renamed.kt":  "package s\n\nimport q.Effect as E\n\nfun E.raise() {}\n\nfun renamed(block: E.() -> Unit) {}\n",
+		"u/Star.kt":     "package u\n\nimport p.*\n\nfun star(block: Effect.() -> Unit) {}\n",
+	}
+	const outer, bind = "app/Main.kt::Outer.bind", "p/Effect.kt::Effect.bind"
+	for name, tc := range map[string]struct {
+		imports, body, call string
+		want                []string
+	}{
+		"its own extension":               {"p.bind,p.pScope", "pScope { bind() }", "bind", []string{bind}},
+		"extension of the other type":     {"p.bind,q.qScope", "outer { qScope { bind() } }", "bind", []string{outer}},
+		"the same, no member":             {"r.raise,q.qScope", "qScope { raise() }", "raise", []string{"r/Imported.kt::Effect.raise"}},
+		"imported types":                  {"r.raise,r.imported", "imported { raise() }", "raise", []string{"r/Imported.kt::Effect.raise"}},
+		"package written out":             {"p.bind,r.written", "outer { written { bind() } }", "bind", []string{outer}},
+		"renamed types":                   {"s.raise,s.renamed", "renamed { raise() }", "raise", []string{"s/Renamed.kt::E.raise"}},
+		"renamed, extension of the other": {"p.bind,s.renamed", "outer { renamed { bind() } }", "bind", []string{outer}},
+		"on an imported type":             {"p.bind,p.Effect", "outer { Effect().apply { bind() } }", "bind", []string{bind}},
+		"on the other imported type":      {"p.bind,q.Effect", "outer { Effect().apply { bind() } }", "bind", []string{outer}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			builderWriteTree(t, root, files)
+			imports := "import " + strings.ReplaceAll(tc.imports, ",", "\nimport ")
+			writeFileMk(t, filepath.Join(root, "app", "Main.kt"), "package app\n\n"+imports+"\n\nclass Outer { fun bind() = \"outer\" }\n\nfun outer(block: Outer.() -> Any) {}\n\nfun main() {\n    "+tc.body+"\n}\n")
+			g, _ := kotlinLambdaIndex(t, root)
+			require.Equal(t, tc.want, kotlinTargetsOf(g, tc.call))
+		})
 	}
 }

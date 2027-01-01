@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -136,7 +137,7 @@ func kotlinFirstArgument(call *sitter.Node, src []byte) string {
 
 // stampKotlinLambdaParams records on a function what its parameters expect of a
 // lambda.
-func stampKotlinLambdaParams(ownerID string, fn *sitter.Node, src []byte, result *parser.ExtractionResult) {
+func stampKotlinLambdaParams(ownerID string, fn *sitter.Node, src []byte, filePath string, result *parser.ExtractionResult) {
 	params := kotlinParamsList(fn)
 	if params == nil {
 		return
@@ -153,6 +154,7 @@ func stampKotlinLambdaParams(ownerID string, fn *sitter.Node, src []byte, result
 			if l, ok := kotlinLambdaType(p, typeParams, src); ok {
 				l.Name, l.Position, last = name.Content(src), position, true
 				lambdas = append(lambdas, l)
+				emitKotlinLambdaReceiver(ownerID, l, graph.RefContextParameterType, filePath, int(p.StartPoint().Row)+1, result)
 			}
 		}
 		position++
@@ -187,13 +189,13 @@ func kotlinLambdaType(decl *sitter.Node, typeParams map[string]bool, src []byte)
 			if name == "" || typeParams[name] || isKotlinTypeName(outer) {
 				return graph.KotlinLambdaParam{Receiver: graph.KotlinUnknownReceiver}, true
 			}
-			return graph.KotlinLambdaParam{Receiver: name}, true
+			return graph.KotlinLambdaParam{Receiver: kotlinWrittenType(receiver, name, src)}, true
 		}
 		if outer, name := kotlinBareTypeName(decl, src); name != "" {
 			if normalizeKotlinTypeName(name) == "" || typeParams[name] || isKotlinTypeName(outer) {
 				return graph.KotlinLambdaParam{}, false
 			}
-			return graph.KotlinLambdaParam{Alias: name}, true
+			return graph.KotlinLambdaParam{Alias: kotlinWrittenType(decl, name, src)}, true
 		}
 		inner := firstChildOfType(decl, "nullable_type")
 		if inner == nil {
@@ -202,6 +204,77 @@ func kotlinLambdaType(decl *sitter.Node, typeParams map[string]bool, src []byte)
 		decl = inner
 	}
 	return graph.KotlinLambdaParam{}, false
+}
+
+// kotlinWrittenType returns name, the bare name of the type that decl holds, with the
+// package if decl has that in front.
+func kotlinWrittenType(decl *sitter.Node, name string, src []byte) string {
+	for decl.Type() != "user_type" {
+		next := firstChildOfType(decl, "user_type")
+		if next == nil {
+			next = firstChildOfType(decl, "nullable_type")
+		}
+		if next == nil {
+			return name
+		}
+		decl = next
+	}
+	var parts []string
+	for c := range decl.NamedChildren() {
+		if c.Type() == "type_identifier" {
+			parts = append(parts, strings.TrimSpace(c.Content(src)))
+		}
+	}
+	return strings.Join(parts, ".")
+}
+
+// kotlinImportedType returns the full path of a type that the file imports, and
+// name for any other.
+func kotlinImportedType(name string, imports map[string][]string) string {
+	switch paths := imports[name]; len(paths) {
+	case 0:
+		return name
+	case 1:
+		return paths[0]
+	}
+	return graph.KotlinUnknownReceiver
+}
+
+// stampKotlinImportedTypes adds the imports of the file to the types that its
+// functions and aliases expect of a lambda, and to those that it extends. Another
+// package can have a type of the same name.
+func stampKotlinImportedTypes(result *parser.ExtractionResult, imports map[string][]string) {
+	for _, n := range result.Nodes {
+		if params := graph.KotlinLambdaParamsOf(n); params != nil {
+			for i := range params {
+				params[i].Receiver = kotlinImportedType(params[i].Receiver, imports)
+				params[i].Alias = kotlinImportedType(params[i].Alias, imports)
+			}
+			n.Meta[graph.MetaKotlinLambdaParams] = graph.EncodeKotlinLambdaParams(params)
+		}
+		if owner, _ := n.Meta["extension_receiver"].(string); owner != "" {
+			if path := kotlinImportedType(owner, imports); path != owner {
+				n.Meta[graph.MetaKotlinExtensionType] = path
+			}
+		}
+	}
+}
+
+// kotlinFunctionHidesImport reports whether a call on line can mean one of the
+// functions that the file declares under the name of an import. A member of a class
+// that isn't around the call needs a receiver, unless it is what the import names.
+func kotlinFunctionHidesImport(paths []string, declared []*graph.Node, types map[string]*graph.Node, line int) bool {
+	return slices.ContainsFunc(declared, func(n *graph.Node) bool {
+		if n.Kind != graph.KindMethod || n.Meta["extension_receiver"] != nil {
+			return true
+		}
+		owner, _ := n.Meta["receiver"].(string)
+		if slices.ContainsFunc(paths, func(path string) bool { return strings.HasSuffix(path, "."+owner+"."+n.Name) }) {
+			return true
+		}
+		typ := types[owner]
+		return typ == nil || typ.StartLine <= line && line <= typ.EndLine
+	})
 }
 
 // emitKotlinFunctionAliases adds a node for each `typealias` of a function type,
@@ -234,5 +307,19 @@ func emitKotlinFunctionAliases(root *sitter.Node, src []byte, filePath, fileID s
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: line,
 		})
+		emitKotlinLambdaReceiver(id, lambda, graph.RefContextType, filePath, line, result)
 	}
+}
+
+// emitKotlinLambdaReceiver links a function or an alias to the type that it runs a
+// lambda on.
+func emitKotlinLambdaReceiver(from string, lambda graph.KotlinLambdaParam, context, filePath string, line int, result *parser.ExtractionResult) {
+	name := normalizeKotlinTypeName(lambda.Receiver[strings.LastIndexByte(lambda.Receiver, '.')+1:])
+	if name == "" || name == graph.KotlinUnknownReceiver {
+		return
+	}
+	result.Edges = append(result.Edges, &graph.Edge{
+		From: from, To: graph.UnresolvedMarker + name, Kind: graph.EdgeReferences, FilePath: filePath, Line: line,
+		Origin: graph.OriginASTResolved, Meta: map[string]any{"ref_context": context},
+	})
 }

@@ -80,14 +80,15 @@ func (r *Resolver) kotlinReceivers(e *graph.Edge, lambdas []graph.KotlinLambda) 
 
 func (r *Resolver) kotlinReceiverOf(e *graph.Edge, lambda graph.KotlinLambda, outer []kotlinReceiver) kotlinReceiver {
 	unknown := kotlinReceiver{unknown: true}
-	named := func(name, file string) kotlinReceiver {
-		if typ := r.typeNear(e, name, file); typ != nil && typ.Meta["type_flavor"] != "type_alias" {
+	caller := r.cachedGetNode(e.From)
+	named := func(name string, from *graph.Node) kotlinReceiver {
+		if typ := r.kotlinType(e, name, from); typ != nil && typ.Meta["type_flavor"] != "type_alias" {
 			return kotlinReceiver{typ: typ}
 		}
 		return unknown
 	}
 	if lambda.Receiver != "" {
-		return named(lambda.Receiver, e.FilePath)
+		return named(lambda.Receiver, caller)
 	}
 	if lambda.Callee == "" {
 		return unknown
@@ -100,7 +101,7 @@ func (r *Resolver) kotlinReceiverOf(e *graph.Edge, lambda graph.KotlinLambda, ou
 		case slices.Contains(kotlinNoReceiver, lambda.Callee), lambda.On == "" && slices.Contains(kotlinOnSelf, lambda.Callee):
 			return kotlinReceiver{}
 		case lambda.On != "" && slices.Contains(kotlinOnSelf, lambda.Callee):
-			return named(lambda.On, e.FilePath)
+			return named(lambda.On, caller)
 		}
 		return unknown
 	}
@@ -118,7 +119,7 @@ func (r *Resolver) kotlinReceiverOf(e *graph.Edge, lambda graph.KotlinLambda, ou
 		param := kotlinParamFor(graph.KotlinLambdaParamsOf(callee), lambda.Arg)
 		receiver := param.Receiver
 		if param.Alias != "" {
-			alias := r.typeNear(e, param.Alias, callee.FilePath)
+			alias := r.kotlinType(e, param.Alias, callee)
 			if alias == nil {
 				return unknown
 			}
@@ -134,7 +135,7 @@ func (r *Resolver) kotlinReceiverOf(e *graph.Edge, lambda graph.KotlinLambda, ou
 		if receiver == graph.KotlinUnknownReceiver {
 			return unknown
 		} else if receiver != "" {
-			now = named(receiver, callee.FilePath)
+			now = named(receiver, callee)
 		}
 		if result != nil && *result != now {
 			return unknown
@@ -165,18 +166,18 @@ func kotlinParamFor(params []graph.KotlinLambdaParam, arg string) *graph.KotlinL
 // kotlinLambdaCallees returns the functions that the callee of lambda can be, all
 // overloads of one. It is empty if that isn't known.
 func (r *Resolver) kotlinLambdaCallees(e *graph.Edge, lambda graph.KotlinLambda, declared []*graph.Node, outer []kotlinReceiver) []*graph.Node {
+	caller := r.cachedGetNode(e.From)
 	if lambda.On != "" {
-		typ := r.typeNear(e, lambda.On, e.FilePath)
+		typ := r.kotlinType(e, lambda.On, caller)
 		if lambda.On == graph.KotlinUnknownReceiver || typ == nil {
 			return nil
 		}
 		named, _ := r.kotlinOnReceiver(e, typ, declared, lambda.Imports)
 		return named
 	}
-	caller := r.cachedGetNode(e.From)
 	own := len(outer)
 	if caller != nil && nodeReceiverType(caller) != "" {
-		outer = append(slices.Clip(outer), kotlinReceiver{typ: r.typeNear(e, nodeReceiverType(caller), caller.FilePath)})
+		outer = append(slices.Clip(outer), kotlinReceiver{typ: r.kotlinType(e, kotlinOwner(caller), caller)})
 	}
 	for i, receiver := range outer {
 		if receiver.unknown {
@@ -214,10 +215,10 @@ func (r *Resolver) kotlinLambdaCallees(e *graph.Edge, lambda graph.KotlinLambda,
 // false if a parent isn't in the repository, which could have the name too.
 func (r *Resolver) kotlinOnReceiver(e *graph.Edge, typ *graph.Node, candidates []*graph.Node, path string) (named []*graph.Node, complete bool) {
 	caller := r.cachedGetNode(e.From)
-	near := func(name string, from *graph.Node) *graph.Node { return r.typeNear(e, name, from.FilePath) }
+	near := func(name string, from *graph.Node) *graph.Node { return r.kotlinType(e, name, from) }
 	types := map[string]bool{}
 	complete = kotlinTypeAndParents(r.graph, typ, near, func(t *graph.Node) bool {
-		types[t.Name] = true
+		types[t.ID] = true
 		for _, c := range candidates {
 			if kotlinMember(c) && c.FilePath == t.FilePath && nodeReceiverType(c) == t.Name && c.Meta["companion"] != true &&
 				(c.Meta["visibility"] != "private" || c.FilePath == e.FilePath) {
@@ -230,14 +231,58 @@ func (r *Resolver) kotlinOnReceiver(e *graph.Edge, typ *graph.Node, candidates [
 		return named, complete
 	}
 	for _, c := range candidates {
-		if owner, _ := c.Meta["extension_receiver"].(string); owner == "" || !types[owner] {
+		if c.Meta["extension_receiver"] == nil || !kotlinImportMatches(path, c) && (path != "" || !kotlinSamePackage(caller, c)) {
 			continue
 		}
-		if kotlinImportMatches(path, c) || path == "" && kotlinSamePackage(caller, c) {
+		if owner := r.kotlinType(e, kotlinOwner(c), c); owner != nil && types[owner.ID] {
 			named = append(named, c)
+		} else if owner == nil && nodeReceiverType(c) == typ.Name {
+			complete = false // one for this type or another of the same name
 		}
 	}
-	return named, true
+	return named, complete
+}
+
+// kotlinOwner returns the type that a function is a member of or an extension for, as
+// kotlinType takes it.
+func kotlinOwner(fn *graph.Node) string {
+	if path, _ := fn.Meta[graph.MetaKotlinExtensionType].(string); path != "" {
+		return path
+	}
+	return nodeReceiverType(fn)
+}
+
+// kotlinType returns the type that name means in the file of from. name has the package
+// in front if the file imports the type. Otherwise one in the package of the file goes
+// first. Another one comes from a star import, so it counts only if no other package
+// has the name.
+func (r *Resolver) kotlinType(e *graph.Edge, name string, from *graph.Node) *graph.Node {
+	if from == nil {
+		return nil
+	}
+	dot := strings.LastIndexByte(name, '.')
+	var types, own []*graph.Node
+	packages := map[string]bool{}
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name[dot+1:], r.callerRepoPrefix(e), e) {
+		if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
+			continue
+		}
+		pkg := scopePkgOf(n)
+		if dot >= 0 && pkg != name[:dot] {
+			continue
+		}
+		types = append(types, n)
+		packages[pkg] = true
+		if pkg == scopePkgOf(from) {
+			own = append(own, n)
+		}
+	}
+	if dot < 0 && len(own) > 0 {
+		types = own
+	} else if len(packages) > 1 {
+		return nil
+	}
+	return nearestType(types, from.FilePath, r.dirFor)
 }
 
 // kotlinSamePackage reports whether n is in the package of caller and visible

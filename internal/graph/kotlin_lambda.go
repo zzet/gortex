@@ -14,6 +14,9 @@ const (
 	// if the last parameter isn't one of them, since a lambda after the call is for
 	// the last. On such an alias it has one entry without a name.
 	MetaKotlinLambdaParams = "kotlin_lambda_params"
+	// MetaKotlinExtensionType is the full path of the type that an extension is for, if
+	// its file imports that type.
+	MetaKotlinExtensionType = "kotlin_extension_type"
 
 	// KotlinTrailingLambda is the argument of a lambda written after the call.
 	KotlinTrailingLambda = "*"
@@ -23,7 +26,8 @@ const (
 )
 
 // KotlinLambda is a lambda that a call is in. Either Receiver is known already,
-// or Callee and Arg say which function decides it. All are "" if nothing does.
+// or Callee and Arg say which function decides it. All are "" if nothing does. Types
+// have their package in front if the file imports them or writes it out.
 type KotlinLambda struct {
 	Callee   string
 	Arg      string // KotlinTrailingLambda, a parameter name or a position

@@ -1203,3 +1203,26 @@ func TestKotlin_CollectionLambdaNonCallbackMethodSkipped(t *testing.T) {
 	caller := nodeByNameKind(t, g, "main", graph.KindMethod)
 	assertUntouched(t, g, caller.ID, "foo", "kotlin-types")
 }
+
+// As in Arrow: an extension for an alias of a function type is taken only where it is
+// in scope. Without an import, `bind` can be one that the receiver of a lambda declares.
+func TestKotlinExtensionOfFunctionAlias(t *testing.T) {
+	g, dir := buildFixture(t, map[string]string{
+		"raise/Effect.kt":          "package raise\n\ninterface Raise\n\ntypealias Effect = Raise.() -> Int\n\nfun Effect.merge() {}\n",
+		"raise/context/Context.kt": "package raise.context\n\nimport raise.Effect\n\nfun Effect.bind() {}\n",
+		"raise/Use.kt":             "package raise\n\nfun near(e: Effect) {\n    e.merge()\n}\n\nfun outside(e: Effect) {\n    e.bind()\n}\n",
+		"app/Import.kt":            "package app\n\nimport raise.Effect\nimport raise.context.bind\n\nfun imported(e: Effect) {\n    e.bind()\n}\n",
+	})
+	if _, err := NewProvider(KotlinSpec(), zap.NewNop()).Enrich(g, dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		caller, name string
+		want         bool
+	}{{"near", "merge", true}, {"outside", "bind", false}, {"imported", "bind", true}} {
+		caller, ext := nodeByNameKind(t, g, tc.caller, graph.KindFunction), nodeByNameKind(t, g, tc.name, graph.KindMethod)
+		if got := callEdgeTo(g, caller.ID, ext.ID) != nil; got != tc.want {
+			t.Errorf("%s calls %s = %v, want %v", tc.caller, tc.name, got, tc.want)
+		}
+	}
+}
