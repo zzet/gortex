@@ -33,6 +33,12 @@ func goLocalBinding(use *sitter.Node, name string, src []byte) (goBinding, bool)
 				}
 			}
 			continue
+		case "type_switch_statement":
+			for _, alias := range goListItems(scope.ChildByFieldName("alias")) {
+				if alias.Content(src) == name {
+					return goBinding{}, true
+				}
+			}
 		}
 		// Walk the earlier children from the nearest one so a redeclaration wins.
 		children := namedChildren(scope)
@@ -69,12 +75,19 @@ func goStatementBinding(stmt *sitter.Node, name string, src []byte) (b goBinding
 			}
 		}
 	case "var_spec":
-		if goDeclaresName(stmt, name, src) {
-			b.typ = stmt.ChildByFieldName("type")
-			if values := stmt.ChildByFieldName("value"); values != nil {
-				b.value = firstNamedChild(values)
+		index := 0
+		for _, ident := range namedChildren(stmt) {
+			if ident.Type() != "identifier" {
+				continue
 			}
-			return b, true, false
+			if ident.Content(src) == name {
+				b.typ = stmt.ChildByFieldName("type")
+				if values := goListItems(stmt.ChildByFieldName("value")); index < len(values) {
+					b.value = values[index]
+				}
+				return b, true, false
+			}
+			index++
 		}
 	case "short_var_declaration", "range_clause", "receive_statement":
 		left := stmt.ChildByFieldName("left")
@@ -83,9 +96,9 @@ func goStatementBinding(stmt *sitter.Node, name string, src []byte) (b goBinding
 		}
 		var values []*sitter.Node
 		if right := stmt.ChildByFieldName("right"); right != nil && stmt.Type() == "short_var_declaration" {
-			values = namedChildren(right)
+			values = goListItems(right)
 		}
-		for i, ident := range namedChildren(left) {
+		for i, ident := range goListItems(left) {
 			if ident.Type() == "identifier" && ident.Content(src) == name {
 				if i < len(values) {
 					b.value = values[i]
@@ -113,64 +126,123 @@ func goDeclaresName(spec *sitter.Node, name string, src []byte) bool {
 	return false
 }
 
-// isSyncMapReceiver reports whether this file declares the receiver of a method
-// call as a sync.Map, whose Delete takes a key and registers no route.
-func isSyncMapReceiver(fn, root *sitter.Node, src []byte) bool {
-	op := fn.ChildByFieldName("operand")
-	if op == nil {
+// goListItems returns the entries of an expression list without its comments.
+func goListItems(list *sitter.Node) []*sitter.Node {
+	var out []*sitter.Node
+	for _, child := range namedChildren(list) {
+		if child.Type() != "comment" {
+			out = append(out, child)
+		}
+	}
+	return out
+}
+
+// isSyncMapDelete reports whether fn is the Delete method of a value this file
+// shows to be a sync.Map, which takes a key and registers no route. A receiver
+// whose type cannot be followed from the file is left alone.
+func isSyncMapDelete(fn, root *sitter.Node, src []byte) bool {
+	op, method := fn.ChildByFieldName("operand"), fn.ChildByFieldName("field")
+	if op == nil || method == nil || method.Content(src) != "Delete" {
 		return false
 	}
-	switch op.Type() {
+	return isSyncMapType(goTypeOf(op, root, src, 0), src)
+}
+
+func isSyncMapType(typ *sitter.Node, src []byte) bool {
+	return typ != nil && strings.TrimPrefix(typ.Content(src), "*") == "sync.Map"
+}
+
+// goMaxTypeDepth bounds the walk through selectors and named types.
+const goMaxTypeDepth = 8
+
+// goTypeOf returns the type written for expr: on its declaration, in its
+// initializer, or on the field it selects. It returns nil when unknown.
+func goTypeOf(expr, root *sitter.Node, src []byte, depth int) *sitter.Node {
+	if expr == nil || depth > goMaxTypeDepth {
+		return nil
+	}
+	switch expr.Type() {
 	case "identifier":
-		name := op.Content(src)
-		if b, ok := goLocalBinding(op, name, src); ok {
-			return isSyncMapBinding(b, src)
-		}
-		for _, decl := range namedChildren(root) {
-			if b, ok, _ := goStatementBinding(decl, name, src); ok {
-				return isSyncMapBinding(b, src)
+		name := expr.Content(src)
+		b, found := goLocalBinding(expr, name, src)
+		if !found {
+			for _, decl := range namedChildren(root) {
+				if b, found, _ = goStatementBinding(decl, name, src); found {
+					break
+				}
 			}
 		}
-	case "selector_expression":
-		if field := op.ChildByFieldName("field"); field != nil {
-			return isSyncMapField(root, field.Content(src), src)
+		if b.typ != nil {
+			return b.typ
 		}
-	}
-	return false
-}
-
-func isSyncMapBinding(b goBinding, src []byte) bool {
-	if b.typ != nil {
-		return strings.TrimPrefix(b.typ.Content(src), "*") == "sync.Map"
-	}
-	if b.value == nil {
-		return false
-	}
-	value := strings.TrimPrefix(b.value.Content(src), "&")
-	return value == "new(sync.Map)" || strings.HasPrefix(value, "sync.Map{")
-}
-
-// isSyncMapField reports whether every struct field called name in the file is
-// a sync.Map. A name that two structs type differently stays undecided.
-func isSyncMapField(root *sitter.Node, name string, src []byte) bool {
-	declared, other := false, false
-	var walk func(n *sitter.Node)
-	walk = func(n *sitter.Node) {
-		if n.Type() == "field_declaration" {
-			for _, child := range namedChildren(n) {
-				if child.Type() == "field_identifier" && child.Content(src) == name {
-					if isSyncMapBinding(goBinding{typ: n.ChildByFieldName("type")}, src) {
-						declared = true
-					} else {
-						other = true
+		return goValueType(b.value, src)
+	case "selector_expression":
+		owner := goStructType(goTypeOf(expr.ChildByFieldName("operand"), root, src, depth+1), src, depth+1)
+		field := expr.ChildByFieldName("field")
+		if owner == nil || field == nil {
+			return nil
+		}
+		for _, list := range namedChildren(owner) {
+			for _, decl := range namedChildren(list) {
+				for _, child := range namedChildren(decl) {
+					if child.Type() == "field_identifier" && child.Content(src) == field.Content(src) {
+						return decl.ChildByFieldName("type")
 					}
 				}
 			}
 		}
-		for _, child := range namedChildren(n) {
-			walk(child)
+	}
+	return nil
+}
+
+// goValueType returns the type spelled out by an initializer: T{}, &T{} or new(T).
+func goValueType(value *sitter.Node, src []byte) *sitter.Node {
+	if value == nil {
+		return nil
+	}
+	switch value.Type() {
+	case "composite_literal":
+		return value.ChildByFieldName("type")
+	case "unary_expression":
+		operand := value.ChildByFieldName("operand")
+		if operand != nil && operand.Type() == "composite_literal" && strings.HasPrefix(value.Content(src), "&") {
+			return operand.ChildByFieldName("type")
+		}
+	case "call_expression":
+		if fn := value.ChildByFieldName("function"); fn != nil && fn.Content(src) == "new" {
+			return firstNamedChild(value.ChildByFieldName("arguments"))
 		}
 	}
-	walk(root)
-	return declared && !other
+	return nil
+}
+
+// goStructType follows a type to the struct declared for it in this file,
+// taking the nearest declaration of a name.
+func goStructType(typ *sitter.Node, src []byte, depth int) *sitter.Node {
+	if typ == nil || depth > goMaxTypeDepth {
+		return nil
+	}
+	switch typ.Type() {
+	case "struct_type":
+		return typ
+	case "pointer_type", "parenthesized_type":
+		return goStructType(firstNamedChild(typ), src, depth+1)
+	case "generic_type":
+		return goStructType(typ.ChildByFieldName("type"), src, depth+1)
+	case "type_identifier", "identifier":
+		name := typ.Content(src)
+		for scope := typ.Parent(); scope != nil; scope = scope.Parent() {
+			for _, decl := range namedChildren(scope) {
+				if decl.Type() != "type_declaration" {
+					continue
+				}
+				for _, spec := range namedChildren(decl) {
+					if n := spec.ChildByFieldName("name"); n != nil && n.Content(src) == name {
+						return goStructType(spec.ChildByFieldName("type"), src, depth+1)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }

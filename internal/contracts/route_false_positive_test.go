@@ -42,6 +42,73 @@ func register(posts *Router) {
 	assert.Equal(t, []string{"http::DELETE::/kept"}, ids)
 }
 
+func TestGoRoutesKeptWithoutTypeEvidenceForReceiver(t *testing.T) {
+	routes := func(src string) []string {
+		var ids []string
+		for _, c := range (&HTTPExtractor{}).Extract("a.go", []byte("package a\n\n"+src), nil, nil) {
+			ids = append(ids, c.ID)
+		}
+		return ids
+	}
+
+	t.Run("same field name on an unrelated struct", func(t *testing.T) {
+		assert.Equal(t, []string{"http::DELETE::/kept"}, routes(`type cache struct{ route sync.Map }
+
+func register(s *service) { s.route.Delete("/kept", handler) }`))
+	})
+
+	t.Run("each variable has its own initializer", func(t *testing.T) {
+		for _, body := range []string{
+			`var records, mux = &sync.Map{}, http.NewServeMux()`,
+			`records, mux := &sync.Map{}, http.NewServeMux()`,
+		} {
+			assert.Equal(t, []string{"http::DELETE::/kept"}, routes("func register() {\n\t"+body+`
+	records.Delete("/dropped")
+	mux.Delete("/kept", handler)
+}`), body)
+		}
+		assert.Empty(t, routes(`func f() {
+	var mux, records = http.NewServeMux(), &sync.Map{}
+	records.Delete("/dropped")
+}`))
+	})
+
+	t.Run("reviewer fixture keeps HandleFunc routes", func(t *testing.T) {
+		assert.Len(t, routes(`type cache struct{ route sync.Map }
+
+func register(s *service) {
+	var records, mux = &sync.Map{}, http.NewServeMux()
+	s.route.HandleFunc("/field", handler)
+	mux.HandleFunc("/second", handler)
+	records.Delete("/dropped")
+}`), 2)
+	})
+
+	t.Run("sync.Map field is followed through the receiver type", func(t *testing.T) {
+		assert.Empty(t, routes(`type cache struct{ route sync.Map }
+
+type service struct{ cache *cache }
+
+func (s *service) drop() { s.cache.route.Delete("/dropped") }
+
+func f() {
+	local := &cache{}
+	local.route.Delete("/dropped-too")
+}`))
+	})
+
+	t.Run("type switch alias shadows an outer sync.Map", func(t *testing.T) {
+		assert.Equal(t, []string{"http::DELETE::/kept"}, routes(`var mux sync.Map
+
+func f(v any) {
+	switch mux := v.(type) {
+	case *Router:
+		mux.Delete("/kept", handler)
+	}
+}`))
+	})
+}
+
 func TestGoRoutesDoNotResolveLocalNamesAsConstants(t *testing.T) {
 	g := graph.New()
 	g.AddNode(&graph.Node{ID: "b/b.go::path", Kind: graph.KindConstant, Name: "path", FilePath: "b/b.go"})
