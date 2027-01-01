@@ -23,9 +23,16 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 	if g == nil {
 		return 0
 	}
-	ancestors := javaTypeAncestors(g)
-	if len(ancestors) == 0 {
-		return 0
+	var ancestors map[string]map[string]bool
+	var parents map[string][]string
+	if candidates.direct == nil {
+		ancestors = javaTypeAncestors(g)
+		if len(ancestors) == 0 {
+			return 0
+		}
+	} else {
+		ancestors = make(map[string]map[string]bool)
+		parents = make(map[string][]string)
 	}
 
 	type fanout struct {
@@ -56,9 +63,18 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 				continue
 			}
 		}
-		cands := javaOverrideCandidates(r.cachedFindNodesByNameInRepo(name, r.callerRepoPrefix(e)))
+		repo := r.callerRepoPrefix(e)
+		cands := javaOverrideCandidates(r.cachedFindNodesByNameInRepo(name, repo))
 		if len(cands) < 2 || len(cands) > javaOverrideDispatchCap {
 			continue
+		}
+		if candidates.direct != nil {
+			for _, c := range cands {
+				recv := nodeReceiverType(c)
+				if ancestors[recv] == nil {
+					ancestors[recv] = r.javaDispatchAncestors(recv, parents)
+				}
+			}
 		}
 		if !javaOverridesRelated(cands, ancestors) {
 			continue
@@ -166,6 +182,38 @@ func javaOverridesRelated(cands []*graph.Node, ancestors map[string]map[string]b
 		}
 	}
 	return len(common) > 0
+}
+
+// javaDispatchAncestors follows only the receivers of ambiguous calls on
+// a save. As in javaTypeAncestors, a parent can live in another repository.
+// Cache direct parents (including misses) across receivers, but keep cycle
+// detection local. Method candidates stay in the caller's repository.
+func (r *Resolver) javaDispatchAncestors(receiver string, parents map[string][]string) map[string]bool {
+	seen := map[string]bool{receiver: true}
+	queue := []string{receiver}
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		if _, ok := parents[name]; !ok {
+			parents[name] = nil
+			for _, n := range r.graph.FindNodesByName(name) {
+				if n == nil || n.Language != "java" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) {
+					continue
+				}
+				raw, _ := n.Meta[MetaScopeParentClass].(string)
+				if parent := javaBaseTypeName(raw); parent != "" {
+					parents[name] = append(parents[name], parent)
+				}
+			}
+		}
+		for _, parent := range parents[name] {
+			if !seen[parent] {
+				seen[parent] = true
+				queue = append(queue, parent)
+			}
+		}
+	}
+	return seen
 }
 
 // javaBaseTypeName reduces a possibly package-qualified, generic type reference

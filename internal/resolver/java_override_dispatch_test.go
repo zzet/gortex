@@ -65,3 +65,76 @@ func TestResolveJavaOverrideDispatch(t *testing.T) {
 		assert.NotEqual(t, "unresolved::*.toString", e.To, "no toString call should remain ambiguous after fan-out")
 	}
 }
+
+// Saving one caller must not dispatch calls in another file or connect
+// unrelated receiver types just because their methods share a name.
+func TestJavaOverrideDispatchOnSaveIsFileScoped(t *testing.T) {
+	g := graph.New()
+	for _, name := range []string{"Box", "Bag", "Other"} {
+		f := name + ".java"
+		typ := &graph.Node{ID: f + "::" + name, Kind: graph.KindType, Name: name, FilePath: f, Language: "java"}
+		if name != "Other" {
+			typ.Meta = map[string]any{MetaScopeParentClass: "demo.Shape<T>"}
+		}
+		g.AddNode(typ)
+		for _, method := range []string{"area", "draw"} {
+			if method == "area" && name == "Other" {
+				continue
+			}
+			g.AddNode(&graph.Node{ID: typ.ID + "." + method, Kind: graph.KindMethod, Name: method,
+				FilePath: f, Language: "java", Meta: map[string]any{"receiver": name}})
+		}
+	}
+	for _, f := range []string{"Saved.java", "Untouched.java"} {
+		g.AddNode(&graph.Node{ID: f, Name: f, Kind: graph.KindFile, FilePath: f, Language: "java"})
+		g.AddNode(&graph.Node{ID: f + "::use", Name: "use", Kind: graph.KindMethod, FilePath: f, Language: "java"})
+		for line, name := range []string{"area", "draw"} {
+			g.AddEdge(&graph.Edge{From: f + "::use", To: "unresolved::*." + name, Kind: graph.EdgeCalls,
+				FilePath: f, Line: line + 1})
+		}
+	}
+	New(g).ResolveFilesAndIncoming([]string{"Saved.java"})
+	targets := func(file string) []string {
+		var got []string
+		for _, e := range g.GetOutEdges(file + "::use") {
+			if e.Kind == graph.EdgeCalls {
+				got = append(got, e.To)
+			}
+		}
+		return got
+	}
+	assert.ElementsMatch(t, []string{"Box.java::Box.area", "Bag.java::Bag.area", "unresolved::*.draw"}, targets("Saved.java"))
+	assert.ElementsMatch(t, []string{"unresolved::*.area", "unresolved::*.draw"}, targets("Untouched.java"))
+}
+
+// The full pass sees the parent chain through a different repository.
+// The methods themselves must still belong to the caller's repository.
+func TestJavaOverrideDispatchOnSaveFollowsExternalParent(t *testing.T) {
+	g := graph.New()
+	for _, typ := range []struct{ repo, name, parent string }{
+		{"app", "Box", "Shape"},
+		{"app", "Bag", "Base"},
+		{"lib", "Base", "Shape"},
+	} {
+		file := typ.repo + "/" + typ.name + ".java"
+		id := file + "::" + typ.name
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindType, Name: typ.name, FilePath: file, RepoPrefix: typ.repo,
+			Language: "java", Meta: map[string]any{MetaScopeParentClass: typ.parent}})
+		g.AddNode(&graph.Node{ID: id + ".area", Kind: graph.KindMethod, Name: "area", FilePath: file, RepoPrefix: typ.repo,
+			Language: "java", Meta: map[string]any{"receiver": typ.name}})
+	}
+	const file = "app/Use.java"
+	const from = file + "::use"
+	g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, Name: file, FilePath: file, RepoPrefix: "app", Language: "java"})
+	g.AddNode(&graph.Node{ID: from, Kind: graph.KindMethod, Name: "use", FilePath: file, RepoPrefix: "app", Language: "java"})
+	g.AddEdge(&graph.Edge{From: from, To: "unresolved::*.area", Kind: graph.EdgeCalls, FilePath: file, Line: 2})
+	New(g).ResolveFilesAndIncoming([]string{file})
+	var got []string
+	for _, e := range g.GetOutEdges(from) {
+		if e.Kind == graph.EdgeCalls {
+			assert.True(t, e.IsSpeculative())
+			got = append(got, e.To)
+		}
+	}
+	assert.ElementsMatch(t, []string{"app/Box.java::Box.area", "app/Bag.java::Bag.area"}, got)
+}

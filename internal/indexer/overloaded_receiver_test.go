@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -11,10 +12,16 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/semantic"
+	"github.com/zzet/gortex/internal/semantic/tstypes"
 )
 
 // A call on a receiver whose type is written down reaches the method of that type,
@@ -82,6 +89,163 @@ func TestCallReachesOverloadedMethodOfReceiverType(t *testing.T) {
 				}
 				assert.Equal(t, []string{want}, got, from)
 			}
+		})
+	}
+}
+
+// A save must retain the hidden override links and distinguish overloads
+// even if an argument list changes without moving the call.
+func TestJavaCallerSaveKeepsOverloadsAndOverrideDispatch(t *testing.T) {
+	const catalog = `package shop;
+
+class Amount {
+    static Amount parse(String text) { return null; }
+    static Amount parse(int whole, int part) { return null; }
+    static Amount parse(int whole, int part, int unit) { return null; }
+}
+
+class Shape {
+    int area() { return 0; }
+}
+
+class Box extends Shape {
+    int area() { return 1; }
+}
+
+class Bag extends Shape {
+    int area() { return 2; }
+}
+`
+	const order = `package shop;
+
+import java.util.List;
+
+class Order {
+    void several() {
+        Amount.parse(1, 2);
+        Amount.parse(5, 6, 7);
+    }
+
+    void one() {
+        Amount.parse(1, 2);
+    }
+
+    int areas(List shapes) {
+        var shape = shapes.get(0);
+        return shape.area();
+    }
+}
+`
+	const caller = "shop/Order.java"
+	open := func(t *testing.T, path string) *store_sqlite.Store {
+		t.Helper()
+		store, err := store_sqlite.Open(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		return store
+	}
+	index := func(t *testing.T, store graph.Store, body, declarations string, multiRepo bool) (*MultiIndexer, string) {
+		t.Helper()
+		dir := t.TempDir()
+		writeFileMk(t, filepath.Join(dir, "shop/Catalog.java"), declarations)
+		path := filepath.Join(dir, caller)
+		writeFileMk(t, path, body)
+		cfg := &config.GlobalConfig{}
+		cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+		require.NoError(t, cfg.Save())
+		cm, err := config.NewConfigManager(cfg.ConfigPath())
+		require.NoError(t, err)
+		reg := parser.NewRegistry()
+		languages.RegisterAll(reg)
+		mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+		mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+		mgr.RegisterProvider(tstypes.NewProvider(tstypes.JavaSpec(), zap.NewNop()))
+		mi.SetSemanticManager(mgr)
+		_, err = mi.TrackRepo(config.RepoEntry{Name: "repo", Path: dir})
+		require.NoError(t, err)
+		if multiRepo {
+			sibling := t.TempDir()
+			writeFileMk(t, filepath.Join(sibling, "other/Sibling.java"), "package other; class Sibling {}")
+			_, err = mi.TrackRepo(config.RepoEntry{Name: "other", Path: sibling})
+			require.NoError(t, err)
+		}
+		return mi, path
+	}
+	calls := func(g graph.Store, method string) []string {
+		var out []string
+		for _, e := range g.GetOutEdges("repo/" + caller + "::Order." + method) {
+			if e.Kind == graph.EdgeCalls && !strings.HasSuffix(e.To, ".get") {
+				out = append(out, fmt.Sprintf("%d %s %s %v %v", e.Line, e.To, e.Origin, e.IsSpeculative(), e.Meta["dispatch"]))
+			}
+		}
+		return out
+	}
+	shifted := strings.Replace(order, "package shop;", "package shop;\n", 1)
+	moved := strings.Replace(catalog, "package shop;", "package shop;\n", 1)
+	// several already has a three-argument call to reuse. Changing one
+	// instead would leave no matching key in that method, so the workspace
+	// pass still picks the first overload (#3527).
+	changed := strings.Replace(order, "Amount.parse(1, 2)", "Amount.parse(1, 2, 3)", 1)
+	for _, tc := range []struct {
+		name, before, after, declarations string
+		multiRepo                         bool
+	}{
+		{"insert blank line", order, shifted, catalog, false},
+		{"remove blank line", shifted, order, catalog, false},
+		{"same line, different argument count", order, changed, catalog, false},
+		{"declaration file trailing blank", order, order, catalog + "\n", false},
+		{"move declarations", order, order, moved, false},
+		{"insert blank line with another repo", order, shifted, catalog, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh := open(t, filepath.Join(t.TempDir(), "fresh.sqlite"))
+			index(t, fresh, tc.after, tc.declarations, tc.multiRepo)
+			two, three := "Amount.parse_L5", "Amount.parse_L6"
+			if tc.declarations == moved {
+				two, three = "Amount.parse_L6", "Amount.parse_L7"
+			}
+			several := calls(fresh, "several")
+			require.Len(t, several, 2)
+			require.Contains(t, strings.Join(several, " "), three)
+			if tc.after == changed {
+				for _, row := range several {
+					require.Contains(t, row, three)
+				}
+			} else {
+				require.Contains(t, strings.Join(several, " "), two)
+			}
+			one := calls(fresh, "one")
+			require.Len(t, one, 1)
+			require.Contains(t, one[0], two)
+			areas := calls(fresh, "areas")
+			require.Len(t, areas, 3)
+			for _, row := range areas {
+				require.Contains(t, row, "speculative true override")
+			}
+			check := func(t *testing.T, g graph.Store) {
+				t.Helper()
+				assert.ElementsMatch(t, several, calls(g, "several"), "several")
+				assert.ElementsMatch(t, one, calls(g, "one"), "one")
+				assert.ElementsMatch(t, areas, calls(g, "areas"), "areas")
+			}
+			dbPath := filepath.Join(t.TempDir(), "index.sqlite")
+			t.Run("save", func(t *testing.T) {
+				store := open(t, dbPath)
+				mi, path := index(t, store, tc.before, catalog, tc.multiRepo)
+				if tc.declarations != catalog {
+					path = filepath.Join(filepath.Dir(path), "Catalog.java")
+					bumpMtime(t, path, tc.declarations)
+				} else {
+					bumpMtime(t, path, tc.after)
+				}
+				_, err := mi.IncrementalReindexRepo("repo", []string{path})
+				require.NoError(t, err)
+				check(t, store)
+			})
+			// The subtest has closed the indexer and store. Read the same
+			// database without letting another index pass repair any links.
+			check(t, open(t, dbPath))
 		})
 	}
 }

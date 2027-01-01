@@ -40,3 +40,24 @@ func TestJavaExtractor_SelectorCallNoDuplicateEdge(t *testing.T) {
 	assert.Equal(t, "Dep", rt, "the surviving selector edge must keep its receiver_type")
 	assert.True(t, sawBare, "a true bare call still emits its plain-call edge")
 }
+
+func TestJavaCallArgumentCount(t *testing.T) {
+	src := []byte(`class T {
+    void run() {
+        dep.zero(/* no arguments */);
+        bare(1, // not an argument
+             2);
+        dep.apply((x, y) -> x + y, other(1, 2), this::run);
+    }
+}
+`)
+	result, err := NewJavaExtractor().Extract("T.java", src)
+	require.NoError(t, err)
+	got := make(map[string]any)
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+		got[e.To] = e.Meta["java_arg_count"]
+	}
+	assert.Equal(t, 0, got["unresolved::*.zero"])
+	assert.Equal(t, 2, got["unresolved::*.bare"])
+	assert.Equal(t, 3, got["unresolved::*.apply"])
+}
