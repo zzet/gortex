@@ -3,7 +3,7 @@ package languages
 import sitter "github.com/zzet/gortex/internal/parser/tsitter"
 
 // rubyReceiverShadowedByLocal reports whether name at call is a Ruby local
-// variable or parameter instead of the class_attribute-generated reader.
+// variable, parameter, or pattern binding instead of the class_attribute-generated reader.
 func rubyReceiverShadowedByLocal(call *sitter.Node, name string, src []byte) bool {
 	if call == nil || name == "" {
 		return false
@@ -90,6 +90,11 @@ func rubyBodyBindsLocalBefore(body *sitter.Node, name string, before uint32, src
 			if variable != nil && variable.StartByte() < before && rubyPatternBinds(variable, name, src) {
 				return true
 			}
+		case "in_clause", "match_pattern", "test_pattern":
+			pattern := node.ChildByFieldName("pattern")
+			if pattern != nil && pattern.StartByte() < before && rubyPatternBinds(pattern, name, src) {
+				return true
+			}
 		}
 		for i := 0; i < int(node.NamedChildCount()); i++ {
 			if walk(node.NamedChild(i)) {
@@ -116,7 +121,24 @@ func rubyPatternBinds(node *sitter.Node, name string, src []byte) bool {
 	switch node.Type() {
 	case "identifier":
 		return node.Content(src) == name
-	case "left_assignment_list", "destructured_left_assignment", "rest_assignment", "splat_argument", "exception_variable":
+	case "keyword_pattern":
+		if value := node.ChildByFieldName("value"); value != nil {
+			return rubyPatternBinds(value, name, src)
+		}
+		key := node.ChildByFieldName("key")
+		return key != nil && key.Type() == "hash_key_symbol" && key.Content(src) == name
+	case "as_pattern":
+		if alias := node.ChildByFieldName("name"); alias != nil && alias.Content(src) == name {
+			return true
+		}
+		return rubyPatternBinds(node.ChildByFieldName("value"), name, src)
+	case "variable_reference_pattern", "expression_reference_pattern", "lambda":
+		return false
+	case "splat_parameter", "hash_splat_parameter":
+		param := node.ChildByFieldName("name")
+		return param != nil && param.Content(src) == name
+	case "left_assignment_list", "destructured_left_assignment", "rest_assignment", "splat_argument", "exception_variable",
+		"array_pattern", "find_pattern", "hash_pattern", "parenthesized_pattern", "alternative_pattern", "pattern":
 		for i := 0; i < int(node.NamedChildCount()); i++ {
 			if rubyPatternBinds(node.NamedChild(i), name, src) {
 				return true

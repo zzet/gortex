@@ -583,6 +583,18 @@ class AttributeOwner
     resource.render
   end
 
+  def self.use_case_pattern(payload)
+    case payload
+    in { resource: }
+      resource.render
+    end
+  end
+
+  def self.use_rightward_pattern(payload)
+    payload => { resource: }
+    resource.render
+  end
+
   def self.use_reader
     resource.render
   end
@@ -591,28 +603,22 @@ end
 	}
 }
 
-func rubyClassAttributeRenderLines(files map[string]string) (int, int, int) {
-	localLine, parameterLine, readerLine := 0, 0, 0
+func rubyClassAttributeRenderLines(files map[string]string) []int {
+	var lines []int
 	for i, line := range strings.Split(files["app/models/attribute_owner.rb"], "\n") {
-		if !strings.Contains(line, "resource.render") {
-			continue
-		}
-		switch {
-		case localLine == 0:
-			localLine = i + 1
-		case parameterLine == 0:
-			parameterLine = i + 1
-		case readerLine == 0:
-			readerLine = i + 1
+		if strings.Contains(line, "resource.render") {
+			lines = append(lines, i+1)
 		}
 	}
-	return localLine, parameterLine, readerLine
+	return lines
 }
 
 func TestRubyClassAttributeDefaultReceiverSkipsLocalShadowing(t *testing.T) {
 	const file = "app/models/attribute_owner.rb"
 	files := rubyClassAttributeShadowFiles()
-	localLine, parameterLine, readerLine := rubyClassAttributeRenderLines(files)
+	lines := rubyClassAttributeRenderLines(files)
+	require.Len(t, lines, 5)
+	localLine, parameterLine, caseLine, rightwardLine, readerLine := lines[0], lines[1], lines[2], lines[3], lines[4]
 	g, idx, dir := indexMarkdownFiles(t, "repo", files)
 	prefix := idx.prefixPath(file)
 	callTarget := func(line int) string {
@@ -629,8 +635,12 @@ func TestRubyClassAttributeDefaultReceiverSkipsLocalShadowing(t *testing.T) {
 	check := func(label string) {
 		t.Helper()
 		assert.Equal(t, expected, callTarget(readerLine), label+" reader")
-		assert.Equal(t, "unresolved::*.render", callTarget(localLine), label+" local")
-		assert.Equal(t, "unresolved::*.render", callTarget(parameterLine), label+" parameter")
+		for name, line := range map[string]int{
+			"local": localLine, "parameter": parameterLine,
+			"case pattern": caseLine, "rightward pattern": rightwardLine,
+		} {
+			assert.Equal(t, "unresolved::*.render", callTarget(line), label+" "+name)
+		}
 	}
 	check("fresh")
 	path := filepath.Join(dir, filepath.FromSlash(file))
