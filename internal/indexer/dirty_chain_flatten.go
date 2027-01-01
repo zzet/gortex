@@ -204,6 +204,10 @@ func (c *CheckoutCoordinator) flattenDirtyChainChecked(
 		abandon(err)
 		return dirtyLayerBuild{}, nil, err
 	}
+	if err := c.carryOpenDebt(ctx, oldestFirst, handle); err != nil {
+		abandon(err)
+		return dirtyLayerBuild{}, nil, err
+	}
 	phases.next("publish_finish")
 	if err := publishCopiedGeneration(ctx, generationID, foldPublication, c.store.PreparePayloadGenerationPublication); err != nil {
 		cause := fmt.Errorf("indexer: publish the folded working-tree generation %d: %w", generationID, err)
