@@ -2807,6 +2807,7 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
 	applyProvenFreshness(res, fields)
+	applyHandlerTierVerdict(res, fields)
 	res = mergeFreshnessResultMeta(res, fields)
 	if res != nil && res.Meta != nil {
 		if combined, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {
@@ -2843,6 +2844,13 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 		}
 		for name, value := range fields {
 			rider[name] = value
+		}
+		// The body's top-level complete is the sibling this rider must be
+		// reconciled against; the body is already parsed here.
+		if complete, ok := asObj["complete"].(bool); ok && !complete {
+			if fresh, ok := rider["fresh"].(bool); ok && fresh {
+				rider["complete"] = false
+			}
 		}
 		reconcileFreshnessConsistency(rider)
 		res = syncReconciledFreshnessMeta(res, rider)
