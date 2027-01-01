@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 )
@@ -209,8 +210,17 @@ func (s *Server) loadOrCreateBatchTransaction(ctx context.Context, transactionID
 		}
 		return state, existingBatchTransactionAction(state), nil
 	}
-	if fingerprint == "" {
+	// A failed journal read (or a journal disappearing between lookups)
+	// cannot turn a catalog-only continuation into a new primary edit.
+	if fingerprint == "" || ctx.Value(batchContinuationKey{}) != nil {
 		return nil, "", fmt.Errorf("transaction %q not found", transactionID)
+	}
+	if control := checkoutControlFromContext(ctx); control != nil && checkoutMutationFromContext(ctx) == nil {
+		// This request was let in as a replay of a known transaction, without a
+		// mutation lease. The transaction has since been refused and forgotten,
+		// so running the batch here would write unprotected.
+		return nil, "", errors.New(s.refuseCheckoutMutation(ctx, control.Checkout.CheckoutID, fmt.Errorf(
+			"%w: transaction %q was refused before it wrote; send it again", indexer.ErrCheckoutMutationRouteMoved, transactionID)))
 	}
 	receipt := batchTransactionReceipt{
 		AckMode: string(s.sourceAckPolicy(ctx).mode),
@@ -494,6 +504,23 @@ func batchReceiptCleanupSafe(receipt batchTransactionReceipt) bool {
 	default:
 		return false
 	}
+}
+
+// forgetBatchJournal removes a transaction that wrote nothing, so its ID can be
+// used again. The manifest goes first and durably: it alone decides whether the
+// transaction exists.
+func (s *Server) forgetBatchJournal(receipt batchTransactionReceipt) error {
+	manifest := batchManifestPath(receipt.TransactionID)
+	dir := filepath.Dir(manifest)
+	if err := s.batchDurability().removeFile(manifest); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := s.syncBatchDirectories(dir); err != nil {
+		return err
+	}
+	_ = s.cleanupBatchBackups(receipt)
+	_ = os.Remove(dir)
+	return nil
 }
 
 func (s *Server) cleanupBatchBackups(receipt batchTransactionReceipt) error {

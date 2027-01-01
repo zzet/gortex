@@ -54,9 +54,9 @@ func helper() {}
 
 	eng := query.NewEngine(g)
 	srv := NewServer(eng, g, idx, nil, zap.NewNop(), nil)
-	// An edit answers before its reindex ends. The reindex holds the topology
-	// gate of the whole process, so it must not reach into the next test: one
-	// that waits for the gate in a synctest bubble is reported as a deadlock.
+	// An edit can answer before reindexing or journal settlement finishes.
+	// Drain both so a reindex cannot hold the process-wide topology gate
+	// into a synctest bubble, or a batch write into the next test's journal.
 	t.Cleanup(srv.DrainBackground)
 	srv.RunAnalysis()
 	return srv, dir

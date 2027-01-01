@@ -40,6 +40,9 @@ const (
 	// packages carries a hand-written //line or /*line directive; that
 	// package is added to the roots (not a whole-module load).
 	CompilerScopeReasonLineDirective = "line_directive_outside_scope"
+	// CompilerScopeReasonDirectiveScanIncomplete: the pass could not rule
+	// out additional roots with line directives; load the whole module.
+	CompilerScopeReasonDirectiveScanIncomplete = "line_directive_scan_incomplete"
 	// CompilerScopeReasonScopedThenFull: the handle-rooted load failed or
 	// missed a root while its context was still live; the pass retried once
 	// with a whole-module load.

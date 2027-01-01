@@ -109,20 +109,18 @@ func TestAcknowledgementBatchMoveDeleteCountsForwardCallsOnly(t *testing.T) {
 	deleted := writeAtomicBatchFixture(t, dir, "delete.txt", "delete me\n")
 	destination := filepath.Join(dir, "destination.txt")
 	var a *editAcknowledgement
-	h := s.boundToolHandler(func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	h := s.boundToolHandler(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		a = editAcknowledgementFrom(ctx, s)
-		receipt, err := s.runBatchTransaction(ctx, []batchEditItem{
-			atomicFileMove(source, destination, testSHA256("move me\n")),
-			atomicFileDelete(deleted, testSHA256("delete me\n")),
-		}, "ack-move-delete")
-		if err != nil {
-			return nil, err
-		}
-		return mcp.NewToolResultJSON(receipt)
+		return s.handleAtomicBatchEdit(ctx, req)
 	})
-	result, err := h(t.Context(), editOperationRequest("batch_edit", ""))
+	req := editOperationRequest("batch_edit", "")
+	req.Params.Arguments = map[string]any{"transaction_id": "ack-move-delete", "edits": []batchEditItem{
+		atomicFileMove(source, destination, testSHA256("move me\n")),
+		atomicFileDelete(deleted, testSHA256("delete me\n")),
+	}}
+	result, err := h(t.Context(), req)
 	require.NoError(t, err)
-	require.False(t, result.IsError)
+	require.False(t, result.IsError, "%v", result.Content)
 	require.NoFileExists(t, source)
 	require.NoFileExists(t, deleted)
 	require.Equal(t, "move me\n", readAtomicBatchFixture(t, destination))

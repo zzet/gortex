@@ -16,6 +16,8 @@ func callBatchEdit(t *testing.T, srv *Server, args map[string]any) *mcplib.CallT
 	t.Helper()
 	if os.Getenv(batchTransactionDirEnv) == "" {
 		t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+		// A delayed settler must not publish into the next test's journal root.
+		t.Cleanup(srv.DrainBackground)
 	}
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = "batch_edit"

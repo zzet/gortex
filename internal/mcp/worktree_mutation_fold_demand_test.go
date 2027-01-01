@@ -92,7 +92,8 @@ func seedMutationFoldCap(t *testing.T, f *realCheckoutMutationFixture) store_sql
 	return route
 }
 
-// The second default edit waits on the first edit's real withdrawn route.
+// A graph-dependent batch selected by the default CWD waits on the first
+// edit's real withdrawn route.
 // That publication must copy/verify the actual chain at the physical cap, not
 // succeed by timing out its fold and rebuilding direct. On the original
 // wrapper, the second edit's ordinary announcement refuses that inline Begin.
@@ -137,11 +138,7 @@ func TestDefaultWorktreeMutationWaitingForRouteDoesNotBlockRequiredFold(t *testi
 	f.srv.lifecycle = fresh
 	require.NoError(t, fresh.RegisterRepositoryOwner(context.Background(), capped.GraphID))
 	require.True(t, fresh.ActivateCheckout(f.checkoutID, "static-fold-cap-regression"))
-	checkout, found, err := f.store.Catalog().GetCheckout(context.Background(), f.checkoutID)
-	require.NoError(t, err)
-	require.True(t, found)
-	require.Eventually(t, func() bool { return fresh.LiveCoordinators(checkout.FamilyID) > 0 }, 20*time.Second, time.Millisecond,
-		"the fresh lifecycle must own the persisted accepted route")
+	awaitPhysicalBatchCoordinator(t, f)
 	ctx := context.Background()
 	catalog := f.store.Catalog()
 	route := func() store_sqlite.CheckoutRoute {
@@ -206,7 +203,8 @@ func TestDefaultWorktreeMutationWaitingForRouteDoesNotBlockRequiredFold(t *testi
 		defer close(secondFinished)
 		req := mcplib.CallToolRequest{}
 		req.Params.Name, req.Params.Arguments = "edit", map[string]any{
-			"operation": "batch",
+			"operation":        "batch",
+			"require_complete": true,
 			"changes": []any{
 				map[string]any{
 					"op":         "edit_file",

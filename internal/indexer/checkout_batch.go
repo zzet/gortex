@@ -244,7 +244,7 @@ func (l *CheckoutLifecycle) beginPhysicalBatch(ctx context.Context, id, root, in
 	if l == nil || l.catalog == nil {
 		return nil, ErrCheckoutRefreshStopped
 	}
-	m, err := l.beginCheckoutPhysicalMutation(ctx, id, root, incarnation, true)
+	m, err := l.beginCheckoutPhysicalMutation(ctx, id, root, incarnation, true, expected != nil)
 	if err != nil {
 		return nil, physicalBatchAdmissionError(err)
 	}

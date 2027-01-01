@@ -156,6 +156,21 @@ func TestPhysicalBatchRefusesUnrepresentableTargets(t *testing.T) {
 	}
 }
 
+// Run cancellation hooks synchronously: the transport normally returns on
+// cancellation while its handler continues the non-cancellable commit.
+func callCancellableBatch(t *testing.T, f *realCheckoutMutationFixture, ctx context.Context, changes []any) map[string]any {
+	t.Helper()
+	f.srv.ToolCallTimeout = -1
+	req := mcplib.CallToolRequest{}
+	req.Params.Name, req.Params.Arguments = "edit", worktreeBatchArgs(changes, physicalTestID)
+	tool := f.srv.mcpServer.GetTool("edit")
+	require.NotNil(t, tool)
+	ctx = WithSessionCWD(WithSessionID(ctx, "physical-cancel"), f.worktree)
+	result, err := tool.Handler(ctx, req)
+	require.NoError(t, err)
+	return lifecycleResultPayload(t, result)
+}
+
 func TestPhysicalBatchPostCommitCancellationAndRollback(t *testing.T) {
 	for _, failure := range []bool{false, true} {
 		label := "cancel"
@@ -165,8 +180,7 @@ func TestPhysicalBatchPostCommitCancellationAndRollback(t *testing.T) {
 		t.Run(label, func(t *testing.T) {
 			f := newWorktreeBatchFixture(t)
 			defer freezePhysicalBatchRoute(t, f, "active")()
-			ctx, _ := physicalBatchSelection(t, f)
-			ctx, cancel := context.WithCancel(ctx)
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var written, restored int
 			failed := false
@@ -188,16 +202,17 @@ func TestPhysicalBatchPostCommitCancellationAndRollback(t *testing.T) {
 					return syncBatchDirectory(dir)
 				},
 			}
-			result := runPhysicalChanges(t, f, ctx, worktreeBatchChanges("New"))
+			result := callCancellableBatch(t, f, ctx, worktreeBatchChanges("New"))
 			require.Equal(t, 2, written)
+			requireNoPhysicalStages(t, f.worktree)
 			if failure {
 				require.True(t, failed)
-				require.Equal(t, "rolled_back", result.DiskStatus, "%+v", result)
+				require.Equal(t, "rolled_back", result["disk_status"], "%+v", result)
 				require.Equal(t, 2, restored)
 				requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
 				requireWorktreeBatchFile(t, f.worktree, "caller.go", "package repo\n\nfunc CallerNew() { New() }\n", 0o640)
 			} else {
-				require.Equal(t, "committed", result.DiskStatus, "%+v", result)
+				require.Equal(t, "committed", result["disk_status"], "%+v", result)
 				require.Zero(t, restored)
 				requireWorktreeBatchFile(t, f.worktree, "edit.go", "package repo\n\nfunc BatchChanged() {}\n", 0o600)
 			}

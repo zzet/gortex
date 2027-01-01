@@ -226,6 +226,10 @@ type warmupRegistry struct {
 	// module directory (see beginCompilerLoad).
 	loads    map[string]int
 	lastLoad map[string]time.Time
+	// One opportunistic listing per provider. The slot is released by its
+	// owner after the Go command drains, not when preemption is requested.
+	demandDir    string
+	demandCancel context.CancelFunc
 	// relistCancel preempts the running export relist of a module
 	// directory (see typecheck_relist.go); relists tracks the running ones.
 	relistCancel map[string]context.CancelFunc
@@ -494,6 +498,9 @@ func (p *Provider) beginCompilerLoad(dir string) func() {
 		r.loads = map[string]int{}
 	}
 	r.loads[dir]++
+	if r.demandDir == dir && r.demandCancel != nil {
+		r.demandCancel()
+	}
 	for _, e := range r.entries {
 		if e.cancel != nil && filepath.Clean(e.loadDir) == dir {
 			e.cancel()
@@ -530,7 +537,7 @@ func (p *Provider) beginCompilerLoad(dir string) func() {
 // holds r.mu.
 func (r *warmupRegistry) loadWaitLocked(dir string) time.Duration {
 	dir = filepath.Clean(dir)
-	if r.loads[dir] > 0 {
+	if r.loads[dir] > 0 || (r.demandCancel != nil && r.demandDir == dir) {
 		return r.quietPeriod()
 	}
 	if since := time.Since(r.lastLoad[dir]); since < r.quietPeriod() {
@@ -1486,6 +1493,9 @@ func (p *Provider) stopWarmups() {
 	r.mu.Lock()
 	if r.ctx == nil {
 		r.ctx, r.stop = context.WithCancel(context.Background())
+	}
+	if r.demandCancel != nil {
+		r.demandCancel()
 	}
 	stop := r.stop
 	r.mu.Unlock()

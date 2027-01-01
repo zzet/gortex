@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -98,6 +99,8 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 	// independently, including on the fast path where HEAD itself did not move.
 	root := pathkey.CanonicalExistingRoot(checkout.RootPath)
 	var dirs gitstate.FamilyMarker
+	var combinedHead gitstate.HEADState
+	combinedHeadReady := false
 	if previous != nil && previous.byValue {
 		// With no reliable change stamps (notably on Windows), reconfirm
 		// the live HEAD and ref bytes instead of spawning Git per rename.
@@ -107,9 +110,16 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 		lease.byValue = dirs.ConfirmsPinnedHead(pinned.HeadRef, pinned.HeadCommit)
 	}
 	if !lease.byValue {
-		dirs, err = gitstate.ResolveFamilyMarker(ctx, root)
-		if err != nil {
-			return lease, physicalBatchWitnessError(ctx, err)
+		// Windows has no change stamps and rechecks HEAD with a second Git
+		// sample, so the first one can share the marker's process.
+		if runtime.GOOS == "windows" {
+			dirs, combinedHead, combinedHeadReady = gitstate.ResolveFamilyMarkerAndHead(ctx, root)
+		}
+		if !combinedHeadReady {
+			dirs, err = gitstate.ResolveFamilyMarker(ctx, root)
+			if err != nil {
+				return lease, physicalBatchWitnessError(ctx, err)
+			}
 		}
 	}
 	if dirs.AdminName != checkout.AdminName || !sameMutationRoot(root, dirs.Root) || !sameMutationRoot(checkout.GitDir, dirs.GitDir) || !sameMutationRoot(family.CommonDirIdentity, dirs.CommonDir) {
@@ -118,6 +128,8 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 	p := &lease.proof
 	p.CheckoutID, p.Incarnation, p.Root = checkout.CheckoutID, checkout.Incarnation, root
 	p.FamilyID, p.AdminName = checkout.FamilyID, checkout.AdminName
+	// Re-resolve by-value witnesses too: a parent symlink can change the
+	// canonical paths a recovered lease will compare without changing file IDs.
 	p.GitDir, p.CommonDir = pathkey.CanonicalExistingRoot(dirs.GitDir), pathkey.CanonicalExistingRoot(dirs.CommonDir)
 	if err := p.readAdministration(rootInfo); err != nil {
 		return lease, physicalBatchWitnessError(ctx, err)
@@ -132,9 +144,14 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 		return lease, ctx.Err()
 	}
 	lease.head = dirs.CaptureHeadEvidence()
-	head, err := gitstate.SampleHEAD(ctx, root)
-	if err != nil {
-		return lease, physicalBatchWitnessError(ctx, err)
+	head := combinedHead
+	if !combinedHeadReady || lease.head.Usable() {
+		// A usable stamp proves only samples taken after it, and nothing
+		// samples HEAD again below.
+		head, err = gitstate.SampleHEAD(ctx, root)
+		if err != nil {
+			return lease, physicalBatchWitnessError(ctx, err)
+		}
 	}
 	if !lease.head.Usable() {
 		again, err := gitstate.SampleHEAD(ctx, root)
@@ -142,7 +159,9 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 			return lease, physicalBatchWitnessError(ctx, err)
 		}
 		if again != head {
-			return lease, fmt.Errorf("%w: inconsistent HEAD samples", ErrPhysicalBatchConflict)
+			// A cancelled Git call leaves a sample incomplete. That says
+			// nothing about HEAD, and a conflict would be permanent.
+			return lease, physicalBatchWitnessError(ctx, errors.New("inconsistent HEAD samples"))
 		}
 	}
 	// Never cache a tree sampled under replacement semantics: even removing
