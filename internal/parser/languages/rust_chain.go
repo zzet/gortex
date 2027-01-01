@@ -187,10 +187,12 @@ type rustReceiverKey struct {
 }
 
 type rustReceiverBindings struct {
-	params   map[string]string
-	fallible map[string]string
-	locals   map[rustReceiverKey][]*rustDeferredLet
-	src      []byte
+	params       map[string]string
+	fallible     map[string]string
+	locals       map[rustReceiverKey][]*rustDeferredLet
+	src          []byte
+	moduleConsts map[uint32]map[string]string
+	blockConsts  map[rustVariantByteRange]map[string]*sitter.Node
 }
 
 // A pattern shadows an outer binding only in the successful branch or
@@ -281,10 +283,56 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 				return "", "", site
 			}
 		case "function_item":
-			return b.params[name], "", site
+			if typ, ok := b.params[name]; ok {
+				return typ, "", site
+			}
+			return b.moduleConstType(site, name), "", site
 		}
 	}
 	return "", "", site
+}
+
+// moduleConstType supplies receiver evidence only for a written const/static
+// declaration in the callee's own module. Local bindings and local items
+// take precedence; imported and conditional duplicate declarations stay open.
+func (b rustReceiverBindings) moduleConstType(site *sitter.Node, name string) string {
+	if name == "" {
+		return ""
+	}
+	module := rustModuleBody(site)
+	if module == nil {
+		return ""
+	}
+	key := module.StartByte()
+	decls, ok := b.moduleConsts[key]
+	if !ok {
+		decls = make(map[string]string)
+		for item := range module.NamedChildren() {
+			if item.Type() != "const_item" && item.Type() != "static_item" {
+				continue
+			}
+			nm := item.ChildByFieldName("name")
+			if nm == nil {
+				continue
+			}
+			id := nm.Content(b.src)
+			if _, duplicate := decls[id]; duplicate {
+				decls[id] = ""
+				continue
+			}
+			decls[id] = ""
+			if ty := item.ChildByFieldName("type"); ty != nil {
+				decls[id] = rustReceiverType(ty.Content(b.src))
+			}
+		}
+		b.moduleConsts[key] = decls
+	}
+	typ := decls[name]
+	if typ == "" || rustCallHasLocalBinding(site, name, b.src) ||
+		rustBlockLocalConstDecl(site, name, b.src, b.blockConsts) != nil {
+		return ""
+	}
+	return typ
 }
 
 func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
