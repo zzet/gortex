@@ -34,7 +34,8 @@ func TestSaveKeepsForeignImports(t *testing.T) {
 		file, text, added string
 		lib               []string // path, text, ...
 		workspace         string   // of the library, if not the application's
-		want              string   // target after the save
+		deps              []config.CrossWorkspaceDep
+		want              string // target after the save
 	}{
 		"package": {
 			file:  "main.go",
@@ -77,15 +78,32 @@ func TestSaveKeepsForeignImports(t *testing.T) {
 			added:     "\nfunc Later() {}\n",
 			lib:       []string{"go.mod", "module example.org/lib\n", "names/names.go", "package names\n\nfunc All() {}\n"},
 			workspace: "other",
+			want:      "external::example.org/lib/names",
+		},
+		"another workspace, declared dependency": {
+			file:      "main.go",
+			text:      "package app\n\nimport \"example.org/lib/names\"\n\nfunc Use() { names.All() }\n",
+			added:     "\nfunc Later() {}\n",
+			lib:       []string{"go.mod", "module example.org/lib\n", "names/names.go", "package names\n\nfunc All() {}\n"},
+			workspace: "other",
+			deps:      []config.CrossWorkspaceDep{{Workspace: "other", Modules: []string{"example.org/lib"}}},
 			want:      "lib/names/names.go",
 		},
-		"another workspace, other name": {
+		"another workspace, no go.mod": {
 			file:      "main.go",
-			text:      "package app\n\nimport \"example.org/renamed/names\"\n\nfunc Use() { names.All() }\n",
+			text:      "package app\n\nimport \"example.org/lib/names\"\n\nfunc Use() { names.All() }\n",
 			added:     "\nfunc Later() {}\n",
-			lib:       []string{"go.mod", "module example.org/renamed\n", "names/names.go", "package names\n\nfunc All() {}\n"},
+			lib:       []string{"names/names.go", "package names\n\nfunc All() {}\n"},
 			workspace: "other",
-			want:      "external::example.org/renamed/names",
+			want:      "external::example.org/lib/names",
+		},
+		"TypeScript, another workspace": {
+			file:      "main.ts",
+			text:      "import { all } from 'lib/names';\n\nexport function first() { all(); }\n",
+			added:     "\nexport function later() { all(); }\n",
+			lib:       []string{"names/index.ts", "export function all() {}\n"},
+			workspace: "other",
+			want:      "external::lib/names",
 		},
 		"TypeScript": {
 			file:  "main.ts",
@@ -103,7 +121,7 @@ func TestSaveKeepsForeignImports(t *testing.T) {
 			for i := 0; i < len(tc.lib); i += 2 {
 				writeFileMk(t, filepath.Join(lib, tc.lib[i]), tc.lib[i+1])
 			}
-			repos := []config.RepoEntry{{Name: "app", Path: app, Workspace: "shared"}, {Name: "lib", Path: lib, Workspace: cmp.Or(tc.workspace, "shared")}}
+			repos := []config.RepoEntry{{Name: "app", Path: app, Workspace: "shared", CrossWorkspaceDeps: tc.deps}, {Name: "lib", Path: lib, Workspace: cmp.Or(tc.workspace, "shared")}}
 			mi, store := ambiguousCallIndexer(t, repos...)
 			id := "app/" + tc.file
 			t.Logf("index: %v", importRows(store, id))

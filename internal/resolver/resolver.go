@@ -6691,7 +6691,8 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		if goImport != nil && !goImport.admits(file) {
 			return
 		}
-		if !crossRepoFound && dirMatchesImport(filePathDir(file.FilePath), bareMod) {
+		if !crossRepoFound && dirMatchesImport(filePathDir(file.FilePath), bareMod) &&
+			crossWorkspaceEligible(r.crossWorkspaceLookup, callerWorkspace, fileCandidateWorkspaceID(file), bareMod) {
 			crossRepoFile, crossRepoFound = file, true
 		}
 	}
