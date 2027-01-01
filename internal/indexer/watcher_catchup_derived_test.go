@@ -286,10 +286,9 @@ func Wire() {
 	}
 }
 
-// A file can have several functions of one name, and which of them a value is
-// linked to depends on the order of the rows: the store's isn't the one of the
-// index in memory. So a save must keep the choice it finds, also when the saves
-// of several files join, unless one of them changed the functions of that name.
+// A file can have several functions of one name, and a value is linked to the one
+// that its name means on that line. A save must not move the link, also when the
+// saves of several files join, unless one of them changed the functions of that name.
 func TestFunctionValuesKeepTheirTargetWhenSavesJoin(t *testing.T) {
 	const view = "import { list } from './list'\nexport interface Options {\n  remove(el: any): void\n  add(el: any): void\n}\n\nfunction use(f: any) {}\n\nexport function move(el: any) {\n" +
 		"  const remove = () => {\n    el.x = 1\n  }\n  use(remove)\n  const add = () => {\n    el.x = list()\n  }\n  use(add)\n}\n"
@@ -335,14 +334,11 @@ func TestFunctionValuesKeepTheirTargetWhenSavesJoin(t *testing.T) {
 				}
 				return out
 			}
-			// The index in memory can take the function in move.
+			// Each value means the function in move, not the member of Options.
 			chosen := 0
 			for _, edge := range f.store.AllEdges() {
-				target, member, ok := strings.Cut(edge.To, "::Options.")
-				if ok && edge.Meta["via"] == "callback_registration" && strings.HasSuffix(edge.From, "::move") {
-					require.True(t, f.store.RemoveEdge(edge.From, edge.To, edge.Kind))
-					edge.To = target + "::" + member
-					f.store.AddEdge(edge)
+				if edge.Meta["via"] == "callback_registration" && strings.HasSuffix(edge.From, "::move") {
+					require.NotContains(t, edge.To, "::Options.")
 					chosen++
 				}
 			}

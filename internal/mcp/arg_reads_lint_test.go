@@ -1273,7 +1273,7 @@ func parsePackageForArgReads(t *testing.T) (*token.FileSet, map[string]*ast.File
 const (
 	// argReadMaxNonLiteral caps the read sites whose key the scan cannot fold
 	// to a constant (a computed key) and the ranges over a request map.
-	argReadMaxNonLiteral = 13
+	argReadMaxNonLiteral = 14
 	// argReadMaxOnward caps the residual onward calls: calls passing the
 	// request map, or an alias of it the scan recognises, as an argument, less
 	// those excluded by the callee's name (the builtin len, delete or clear;

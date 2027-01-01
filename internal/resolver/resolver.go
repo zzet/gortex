@@ -6964,9 +6964,6 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		r.resolveCppQualifiedCall(e, candidates, stats)
 		return
 	}
-	if r.resolveCppTemporaryCall(e, candidates, stats) {
-		return
-	}
 
 	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID

@@ -329,6 +329,7 @@ func (b *reparsePendingEnrichmentBatch) recordCatchupErr(err error) {
 }
 
 type reparsePendingEnrichmentBatch struct {
+	manifests map[string]*manifestSave
 	// overtaken and bodyOvertaken serve a point attempt whose file changed
 	// again before its version check (incrementalPathMode.overtaken).
 	overtaken     func() bool
