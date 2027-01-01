@@ -110,7 +110,7 @@ func (r *RelationRead) Validate(ctx context.Context, pin *graphview.BasePin) err
 		}
 		if w.matchesRelations(ctx, idx, r.start) {
 			if len(r.delta) != 0 && pin.ValidateAcceptedCurrent() == nil {
-				w.relations.publish(idx, source, r.start, r.base.inventory)
+				w.relations.recordCertificate(idx, source, r.start, r.base.inventory)
 			}
 			return ctx.Err()
 		}
@@ -147,7 +147,7 @@ func (r *RelationRead) Validate(ctx context.Context, pin *graphview.BasePin) err
 	if err := pin.ValidateAcceptedCurrent(); err != nil {
 		return err
 	}
-	w.relations.publish(idx, source, start, inventory)
+	w.relations.recordCertificate(idx, source, start, inventory)
 	return ctx.Err()
 }
 

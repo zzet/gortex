@@ -393,7 +393,7 @@ func (c *repositoryMutationCoordinator) drain() {
 				}
 				result, err := modeExecutor(paths, mode)
 				// Only accepted files announce a change, even on a partial pass.
-				publication.publish()
+				publication.publishAcceptedChanges()
 				return result, err
 			}
 		}

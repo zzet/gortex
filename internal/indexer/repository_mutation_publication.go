@@ -106,7 +106,7 @@ func (p *reconcilePublication) captureChunk(graphPaths []string, stages []*incre
 
 // Publish history and freeze callback data before releasing the lane. The
 // point classifier needs this file's disposition, not batch-wide counters.
-func (p *reconcilePublication) publish() {
+func (p *reconcilePublication) publishAcceptedChanges() {
 	if p == nil || len(p.files) == 0 {
 		return
 	}

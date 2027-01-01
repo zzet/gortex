@@ -107,7 +107,7 @@ func (j *relationJournal) advance(from, to graphview.BaseSourceStamp, rel string
 	j.recordLocked(rel, true)
 }
 
-func (j *relationJournal) publish(idx *Indexer, source graphview.BaseSourceStamp, stamp relationWatchStamp, inventory *relationInventory) {
+func (j *relationJournal) recordCertificate(idx *Indexer, source graphview.BaseSourceStamp, stamp relationWatchStamp, inventory *relationInventory) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	// Arm before checking the counter, paired with lockEvent's second load.

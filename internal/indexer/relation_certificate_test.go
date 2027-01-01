@@ -129,7 +129,7 @@ func TestRelationJournalRejectsIncompleteEvidence(t *testing.T) {
 	var j relationJournal
 	var stamp relationWatchStamp
 	var key relationFlightKey
-	j.publish(idx, key.source, stamp, &relationInventory{directories: map[string]struct{}{"pkg": {}}})
+	j.recordCertificate(idx, key.source, stamp, &relationInventory{directories: map[string]struct{}{"pkg": {}}})
 	j.record("caller.go")
 	stamp.events++
 	base, paths, refresh := j.plan(idx, key.source, stamp)
@@ -143,7 +143,7 @@ func TestRelationJournalRejectsIncompleteEvidence(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		j.directoryChanged()
 		stamp.events++
-		j.publish(idx, key.source, stamp, nil)
+		j.recordCertificate(idx, key.source, stamp, nil)
 		base, _, _ = j.plan(idx, key.source, stamp)
 		require.Nil(t, base, "a full scan cannot prove a new directory acquired its inotify watch")
 	}
