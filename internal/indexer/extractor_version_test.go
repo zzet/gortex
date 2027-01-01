@@ -537,6 +537,21 @@ func TestNixExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestMojoExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewMojoExtractor().Extensions() {
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "mojo" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|mojo@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "mojo")); !reflect.DeepEqual(got, []string{"mojo"}) {
+		t.Fatalf("an index without a mojo version must restage mojo only: got %v", got)
+	}
+}
+
 func TestAssemblyExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for _, ext := range languages.NewAssemblyExtractor().Extensions() {
 		if ext == ".inc" {

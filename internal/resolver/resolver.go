@@ -6894,7 +6894,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	onValue := rustCallOnValue(e)
 	foreign := func(n *graph.Node) bool {
-		return !r.bareGoNameMeans(e, funcName, callerGoPkg, n) || onValue && n.Kind == graph.KindFunction
+		return !r.bareGoNameMeans(e, funcName, callerGoPkg, n) || onValue && n.Kind == graph.KindFunction ||
+			mojoLocalElsewhere(e, n)
 	}
 	if slices.ContainsFunc(candidates, foreign) {
 		candidates = slices.DeleteFunc(slices.Clone(candidates), foreign)

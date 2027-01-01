@@ -2632,6 +2632,9 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	if rustCallOnValue(e) {
 		candidates = slices.DeleteFunc(slices.Clone(candidates), func(n *graph.Node) bool { return n.Kind == graph.KindFunction })
 	}
+	if elsewhere := func(n *graph.Node) bool { return mojoLocalElsewhere(e, n) }; slices.ContainsFunc(candidates, elsewhere) {
+		candidates = slices.DeleteFunc(slices.Clone(candidates), elsewhere)
+	}
 	if len(candidates) == 0 {
 		stats.Unresolved++
 		return
