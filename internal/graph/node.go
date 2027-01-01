@@ -400,7 +400,13 @@ const (
 // (`from .impl import *`) is recorded under PyReexportStar: the names it
 // binds aren't known at extraction.
 const (
-	PyReexportsMeta          = "py_reexports"
+	PyReexportsMeta = "py_reexports"
+	// PyBlockEndMeta is the last line of the branch or loop body in which a function
+	// is defined: after it, the definition may not have run. Without it, the
+	// definition always runs with the code around it. PyLoopStartMeta is the first
+	// line of the outermost loop around the definition in its function.
+	PyBlockEndMeta           = "py_block_end"
+	PyLoopStartMeta          = "py_loop_start"
 	PyRelativeReexportSource = "./"
 	PyReexportStar           = "*"
 )

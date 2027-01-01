@@ -715,31 +715,33 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		generation uint64
 	}
 	states := make(map[string]pathState)
+	// Test reader ownership before scanning pending bytes for a target
+	// name. A narrowed BASE cannot read a sibling; AUTO still covers it.
+	base := baseNarrowedRepoPrefix(requestViewFromContext(ctx))
 	scopedKey := func(path string) (string, bool) {
-		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, path), prefix+"/") {
-				return "", false
-			}
-		}
-		if len(ids)+len(files) > 0 && !inScope(path) {
+		key := s.repoRelativeForRequest(ctx, path)
+		if base != "" && !strings.HasPrefix(key, base+"/") || len(ids)+len(files) > 0 && !inScope(path) {
 			return "", false
 		}
-		if scope == "file" && s.hasRequestProjectionFact(ctx, path) {
-			return "", false
-		}
-		return s.repoRelativeForRequest(ctx, path), true
+		return key, true
 	}
-	put := func(path, state string, generation uint64) {
+	unprojectedKey := func(path string) (string, bool) {
 		key, ok := scopedKey(path)
+		return key, ok && (scope != "file" || !s.hasRequestProjectionFact(ctx, path))
+	}
+	put := func(path, state string, generation uint64) bool {
+		key, ok := unprojectedKey(path)
 		if !ok {
-			return
+			return false
 		}
 		if prior, exists := states[key]; !exists || generation >= prior.generation {
 			states[key] = pathState{state, generation}
+			return true
 		}
+		return false
 	}
 	putReconcile := func(path, state string) {
-		if key, ok := scopedKey(path); ok {
+		if key, ok := unprojectedKey(path); ok {
 			prior := states[key]
 			if prior.state != "failed" {
 				states[key] = pathState{state, prior.generation}
@@ -754,13 +756,8 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 	}
 	for file, reason := range deferredFiles {
 		if reason == "watcher_unavailable" {
-			if len(ids)+len(files) > 0 && !inScope(file) {
+			if _, ok := scopedKey(file); !ok {
 				continue
-			}
-			if len(ids)+len(files) == 0 {
-				if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
-					continue
-				}
 			}
 			label.backgroundMissing = true
 			put(file, "pending", 0)
@@ -772,15 +769,10 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		}
 	}
 	for _, file := range storeBusyFiles {
-		if len(ids)+len(files) > 0 && !inScope(file) {
+		key, ok := scopedKey(file)
+		if !ok {
 			continue
 		}
-		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
-				continue
-			}
-		}
-		key := s.repoRelativeForRequest(ctx, file)
 		prior := states[key]
 		if prior.state != "failed" {
 			states[key] = pathState{"pending", prior.generation}
@@ -801,8 +793,11 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		} else if at.IsZero() || scope == "derived" && tiers.Partial {
 			state = "pending"
 		}
-		if state != "" {
-			put(path, state, tiers.Generation)
+		if state == "" || !put(path, state, tiers.Generation) {
+			return
+		}
+		if state == "pending" && scope == "relations" && label.changed == nil {
+			label.changed = tiers.RelationsChanged
 		}
 	}
 	if len(snapshots) > 0 {
@@ -1109,6 +1104,15 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 		}
 		for _, id := range ids {
 			file := graph.IDFile(id)
+			if file == "" {
+				// A partial file impact can walk a bound file node. Its ID
+				// is the path itself, not a path::symbol handle.
+				if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil {
+					if node := s.readerFor(ctx).GetNode(id); node != nil && node.Kind == graph.KindFile {
+						file = node.FilePath
+					}
+				}
+			}
 			if file == "" || !inScope(file) {
 				return label
 			}
@@ -1216,6 +1220,10 @@ func (s *Server) canonicalFreshnessPrefixes(ctx context.Context) []string {
 // Whether the answer can carry the label (compact text cannot) is decided
 // where the label is claimed: compact is not an option of every tool.
 func (s *Server) captureExplicitFreshness(ctx context.Context, req mcp.CallToolRequest) (context.Context, func()) {
+	// A nested facade must not reset the beginning of a strict read.
+	if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil && ctx.Value(explicitFreshnessPinKey{}) != nil {
+		return ctx, nil
+	}
 	if !requestBoolArg(&req, requireFreshArgName) || s.materializer == nil || s.materializer.Leases == nil || s.multiIndexer == nil {
 		return ctx, nil
 	}
@@ -1846,11 +1854,14 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 				return rebuildTextResult(res, string(encoded))
 			}
 			return mcp.NewToolResultError("freshness exceeds max_bytes")
-		} else if key := offsetCursorListKey(ctx, req); key != "" {
+		} else if key := offsetCursorListKey(ctx, req, fields); key != "" {
 			// Step 2: offset-paginated tools reuse the unified prefix fitter so next_cursor stays exact.
 			reserve := tokenBudgetDecorationReserve(req)
 			decorate := reserve == 0 || reserve < budget
 			fitted, _ := fitOffsetPaginatedPayload(ctx, fields, req, key, decodeCursor(req.GetString("cursor", "")), budget, nil, decorate, false)
+			if needed, empty := emptiedRoutesPage(fields, fitted, false); empty {
+				return responseBudgetError(needed, budget)
+			}
 			if encoded, err := json.Marshal(fitted); err == nil && len(encoded) <= budget {
 				return rebuildTextResult(res, string(encoded))
 			}
@@ -1978,7 +1989,7 @@ var keptWhenDroppingFields = map[string]bool{
 // that also moves the cursor.
 func hasCursorPaging(ctx context.Context, req mcp.CallToolRequest, fields map[string]any) bool {
 	_, hasNext := fields["next_cursor"]
-	return hasNext || req.Params.Name == "diff_context" || offsetCursorListKey(ctx, req) != ""
+	return hasNext || req.Params.Name == "diff_context" || offsetCursorListKey(ctx, req, fields) != ""
 }
 
 // dropLargestFields removes the largest top-level values until the object
@@ -2135,6 +2146,7 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 			hook()
 		}
 		select {
+		case <-label.changed:
 		case <-ticker.C:
 		case <-ctx.Done():
 			return end(label)

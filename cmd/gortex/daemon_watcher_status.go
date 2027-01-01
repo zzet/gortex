@@ -25,6 +25,7 @@ func applyWatcherStatus(st *daemon.StatusResponse, statuses map[string]indexer.R
 		r.WatcherNextRetryUnix = 0
 
 		ws, ok := statuses[r.Prefix]
+		r.StrictRelationFallbackReason = ws.StrictRelationFallbackReason
 		if !ok {
 			continue
 		}
@@ -46,10 +47,8 @@ func applyWatcherStatus(st *daemon.StatusResponse, statuses map[string]indexer.R
 	}
 }
 
-// renderWatcherFallbackWarning prints a remediation/status block under the
-// tracked-repos table when one or more repositories have fallen back to the
-// adaptive poller or failed to start a watcher. Prints nothing when every
-// watcher is live.
+// renderWatcherFallbackWarning reports strict-read full checks separately
+// from adaptive poller fallback and watcher startup failures.
 func renderWatcherFallbackWarning(w io.Writer, rows []daemon.TrackedRepoStatus) {
 	renderWatcherFallbackWarningAt(w, rows, time.Now())
 }
@@ -57,7 +56,15 @@ func renderWatcherFallbackWarning(w io.Writer, rows []daemon.TrackedRepoStatus) 
 func renderWatcherFallbackWarningAt(w io.Writer, rows []daemon.TrackedRepoStatus, now time.Time) {
 	var fallbacks []daemon.TrackedRepoStatus
 	var failed []daemon.TrackedRepoStatus
+	printedRelationHeader := false
 	for _, r := range rows {
+		if r.StrictRelationFallbackReason != "" {
+			if !printedRelationHeader {
+				fmt.Fprintln(w, "\nStrict relation reads use full checks until the watcher restarts:")
+				printedRelationHeader = true
+			}
+			fmt.Fprintf(w, "     %-24s %s\n", r.Prefix, r.StrictRelationFallbackReason)
+		}
 		if r.WatcherFallback {
 			fallbacks = append(fallbacks, r)
 		} else if r.WatchMode == string(indexer.WatchModeFailed) {

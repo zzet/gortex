@@ -648,6 +648,7 @@ type storeCore struct {
 
 	stmtInsertEdge          *sql.Stmt
 	unresolvedInserts       atomic.Uint64
+	importWrites            atomic.Uint64
 	stmtOutEdges            *sql.Stmt
 	stmtInEdges             *sql.Stmt
 	stmtOutEdgesOf          [len(edgeLookupSizes)]*sql.Stmt

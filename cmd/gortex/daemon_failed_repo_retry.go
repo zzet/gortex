@@ -21,7 +21,7 @@ import (
 
 // unavailableRepoRetryDelays backs off background retries of configured
 // repositories whose startup load ended failed or missing, growing up to
-// 10 minutes for transient causes (WAL pressure and missing paths).
+// 10 minutes.
 var unavailableRepoRetryDelays = []time.Duration{
 	5 * time.Second,
 	15 * time.Second,
@@ -34,9 +34,16 @@ var unavailableRepoRetryDelays = []time.Duration{
 
 // maxNonTransientRepoRetries bounds how many background retry attempts a
 // non-transient load failure (parse, resolve, permission, etc.) gets before
-// the loop stops retrying it in this process. Transient failures (WAL pressure
-// and missing paths) keep retrying on the growing backoff schedule above.
+// the loop stops retrying it in this process.
 const maxNonTransientRepoRetries = 3
+
+// maxTransientRepoRetries bounds the same loop for a transient failure (WAL
+// pressure, a path that is missing). The delay between attempts is capped
+// too, but without a cap on the number a repository that never recovers is
+// retried for the rest of the process. A load that succeeds resets the count.
+// One higher than the non-transient cap: a transient refusal is the one most
+// likely to clear, so it gets one more chance before it stays failed.
+const maxTransientRepoRetries = 4
 
 // afterRecoveredRepoFinishHook is a test-only seam invoked immediately after
 // FinishRepoLoad marks a recovered repository ready, before its watcher is
@@ -104,8 +111,8 @@ func restartableRepoLoads(ctx context.Context, state *daemonState, logger *zap.L
 }
 
 // isTransientUnavailableLoad reports whether a failed or missing load may clear
-// on its own (WAL pressure or a missing path that can return) and therefore
-// warrants open-ended retries with growing backoff.
+// on its own (WAL pressure or a missing path that can return). Such a load is
+// retried with growing backoff, up to maxTransientRepoRetries times.
 func isTransientUnavailableLoad(rec indexer.RepoLoad, err error) bool {
 	if rec.State == indexer.RepoLoadMissing {
 		return true
@@ -186,10 +193,11 @@ func isTransientCatchupError(err error) bool {
 // retryUnavailableReposLoop retries configured repositories whose load ended
 // failed or missing until each one loads, leaves configuration, can no longer
 // be retried, or ctx is canceled. Transient failures (WAL pressure and missing
-// paths) keep retrying on a growing backoff schedule up to 10 minutes; other
-// failures stop after maxNonTransientRepoRetries attempts, and a load that
-// panics stops immediately. Stopped loads are marked via
-// MarkRepoLoadRetryStopped so client guidance no longer promises a retry.
+// paths) retry on a growing backoff up to 10 minutes, and stop after
+// maxTransientRepoRetries attempts; other failures stop after
+// maxNonTransientRepoRetries attempts, and a load that panics stops
+// immediately. A load that succeeds resets its count. Stopped loads are marked
+// via MarkRepoLoadRetryStopped so client guidance no longer promises a retry.
 //
 // When post-recovery catch-up (ResolveRecoveredRepo) fails or hits a refused
 // write, the repository stays ready without reloading or reattaching its
@@ -210,6 +218,7 @@ func retryUnavailableReposLoop(
 		delays = unavailableRepoRetryDelays
 	}
 	stopped := map[string]bool{}
+	transientFailures := map[string]int{}
 	nonTransientFailures := map[string]int{}
 	pendingResolve := map[string]*pendingRecoveredRepo{}
 	catchupStopped := map[string]bool{}
@@ -258,14 +267,17 @@ func retryUnavailableReposLoop(
 				stopped[load.root] = true
 				state.multiIndexer.MarkRepoLoadRetryStopped(load.root)
 			} else if !rec.State.Ready() {
+				// Keep both failure counters until a load actually recovers so
+				// alternating transient and non-transient failures remain bounded.
 				if isTransientUnavailableLoad(rec, err) {
-					delete(nonTransientFailures, load.root)
+					transientFailures[load.root]++
 				} else {
 					nonTransientFailures[load.root]++
-					if nonTransientFailures[load.root] >= maxNonTransientRepoRetries {
-						stopped[load.root] = true
-						state.multiIndexer.MarkRepoLoadRetryStopped(load.root)
-					}
+				}
+				totalFailures := transientFailures[load.root] + nonTransientFailures[load.root]
+				if nonTransientFailures[load.root] >= maxNonTransientRepoRetries || totalFailures >= maxTransientRepoRetries {
+					stopped[load.root] = true
+					state.multiIndexer.MarkRepoLoadRetryStopped(load.root)
 				}
 			}
 			if !rec.State.Ready() {
@@ -279,6 +291,7 @@ func retryUnavailableReposLoop(
 				continue
 			}
 			delete(nonTransientFailures, load.root)
+			delete(transientFailures, load.root)
 			if rec.Prefix != "" && owner != nil {
 				if prev := pendingResolve[load.root]; prev != nil {
 					state.multiIndexer.UnbindRecoveryRelationsOwner(prev.prefix, prev.indexer)

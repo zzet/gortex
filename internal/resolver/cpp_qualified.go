@@ -76,16 +76,28 @@ func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, candidates []*graph.No
 // class T, or of its bases, and reports whether it settled the call. If T can't
 // be found or is a function, the call is like any other on an object.
 func (r *Resolver) resolveCppTemporaryCall(e *graph.Edge, candidates []*graph.Node, stats *ResolveStats) bool {
-	if scopeMetaString(e.Meta, MetaScopeTemporary) == "" {
+	fits, proven := r.cppTemporaryMethods(e, candidates)
+	args := scopePositionalArgHints(e.Meta)
+	if fits = cppTakingArgs(args, fits); len(fits) == 0 {
 		return false
+	}
+	r.linkCppCall(e, args, fits, proven, stats)
+	return true
+}
+
+// cppTemporaryMethods returns the candidates that are methods of the class T in
+// a call like `T(1).c()`. It reports false when they may as well be in another.
+func (r *Resolver) cppTemporaryMethods(e *graph.Edge, candidates []*graph.Node) ([]*graph.Node, bool) {
+	if scopeMetaString(e.Meta, MetaScopeTemporary) == "" {
+		return nil, false
 	}
 	scope := cppScopeOfCall(e, MetaScopeTemporary)
 	if scope.dependent {
-		return false
+		return nil, false
 	}
 	named := r.cachedFindNodesByNameInRepoForEdge(scope.class, r.callerRepoPrefix(e), e)
 	if slices.ContainsFunc(named, func(n *graph.Node) bool { return r.cppMakesObject(e, n) }) {
-		return false
+		return nil, false
 	}
 	classes := selectNodes(named, func(n *graph.Node) bool { return n.Kind == graph.KindType && n.Language == "cpp" })
 	if scope.outer != "" {
@@ -102,15 +114,9 @@ func (r *Resolver) resolveCppTemporaryCall(e *graph.Edge, candidates []*graph.No
 		classes = inside
 	}
 	if len(classes) == 0 {
-		return false
+		return nil, false
 	}
-	args := scopePositionalArgHints(e.Meta)
-	fits, proven := r.cppScopeMethods(e, scope, candidates)
-	if fits = cppTakingArgs(args, fits); len(fits) == 0 {
-		return false
-	}
-	r.linkCppCall(e, args, fits, proven, stats)
-	return true
+	return r.cppScopeMethods(e, scope, candidates)
 }
 
 // cppMakesObject reports whether a call of n's name, like `T(1)`, may be one of n
@@ -451,11 +457,16 @@ func cppInNamespace(n *graph.Node, match func(ns string) bool) bool {
 // also names the namespace, the class or the path of target, or the path of a
 // project header it includes. So `fmt::format()` may end in include/fmt/format.h or in the
 // src/format.cc that includes it. A target that the file of the call includes is
-// kept too. For a call on a temporary, it has to be a method of that class.
+// kept too. For a call on a temporary, it has to be a method of that class
+// or of a base.
 func (r *Resolver) cppQualifierGuardKeep(e *graph.Edge, target *graph.Node) bool {
 	if made := scopeMetaString(e.Meta, MetaScopeTemporary); made != "" {
-		_, class := splitQualifiedFunctionName(made)
-		return callerEnclosingClass(target) == class
+		if methods, _ := r.cppTemporaryMethods(e, []*graph.Node{target}); len(methods) > 0 {
+			return true
+		}
+		// `Buffer::Options().size()`, where Options is a class in Buffer.
+		outer, class := splitQualifiedFunctionName(made)
+		return callerEnclosingClass(target) == class && (outer == "" || r.cppSharesPartOf(outer, target))
 	}
 	qualifier := scopeMetaString(e.Meta, MetaScopeQualifier)
 	if qualifier == "" {

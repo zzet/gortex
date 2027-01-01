@@ -405,7 +405,7 @@ func (s *Server) wrapLegacyFacade(name string, raw server.ToolHandlerFunc) serve
 			if name == "analyze" && s.facadeAnalyzeKindAliased(ctx, req) {
 				return s.handleFacade(ctx, name, req)
 			}
-			return raw(ctx, req)
+			return s.callLegacyShape(ctx, name, req, raw)
 		}
 		if name == "analyze" {
 			// Compact calls, including native dispatcher kinds, all pass through
@@ -1472,6 +1472,14 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
 	}
 	for {
+		if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil {
+			// The entire reader settled before the replacement guard. Bind
+			// this expansion once; a later publication voids the whole read.
+			if guidance, err := s.bindDedicatedRelations(ctx, view.dedicatedRead, &forwarded); guidance != nil || err != nil {
+				return guidance, err
+			}
+			break
+		}
 		if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
 			return refusal, nil
 		}
@@ -1830,7 +1838,7 @@ func (s *Server) facadeSelectorReaches(spec facadeOperationSpec, selector string
 	// it. That per-kind answer comes from the dispatcher's own annotated
 	// descriptions, the same source capabilities publishes, so the selectors
 	// accepted and the selectors advertised cannot drift apart.
-	return analyzeFieldApplies(spec.Operation, field, property)
+	return analyzeFieldApplies(spec.Operation, property)
 }
 
 // facadeOperationsAcceptingSelector lists the operations of a facade that do
@@ -2433,6 +2441,21 @@ func isFacadeEnvelopeKey(key string) bool {
 	}
 }
 
+// operationDeclaresField reports whether the operation's handler declares the
+// field. analyze is many handlers behind one schema, so there the requested
+// kind has to be one that reads it.
+func (s *Server) operationDeclaresField(spec facadeOperationSpec, field string) bool {
+	if spec.Legacy != "analyze" {
+		return s.legacyDeclaresField(spec.Legacy, field)
+	}
+	captured, available := s.facades.legacy(spec.Legacy)
+	if !available {
+		return false
+	}
+	_, declared := analyzeKindProperties(spec.Operation, captured.tool.InputSchema.Properties)[field]
+	return declared
+}
+
 // facadeFieldConsumed reports whether the field, lowered through the same
 // normalization the dispatcher applies, reaches the selected handler as a field
 // that handler declares. The probe is diffed against an operation-only baseline
@@ -2447,7 +2470,7 @@ func (s *Server) facadeFieldConsumed(spec facadeOperationSpec, containerName, fi
 		probe[containerName] = map[string]any{field: value}
 	}
 	for lowered, candidateValue := range normalizeFacadeArguments(spec, probe) {
-		if _, fixed := spec.Fixed[lowered]; fixed || !s.legacyDeclaresField(spec.Legacy, lowered) {
+		if _, fixed := spec.Fixed[lowered]; fixed || !s.operationDeclaresField(spec, lowered) {
 			continue
 		}
 		baselineValue, existed := baseline[lowered]
@@ -3605,17 +3628,8 @@ func addReviewOutputCapability(out map[string]any, operation string) {
 func analyzeFacadeCapabilitySchema(spec facadeOperationSpec, legacyProperties map[string]any, legacyRequired []string) (map[string]any, map[string]any, []string) {
 	options := make(map[string]any)
 	output := make(map[string]any)
-	for field, property := range legacyProperties {
-		// kind is the discriminator and target is a top-level envelope
-		// container the switch below publishes explicitly; neither belongs
-		// in the per-operation options object.
-		if field == "kind" || field == "target" {
-			continue
-		}
+	for field, property := range analyzeKindProperties(spec.Operation, legacyProperties) {
 		if _, fixed := spec.Fixed[field]; fixed {
-			continue
-		}
-		if !analyzeFieldApplies(spec.Operation, field, property) {
 			continue
 		}
 		switch field {
@@ -3723,9 +3737,9 @@ func analyzeRequiredFields(kind string) []string {
 
 // analyzeFieldApplies filters the legacy dispatcher's annotated field list.
 // Kind-specific descriptions start with one or more parenthesized kind groups;
-// unannotated fields are shared. A few handlers predate complete annotations
-// and are covered by the explicit additions below.
-func analyzeFieldApplies(kind, field string, raw any) bool {
+// unannotated fields are shared. Options the descriptions leave out are listed
+// in analyzeKindOptions.
+func analyzeFieldApplies(kind string, raw any) bool {
 	if kind == "help" {
 		return false
 	}
@@ -3752,15 +3766,7 @@ func analyzeFieldApplies(kind, field string, raw any) bool {
 			}
 			remaining = strings.TrimSpace(remaining[end+1:])
 		}
-		if !matched {
-			switch kind + "." + field {
-			case "impact.ids", "impact.path_prefix", "impact.kinds", "impact.min_score", "impact.max_score", "impact.limit",
-				"def_use.id", "def_use.ids":
-				return true
-			default:
-				return false
-			}
-		}
+		return matched
 	}
 	return true
 }

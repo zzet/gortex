@@ -49,5 +49,9 @@ func (s *Server) bindPendingRelationReads(ctx context.Context) (context.Context,
 		paths = append(paths, entry.graphPath)
 	}
 	sort.Strings(paths)
-	return s.ensureProjected(ctx, paths)
+	projected, err := s.ensureProjected(ctx, paths)
+	if err == nil && view != nil && view.dedicatedRead != nil && len(requestProjectionLayers(projected)) != 0 {
+		return ctx, exactnessWithdrawnRefusal("unpublished_projection")
+	}
+	return projected, err
 }

@@ -50,7 +50,7 @@ func (idx *Indexer) captureColdManifest(census **coldManifestCensus, ctx context
 	manifest := &coldManifestRead{
 		source: src, err: err,
 		receipt:         fileReadReceipt{absPath: path, mtimeKey: key, readVersion: version},
-		modulesRequired: key == "go.mod" && idx.config.Coverage.IsEnabled("modules"),
+		modulesRequired: isRootModuleManifestRelPath(key) && idx.config.Coverage.IsEnabled("modules"),
 	}
 	if key == "go.work" {
 		manifest.source = nil // no cold byte consumer; keep only the version
@@ -124,8 +124,7 @@ func (idx *Indexer) finishColdManifests(b *coldManifestCensus) {
 	var receipts []fileReadReceipt
 	var failedPaths []string
 	for path, manifest := range b.manifests {
-		if manifest.err == nil && path == "go.mod" &&
-			(!manifest.dependencyDone || (manifest.modulesRequired && !manifest.modulesDone)) {
+		if manifest.err == nil && ((path == "go.mod" && !manifest.dependencyDone) || (manifest.modulesRequired && !manifest.modulesDone)) {
 			manifest.err = errColdManifestIncomplete
 		}
 		if manifest.err != nil {

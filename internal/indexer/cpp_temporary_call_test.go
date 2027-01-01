@@ -54,6 +54,13 @@ func TestCppCallOnATemporaryEndsInItsClass(t *testing.T) {
 			want:  "io/buffer.h::Buffer.size",
 		},
 		{name: "class of a library with the same name", code: "int run() { return std::Reader(1).size(); }\n", want: open},
+		{
+			name:  "class of a library with the name of one that isn't included",
+			files: map[string]string{"reader.h": "", "writer.h": "", "lib/reader.h": cppReaderHeader, "other/size.cc": "int size() { return 3; }\n"},
+			code:  "int run() { return std::Reader(1).size(); }\n",
+			want:  open,
+		},
+		{name: "macro", code: "#define MAKE(from) Reader(from)\nint run() { return MAKE(1).size(); }\n", want: open},
 		{name: "operator->", code: "int run() { return Reader(1)->size(); }\n", want: open},
 		{name: "function", code: "Writer open(int to) { return Writer(to); }\nint run() { return open(1).size(); }\n", want: writer},
 		{name: "function with the name of a class", code: "Writer Reader(int to) { return Writer(to); }\nint run() { return Reader(1).size(); }\n", want: writer},
@@ -99,6 +106,30 @@ func TestCppCallOnATemporaryAfterSavesMatchesAFreshIndex(t *testing.T) {
 		files[save.file] = save.body
 		writeCppFiles(t, dir, map[string]string{save.file: save.body})
 		require.NoError(t, idx.IndexFile(filepath.Join(dir, save.file)))
+		fresh, _, _ := indexCppFiles(t, files)
+		assert.Equal(t, save.want, cppCallsFrom(fresh, "main.cc::run")[4].To, "fresh index")
+		assert.Equal(t, save.want, cppCallsFrom(g, "main.cc::run")[4].To, "after the save")
+	}
+}
+
+func TestCppCallOnATemporaryFollowsAnOverrideInAnotherFile(t *testing.T) {
+	header := func(members string) string {
+		return "#include \"reader.h\"\n\nclass File : public Reader {\n public:\n  File();\n" + members + "};\n"
+	}
+	files := map[string]string{
+		"reader.h": cppReaderHeader, "writer.h": cppWriterHeader, "file.h": header(""),
+		"main.cc": "#include \"file.h\"\n#include \"writer.h\"\n\nint run() { return File().size(); }\n",
+	}
+	g, idx, dir := indexCppFiles(t, files)
+	require.Equal(t, "reader.h::Reader.size", cppCallsFrom(g, "main.cc::run")[4].To)
+
+	for _, save := range []struct{ members, want string }{
+		{"  int size() { return 3; }\n", "file.h::File.size"},
+		{"", "reader.h::Reader.size"},
+	} {
+		files["file.h"] = header(save.members)
+		writeCppFiles(t, dir, map[string]string{"file.h": files["file.h"]})
+		require.NoError(t, idx.IndexFile(filepath.Join(dir, "file.h")))
 		fresh, _, _ := indexCppFiles(t, files)
 		assert.Equal(t, save.want, cppCallsFrom(fresh, "main.cc::run")[4].To, "fresh index")
 		assert.Equal(t, save.want, cppCallsFrom(g, "main.cc::run")[4].To, "after the save")

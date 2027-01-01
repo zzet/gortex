@@ -359,7 +359,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	}
 
 	captureCFnPointerDispatch(result, root, filePath, src, false)
-	root.WithScratch(func() { captureFnValueCandidates(result, root, filePath, src) })
+	root.WithScratch(func() {
+		captureFnValueCandidatesExcept(result, root, filePath, src, func(n *sitter.Node) bool {
+			return aliases.meansNoFunction(n, src, result.Nodes)
+		})
+	})
 
 	return result, nil
 }
