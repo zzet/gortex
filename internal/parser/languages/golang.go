@@ -1161,7 +1161,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		attachGoTemporalCallArgNames(edge, c, c.callNode, src, paramNamesByFunc[callerID])
 		result.Edges = append(result.Edges, edge)
 		emitGoSpawnEdge(c, callerID, target, filePath, result)
-		methodCalls.add(c, edge)
+		methodCalls.add(c, target, src)
 	}
 	methodCalls.markArguments(result.Edges)
 

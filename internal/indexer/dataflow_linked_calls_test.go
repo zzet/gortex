@@ -31,6 +31,7 @@ import (
 	"io"
 
 	"example.com/p/go-paint"
+	"example.com/p/radio"
 	"example.com/p/sink"
 )
 
@@ -80,6 +81,18 @@ func Same(x, y any, first, second int) {
 	x.(*sink.Sink).Put(first); y.(*sink.Sink).Put(second)
 }
 
+func Packages(x *sink.Sink, y *radio.Sink, first, second int) {
+	x.Put(first); y.Put(second)
+}
+
+func Parameters(x, y *sink.Sink, first, second int) {
+	x.Put(first); y.Put(second)
+}
+
+func Receiver(x *sink.Sink, count int) {
+	x.Put(count)
+}
+
 func Field(h hook, first int) {
 	h.Put(first)
 }
@@ -93,6 +106,7 @@ func linkedCallsTree() map[string]string {
 	return map[string]string{
 		"go.mod":            "module example.com/p\n\ngo 1.22\n",
 		"go-paint/paint.go": "package paint\n\nfunc Draw(size int) {}\n",
+		"radio/radio.go":    "package radio\n\ntype Sink struct{ last int }\n\nfunc (s *Sink) Put(volume int) { s.last = volume }\n",
 		"sink/sink.go":      linkedCallsSink,
 		"use.go":            linkedCallsUse,
 	}
@@ -118,23 +132,28 @@ func argumentTargets(g graph.Reader) map[string]string {
 func TestArgumentFollowsLinkedCall(t *testing.T) {
 	const put = "sink/sink.go::Sink.Put#param:value"
 	want := map[string]string{
-		"Outside#param:body":     "ext::go:encoding/json::Encoder.Encode",
-		"Own#param:count":        put,
-		"Chain#param:count":      put,
-		"Again#param:count":      put,
-		"Named#param:count":      "go-paint/paint.go::Draw#param:size",
-		"Both#param:first":       "unresolved::*.Put",
-		"Both#param:second":      "unresolved::*.Put",
-		"Interface#param:first":  "unresolved::*.Put",
-		"Interface#param:second": "unresolved::*.Put",
-		"Separate#param:first":   "unresolved::*.Put",
-		"Separate#param:second":  "unresolved::*.Put",
-		"Constant#param:first":   "unresolved::*.Put",
-		"Same#param:first":       put,
-		"Same#param:second":      put,
-		"Field#param:first":      "unresolved::*.Put",
-		"Expression#param:s":     "unresolved::*.Put",
-		"Expression#param:count": "unresolved::*.Put",
+		"Outside#param:body":      "ext::go:encoding/json::Encoder.Encode",
+		"Own#param:count":         put,
+		"Chain#param:count":       put,
+		"Again#param:count":       put,
+		"Named#param:count":       "go-paint/paint.go::Draw#param:size",
+		"Both#param:first":        "unresolved::*.Put",
+		"Both#param:second":       "unresolved::*.Put",
+		"Interface#param:first":   "unresolved::*.Put",
+		"Interface#param:second":  "unresolved::*.Put",
+		"Separate#param:first":    "unresolved::*.Put",
+		"Separate#param:second":   "unresolved::*.Put",
+		"Constant#param:first":    "unresolved::*.Put",
+		"Same#param:first":        put,
+		"Same#param:second":       put,
+		"Packages#param:first":    "unresolved::*.Put",
+		"Packages#param:second":   "unresolved::*.Put",
+		"Parameters#param:first":  put,
+		"Parameters#param:second": put,
+		"Receiver#param:count":    put,
+		"Field#param:first":       "unresolved::*.Put",
+		"Expression#param:s":      "unresolved::*.Put",
+		"Expression#param:count":  "unresolved::*.Put",
 	}
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	builderIsolateGit(t)
@@ -157,7 +176,8 @@ func TestArgumentFollowsLinkedCall(t *testing.T) {
 				got := argumentTargets(store)
 				for _, from := range append(also, "Outside#param:body", "Own#param:count", "Chain#param:count", "Again#param:count", "Named#param:count",
 					"Both#param:first", "Both#param:second", "Interface#param:first", "Interface#param:second",
-					"Separate#param:first", "Separate#param:second", "Constant#param:first", "Field#param:first") {
+					"Separate#param:first", "Separate#param:second", "Constant#param:first",
+					"Packages#param:first", "Packages#param:second", "Field#param:first") {
 					require.Equal(t, want[from], got[from], "%s after a save of %s", from, saved)
 				}
 			}
@@ -169,7 +189,8 @@ func TestArgumentFollowsLinkedCall(t *testing.T) {
 			}
 			// The links wait while the file of the methods is replaced.
 			save("sink/sink.go", linkedCallsSink+"\nfunc added() {}\n")
-			follows("sink.go", "Same#param:first", "Same#param:second")
+			follows("sink.go", "Same#param:first", "Same#param:second",
+				"Parameters#param:first", "Parameters#param:second", "Receiver#param:count")
 
 			// A save keeps the compiler's links, so it has to end up at the same place.
 			save("use.go", strings.Replace(linkedCallsUse, "type putter", "// A line more.\ntype putter", 1))

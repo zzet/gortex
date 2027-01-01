@@ -205,10 +205,11 @@ func materializeDataflowInHolds(ctx context.Context, g graph.Store, graphPaths [
 	return nil
 }
 
-// followLinkedCalls moves the open arguments of `x.F(...)` calls to the parameters
-// of the functions in calls. The Go type check runs after the resolver, so an
-// argument of a call that only the type check can link was left open. below, if
-// set, has the parameters of functions that g, a layer over it, doesn't carry.
+// followLinkedCalls moves the arguments of `x.F(...)` calls to the parameters of
+// the functions in calls. The Go type check runs after the resolver, which left an
+// argument open if it couldn't link the call, and may have picked a method of the
+// wrong type if it could. below, if set, has the parameters of functions that g,
+// a layer over it, doesn't carry.
 func followLinkedCalls(ctx context.Context, g graph.Store, below LayerBase, calls semantic.LinkedCalls) {
 	if len(calls) == 0 {
 		return
@@ -220,12 +221,12 @@ func followLinkedCalls(ctx context.Context, g graph.Store, below LayerBase, call
 			var moved []*graph.Edge
 			var batch []graph.EdgeReindex
 			for _, edge := range read() {
-				if edge == nil || edge.Kind != graph.EdgeArgOf || !graph.IsUnresolvedTarget(edge.To) {
+				if edge == nil || edge.Kind != graph.EdgeArgOf {
 					continue
 				}
-				name, ok := strings.CutPrefix(graph.UnresolvedName(edge.To), "*.")
-				target := calls[edge.FilePath][semantic.CallSite{Line: edge.Line, Name: name}]
-				if !ok || target == "" {
+				callee, method := argumentMethod(edge)
+				target := calls[edge.FilePath][semantic.CallSite{Line: edge.Line, Name: method}]
+				if method == "" || target == "" || target == callee {
 					continue
 				}
 				batch = append(batch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
@@ -255,6 +256,23 @@ func followLinkedCalls(ctx context.Context, g graph.Store, below LayerBase, call
 			return
 		}
 	}
+}
+
+// argumentMethod returns the method an argument is passed to and its name. An open
+// argument has only the name, one of a plain function neither.
+func argumentMethod(edge *graph.Edge) (callee, name string) {
+	if graph.IsUnresolvedTarget(edge.To) {
+		if method, ok := strings.CutPrefix(graph.UnresolvedName(edge.To), "*."); ok {
+			return "", method
+		}
+		return "", ""
+	}
+	callee, _, _ = strings.Cut(edge.To, "#")
+	symbol := callee[strings.LastIndex(callee, "::")+1:]
+	if dot := strings.LastIndexByte(symbol, '.'); dot >= 0 {
+		return callee, symbol[dot+1:]
+	}
+	return "", ""
 }
 
 // argumentsAtFunctionsOf returns the arg_of edges that end at a function
