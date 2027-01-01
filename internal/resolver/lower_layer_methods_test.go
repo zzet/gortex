@@ -41,23 +41,38 @@ func TestMethodsBelowBeyondTheLimit(t *testing.T) {
 			FilePath: file, Language: "go", Meta: map[string]any{"receiver": receiver},
 		}
 	}
-	var crowd []*graph.Node
-	for i := range 2 * lowerLayerMethodLimit {
-		crowd = append(crowd, method(fmt.Sprintf("aaa/%d.go", i), fmt.Sprintf("Crowd%dWriter", i)))
+	const many = 2*lowerLayerMethodLimit + 3
+	crowd := func(format, language string, kind graph.NodeKind) (nodes []*graph.Node) {
+		for i := range many {
+			n := method(fmt.Sprintf(format, i), fmt.Sprintf("Crowd%dWriter", i))
+			n.Language, n.Kind = language, kind
+			nodes = append(nodes, n)
+		}
+		return nodes
 	}
+	far := crowd("aaa/%d.go", "go", graph.KindMethod)
+	rust := crowd("aaa/%d.rs", "rust", graph.KindMethod)
+	functions := crowd("aaa/%d.go", "go", graph.KindFunction)
 	read, other := method("old/writer.go", "Writer"), method("new/writer.go", "Writer")
 	near, lone := method("near/file.go", "File"), method("lone/pipe.go", "Pipe")
 	for _, tc := range []struct {
 		name, receiver string
 		pass, below    []*graph.Node
+		crowd          []*graph.Node
 		reachable      []string
 		rows           int
 		stays          bool
 	}{
-		{name: "a second type of the receiver's name", receiver: "Writer", pass: []*graph.Node{read, near}, below: []*graph.Node{other}, rows: 1},
-		{name: "only one type of that name", receiver: "Writer", pass: []*graph.Node{read, near}, stays: true},
-		{name: "a second method that the caller can reach", pass: []*graph.Node{near}, below: []*graph.Node{lone}, reachable: []string{"near", "lone"}, rows: 1},
-		{name: "a second method that it can't reach", pass: []*graph.Node{near}, below: []*graph.Node{lone}, reachable: []string{"near"}, stays: true},
+		{name: "a second type of the receiver's name", receiver: "Writer", pass: []*graph.Node{read, near}, below: []*graph.Node{other}, crowd: far, rows: lowerLayerMethodLimit + 1},
+		{name: "only one type of that name", receiver: "Writer", pass: []*graph.Node{read, near}, crowd: far, rows: lowerLayerMethodLimit, stays: true},
+		{name: "a second method that the caller can reach", pass: []*graph.Node{near}, below: []*graph.Node{lone}, crowd: far, reachable: []string{"near", "lone"}, rows: lowerLayerMethodLimit + 1},
+		{name: "a second method that it can't reach", pass: []*graph.Node{near}, below: []*graph.Node{lone}, crowd: far, reachable: []string{"near"}, rows: lowerLayerMethodLimit, stays: true},
+		{name: "a second method behind another language's", pass: []*graph.Node{near}, below: []*graph.Node{lone}, crowd: rust, reachable: []string{"aaa", "near", "lone"}, rows: many + 1},
+		{name: "a second type behind another language's", receiver: "Writer", pass: []*graph.Node{read, near}, below: []*graph.Node{other}, crowd: rust, reachable: []string{"aaa"}, rows: many + 1},
+		{name: "only another language's methods", pass: []*graph.Node{near}, crowd: rust, reachable: []string{"aaa", "near"}, rows: many, stays: true},
+		{name: "a second method behind functions", pass: []*graph.Node{near}, below: []*graph.Node{lone}, crowd: functions, reachable: []string{"near", "lone"}, rows: lowerLayerMethodLimit},
+		{name: "more methods in reach than the limit", pass: []*graph.Node{near}, crowd: far, reachable: []string{"aaa", "near"}, rows: many},
+		{name: "more in reach, but one type of the receiver's name", receiver: "Writer", pass: []*graph.Node{read, near}, crowd: far, reachable: []string{"aaa", "near"}, rows: many, stays: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			caller := &graph.Node{ID: "app/app.go::Use", Name: "Use", Kind: graph.KindFunction, FilePath: "app/app.go", Language: "go"}
@@ -82,23 +97,40 @@ func TestMethodsBelowBeyondTheLimit(t *testing.T) {
 				r.resolveMethodCall(e, "Write", &ResolveStats{})
 				return e.To
 			}
-			if got := target(resolver(tc.pass, tc.below, crowd), 1); (got == tc.pass[0].ID) != tc.stays {
+			if got := target(resolver(tc.pass, tc.below, tc.crowd), 1); (got == tc.pass[0].ID) != tc.stays {
 				t.Errorf("with the whole tree the call leads to %s", got)
 			}
 			r := resolver(tc.pass)
-			rows := setMethodsBelow(r, func(string) []*graph.Node { return slices.Concat(crowd, tc.below) })
+			rows := setMethodsBelow(r, func(string) []*graph.Node { return slices.Concat(tc.crowd, tc.below) })
 			for line := range 3 {
 				if got := target(r, line+1); (got == tc.pass[0].ID) != tc.stays {
 					t.Errorf("the call leads to %s", got)
 				}
 			}
-			if got := rows(); got != lowerLayerMethodLimit+tc.rows {
-				t.Errorf("read %d methods in full, want %d", got, lowerLayerMethodLimit+tc.rows)
+			if got := rows(); got != tc.rows {
+				t.Errorf("read %d methods in full, want %d", got, tc.rows)
 			}
-			if n := r.methodBelow("unresolved::*.Write", crowd[len(crowd)-1].ID); n == nil || n.Language != "go" {
+			if n := r.methodBelow("unresolved::*.Write", tc.crowd[many-1].ID); n == nil || n.Language != tc.crowd[0].Language {
 				t.Errorf("a method beyond the limit isn't found by its ID: %v", n)
 			}
 		})
+	}
+}
+
+// TestAnotherMethodBelowIsOfTheSameLanguage: the package guard keeps a call to
+// the only method of a name, so one behind many of another language counts.
+func TestAnotherMethodBelowIsOfTheSameLanguage(t *testing.T) {
+	var below []*graph.Node
+	for i := range 2 * lowerLayerMethodLimit {
+		below = append(below, &graph.Node{ID: fmt.Sprintf("a/%d.kt::T.run", i), Name: "run", Kind: graph.KindMethod, FilePath: fmt.Sprintf("a/%d.kt", i), Language: "kotlin"})
+	}
+	below = append(below, &graph.Node{ID: "b/B.java::B.run", Name: "run", Kind: graph.KindMethod, FilePath: "b/B.java", Language: "java"})
+	r := New(graph.New())
+	setMethodsBelow(r, func(string) []*graph.Node { return below })
+	for id, want := range map[string]bool{"c/C.java::C.run": true, "b/B.java::B.run": false} {
+		if got := r.anotherBelow("run", "java", id, true); got != want {
+			t.Errorf("another one than %s: %t, want %t", id, got, want)
+		}
 	}
 }
 

@@ -7861,7 +7861,11 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		return
 	}
 
-	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
+	rawCandidates, moreBelow := r.withMethodsBelow(e, methodName, rawCandidates)
+	if moreBelow {
+		stats.Unresolved++ // one that wasn't read could be meant as well
+		return
+	}
 	if rawCandidates = cppTakingArgs(scopePositionalArgHints(e.Meta), rawCandidates); len(rawCandidates) == 0 {
 		stats.Unresolved++
 		return

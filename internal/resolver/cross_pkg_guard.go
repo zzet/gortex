@@ -1432,7 +1432,7 @@ func (r *Resolver) loneMemberDefnKeep(target *graph.Node, e *graph.Edge, oldTo, 
 			only = c
 		}
 	}
-	return only != nil && !slices.ContainsFunc(r.methodsBelow(name), func(c *graph.Node) bool { return c.ID != only.ID && counts(c) })
+	return only != nil && !r.anotherBelow(name, target.Language, only.ID, target.Language == "java")
 }
 
 // loneMemberLang reports whether a lone in-repo method definition is safe to
