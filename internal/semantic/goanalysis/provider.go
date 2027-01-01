@@ -2692,7 +2692,11 @@ func projectGoUsesAndReleaseCompilerStateWithPaths(
 		sites := collectGoIdentSites(pkg)
 		packageUses := make([]resolvedGoUse, 0, uses)
 		for ident, obj := range pkg.TypesInfo.Uses {
-			use, ok := resolveGoUseWithSite(ident, obj, fset, paths, funcIndex, objToNode, externals, sites[ident])
+			var site goIdentSite
+			if len(sites) > 0 {
+				site = sites[ident]
+			}
+			use, ok := resolveGoUseWithSite(ident, obj, fset, paths, funcIndex, objToNode, externals, site)
 			if ok {
 				packageUses = append(packageUses, use)
 			}
@@ -2997,29 +3001,36 @@ type goIdentSite struct {
 	isCall bool
 }
 
-// collectGoIdentSites walks pkg.Syntax once to record which identifiers are
-// call callees and which appear inside package-level var initializers.
+// collectGoIdentSites walks only package-level var initializer expressions in
+// pkg.Syntax to record which identifiers are file-owned and which of those are
+// call callees. Function bodies and non-var declarations are skipped, and the
+// map is allocated lazily so packages without var initializer identifiers pay
+// no allocation or map-lookup overhead.
 func collectGoIdentSites(pkg *packages.Package) map[*ast.Ident]goIdentSite {
 	if pkg == nil || len(pkg.Syntax) == 0 {
 		return nil
 	}
-	sites := make(map[*ast.Ident]goIdentSite)
+	var sites map[*ast.Ident]goIdentSite
+	markFileOwned := func(ident *ast.Ident) {
+		if sites == nil {
+			sites = make(map[*ast.Ident]goIdentSite)
+		}
+		site := sites[ident]
+		site.fileOwned = true
+		sites[ident] = site
+	}
+	markCall := func(ident *ast.Ident) {
+		if sites == nil {
+			sites = make(map[*ast.Ident]goIdentSite)
+		}
+		site := sites[ident]
+		site.isCall = true
+		sites[ident] = site
+	}
 	for _, file := range pkg.Syntax {
 		if file == nil {
 			continue
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			if callee := callCalleeIdent(call.Fun); callee != nil {
-				site := sites[callee]
-				site.isCall = true
-				sites[callee] = site
-			}
-			return true
-		})
 		for _, decl := range file.Decls {
 			gd, ok := decl.(*ast.GenDecl)
 			if !ok || gd.Tok != token.VAR {
@@ -3032,10 +3043,15 @@ func collectGoIdentSites(pkg *packages.Package) map[*ast.Ident]goIdentSite {
 				}
 				for _, val := range vs.Values {
 					ast.Inspect(val, func(n ast.Node) bool {
-						if ident, ok := n.(*ast.Ident); ok {
-							site := sites[ident]
-							site.fileOwned = true
-							sites[ident] = site
+						switch x := n.(type) {
+						case *ast.BasicLit:
+							return false
+						case *ast.CallExpr:
+							if callee := callCalleeIdent(x.Fun); callee != nil {
+								markCall(callee)
+							}
+						case *ast.Ident:
+							markFileOwned(x)
 						}
 						return true
 					})
