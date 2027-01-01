@@ -100,6 +100,7 @@ func (r *Resolver) InferImplementsForFrontier(frontier map[string]bool) int {
 	}
 
 	existing := make(map[string]struct{})
+	promoting := make(map[string]bool)
 	typeIDs := make([]string, 0, len(types))
 	for id := range types {
 		typeIDs = append(typeIDs, id)
@@ -109,6 +110,9 @@ func (r *Resolver) InferImplementsForFrontier(frontier map[string]bool) int {
 		for _, edge := range edges {
 			if edge != nil && edge.Kind == graph.EdgeImplements {
 				existing[inferencePairKey(edge.From, edge.To)] = struct{}{}
+			}
+			if mayPromoteGoMethods(edge) {
+				promoting[edge.From] = true
 			}
 		}
 	}
@@ -123,6 +127,9 @@ func (r *Resolver) InferImplementsForFrontier(frontier map[string]bool) int {
 			if _, ok := typeInfo.methods[required]; !ok {
 				return
 			}
+		}
+		if goUnexportedMethodElsewhere(typeInfo.node, iface.node) && !promoting[typeInfo.node.ID] {
+			return
 		}
 		key := inferencePairKey(typeInfo.node.ID, iface.id)
 		if _, found := existing[key]; found {
