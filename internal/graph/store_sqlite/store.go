@@ -471,6 +471,9 @@ type storeCore struct {
 	// sealed once at bounded row counts (or the outer final boundary), while
 	// the pinned durability/FTS window stays open. All fields are guarded
 	// by writeMu.
+	// firstLoadMarked says that the mark of an unsynced first index lies next
+	// to the store (first_load_mark.go).
+	firstLoadMarked        atomic.Bool
 	bulkConn               *sql.Conn
 	bulkPrevSync           int64
 	bulkPrevCacheSize      int64
@@ -985,6 +988,24 @@ func openWithObserver(path string, current int, migrations []schemaMigration, al
 // mutating package globals.
 func openStore(path string, current int, migrations []schemaMigration, o openOptions) (*Store, error) {
 	allowRebuild, observe, hook := o.allowRebuild, o.migrationObserver, o.upgradeHook
+	// Before the first read of the file: a lost first index can be damaged.
+	firstLoad, err := checkFirstLoadMark(path)
+	if err != nil {
+		return nil, err
+	}
+	if firstLoad.doubt != "" {
+		log.Printf("store_sqlite: %s may be damaged: %s. The store is kept; delete it to index again.", path, firstLoad.doubt)
+	}
+	if firstLoad.lost {
+		if !allowRebuild {
+			return nil, ErrFirstLoadLost
+		}
+		log.Printf("store_sqlite: the machine restarted while the first index was being written; rebuilding %s", path)
+		if err := removeStoreFiles(path); err != nil {
+			return nil, fmt.Errorf("sqlite rebuild: %w", err)
+		}
+		firstLoad.marked = false
+	}
 	// Refuse unsupported newer schemas before a writer connection can change
 	// journal mode or checkpoint their WAL. WithRebuild does not override this.
 	probe, err := probeStoreSchema(path)
@@ -1086,7 +1107,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 			plan = schemaPlan{stamp: true}
 		}
 	}
-	didWipe := false
+	didWipe := firstLoad.lost
 	if plan.wipe && !isMemoryPath(path) {
 		// Refuse the destructive rebuild unless the caller proved it holds
 		// exclusive access (WithRebuild). This keeps the file safe even if a
@@ -1101,6 +1122,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		if err := removeStoreFiles(path); err != nil {
 			return nil, fmt.Errorf("sqlite rebuild: %w", err)
 		}
+		firstLoad.marked = false
 		_ = stampNewStoreAutoVacuum(path)
 		db, err = openSQLiteWriterDB(writerDSN)
 		if err != nil {
@@ -1301,6 +1323,9 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		},
 		ownsCore: true,
 	}
+	// Without allowRebuild another process may be writing that first index, and
+	// only its own store knows when everything is synced.
+	s.firstLoadMarked.Store(firstLoad.marked && allowRebuild)
 	// Initialise the bundle cache at construction so its pointer is
 	// never written after Open — concurrent SearchSymbolBundles reads
 	// and SetBundleFingerprints writes then race only on the cache's
@@ -1690,6 +1715,9 @@ func (s *Store) runCheckpointLoop(interval time.Duration) {
 		walCheckpointRetryInitial,
 		walCheckpointRetryMax,
 		func() bool {
+			if !s.backgroundCheckpoint.foregroundReserved.Load() {
+				s.settleFirstLoadWithin("PASSIVE")
+			}
 			return schedule.attemptYielding(time.Now(), walPath, s.cycleLane(), checkpoint.run)
 		},
 		func() {
@@ -2300,6 +2328,9 @@ func (s *Store) Close() (closeErr error) {
 			// checkpoint errors remain fatal.
 			checkpointErr = s.closeCheckpointWAL(policy)
 		}
+	}
+	if s.checkpointDone != nil && policy.full && checkpointErr == nil {
+		s.settleFirstLoadWithin("TRUNCATE")
 	}
 	if s.checkpointDone != nil && !policy.full {
 		log.Printf("store_sqlite: close checkpoint skipped policy=skip wal_bytes=%d", walFileSize(s.dbPath+"-wal"))

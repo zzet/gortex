@@ -1724,8 +1724,10 @@ func (u *schemaUpgrade) transaction(db *sql.DB, run func(*sql.Tx) error) error {
 // sync if the journal_mode in Open's DSN ever changes.
 func removeStoreFiles(path string) error {
 	// The close-checkpoint progress and rate sidecars (close_progress.go)
-	// describe the store being removed and go with it.
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal", ".close-progress", ".close-rate"} {
+	// describe the store being removed and go with it. So does the mark of its
+	// first index, which goes last: while it is there, an interrupted removal is
+	// repeated.
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal", ".close-progress", ".close-rate", ".first-load"} {
 		if err := os.Remove(path + suffix); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove %s: %w", path+suffix, err)
 		}
