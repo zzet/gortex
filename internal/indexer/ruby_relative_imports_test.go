@@ -556,3 +556,87 @@ func TestRubyClassAttributeDefaultReceiverWarmUpgrade(t *testing.T) {
 	require.Equal(t, len(files), result.StaleFileCount)
 	assert.Equal(t, target, callTarget(), "upgrade")
 }
+
+func rubyClassAttributeShadowFiles() map[string]string {
+	return map[string]string{
+		"app/models/attribute_owner.rb": `class DefaultTarget
+  def self.render
+    :default
+  end
+end
+
+class LocalTarget
+  def self.render
+    :local
+  end
+end
+
+class AttributeOwner
+  class_attribute :resource, default: DefaultTarget.new
+
+  def self.use_local
+    resource = LocalTarget.new
+    resource.render
+  end
+
+  def self.use_parameter(resource)
+    resource.render
+  end
+
+  def self.use_reader
+    resource.render
+  end
+end
+`,
+	}
+}
+
+func rubyClassAttributeRenderLines(files map[string]string) (int, int, int) {
+	localLine, parameterLine, readerLine := 0, 0, 0
+	for i, line := range strings.Split(files["app/models/attribute_owner.rb"], "\n") {
+		if !strings.Contains(line, "resource.render") {
+			continue
+		}
+		switch {
+		case localLine == 0:
+			localLine = i + 1
+		case parameterLine == 0:
+			parameterLine = i + 1
+		case readerLine == 0:
+			readerLine = i + 1
+		}
+	}
+	return localLine, parameterLine, readerLine
+}
+
+func TestRubyClassAttributeDefaultReceiverSkipsLocalShadowing(t *testing.T) {
+	const file = "app/models/attribute_owner.rb"
+	files := rubyClassAttributeShadowFiles()
+	localLine, parameterLine, readerLine := rubyClassAttributeRenderLines(files)
+	g, idx, dir := indexMarkdownFiles(t, "repo", files)
+	prefix := idx.prefixPath(file)
+	callTarget := func(line int) string {
+		t.Helper()
+		for e := range g.EdgesByKind(graph.EdgeCalls) {
+			if e.FilePath == prefix && e.Line == line {
+				return e.To
+			}
+		}
+		t.Fatalf("no call at %s:%d", file, line)
+		return ""
+	}
+	expected := prefix + "::DefaultTarget.render"
+	check := func(label string) {
+		t.Helper()
+		assert.Equal(t, expected, callTarget(readerLine), label+" reader")
+		assert.Equal(t, "unresolved::*.render", callTarget(localLine), label+" local")
+		assert.Equal(t, "unresolved::*.render", callTarget(parameterLine), label+" parameter")
+	}
+	check("fresh")
+	path := filepath.Join(dir, filepath.FromSlash(file))
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, append(body, "\n# saved\n"...), 0o644))
+	require.NoError(t, idx.IndexFile(path))
+	check("save")
+}

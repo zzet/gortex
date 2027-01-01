@@ -98,6 +98,7 @@ type rubyDeferredCall struct {
 	qualifiedReceiver bool
 	receiverIdent     string
 	enclosingType     string
+	callNode          *sitter.Node
 	// returnUsage is how the call site consumes the return value
 	// (graph.ReturnUsage* label), classified at capture time and
 	// stamped as edge Meta on the EdgeCalls emitted for this site.
@@ -192,6 +193,7 @@ func (e *RubyExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				qualifiedReceiver: qualifiedReceiver,
 				receiverIdent:     receiverIdent,
 				enclosingType:     enclosingType,
+				callNode:          expr.Node,
 				returnUsage:       classifyReturnUsage(expr.Node, src, rubyReturnUsageSpec),
 			})
 
@@ -238,7 +240,8 @@ func (e *RubyExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			}
 		}
 		if c.receiverIdent != "" && c.enclosingType != "" {
-			if receiverType := classAttributeDefaults[c.enclosingType][c.receiverIdent]; receiverType != "" {
+			if receiverType := classAttributeDefaults[c.enclosingType][c.receiverIdent]; receiverType != "" &&
+				!rubyReceiverShadowedByLocal(c.callNode, c.receiverIdent, src) {
 				if edge.Meta == nil {
 					edge.Meta = map[string]any{}
 				}
