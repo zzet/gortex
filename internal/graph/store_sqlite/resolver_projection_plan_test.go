@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -91,5 +92,57 @@ func TestResolverScopedProjectionQueriesUseRepoKindIndex(t *testing.T) {
 				t.Fatalf("query plan is not an indexed keyset seek:\n%s", plan)
 			}
 		})
+	}
+}
+
+func TestFileNodeIdentitiesInFolders(t *testing.T) {
+	store := openResolverProjectionTestStore(t)
+	var nodes []*graph.Node
+	for _, file := range []string{
+		"lib/root.go", "lib/names/a.go", "lib/names/b.go", "lib/names/deep/c.go",
+		"lib/names-old/d.go", "lib/names0.go", "other/names/e.go",
+	} {
+		repo, _, _ := strings.Cut(file, "/")
+		nodes = append(nodes,
+			&graph.Node{ID: file, Kind: graph.KindFile, FilePath: file, RepoPrefix: repo},
+			&graph.Node{ID: file + "::F", Kind: graph.KindFunction, Name: "F", FilePath: file, RepoPrefix: repo})
+	}
+	store.AddBatch(nodes, nil)
+
+	for _, tt := range []struct {
+		folders, want []string
+	}{
+		{[]string{"lib/names"}, []string{"lib/names/a.go", "lib/names/b.go"}},
+		{[]string{"lib"}, []string{"lib/names0.go", "lib/root.go"}},
+		{[]string{"lib/names/deep", "other/names"}, []string{"lib/names/deep/c.go", "other/names/e.go"}},
+		{[]string{"lib/none", "gone/names"}, nil},
+	} {
+		var got []string
+		for file := range store.FileNodeIdentitiesInFolders(tt.folders) {
+			got = append(got, file.ID)
+		}
+		slices.Sort(got)
+		if !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("files in %v = %v, want %v", tt.folders, got, tt.want)
+		}
+	}
+
+	rows, err := store.db.Query(`EXPLAIN QUERY PLAN `+folderFilesSQL, "lib", 0, "lib/names", 10)
+	if err != nil {
+		t.Fatalf("explain query: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatalf("scan query plan: %v", err)
+		}
+		if !strings.Contains(detail, "COVERING INDEX nodes_repo_files (repo_prefix=?") {
+			t.Errorf("plan = %s, want the covering file index of one repository", detail)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read query plan: %v", err)
 	}
 }

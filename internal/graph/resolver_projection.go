@@ -1,6 +1,12 @@
 package graph
 
-import "iter"
+import (
+	"iter"
+	"maps"
+	"path"
+	"slices"
+	"strings"
+)
 
 // ScopeBindingNode is the exact row retained by lexical bare-name indexes.
 // File paths, text, repository state, and Meta never cross the storage boundary.
@@ -98,6 +104,12 @@ type FileNodeIdentity struct {
 // means all repositories; a non-nil empty slice means no rows.
 type FileNodeIdentitySequencer interface {
 	FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[FileNodeIdentity]
+}
+
+// FolderFileIdentitySequencer lists the files of single folders without reading
+// the other files of their repositories.
+type FolderFileIdentitySequencer interface {
+	FileNodeIdentitiesInFolders(folders []string) iter.Seq[FileNodeIdentity]
 }
 
 // NodePlacement is the minimal endpoint projection used by reachability
@@ -311,6 +323,31 @@ func FileNodeIdentitiesSeq(s Store, repoPrefixes []string) iter.Seq[FileNodeIden
 		}
 		for node := range nodes {
 			if node != nil && !yield(fileNodeIdentity(node)) {
+				return
+			}
+		}
+	}
+}
+
+// FileNodeIdentitiesInFolders lists the files directly in the folders. A folder
+// is a graph path, so it starts with the prefix of its repository.
+func FileNodeIdentitiesInFolders(s Store, folders []string) iter.Seq[FileNodeIdentity] {
+	if s == nil || len(folders) == 0 {
+		return func(func(FileNodeIdentity) bool) {}
+	}
+	if seq, ok := s.(FolderFileIdentitySequencer); ok {
+		return seq.FileNodeIdentitiesInFolders(folders)
+	}
+	wanted := make(map[string]struct{}, len(folders))
+	repos := make(map[string]struct{}, len(folders))
+	for _, folder := range folders {
+		wanted[folder] = struct{}{}
+		repo, _, _ := strings.Cut(folder, "/")
+		repos[repo] = struct{}{}
+	}
+	return func(yield func(FileNodeIdentity) bool) {
+		for file := range FileNodeIdentitiesSeq(s, slices.Sorted(maps.Keys(repos))) {
+			if _, ok := wanted[path.Dir(file.FilePath)]; ok && !yield(file) {
 				return
 			}
 		}

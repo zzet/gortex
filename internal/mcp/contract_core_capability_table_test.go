@@ -307,6 +307,7 @@ func contractCoreUnprobedCapabilities() []contractCoreCapName {
 		{"FileMtimeWriter", capOf[graph.FileMtimeWriter]},
 		{"FileNodeIdentitySequencer", capOf[graph.FileNodeIdentitySequencer]},
 		{"FileReceiptPager", capOf[graph.FileReceiptPager]},
+		{"FolderFileIdentitySequencer", capOf[graph.FolderFileIdentitySequencer]},
 		{"FnValuePlaceholderScanner", capOf[graph.FnValuePlaceholderScanner]},
 		{"FrameworkCensusEdgeSequencer", capOf[graph.FrameworkCensusEdgeSequencer]},
 		{"GoMethodReceiverBatchRebinder", capOf[graph.GoMethodReceiverBatchRebinder]},
