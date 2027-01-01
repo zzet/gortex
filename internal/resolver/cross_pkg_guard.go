@@ -1000,7 +1000,7 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if !isBareNameCallTarget(j.oldTo) {
 			continue
 		}
-		if j.edge.Meta["rust_value_path"] != nil {
+		if j.edge.Meta["rust_value_path"] != nil || j.edge.Meta["resolution"] == "rust_use" {
 			continue // found along the written path, never by name alone
 		}
 		callerFile := r.edgeCallerFile(j.edge)

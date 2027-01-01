@@ -19,18 +19,21 @@ import (
 // the crate can have the function itself, pass on its own from another module, or pass on
 // that of a library. Without such a line a glob use may bring the name in
 // instead; rustGlobUsedFunction follows it.
-// The second result reports that an import in scope binds the name to another
+// A module can have one version of the function per #[cfg]. Then it is the first one, and
+// open is true.
+// blocked reports that an import in scope binds the name to another
 // crate but reaches no candidate, so no other rule may bind a same-named
 // function in its place. It is set only for bare calls; qualified paths keep
 // their existing resolution.
-func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*graph.Node) (*graph.Node, bool) {
+func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*graph.Node) (target *graph.Node, open, blocked bool) {
 	if e.Kind != graph.EdgeCalls || !strings.HasSuffix(e.FilePath, ".rs") || e.Meta["rust_macro"] != nil || graph.UnresolvedName(e.To) != name {
-		return nil, false
+		return nil, false, false
 	}
 	bare := e.Meta["rust_bare_call"] == true
 	lookup := r.rustUsePath(e, name)
 	if len(lookup.path) == 0 {
-		return r.rustGlobUsedFunction(e, name, candidates, lookup)
+		target, blocked = r.rustGlobUsedFunction(e, name, candidates, lookup)
+		return target, false, blocked
 	}
 	path, inline := lookup.path, lookup.inline
 	caller := r.cachedGetNode(e.From)
@@ -42,25 +45,31 @@ func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*gr
 	if inline {
 		from = from.in(caller)
 	}
-	blocked := bare && r.rustLeavesCrate(path[0], e.FilePath)
-	var target *graph.Node
+	blocked = bare && r.rustLeavesCrate(path[0], e.FilePath)
 	for _, n := range candidates {
 		if n.Kind != graph.KindFunction || n.Language != "rust" || nodeReceiverType(n) != "" {
 			continue
 		}
 		if _, module := rustFactoryModule(n); n.FilePath == e.FilePath && module == in {
-			return nil, false // what the module of the caller declares comes first
+			return nil, false, false // what the module of the caller declares comes first
 		}
 		// A function inside another one can't be imported.
 		if n.Meta["rust_root_function"] != true && n.Meta["scope_mod"] == nil || !r.rustPathReaches(path, from, n, 4) {
 			continue
 		}
-		if target != nil {
-			return nil, blocked // for example one per #[cfg]
+		if target == nil {
+			target = n
+			continue
 		}
-		target = n
+		if r.rustUsePlace(n.FilePath).in(n) != r.rustUsePlace(target.FilePath).in(target) {
+			return nil, false, blocked
+		}
+		open = true
+		if n.StartLine < target.StartLine {
+			target = n
+		}
 	}
-	return target, target == nil && blocked
+	return target, open, target == nil && blocked
 }
 
 // rustLeavesCrate reports whether a path that file begins with head starts in another

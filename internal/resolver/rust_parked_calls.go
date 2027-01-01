@@ -31,6 +31,9 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 	if prev == "" || e.CrossRepo {
 		return false // the imports decide a call into another repository
 	}
+	if last.Origin == "" && e.Meta["resolution"] == "rust_use" {
+		return false // one of several versions, and the save may leave only this one
+	}
 	name, caller := selectorCallName(e.To), r.cachedGetNode(e.From)
 	file, symbol, rust := strings.Cut(prev, ".rs::")
 	if !rust || name == "" || caller == nil {
