@@ -418,3 +418,141 @@ func TestRubyRequireReopenedModelAndRestore(t *testing.T) {
 	require.NoError(t, err)
 	check("restore")
 }
+
+func rubyClassAttributeFiles() map[string]string {
+	return map[string]string{
+		"actionpack/lib/action_controller/metal.rb": `require "action_dispatch/middleware/stack"
+
+module ActionController
+  class MiddlewareStack < ActionDispatch::MiddlewareStack
+    def build(action, app = nil, &block)
+      action
+    end
+  end
+
+  class Metal
+    class_attribute :middleware_stack, default: ActionController::MiddlewareStack.new
+
+    def self.action(name)
+      app = lambda { |env| env }
+      if middleware_stack.any?
+        middleware_stack.build(name, app)
+      else
+        app
+      end
+    end
+  end
+end
+`,
+		"actionpack/lib/action_dispatch/middleware/stack.rb": `module ActionDispatch
+  class MiddlewareStack
+    class Middleware
+      def build(app)
+        app
+      end
+    end
+
+    def build(app = nil, &block)
+      app
+    end
+  end
+end
+`,
+	}
+}
+
+func rubyClassAttributeCallLine(files map[string]string) int {
+	for i, line := range strings.Split(files["actionpack/lib/action_controller/metal.rb"], "\n") {
+		if strings.Contains(line, "middleware_stack.build") {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func TestRubyClassAttributeDefaultReceiver(t *testing.T) {
+	const metal = "actionpack/lib/action_controller/metal.rb"
+	files := rubyClassAttributeFiles()
+	line := rubyClassAttributeCallLine(files)
+	g, idx, dir := indexMarkdownFiles(t, "repo", files)
+	target := idx.prefixPath(metal) + "::MiddlewareStack.build"
+	callTarget := func() string {
+		t.Helper()
+		path := idx.prefixPath(metal)
+		for e := range g.EdgesByKind(graph.EdgeCalls) {
+			if e.FilePath == path && e.Line == line {
+				return e.To
+			}
+		}
+		t.Fatalf("no call at %s:%d", metal, line)
+		return ""
+	}
+	assert.Equal(t, target, callTarget(), "fresh")
+	metalPath := filepath.Join(dir, filepath.FromSlash(metal))
+	body, err := os.ReadFile(metalPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(metalPath, append(body, "\n# saved\n"...), 0o644))
+	require.NoError(t, idx.IndexFile(metalPath))
+	assert.Equal(t, target, callTarget(), "save")
+}
+
+// Removing the new receiver metadata recreates an older extractor's calls.
+type rubyWithoutReceiverType struct{ parser.Extractor }
+
+func (e rubyWithoutReceiverType) Extract(file string, src []byte) (*parser.ExtractionResult, error) {
+	result, err := e.Extractor.Extract(file, src)
+	if result != nil {
+		for _, edge := range result.Edges {
+			delete(edge.Meta, "receiver_type")
+		}
+	}
+	return result, err
+}
+
+func TestRubyClassAttributeDefaultReceiverWarmUpgrade(t *testing.T) {
+	const metal = "actionpack/lib/action_controller/metal.rb"
+	files := rubyClassAttributeFiles()
+	line := rubyClassAttributeCallLine(files)
+	root := t.TempDir()
+	for name, body := range files {
+		writeFileMk(t, filepath.Join(root, filepath.FromSlash(name)), body)
+	}
+	entry := config.RepoEntry{Path: root, Name: "repo"}
+	cm := newTestConfigManager(t)
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "index.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	reg := parser.NewRegistry()
+	ruby := languages.NewRubyExtractor()
+	reg.Register(rubyWithoutReceiverType{ruby})
+	seed := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	_, err = seed.ReconcileRepoCtx(t.Context(), entry, nil)
+	require.NoError(t, err)
+	path := "repo/" + metal
+	callTarget := func() string {
+		t.Helper()
+		for e := range store.EdgesByKind(graph.EdgeCalls) {
+			if e.FilePath == path && e.Line == line {
+				return e.To
+			}
+		}
+		t.Fatalf("no call at %s:%d", path, line)
+		return ""
+	}
+	target := path + "::MiddlewareStack.build"
+	assert.NotEqual(t, target, callTarget(), "old extractor leaves the class attribute receiver unresolved")
+	previous := seed.GetIndexer(entry.Name).FileMtimes()
+	state, found, err := store.GetRepoIndexState(entry.Name)
+	require.NoError(t, err)
+	require.True(t, found)
+	state.ExtractorVersions = snapshotJSON(t, map[string]int{"ruby": 6})
+	require.NoError(t, store.SetRepoIndexState(state))
+
+	reg.Register(ruby)
+	restarted := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	result, err := restarted.ReconcileRepoCtx(t.Context(), entry, previous)
+	require.NoError(t, err)
+	require.Equal(t, len(files), result.StaleFileCount)
+	assert.Equal(t, target, callTarget(), "upgrade")
+}

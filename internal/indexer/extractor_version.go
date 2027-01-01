@@ -59,7 +59,7 @@ var extractorVersions = map[string]int{
 	"groovy":     2,  // a method is named by its own name, not by the return type before it, so `List<String> names()` is the function names (was: unversioned, the implicit baseline 1)
 	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
-	"ruby":       6,  // preserve literal ordinary require and nested constant evidence; literal require_relative records its exact source-file path; setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
+	"ruby":       7,  // record class_attribute default receiver types; preserve literal ordinary require and nested constant evidence; literal require_relative records its exact source-file path; setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
 	"perl":       3,  // quote-like operators such as `qw(a b)` and variables such as `$item` in `for my $item (@list)` are no calls (was: POD, comments and the text after `__END__` are no code, a package ends where the next one starts, and each keeps its own `new` (was: unversioned, the implicit baseline 1))
 	"tcl":        4,  // `package require -exact Foo 1.2` imports Foo, not "-exact" (was: a source command names only a literal file: no computed path, option or trailing text (was: a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)))
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
@@ -160,7 +160,7 @@ var extractorRestateVersions = map[string]int{
 	"go":     18, // re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again)
 	"rust":   19, // re-derive receiver links using Self annotations and typed closure bindings
 	"php":    10, // drop calls on parent that an earlier save bound to self
-	"ruby":   6,  // re-resolve calls with literal require receiver evidence and relative-import reachability (was: drop calls an earlier save bound to a method on a different constant)
+	"ruby":   7,  // re-resolve calls with literal require receiver evidence, class_attribute defaults and relative-import reachability (was: drop calls an earlier save bound to a method on a different constant)
 	"cpp":    12, // drop calls on temporaries and through aliases that ended at a method of another class
 	"pascal": 2,  // derive the calls anew that older resolver rules left open
 	"lua":    3,  // re-derive calls when the module registration is restored

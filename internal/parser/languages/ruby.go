@@ -96,6 +96,8 @@ type rubyDeferredCall struct {
 	// the call to the directory-located service / model / helper definition.
 	receiver          string
 	qualifiedReceiver bool
+	receiverIdent     string
+	enclosingType     string
 	// returnUsage is how the call site consumes the return value
 	// (graph.ReturnUsage* label), classified at capture time and
 	// stamped as edge Meta on the EdgeCalls emitted for this site.
@@ -126,6 +128,7 @@ func (e *RubyExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	seen := make(map[string]bool)
 	var calls []rubyDeferredCall
+	classAttributeDefaults := map[string]map[string]string{}
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
@@ -162,14 +165,23 @@ func (e *RubyExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 					}
 				}
 			}
+			if name == "class_attribute" {
+				collectRubyClassAttributeDefault(expr.Node, src, filePath, classAttributeDefaults)
+			}
 			hasRecv := false
 			receiver := ""
 			qualifiedReceiver := false
+			receiverIdent := ""
+			enclosingType := ""
 			if expr.Node != nil {
 				if recv := expr.Node.ChildByFieldName("receiver"); recv != nil {
 					hasRecv = true
 					receiver = rubyReceiverConst(recv, src)
 					qualifiedReceiver = recv.Type() == "scope_resolution"
+					if recv.Type() == "identifier" {
+						receiverIdent = recv.Content(src)
+						enclosingType, _ = rubyEnclosingTypeID(expr.Node, src, filePath)
+					}
 				}
 			}
 			calls = append(calls, rubyDeferredCall{
@@ -178,6 +190,8 @@ func (e *RubyExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				hasRecv:           hasRecv,
 				receiver:          receiver,
 				qualifiedReceiver: qualifiedReceiver,
+				receiverIdent:     receiverIdent,
+				enclosingType:     enclosingType,
 				returnUsage:       classifyReturnUsage(expr.Node, src, rubyReturnUsageSpec),
 			})
 
@@ -221,6 +235,14 @@ func (e *RubyExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			edge.Meta["recv_const"] = c.receiver
 			if c.qualifiedReceiver {
 				edge.Meta["recv_const_qualified"] = true
+			}
+		}
+		if c.receiverIdent != "" && c.enclosingType != "" {
+			if receiverType := classAttributeDefaults[c.enclosingType][c.receiverIdent]; receiverType != "" {
+				if edge.Meta == nil {
+					edge.Meta = map[string]any{}
+				}
+				edge.Meta["receiver_type"] = receiverType
 			}
 		}
 		result.Edges = append(result.Edges, edge)
@@ -373,6 +395,65 @@ func rubyReceiverConst(recv *sitter.Node, src []byte) string {
 		}
 	}
 	return ""
+}
+
+// collectRubyClassAttributeDefault records the receiver type of a
+// `class_attribute :name, default: Const.new` declaration. Calls to the
+// generated reader on the same class can then use the default's type even
+// when other files also declare a method with the called name.
+func collectRubyClassAttributeDefault(
+	call *sitter.Node, src []byte, filePath string, defaults map[string]map[string]string,
+) {
+	if call == nil || call.ChildByFieldName("receiver") != nil {
+		return
+	}
+	args := call.ChildByFieldName("arguments")
+	if args == nil {
+		return
+	}
+	var names []string
+	defaultType := ""
+	for i := 0; i < int(args.NamedChildCount()); i++ {
+		arg := args.NamedChild(i)
+		if arg == nil {
+			continue
+		}
+		switch arg.Type() {
+		case "simple_symbol":
+			if name := strings.TrimPrefix(arg.Content(src), ":"); name != "" {
+				names = append(names, name)
+			}
+		case "pair":
+			key := arg.ChildByFieldName("key")
+			if key == nil || key.Content(src) != "default" {
+				continue
+			}
+			value := arg.ChildByFieldName("value")
+			if value == nil || value.Type() != "call" {
+				continue
+			}
+			method := value.ChildByFieldName("method")
+			if method == nil || method.Content(src) != "new" {
+				continue
+			}
+			if receiverType := rubyReceiverConst(value.ChildByFieldName("receiver"), src); receiverType != "" {
+				defaultType = receiverType
+			}
+		}
+	}
+	if defaultType == "" || len(names) == 0 {
+		return
+	}
+	typeID, ok := rubyEnclosingTypeID(call, src, filePath)
+	if !ok {
+		return
+	}
+	if defaults[typeID] == nil {
+		defaults[typeID] = map[string]string{}
+	}
+	for _, name := range names {
+		defaults[typeID][name] = defaultType
+	}
 }
 
 func (e *RubyExtractor) emitClass(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
