@@ -194,7 +194,9 @@ import (
 // line when the file has several of the name, not to the first of them. In Python the
 // line also tells which of several definitions in one function has run.
 // Rust Self receivers retain their named implementation types.
-const ResolutionSemanticsVersion = 54
+// Lua module calls follow require aliases and resolve again when a saved
+// file restores the member registration.
+const ResolutionSemanticsVersion = 55
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

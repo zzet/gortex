@@ -163,8 +163,8 @@ var extractorRestateVersions = map[string]int{
 	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
 	"cpp":    12, // drop calls on temporaries and through aliases that ended at a method of another class
 	"pascal": 2,  // derive the calls anew that older resolver rules left open
-	"lua":    2,  // drop requires that ended outside the repository
-	"luau":   2,  // drop requires that ended outside the repository
+	"lua":    3,  // re-derive calls when the module registration is restored
+	"luau":   3,  // re-derive calls when the module registration is restored
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language
