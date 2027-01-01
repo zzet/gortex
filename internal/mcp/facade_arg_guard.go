@@ -3,11 +3,14 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/zzet/gortex/internal/localizationauth"
 )
@@ -172,4 +175,73 @@ func (s *Server) warnIgnoredFacadeOptions(ctx context.Context, spec facadeOperat
 	if verdict, found := s.facadeArgGuardVerdict(spec, req); found {
 		verdict.warn(ctx, result)
 	}
+}
+
+// callLegacyShape runs a reused name's own handler for a call in the old flat
+// shape, under the same guard as the facade operations.
+func (s *Server) callLegacyShape(ctx context.Context, name string, req mcpgo.CallToolRequest, handler server.ToolHandlerFunc) (*mcpgo.CallToolResult, error) {
+	mode := toolArgGuardMode()
+	if mode == toolArgGuardOff {
+		return handler(ctx, req)
+	}
+	verdict, found := s.legacyShapeVerdict(name, req)
+	if !found {
+		return handler(ctx, req)
+	}
+	if mode == toolArgGuardReject {
+		return verdict.refusal(), nil
+	}
+	result, err := handler(ctx, req)
+	if err == nil {
+		verdict.warn(ctx, result)
+	}
+	return result, err
+}
+
+func (s *Server) legacyShapeVerdict(name string, req mcpgo.CallToolRequest) (toolArgGuardVerdict, bool) {
+	captured, available := s.facades.legacy(name)
+	if !available {
+		return toolArgGuardVerdict{}, false
+	}
+	declared := captured.tool.InputSchema.Properties
+	label, valid := name, make(map[string]struct{})
+	if name == "analyze" {
+		kind := req.GetString("kind", "")
+		if AnalyzeKindDescription(kind) == "" {
+			return toolArgGuardVerdict{}, false // help, or a kind the handler refuses
+		}
+		label = fmt.Sprintf("analyze(kind=%s)", kind)
+		valid["kind"] = struct{}{}
+		for field := range analyzeKindProperties(kind, declared) {
+			valid[field] = struct{}{}
+		}
+	} else {
+		for field := range declared {
+			valid[field] = struct{}{}
+		}
+		for _, field := range facadeUndeclaredReads[name] {
+			valid[field] = struct{}{}
+		}
+	}
+	var ignored []string
+	for field, value := range req.GetArguments() {
+		if _, ok := valid[field]; ok || value == nil || field == localizationauth.ArgumentKey {
+			continue
+		}
+		if _, shaping := toolArgShapingKeys[field]; shaping {
+			continue
+		}
+		if _, freshness := requestFreshnessArgKeys[field]; freshness {
+			continue
+		}
+		if _, listed := declared[field]; listed && facadeZeroValue(value) {
+			continue // a strict client sends every field the schema lists
+		}
+		ignored = append(ignored, field)
+	}
+	if len(ignored) == 0 {
+		return toolArgGuardVerdict{}, false
+	}
+	sort.Strings(ignored)
+	return newToolArgGuardVerdict(label, ignored, slices.Sorted(maps.Keys(valid))), true
 }
