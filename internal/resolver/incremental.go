@@ -83,7 +83,8 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 //
 // A Kotlin call of an imported name keeps the import in its shape, and whether it
 // stands in a lambda: the import may decide a call outside one and leave the call
-// of the same name inside it open.
+// of the same name inside it open. One in lambdas keeps those, as they can give it a
+// receiver.
 // A Python call keeps the import it goes through (py_import_path, as the
 // saved-binding reuse key does): an open `session.post()` says nothing about
 // `post()` imported from requests, or about `requests.post()` (#3045).
@@ -101,6 +102,9 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 		if e.Meta["kotlin_lambda"] == true {
 			recv += "\x1flambda"
 		}
+	}
+	if lambdas, _ := e.Meta[graph.MetaKotlinLambdas].(string); lambdas != "" {
+		recv += "\x1f" + lambdas
 	}
 	if e.Kind == graph.EdgeMemberOf {
 		// The file may take the name from another place now.

@@ -275,6 +275,8 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		})
 	}
 
+	emitKotlinFunctionAliases(root, src, filePath, fileID, result, seen)
+
 	funcRanges := buildFuncRanges(result)
 	// Companion-object properties (`companion object { const val NAME; val x }`)
 	// are statically accessible on the enclosing TYPE (`Foo.NAME`). Emit
@@ -323,6 +325,44 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		emitKotlinTypeUseEdges(ownerID, tu.typeText, filePath, tu.line, result)
 	}
 
+	// envFor is the type env for a receiver expression in scope.
+	envFor := func(scope *kotlinScope, receiver string, at uint32) typeEnv {
+		head := kotlinReceiverHead(receiver)
+		// `x().go()` calls a function x, whatever variables are in scope.
+		if !baseIsCall(receiver, head) {
+			if v, ok := scope.lookup(head, at); ok && !v.inEnv {
+				return typeEnv{head: v.typ}
+			}
+		}
+		return tenv
+	}
+	// typeOn is the type of what a function with a lambda is called on.
+	typeOn := func(use kotlinLambdaUse) string {
+		receiver := strings.TrimSuffix(use.on, "?")
+		if kotlinReceiverIsLambdaParam(lambdaScopes, receiver, use.line) {
+			return graph.KotlinUnknownReceiver
+		}
+		env := envFor(use.scope, receiver, use.at)
+		typ := env[receiver]
+		if head := kotlinReceiverHead(receiver); typ == "" {
+			switch {
+			case typeNames[receiver]:
+				typ = receiver
+			case isKotlinTypeName(head) && strings.HasPrefix(receiver, head+"(") && strings.Index(receiver, ")") == len(receiver)-1:
+				typ = head // a constructor call
+			case strings.ContainsAny(receiver, ".("):
+				typ = resolveChainType(receiver, env, result)
+			}
+		}
+		if typ == "" || strings.ContainsAny(typ, " \n") {
+			return graph.KotlinUnknownReceiver
+		}
+		return typ
+	}
+	describeLambda := func(use kotlinLambdaUse) graph.KotlinLambda {
+		return describeKotlinLambda(use, imports, typeOn)
+	}
+
 	for _, c := range calls {
 		// A bare Capitalized callee (`OkHttpClient()`) is a constructor call,
 		// not a function call — Kotlin has no `new`. emitKotlinReferenceForms
@@ -343,14 +383,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		}
 		scope, at := callScopes[c.callNode.Id()], c.callNode.StartByte()
 		if c.isMember && !kotlinReceiverIsLambdaParam(lambdaScopes, c.receiver, c.line) {
-			env := tenv
-			head := kotlinReceiverHead(c.receiver)
-			// `x().go()` calls a function x, whatever variables are in scope.
-			if !baseIsCall(c.receiver, head) {
-				if v, ok := scope.lookup(head, at); ok && !v.inEnv {
-					env = typeEnv{head: v.typ}
-				}
-			}
+			env := envFor(scope, c.receiver, at)
 			switch {
 			case env[c.receiver] != "":
 				edge.Meta = map[string]any{"receiver_type": env[c.receiver]}
@@ -382,6 +415,12 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				if scope != nil && scope.inLambda {
 					edge.Meta["kotlin_lambda"] = true
 				}
+			}
+			if lambdas := scope.lambdasAround(describeLambda); len(lambdas) > 0 && !variable {
+				if edge.Meta == nil {
+					edge.Meta = map[string]any{}
+				}
+				edge.Meta[graph.MetaKotlinLambdas] = graph.EncodeKotlinLambdas(lambdas)
 			}
 		}
 		result.Edges = append(result.Edges, edge)

@@ -4257,6 +4257,7 @@ func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) 
 	pendingStarted := time.Now()
 	frontier := r.collectIncrementalFileFrontier([]string{filePath})
 	r.parkOverriddenCalls(&frontier, stats)
+	r.admitKotlinLambdaCalls(&frontier, stats)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return
@@ -4350,6 +4351,7 @@ func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) 
 	r.clearPendingAttributionFilesLocked([]string{filePath})
 	incomingStarted := time.Now()
 	r.resolveIncomingLocked(filePath, stats)
+	r.resolveKotlinLambdaCallsLocked(frontier.inLambdas, stats)
 	incomingDuration := time.Since(incomingStarted)
 	if !stats.IncomingAdmissionRefused && !stats.WriteRefused {
 		r.restoreIncrementalTerminalStampsLocked([]string{filePath})
@@ -4397,6 +4399,9 @@ type incrementalFileFrontier struct {
 	detached []*graph.Edge
 	stubKeys []string
 	pending  []*graph.Edge
+	// inLambdas are pending Kotlin calls of other files that the save may give another
+	// receiver (admitKotlinLambdaCalls).
+	inLambdas []*graph.Edge
 	// Admissions may overlap between outgoing and incoming frontiers.
 	outgoingPending int
 	outgoingCollect time.Duration
@@ -4757,6 +4762,7 @@ func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *Resolv
 	finish = r.startIncrementalPhase(logger, "pending_collect")
 	frontier = r.collectIncrementalFileFrontier(filePaths)
 	r.parkOverriddenCalls(&frontier, stats)
+	r.admitKotlinLambdaCalls(&frontier, stats)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked(frontier.paths)
 		outcome = "write_refused"
@@ -4901,6 +4907,7 @@ func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *Resolv
 	beforeIncoming := *stats
 	finish = r.startIncrementalPhase(logger, "resolve_incoming")
 	r.resolveIncomingStubKeysLocked(frontier.incomingKeys(), frontier.declared, stats, frontier.detached...)
+	r.resolveKotlinLambdaCallsLocked(frontier.inLambdas, stats)
 	incomingDuration = finish(
 		zap.Int("resolved", stats.Resolved-beforeIncoming.Resolved),
 		zap.Int("unresolved", stats.Unresolved-beforeIncoming.Unresolved),

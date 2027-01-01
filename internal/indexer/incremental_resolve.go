@@ -1165,10 +1165,11 @@ func rustImportedCall(e *graph.Edge) bool {
 	return e.Kind == graph.EdgeCalls && (e.Meta["resolution"] == "rust_use" || e.CrossRepo && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil))
 }
 
-// kotlinImportedCall reports a Kotlin call of a name that its file imports. The
-// import decides its target, and an edit can change the import alone.
+// kotlinImportedCall reports a Kotlin call of a name that its file imports, or one
+// in a lambda. The import or the function that takes the lambda decides its target,
+// and an edit can change that alone.
 func kotlinImportedCall(e *graph.Edge) bool {
-	return e.Meta["kotlin_import"] != nil
+	return e.Meta["kotlin_import"] != nil || e.Meta[graph.MetaKotlinLambdas] != nil
 }
 
 func reusableResolvedEdge(e *graph.Edge) bool {
