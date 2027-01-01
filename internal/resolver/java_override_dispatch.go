@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -62,6 +63,9 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 		if !javaOverridesRelated(cands, ancestorsFor(cands)) {
 			continue
 		}
+		// The first row inherits the original call metadata. Full and scoped
+		// name lookups can return different orders, so keep that row stable.
+		sort.Slice(cands, func(i, j int) bool { return cands[i].ID < cands[j].ID })
 		jobs = append(jobs, fanout{edge: e, base: cands[0], others: cands[1:]})
 	}
 
