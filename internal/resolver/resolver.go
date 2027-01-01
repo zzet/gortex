@@ -5968,6 +5968,18 @@ func releaseResolverClone(clone *graph.Edge) {
 	resolverClonePool.Put(clone)
 }
 
+// keepsSemanticReadKind reports whether an EdgeReads edge was emitted or
+// confirmed by a semantic provider (such as go-types for package-level var
+// function values). Such edges already carry an exact kind and must not be
+// promoted to EdgeReferences when re-resolved after a target delete/restore.
+func keepsSemanticReadKind(e *graph.Edge) bool {
+	if e == nil || e.Meta == nil {
+		return false
+	}
+	src, _ := e.Meta["semantic_source"].(string)
+	return src != ""
+}
+
 // resolveEdge mutates e.To in place and returns the prior value
 // when a resolution actually happened (i.e. e.To != oldTo). The
 // caller decides whether to call graph.ReindexEdge immediately
@@ -6138,7 +6150,7 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		if !r.resolveFieldRef(e, fieldName, stats) {
 			before := e.To
 			r.resolveMethodCall(e, fieldName, stats)
-			if e.Kind == graph.EdgeReads && e.To != before {
+			if e.Kind == graph.EdgeReads && e.To != before && !keepsSemanticReadKind(e) {
 				e.Kind = graph.EdgeReferences
 			}
 		}
@@ -6216,7 +6228,7 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 			// find_usages surface the wire-up site. Without this,
 			// every CLI-wired command and command-table entry looks
 			// like dead code.
-			if e.Kind == graph.EdgeReads && e.To != before {
+			if e.Kind == graph.EdgeReads && e.To != before && !keepsSemanticReadKind(e) {
 				if n := r.cachedGetNode(e.To); n != nil && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
 					e.Kind = graph.EdgeReferences
 				}
