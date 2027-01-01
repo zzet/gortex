@@ -42,7 +42,9 @@ func (s *Store) RepoRetirements() uint64 { return s.repoRetirements.Load() }
 
 // beginRepoRetirement takes writeMu, so that a file replacement either commits
 // before the repository's incoming links are read or learns that they are gone.
-func (s *Store) beginRepoRetirement(ctx context.Context, repo string) (end func(), err error) {
+// end says whether rows left: a clearing that was refused before that never
+// happened for the replacements after it.
+func (s *Store) beginRepoRetirement(ctx context.Context, repo string) (end func(retired bool), err error) {
 	key := retiredRepo{s.viewGen, repo}
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return nil, err
@@ -51,11 +53,15 @@ func (s *Store) beginRepoRetirement(ctx context.Context, repo string) (end func(
 	if s.repoRetiredAt == nil {
 		s.repoRetiredAt = make(map[retiredRepo]uint64)
 	}
+	last := s.repoRetiredAt[key]
 	s.repoRetiredAt[key] = repoRetiring
-	return func() {
+	return func(retired bool) {
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
-		s.repoRetiredAt[key] = s.repoRetirements.Add(1)
+		if retired {
+			last = s.repoRetirements.Add(1)
+		}
+		s.repoRetiredAt[key] = last
 	}, nil
 }
 
@@ -111,7 +117,7 @@ func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string, 
 	if err != nil {
 		return 0, 0, err
 	}
-	defer endRetirement()
+	defer func() { endRetirement(retErr == nil || nodesRemoved+edgesRemoved > 0) }()
 	if park != nil {
 		if err := park(); err != nil {
 			return 0, 0, err

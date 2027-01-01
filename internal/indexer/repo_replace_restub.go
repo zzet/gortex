@@ -59,19 +59,25 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 		slices.Sort(linked)
 		nodes := g.GetNodesByIDs(slices.Compact(linked))
 		batch := make([]graph.EdgeReindex, 0, len(links))
+		byModule := make(map[*graph.Edge]bool)
 		for _, link := range links {
 			for _, e := range candidates.Site(link.From, link.Line, link.Kind) {
 				if graph.EdgeIdentityFor(e) != link {
 					continue
 				}
-				if parkOffReplacedRepo(e, nodes[e.To]) {
-					parkedGo = append(parkedGo, graph.EdgeIdentityFor(e))
-				}
-				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: link.To, IfStored: true})
+				node := nodes[e.To]
+				park := func(e *graph.Edge) { byModule[e] = parkOffReplacedRepo(e, node) }
+				park(e)
+				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: link.To, Restate: park})
 				break
 			}
 		}
 		g.ReindexEdges(batch)
+		for _, parked := range batch {
+			if byModule[parked.Edge] {
+				parkedGo = append(parkedGo, graph.EdgeIdentityFor(parked.Edge))
+			}
+		}
 		if checked == nil || checked.err == nil {
 			recordParkedReferences(target, batch)
 		}

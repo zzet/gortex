@@ -310,10 +310,16 @@ func TestShadowReplacementCancelInvalidatesPriorProvenanceAndRetries(t *testing.
 		}
 	}})
 	shadowDeleteTrigger(t, s, "nodes", "OLD.id")
+	before, partly := s.RepoRetirements(), false
 	n, e, err := s.EvictRepoForShadowReplacement(ctx, "shadow", nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 256, n)
 	require.Zero(t, e)
+	_, err = s.ReplaceFiles(FileReplacement{Paths: []string{"app/a.go"}, Nodes: []*graph.Node{{ID: "app/a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "app/a.go", RepoPrefix: "app"}}, Retirements: before, Retired: func(cleared func(string) bool) {
+		partly = cleared("shadow")
+	}})
+	require.NoError(t, err)
+	require.True(t, partly, "a file replacement learns of a clearing that stopped halfway")
 	var states int
 	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM repo_index_state WHERE view_gen=0 AND repo_prefix='shadow'`).Scan(&states))
 	require.Zero(t, states)
@@ -323,7 +329,7 @@ func TestShadowReplacementCancelInvalidatesPriorProvenanceAndRetries(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, 344, n)
 	require.Zero(t, e)
-	require.Zero(t, s.NodeCount())
+	require.Equal(t, 1, s.NodeCount(), "the added file")
 	require.Equal(t, 600, checkout.NodeCount())
 	_, _, err = s.AtGeneration(checkout.viewGen).EvictRepoForShadowReplacement(t.Context(), "shadow", nil)
 	require.Error(t, err)
@@ -732,11 +738,32 @@ func TestReplaceFilesReportsRepositoriesClearedSince(t *testing.T) {
 	}
 	before := s.RepoRetirements()
 	require.Empty(t, cleared(before))
-	_, _, err := s.EvictRepoForShadowReplacement(t.Context(), "shadow", func() error {
+
+	refused := errors.New("refused")
+	refuse := func(during []string) {
+		t.Helper()
+		n, e, err := s.EvictRepoForShadowReplacement(t.Context(), "shadow", func() error {
+			require.Equal(t, during, cleared(before))
+			return refused
+		})
+		require.ErrorIs(t, err, refused)
+		require.Zero(t, n+e)
+	}
+	refuse([]string{"shadow"})
+	require.Empty(t, cleared(before), "nothing left")
+	ctx, cancel := context.WithCancel(t.Context())
+	_, _, err := s.EvictRepoForShadowReplacement(ctx, "shadow", func() error { cancel(); return nil })
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, cleared(before), "canceled before the first row left")
+
+	_, _, err = s.EvictRepoForShadowReplacement(t.Context(), "shadow", func() error {
 		require.Equal(t, []string{"shadow"}, cleared(s.RepoRetirements()))
 		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"shadow"}, cleared(before))
 	require.Empty(t, cleared(s.RepoRetirements()))
+
+	refuse([]string{"shadow"})
+	require.Equal(t, []string{"shadow"}, cleared(before), "the clearing before the refused one")
 }
