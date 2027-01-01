@@ -696,7 +696,12 @@ func TestMutationAgainstARoutedViewIsRefused(t *testing.T) {
 	// are the implementations both facades dispatch to.
 	for _, tool := range []string{"edit_file", "write_file", "batch_edit", "rename_symbol", "safe_delete_symbol"} {
 		ran := false
-		res, err := stack.callWithView(t, stack.worktreeRoot, tool, nil,
+		var args map[string]any
+		if tool == "batch_edit" {
+			// Exercise routed authority, not the physical text-batch path.
+			args = map[string]any{"edits": worktreeBatchChanges("New"), "require_complete": true}
+		}
+		res, err := stack.callWithView(t, stack.worktreeRoot, tool, args,
 			func(context.Context) (*mcplib.CallToolResult, error) {
 				ran = true
 				return mcplib.NewToolResultText(`{"ok":true}`), nil

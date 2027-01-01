@@ -131,7 +131,9 @@ func openRealCheckoutMutationFixture(t testing.TB, base string, configure func(*
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	registered, err := lifecycle.Register(ctx, config.RepoEntry{Path: primary, Name: "repo"}, indexer.TrackSourceCLI)
+	// Pin the fixture's workspace explicitly: repo-local claims alone cannot
+	// grant a second tracked repository membership in this checkout's scope.
+	registered, err := lifecycle.Register(ctx, config.RepoEntry{Path: primary, Name: "repo", Workspace: "checkout-mutations"}, indexer.TrackSourceCLI)
 	require.NoError(t, err)
 	require.NoError(t, registered.CatalogErr)
 	overview, err := lifecycle.FamiliesOverview(ctx, registered.FamilyID)

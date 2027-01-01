@@ -21,7 +21,7 @@ func TestPhysicalBatchChecksEntireSetBeforeWriting(t *testing.T) {
 		t.Run(at, func(t *testing.T) {
 			f := newWorktreeBatchFixture(t)
 			defer freezePhysicalBatchRoute(t, f, "active")()
-			ctx, _ := physicalBatchSelection(t, f)
+			f.srv.ToolCallTimeout = -1 // execute the injection on this test goroutine
 			// The transaction installs caller.go before edit.go. Altering the
 			// last file must stop the first rename, not trigger a late rollback.
 			var effects []string
@@ -33,9 +33,16 @@ func TestPhysicalBatchChecksEntireSetBeforeWriting(t *testing.T) {
 					effects = append(effects, path)
 				}
 			}}
-			result := runPhysicalChanges(t, f, ctx, worktreeBatchChanges("New"))
-			require.NotEqual(t, "committed", result.Status)
-			require.Equal(t, "not_started", result.GraphStatus)
+			result := f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), physicalTestID))
+			payload := lifecycleResultPayload(t, result)
+			if at == "authorized" {
+				require.Equal(t, "recovery_conflict", payload["status"])
+				require.Equal(t, "conflict", payload["disk_status"])
+			} else {
+				require.Equal(t, "aborted", payload["status"])
+				require.Equal(t, "unchanged", payload["disk_status"])
+			}
+			require.Equal(t, "not_started", payload["graph_status"])
 			require.Empty(t, effects)
 			requireNoPhysicalStages(t, f.worktree)
 			requireWorktreeBatchFile(t, f.worktree, "edit.go", "user save", 0o600)

@@ -358,6 +358,7 @@ func TestReconcileRebuildsRoutedCommitAfterDedicatedOwnerSwitch(t *testing.T) {
 			return ctx, err
 		},
 	}
+	lane.resumeFlip = func(ctx context.Context) (context.Context, error) { return lane.resume(ctx, false) }
 	preambleDeclined := false
 	c.importPreambleBarrier = func(context.Context) {
 		preambleDeclined = detached && !lane.detached && lane.preparationRelease == nil && gate.Stats().Active

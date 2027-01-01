@@ -10,3 +10,10 @@ func editOperationRequest(name, operation string) mcp.CallToolRequest {
 	}
 	return req
 }
+
+// A bare batch_edit is a status lookup, not a call to the mutation handler.
+func batchEditOperationRequest() mcp.CallToolRequest {
+	req := editOperationRequest("batch_edit", "")
+	req.Params.Arguments = map[string]any{"edits": worktreeBatchChanges("New")}
+	return req
+}
