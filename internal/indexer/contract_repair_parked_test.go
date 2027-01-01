@@ -82,11 +82,20 @@ func TestStuckRepairLeavesTheHeaderOfAParkedCatchup(t *testing.T) {
 	r, err := NewContractStuckRepair(ContractStuckRepairOptions{Store: f.store, MultiIndexer: f.mi, Baseline: f.options, Period: 50 * time.Millisecond})
 	require.NoError(t, err)
 	t.Cleanup(r.Close)
-	require.Never(t, func() bool { return f.header() != pending }, time.Second, 10*time.Millisecond, "the repair rewrote the header of parked relations")
+	// The header helper makes fatal assertions. Poll on the test goroutine
+	// so no query can leave a callback running during fixture teardown.
+	const pollInterval = 10 * time.Millisecond
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(pollInterval) {
+		require.Equal(t, pending, f.header(), "the repair rewrote the header of parked relations")
+	}
 	require.Equal(t, repaired, repairCount("pending_header"))
 
 	f.finish()
-	require.Eventually(t, func() bool { return f.header().Accepted }, 20*time.Second, 10*time.Millisecond)
+	deadline := time.Now().Add(20 * time.Second)
+	for !f.header().Accepted {
+		require.True(t, time.Now().Before(deadline), "the header was not accepted after parked relations caught up")
+		time.Sleep(pollInterval)
+	}
 }
 
 // An edit can park between a baseline's writes without moving the inputs it

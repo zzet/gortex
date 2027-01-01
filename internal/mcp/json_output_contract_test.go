@@ -247,6 +247,302 @@ func TestExploreTaskExplicitJSONSelfFitsExplicitMaxBytes(t *testing.T) {
 	require.NotContains(t, firstRow, "callees")
 }
 
+func TestExploreTaskMarkdownHonorsExplicitMaxBytesThroughMiddleware(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	ctx := t.Context()
+
+	capped := callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_bytes": 3000},
+	})
+	require.False(t, capped.IsError, toolResultText(capped))
+	cappedText := resultText(capped)
+	require.LessOrEqual(t, len(cappedText), 3000, "default Markdown explore.task must honor output.max_bytes")
+	require.Contains(t, cappedText, "EXPLORE — ")
+	require.Contains(t, cappedText, "helper", "ranked evidence must survive the cap")
+	require.Contains(t, cappedText, "## Completion")
+	require.Contains(t, cappedText, `"required_action": "continue_task"`, "completion contract must stay intact under the cap")
+	require.False(t, json.Valid([]byte(cappedText)), "capped default explore.task must remain Markdown")
+
+	continued := callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"options":   map[string]any{"continue_task": true},
+		"output":    map[string]any{"max_bytes": 3000},
+	})
+	require.False(t, continued.IsError, toolResultText(continued))
+	continuedText := resultText(continued)
+	require.LessOrEqual(t, len(continuedText), 3000, "continued explore.task must honor output.max_bytes")
+	require.Contains(t, continuedText, "helper")
+	require.Contains(t, continuedText, `"required_action": "continue_task"`)
+
+	byTokens := callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_tokens": 800},
+	})
+	require.False(t, byTokens.IsError, toolResultText(byTokens))
+	byTokensText := resultText(byTokens)
+	require.LessOrEqual(t, len(byTokensText), tokensToBytes(800), "tighter max_tokens must bound the reply in bytes")
+	require.Contains(t, byTokensText, `"required_action": "continue_task"`)
+
+	tiny := callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_bytes": 200},
+	})
+	require.True(t, tiny.IsError, "cap below the mandatory minimum must refuse, got:\n%s", resultText(tiny))
+	require.Contains(t, resultText(tiny), "does not fit the output budget of 200 bytes")
+
+	optOut := callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_bytes": 0},
+	})
+	require.False(t, optOut.IsError, toolResultText(optOut))
+	require.Contains(t, resultText(optOut), "## Likely targets", "max_bytes:0 opt-out must keep the full uncapped rendering")
+}
+
+func TestExploreTaskJSONHonorsExplicitMaxBytesThroughMiddleware(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	ctx := t.Context()
+
+	capped := callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"format": "json", "max_bytes": 8000},
+	})
+	require.False(t, capped.IsError, toolResultText(capped))
+	text, ok := singleTextContent(capped)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(text), 8000)
+	require.True(t, json.Valid([]byte(text)), "expected valid JSON, got:\n%s", text)
+	var env exploreTaskEnvelope
+	require.NoError(t, json.Unmarshal([]byte(text), &env))
+	require.NotEmpty(t, env.Symbols)
+	require.Equal(t, len(env.Symbols), len(env.Targets), "mandatory identity floor must stay aligned")
+
+	tiny := callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"format": "json", "max_bytes": 10},
+	})
+	require.True(t, tiny.IsError, "JSON below the mandatory floor must refuse, got:\n%s", resultText(tiny))
+	require.Contains(t, resultText(tiny), "does not fit the output budget of 10 bytes")
+}
+
+func TestGuardExploreTaskExplicitBudget(t *testing.T) {
+	oversized := func() *mcp.CallToolResult {
+		return &mcp.CallToolResult{Content: []mcp.Content{mcp.NewTextContent(strings.Repeat("a", 150))}}
+	}
+	markedCtx := func(req mcp.CallToolRequest, mark bool) context.Context {
+		ctx := withExploreTaskBudgetMarker(withExplicitBudget(t.Context(), req))
+		if mark {
+			markCappedExploreTask(ctx)
+		}
+		return ctx
+	}
+
+	t.Run("refuses a marked oversized reply at its actual size", func(t *testing.T) {
+		req := makeReq("explore", map[string]any{"task": "x", "max_bytes": 100})
+		got := guardExploreTaskExplicitBudget(markedCtx(req, true), req, oversized())
+		require.True(t, got.IsError)
+		require.Contains(t, resultText(got), "does not fit the output budget of 100 bytes")
+		require.Contains(t, resultText(got), "at least 150")
+	})
+
+	t.Run("leaves unmarked replies untouched", func(t *testing.T) {
+		req := makeReq("explore", map[string]any{"task": "x", "max_bytes": 100})
+		// Marker allocated but never set by a leaf (replay/localize), absent
+		// entirely (no wrapper), and uncapped marked: all pass through.
+		got := guardExploreTaskExplicitBudget(markedCtx(req, false), req, oversized())
+		require.False(t, got.IsError)
+		got = guardExploreTaskExplicitBudget(withExplicitBudget(t.Context(), req), req, oversized())
+		require.False(t, got.IsError)
+	})
+
+	t.Run("marked task session notes ride in diagnostics, not content", func(t *testing.T) {
+		live, _ := setupTestServer(t)
+		sess := live.sessionFor(t.Context())
+		require.NotNil(t, sess)
+		arm := func() {
+			sess.mu.Lock()
+			sess.momentumReads = momentumReadThreshold - 1
+			sess.momentumNudged = false
+			sess.mu.Unlock()
+		}
+		req := makeReq("explore", map[string]any{"task": "x", "max_bytes": 3000})
+
+		arm()
+		unmarked := live.maybeAttachMomentumNote(t.Context(), "explore",
+			&mcp.CallToolResult{Content: []mcp.Content{mcp.NewTextContent("body")}})
+		require.Len(t, unmarked.Content, 2, "unmarked replies keep the note in content")
+
+		arm()
+		marked := live.maybeAttachMomentumNote(markedCtx(req, true), "explore",
+			&mcp.CallToolResult{Content: []mcp.Content{mcp.NewTextContent("body")}})
+		require.Len(t, marked.Content, 1, "marked capped task keeps content to the body")
+		require.NotContains(t, resultText(marked), "Session note")
+		diagnostics, ok := marked.Meta.AdditionalFields["diagnostics"].([]string)
+		require.True(t, ok)
+		require.Len(t, diagnostics, 1)
+		require.Contains(t, diagnostics[0], "Session note")
+	})
+}
+
+func quotedRetryBytes(t *testing.T, res *mcp.CallToolResult) int {
+	t.Helper()
+	require.True(t, res.IsError, toolResultText(res))
+	_, after, found := strings.Cut(resultText(res), "at least ")
+	require.True(t, found)
+	var quoted int
+	_, err := fmt.Sscanf(after, "%d", &quoted)
+	require.NoError(t, err)
+	return quoted
+}
+
+func TestExploreTaskCappedStaysBoundedWhileWarming(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	srv.readinessBroadcaster = newReadinessBroadcaster(&fakeSpecificSender{}, zap.NewNop())
+	srv.readinessBroadcaster.publish(map[string]any{"phase": "deferred_passes_all", "ready": false})
+	ctx := t.Context()
+	call := func(args map[string]any) *mcp.CallToolResult {
+		return callFacadeThroughMiddleware(t, srv, ctx, "explore", args)
+	}
+
+	markdown := call(map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_bytes": 3000},
+	})
+	require.False(t, markdown.IsError, toolResultText(markdown))
+	mdText := resultText(markdown)
+	require.LessOrEqual(t, len(mdText), 3000, "warming must not push a capped Markdown task over its cap")
+	require.Contains(t, mdText, "EXPLORE — ")
+	require.NotContains(t, mdText, `"warming"`, "warming stays out of capped content")
+	env, ok := markdown.Meta.AdditionalFields["warming"].(warmupEnvelope)
+	require.True(t, ok, "warming envelope preserved typed in meta")
+	require.Equal(t, "deferred_passes_all", env.Phase)
+	require.Contains(t, markdown.Meta.AdditionalFields, "gortex_facade", "existing meta preserved")
+
+	jsonRes := call(map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"format": "json", "max_bytes": 8000},
+	})
+	require.False(t, jsonRes.IsError, toolResultText(jsonRes))
+	jsonText, ok := singleTextContent(jsonRes)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(jsonText), 8000)
+	require.True(t, json.Valid([]byte(jsonText)))
+	require.NotContains(t, jsonText, `"warming"`, "warming key stays out of capped JSON content")
+	_, ok = jsonRes.Meta.AdditionalFields["warming"].(warmupEnvelope)
+	require.True(t, ok, "warming envelope preserved typed in meta for JSON too")
+
+	tiny := call(map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_bytes": 200},
+	})
+	require.True(t, tiny.IsError, toolResultText(tiny))
+	require.Contains(t, resultText(tiny), "does not fit the output budget of 200 bytes")
+	retryBytes := quotedRetryBytes(t, tiny)
+	require.Greater(t, retryBytes, 200)
+	retry := call(map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"max_bytes": retryBytes},
+	})
+	require.False(t, retry.IsError, toolResultText(retry))
+	require.LessOrEqual(t, len(resultText(retry)), retryBytes, "retry at the quoted size must succeed while warming")
+}
+
+func TestExploreTaskCappedArgGuardRiderStaysOutOfContent(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	h := srv.wrapToolHandler(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if p := pendingArgGuardRider(ctx); p != nil {
+			p.text = "Note: ignored unknown option: bogus_opt"
+			p.ignored = "bogus_opt"
+		}
+		return srv.handleExplore(ctx, req)
+	})
+
+	markdown, err := h(withArgGuardRiderSlot(t.Context()), makeReq("explore", map[string]any{
+		"task": "how does main call helper", "max_bytes": 3000,
+	}))
+	require.NoError(t, err)
+	require.False(t, markdown.IsError, toolResultText(markdown))
+	mdText := resultText(markdown)
+	require.LessOrEqual(t, len(mdText), 3000)
+	require.Contains(t, mdText, "EXPLORE — ")
+	require.NotContains(t, mdText, "ignored unknown option", "arg-guard rider stays out of capped content")
+	diagnostics, ok := markdown.Meta.AdditionalFields["diagnostics"].([]string)
+	require.True(t, ok)
+	require.Contains(t, diagnostics, "Note: ignored unknown option: bogus_opt")
+
+	jsonRes, err := h(withArgGuardRiderSlot(t.Context()), makeReq("explore", map[string]any{
+		"task": "how does main call helper", "format": "json", "max_bytes": 8000,
+	}))
+	require.NoError(t, err)
+	require.False(t, jsonRes.IsError, toolResultText(jsonRes))
+	jsonText, ok := singleTextContent(jsonRes)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(jsonText), 8000)
+	require.True(t, json.Valid([]byte(jsonText)))
+	require.NotContains(t, jsonText, "bogus_opt", "ignored-option signal stays out of capped JSON content")
+	diagnostics, ok = jsonRes.Meta.AdditionalFields["diagnostics"].([]string)
+	require.True(t, ok)
+	require.Contains(t, diagnostics, "Note: ignored unknown option: bogus_opt")
+}
+
+func TestExploreTaskCappedExclusionsStayVisibleAndRetryConverges(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	prefix := `pending<repo>&"x"`
+	fences := []store_sqlite.BareOwnerTransition{{
+		BareOwnerObservation: store_sqlite.BareOwnerObservation{
+			Graph: store_sqlite.DedicatedGraph{GraphID: "g1", RepoPrefix: prefix, FamilyID: "fam1"},
+		},
+		Phase: store_sqlite.BareOwnerRebuilding,
+	}}
+	ctx := withBareOwnerExclusions(t.Context(), fences)
+	call := func(output map[string]any) *mcp.CallToolResult {
+		return callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+			"operation": "task",
+			"task":      "how does main call helper",
+			"output":    output,
+		})
+	}
+	quoted := quotedRetryBytes(t, call(map[string]any{"max_bytes": 200}))
+	markdown := call(map[string]any{"max_bytes": quoted})
+	require.False(t, markdown.IsError, toolResultText(markdown))
+	require.LessOrEqual(t, len(resultText(markdown)), quoted,
+		"total bytes including the appended exclusion block must fit the quoted retry size")
+	require.Contains(t, resultText(markdown), "Incomplete: this answer leaves out "+prefix,
+		"exclusion note stays visible in Markdown content")
+	require.Contains(t, resultText(markdown), "main.go::")
+
+	// Cap below the reserve itself: the quote must be the true final size
+	// (floor body + exact exclusion fragment), not an uncapped body.
+	quoted = quotedRetryBytes(t, call(map[string]any{"format": "json", "max_bytes": 10}))
+	jsonRes := call(map[string]any{"format": "json", "max_bytes": quoted})
+	require.False(t, jsonRes.IsError, toolResultText(jsonRes))
+	jsonText, ok := singleTextContent(jsonRes)
+	require.True(t, ok)
+	require.Equal(t, quoted, len(jsonText),
+		"final delivered length must equal the size quoted at the sub-reserve cap")
+	require.True(t, json.Valid([]byte(jsonText)))
+	var obj map[string]any
+	require.NoError(t, json.Unmarshal([]byte(jsonText), &obj))
+	require.Equal(t, true, obj["incomplete"], "incomplete stays visible in capped JSON")
+	require.Equal(t, []any{prefix}, obj["excluded_repositories"])
+	require.NotEmpty(t, obj["symbols"], "nonempty targets survive the tight cap")
+	encodedPrefixes, err := json.Marshal([]string{prefix})
+	require.NoError(t, err)
+	require.Contains(t, jsonText, `"excluded_repositories":`+string(encodedPrefixes),
+		"exclusion prefixes are counted with exact JSON escaping")
+}
+
 func TestExploreTaskExplicitJSONEmptyResult(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	res := callFacadeThroughMiddleware(t, srv, t.Context(), "explore", map[string]any{

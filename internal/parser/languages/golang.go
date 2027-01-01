@@ -1346,7 +1346,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	root.WithScratch(func() {
 		work := collectGoTailWork(root, src, result, filePath, funcRanges)
 		captureValueRefCandidatesWithGoWork(result, root, filePath, src, &work)
-		captureFnValueCandidatesWithGoWork(result, root, filePath, src, &work)
+		captureFnValueCandidatesWithGoWork(result, root, filePath, src, &work, nil)
 
 		// Gin middleware-chain dispatcher + route registrations → resolver hints.
 		mineGinMiddleware(src, result)

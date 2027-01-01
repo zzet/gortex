@@ -111,6 +111,15 @@ var daemonReloadCmd = &cobra.Command{
 	RunE:  runDaemonReload,
 }
 
+// daemonReloadWait is how long `daemon reload` keeps asking after the reload
+// is applied, until the graph for the requested scope is ready. Zero, the
+// default, keeps the old behaviour: report and return at once.
+var daemonReloadWait time.Duration
+
+// daemonReloadScope limits that wait to one repository. Empty waits for every
+// tracked repository.
+var daemonReloadScope string
+
 // daemonStatusExact opts `daemon status` out of the maintained per-repo
 // counters and into a full recount. See the flag help for the cost.
 var daemonStatusExact bool
@@ -195,6 +204,12 @@ func init() {
 	daemonStatusCmd.Flags().StringVar(&daemonStatusFormat, "format", "text",
 		"output format: text (human tables) or json (the raw status payload, including the "+
 			"view-lifecycle counters). Not available with --watch")
+
+	daemonReloadCmd.Flags().DurationVar(&daemonReloadWait, "wait", 0,
+		"after applying the reload, wait up to this long for the graph to be ready "+
+			"(0 returns at once, as before). Exits 0 only once it is; a timeout or an indexing failure exits nonzero")
+	daemonReloadCmd.Flags().StringVar(&daemonReloadScope, "repo", "",
+		"with --wait, wait only for this repository (a path or a tracked name). Empty waits for every tracked repository")
 
 	daemonCmd.AddCommand(daemonStartCmd)
 	daemonCmd.AddCommand(daemonStopCmd)
@@ -1927,31 +1942,66 @@ func runDaemonReload(cmd *cobra.Command, _ []string) error {
 	if !resp.OK {
 		return fmt.Errorf("reload rejected: %s %s", resp.ErrorCode, resp.ErrorMsg)
 	}
-	return writeReloadResult(cmd.ErrOrStderr(), resp.Result)
+	result, err := decodeReloadResult(resp.Result)
+	if err != nil {
+		return err
+	}
+	writeReloadSummary(cmd.ErrOrStderr(), result)
+	if daemonReloadWait <= 0 {
+		return nil
+	}
+	if daemonReloadScope == "" && len(result.Errors) > 0 {
+		return fmt.Errorf("reload applied, but repository errors occurred: %s", strings.Join(result.Errors, "; "))
+	}
+	if matched := matchingStructuredReloadErrors(result.ErrorDetails, daemonReloadScope, nil); len(matched) > 0 {
+		return fmt.Errorf("reload applied, but repository errors occurred for %s: %s", daemonReloadScope, strings.Join(matched, "; "))
+	}
+	return waitForReloadReady(cmd.ErrOrStderr(), daemonReloadWait, daemonReloadScope, result)
+}
+
+type daemonReloadError struct {
+	Repo    string `json:"repo,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Message string `json:"message"`
+}
+
+type daemonReloadResult struct {
+	Added        int                 `json:"added"`
+	Removed      int                 `json:"removed"`
+	Pending      int                 `json:"pending"`
+	Refreshed    int                 `json:"refreshed"`
+	Errors       []string            `json:"errors"`
+	ErrorDetails []daemonReloadError `json:"error_details,omitempty"`
+}
+
+func decodeReloadResult(raw json.RawMessage) (daemonReloadResult, error) {
+	var result daemonReloadResult
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return result, fmt.Errorf("decode reload result: %w", err)
+		}
+	}
+	return result, nil
 }
 
 func writeReloadResult(out io.Writer, raw json.RawMessage) error {
-	var result struct {
-		Added     int      `json:"added"`
-		Removed   int      `json:"removed"`
-		Pending   int      `json:"pending"`
-		Refreshed int      `json:"refreshed"`
-		Errors    []string `json:"errors"`
+	result, err := decodeReloadResult(raw)
+	if err != nil {
+		return err
 	}
-	if len(raw) != 0 {
-		if err := json.Unmarshal(raw, &result); err != nil {
-			return fmt.Errorf("decode reload result: %w", err)
-		}
-	}
+	writeReloadSummary(out, result)
+	return nil
+}
+
+func writeReloadSummary(out io.Writer, result daemonReloadResult) {
 	if result.Pending == 0 && len(result.Errors) == 0 {
 		fmt.Fprintln(out, "[gortex daemon] reloaded")
-		return nil
+		return
 	}
 	fmt.Fprintf(out, "[gortex daemon] reload applied but needs attention (pending: %d, repository errors: %d). Check `gortex status`.\n", result.Pending, len(result.Errors))
 	for _, message := range result.Errors {
 		fmt.Fprintln(out, "[gortex daemon]", message)
 	}
-	return nil
 }
 
 func runDaemonStatus(cmd *cobra.Command, _ []string) error {
@@ -2038,16 +2088,41 @@ func fetchDaemonStatusForCLI() (daemon.StatusResponse, error) {
 // by a wide margin on a large store, so that request waits without a bound —
 // the user asked for the scan and is watching it happen.
 func fetchDaemonStatusWithOptions(params daemon.StatusParams) (daemon.StatusResponse, error) {
-	var st daemon.StatusResponse
-	c, err := daemonControlClient()
-	if err != nil {
-		return st, err
-	}
-	defer c.Close()
 	timeout := daemon.ControlTimeoutFor(daemon.ControlStatus)
 	if params.Exact {
 		timeout = 0
 	}
+	return fetchDaemonStatusCall(params, timeout)
+}
+
+func fetchDaemonStatusWithTimeout(timeout time.Duration) (daemon.StatusResponse, error) {
+	return fetchDaemonStatusCall(daemon.StatusParams{}, timeout)
+}
+
+func fetchDaemonStatusCall(params daemon.StatusParams, timeout time.Duration) (daemon.StatusResponse, error) {
+	var st daemon.StatusResponse
+	var (
+		c   *daemon.Client
+		err error
+	)
+	if timeout > 0 {
+		deadline := time.Now().Add(timeout)
+		c, err = daemon.DialToWithDeadline(daemon.SocketPath(), daemon.Handshake{Mode: daemon.ModeControl, ClientName: "cli"}, deadline)
+		if err != nil {
+			return st, fmt.Errorf("daemon not reachable (%v) — is it running? Try `gortex daemon start`", err)
+		}
+		timeout = time.Until(deadline)
+		if timeout <= 0 {
+			c.Close()
+			return st, fmt.Errorf("status deadline exceeded during connect")
+		}
+	} else {
+		c, err = daemonControlClient()
+		if err != nil {
+			return st, err
+		}
+	}
+	defer c.Close()
 	resp, err := c.ControlWithTimeout(daemon.ControlStatus, params, timeout)
 	if err != nil {
 		return st, err

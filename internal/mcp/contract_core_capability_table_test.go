@@ -261,6 +261,7 @@ func contractCoreUnprobedCapabilities() []contractCoreCapName {
 		{"ConstantValueReader", capOf[graph.ConstantValueReader]},
 		{"ConstantValueRepoReplacer", capOf[graph.ConstantValueRepoReplacer]},
 		{"ConstantValueWriter", capOf[graph.ConstantValueWriter]},
+		{"ContentBodyReader", capOf[graph.ContentBodyReader]},
 		{"ContentFTSBatchReplacer", capOf[graph.ContentFTSBatchReplacer]},
 		{"ContentNodeReader", capOf[graph.ContentNodeReader]},
 		{"ContractAttachmentReader", capOf[graph.ContractAttachmentReader]},

@@ -116,6 +116,72 @@ func TestNormalizeFacadeReadFileRangeClampsBounds(t *testing.T) {
 	}
 }
 
+func TestFacadeReadFileRejectsUnsupportedOptions(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	spec, ok := srv.facades.operation("read", "file")
+	require.True(t, ok)
+	for _, test := range []struct {
+		name  string
+		input map[string]any
+		want  string
+	}{
+		{"options line_range", map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "options": map[string]any{"line_range": []any{2, 4}}}, "options.line_range"},
+		{"window line_range", map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "options": map[string]any{"window": map[string]any{"line_range": []any{2, 4}}}}, "options.window.line_range"},
+		{"misspelled limit", map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "limt": 2}, "limt"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := srv.validateFacadeInput(spec, test.input)
+			require.NotNil(t, result)
+			require.True(t, result.IsError)
+			var structured StructuredError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(result)), &structured))
+			require.Equal(t, ErrCodeInvalidArgument, structured.ErrorCode)
+			require.Equal(t, test.want, structured.Data["field"])
+			require.Contains(t, structured.Message, test.want)
+			require.Contains(t, structured.Message, "offset:120,limit:41")
+			require.Contains(t, structured.Message, `capabilities(domain:"read",operation:"file",detail:"schema")`)
+		})
+	}
+	// Rejected before dispatch: the error carries no file content.
+	req := mcpgo.CallToolRequest{}
+	req.Params.Name = "read"
+	req.Params.Arguments = map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "options": map[string]any{"line_range": []any{2, 4}}, "output": map[string]any{"format": "json"}}
+	res, err := srv.handleFacade(context.Background(), "read", req)
+	require.NoError(t, err)
+	require.True(t, res.IsError, toolResultText(res))
+	require.Contains(t, toolResultText(res), "options.line_range")
+	require.NotContains(t, toolResultText(res), "func helper")
+}
+
+func TestFacadeReadFileSupportedWindowAliases(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	call := func(options map[string]any) map[string]any {
+		t.Helper()
+		req := mcpgo.CallToolRequest{}
+		req.Params.Name = "read"
+		req.Params.Arguments = map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "options": options, "output": map[string]any{"format": "json"}}
+		res, err := srv.handleFacade(context.Background(), "read", req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		return unmarshalResult(t, res)
+	}
+	for _, test := range []struct {
+		name    string
+		options map[string]any
+		want    string
+	}{
+		{"canonical", map[string]any{"offset": 3, "limit": 2}, "type Config struct {\n\tPort int"},
+		{"window", map[string]any{"window": map[string]any{"offset": 7, "limit": 1}}, "func main() {"},
+		{"line", map[string]any{"line": 11}, "func helper() {}"},
+		{"start_line", map[string]any{"start_line": 8, "end_line": 9}, "\thelper()\n}"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, call(test.options)["content"])
+		})
+	}
+	require.Equal(t, "type Config struct {\n\tPort int", call(map[string]any{"new_user_task": true, "offset": 3, "limit": 2})["content"])
+}
+
 func TestNormalizeFacadeRangeDoesNotAffectOtherTools(t *testing.T) {
 	out := normalizeFacadeArguments(facadeOperationSpec{Legacy: "get_symbol_source"}, map[string]any{
 		"options": map[string]any{"start_line": 3, "end_line": 7},

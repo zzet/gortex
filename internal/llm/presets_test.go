@@ -63,6 +63,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("cheaperinference preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ci))
 	}
 
+	aan := Config{Provider: "aiapi-network"}
+	cp, ok = aan.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.aiapi.network/v1" || cp.Model != "deepseek-v4.1-flash" || cp.APIKeyEnv != "AI_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(aan) != ProfileFrontier {
+		t.Errorf("aiapi-network preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(aan))
+	}
+
 	ag := Config{Provider: "aigrow"}
 	cp, ok = ag.ActiveCustom()
 	if !ok || cp.BaseURL != "https://aigrow.gg/v1" || cp.Model != "gpt-6.1-sol" || cp.APIKeyEnv != "AIGROW_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "low" || ProfileFor(ag) != ProfileFrontier {
@@ -175,6 +181,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = opper.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.opper.ai/v3/compat" || cp.Model != "gpt-6.1-terra" || cp.APIKeyEnv != "OPPER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(opper) != ProfileFrontier {
 		t.Errorf("opper preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(opper))
+	}
+
+	qsp := Config{Provider: "quicksilverpro"}
+	cp, ok = qsp.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.quicksilverpro.io/v1" || cp.Model != "deepseek-v4.1-flash-1214" || cp.APIKeyEnv != "QUICKSILVERPRO_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(qsp) != ProfileFrontier {
+		t.Errorf("quicksilverpro preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(qsp))
 	}
 
 	cg := Config{Provider: "cloudgpu"}
