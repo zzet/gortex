@@ -6313,10 +6313,6 @@ func (idx *Indexer) indexFile(
 		pruneBuiltinReuse(reuseIdx)
 		priorUnresolved = nil
 	}
-	if drop := idx.pythonReexportRereadDropFor(absPath, result.Edges); drop != nil {
-		drop.apply(reuseIdx)
-		priorUnresolved = pendingWithoutAddedNames(priorUnresolved, drop.pendingNames())
-	}
 
 	// We hold a usable result: evict the old state now, then add the
 	// new — the window where the file has no nodes is just this gap.
@@ -6390,6 +6386,11 @@ func (idx *Indexer) indexFile(
 	}
 
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
+	// After the prefix: the reuse keys name the prefixed callers.
+	if drop := idx.pythonReexportRereadDropFor(absPath, result.Edges); drop != nil {
+		drop.apply(reuseIdx)
+		priorUnresolved = pendingWithoutAddedNames(priorUnresolved, drop.pendingNames())
+	}
 	carryRustTestMountFiles(graphPath, priorNodes, result.Nodes)
 	evictExisting(result.Nodes)
 

@@ -149,9 +149,19 @@ func (idx *Indexer) parkPythonReexportDependents(changes []resolver.PythonReexpo
 	var moves []graph.EdgeReindex
 	var callers []string
 	parked := make(map[string]struct{})
+	unstamped := idx.pythonReexportImportPaths(changes)
 	for _, id := range ids {
 		for _, e := range refs[id] {
-			if !boundThroughChangedReexport(e, changed) || !idx.ownReference(e) {
+			if !idx.ownReference(e) {
+				continue
+			}
+			if !boundThroughChangedReexport(e, changed) {
+				// A store an older release wrote has no stamps: a reference
+				// whose import path names a changed package and name is read
+				// again, and decided as a fresh index does.
+				if names := unstamped[stringMeta(e.Meta, "py_import_path")]; len(names) > 0 && stringMeta(e.Meta, graph.PyReexportStubMeta) == "" {
+					idx.notePythonReexportReader(e.FilePath, append(slices.Clip(names), importAliasOf(e)...), []string{e.To})
+				}
 				continue
 			}
 			old := e.To
@@ -172,6 +182,35 @@ func (idx *Indexer) parkPythonReexportDependents(changes []resolver.PythonReexpo
 	batch.recordExportsChanged()
 	batch.recordDropped(idx.applyParkingReindexes(moves))
 	return appendUniqueSorted(nil, callers...)
+}
+
+// pythonReexportImportPaths maps the import paths a reference to one of the
+// changed names can carry (graph py_import_path: `pkg.sub.fetch` for `from
+// pkg.sub import fetch`, `pkg.sub` for `pkg.sub.fetch()`, under every dotted
+// tail of each changed package's path; `./pkg/sub::fetch` for a relative
+// import of it), to the names it can stand for. A reference without
+// re-export stamps is matched by them alone.
+func (idx *Indexer) pythonReexportImportPaths(changes []resolver.PythonReexportChange) map[string][]string {
+	out := make(map[string][]string)
+	for _, ch := range changes {
+		if ch.Init == nil {
+			continue
+		}
+		dir := idx.repoRelativeDir(ch.Init.FilePath)
+		for _, name := range ch.Names {
+			relative := graph.PyRelativeReexportSource + dir + "::" + name
+			out[relative] = appendUniqueSorted(out[relative], name)
+		}
+		parts := strings.Split(dir, "/")
+		for i := range parts {
+			module := strings.Join(parts[i:], ".")
+			for _, name := range ch.Names {
+				out[module+"."+name] = appendUniqueSorted(out[module+"."+name], name)
+				out[module] = appendUniqueSorted(out[module], name)
+			}
+		}
+	}
+	return out
 }
 
 // boundThroughChangedReexport reports whether e was bound through the
@@ -658,6 +697,23 @@ func (d *pythonReexportRereadDrop) apply(reuse map[reuseKey]*reuseVal) {
 			v := *val
 			v.openAt = open
 			reuse[key] = &v
+		}
+	}
+}
+
+// dropLineReuse drops, for a reader that also imported a deleted file, the
+// links its unchanged lines would keep by position (deletionImporterLines) on
+// the lines that spell one of names: those are decided anew too.
+func (d *pythonReexportRereadDrop) dropLineReuse(lines map[lineReuseKey]*reuseVal) {
+	if d == nil {
+		return
+	}
+	for key := range lines {
+		if _, site := d.lines[pythonReexportSite{key.from, key.line}]; !site {
+			continue
+		}
+		if _, named := d.names[key.name]; named {
+			delete(lines, key)
 		}
 	}
 }

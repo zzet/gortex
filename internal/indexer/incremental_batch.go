@@ -1236,6 +1236,7 @@ func (idx *Indexer) commitIncrementalStages(
 				restoreUnchangedReaderStubs(stage, view.outByNode)
 			}
 			drop.apply(stage.reuse)
+			drop.dropLineReuse(idx.deletionImporterLines[filepath.Clean(stage.absPath)])
 			stage.priorPending = pendingWithoutAddedNames(stage.priorPending, drop.pendingNames())
 		}
 	}
