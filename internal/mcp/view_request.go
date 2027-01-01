@@ -441,7 +441,12 @@ func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
 	base := "Dedicated graph identifier. Reads its indexed graph."
 	if freshness != nil {
 		description += " Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness."
-		base += " Omit require_fresh and wait_deadline to accept the indexed graph. On a watched dedicated checkout, impact and symbol relation reads can require both freshness and exactness."
+		base += " Omit require_fresh and wait_deadline to accept the indexed graph as-is (optional)."
+		if public, ok := strictPublicOperation(spec.Legacy); ok {
+			base += " This operation (" + public + ") can pair require_fresh with require_exact on a watched dedicated checkout CWD or base graph; keep wait_deadline to bound the wait."
+		} else {
+			base += " The paired require_fresh+require_exact is not supported for this operation on a dedicated/base graph without a working-copy proof; on a watched checkout keep require_fresh and wait_deadline without require_exact."
+		}
 	}
 	return map[string]any{
 		"type":        "object",
@@ -454,11 +459,11 @@ func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
 			}, "kind", "graph_id"),
 			object(map[string]any{
 				"kind":        kind(string(graphview.SelectorWorktree)),
-				"checkout_id": text("Registered checkout identifier, available from workspace.checkouts. Graph reads require a ready automatic route; a dedicated checkout without one returns capability_unavailable: select base with its graph_id instead. Source-only file reads prove bytes independently of relationships. For a filesystem path use view.path instead."),
+				"checkout_id": text("Registered checkout identifier, available from workspace.checkouts. Graph reads require a ready automatic route; a dedicated checkout without one returns capability_unavailable: retry from its CWD or select base with its graph_id, keeping both freshness flags for supported strict reads. Source-only file reads prove bytes independently of relationships. For a filesystem path use view.path instead."),
 			}, "kind", "checkout_id"),
 			object(map[string]any{
 				"kind": kind(string(graphview.SelectorWorktree)),
-				"path": text("Absolute root path of a registered checkout. Automatic worktrees need no explicit tracking and can refresh their graph. A dedicated checkout without a ready automatic route cannot serve worktree graph reads: select base with its graph_id instead. Source-only file reads do not certify fresh relationships."),
+				"path": text("Absolute root path of a registered checkout. Automatic worktrees need no explicit tracking and can refresh their graph. A dedicated checkout without a ready automatic route cannot serve worktree graph reads: retry from its CWD or select base with its graph_id, keeping both freshness flags for supported strict reads. Source-only file reads do not certify fresh relationships."),
 			}, "kind", "path"),
 			object(map[string]any{
 				"kind":     kind(string(graphview.SelectorGitRef)),
@@ -2471,9 +2476,11 @@ func (s *Server) materializeRequestView(
 	case !found || !graphview.RouteReady(route):
 		if checkout.EffectiveMode == store_sqlite.CheckoutModeDedicated {
 			return viewFallback(strict, rider, graphview.NewViewError(graphview.CodeCapabilityUnavailable,
-				fmt.Sprintf("dedicated checkout %q has no ready automatic route; waiting cannot build one. "+
-					"Select its indexed graph with view.kind:base and its graph_id, without require_fresh or wait_deadline, "+
-					"or use an automatic checkout for a fresh working-copy graph", checkout.CheckoutID)))
+				fmt.Sprintf("dedicated checkout %q has no ready automatic route; waiting cannot build one, and an explicit worktree selector cannot serve its graph reads. "+
+					"For a supported strict read ("+strictRelationPublicOpsText+"), retry from the checkout CWD (omit view) or with view.kind:base and its graph_id, keeping require_fresh:true, require_exact:true, freshness_scope:\"relations\" and wait_deadline. "+
+					"For another read on a watched checkout, keep require_fresh and wait_deadline but drop require_exact. "+
+					"Reading the indexed graph as-is is optional: select view.kind:base with its graph_id and remove require_fresh and wait_deadline. "+
+					"Or select an automatic checkout for a fresh working-copy graph", checkout.CheckoutID)))
 		}
 		// The selected worktree has no ready route — it may be dormant, never
 		// built since startup. Kick its coordinator so the awaited or retried
