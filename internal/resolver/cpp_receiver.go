@@ -68,7 +68,7 @@ func (r *Resolver) resolveCppMemberCall(e *graph.Edge, candidates []*graph.Node,
 			}
 			return true
 		}
-		if target := r.cppMethodOfLostClass(e, class.name, candidates); target != nil {
+		if target := r.cppMethodOfLostClass(e, class, candidates); target != nil {
 			e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTResolved, 0.9
 			stats.Resolved++
 			return true
@@ -149,6 +149,40 @@ func (r *Resolver) cppClassMeant(e *graph.Edge, caller *graph.Node, ref cppClass
 	return classes[0], true
 }
 
+// cppAliasIn returns what ref stands for if it is an alias in another class, written as the base
+// `Find<int>::type` of user. It returns ref if it is none.
+func (r *Resolver) cppAliasIn(e *graph.Edge, user *graph.Node, ref cppClassRef) cppClassRef {
+	outer := cppClassRefOf(ref.ns)
+	if outer.ns == "" {
+		outer.ns = scopeMetaString(user.Meta, MetaScopeNamespace)
+	}
+	found := cppClassRef{}
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge(outer.name, r.callerRepoPrefix(e), e) {
+		if n.Kind != graph.KindType || n.Language != "cpp" || !cppMayShareNamespace(n, outer.ns) ||
+			n.FilePath != user.FilePath && isCppSourceFile(n.FilePath) {
+			continue
+		}
+		for alias := range strings.SplitSeq(scopeMetaString(n.Meta, "cpp_type_aliases"), ",") {
+			target, ok := strings.CutPrefix(alias, ref.name+"=")
+			if !ok {
+				continue
+			}
+			meant := cppClassRefOf(target)
+			if meant.ns == "" {
+				meant.ns = scopeMetaString(n.Meta, MetaScopeNamespace)
+			}
+			if found.name != "" && found != meant {
+				return ref
+			}
+			found = meant
+		}
+	}
+	if found.name == "" {
+		return ref
+	}
+	return found
+}
+
 // cppMethodOf returns the method among candidates that the class declares, or else the one of its
 // nearest base that has it.
 func (r *Resolver) cppMethodOf(e *graph.Edge, caller, class *graph.Node, candidates []*graph.Node) *graph.Node {
@@ -165,7 +199,7 @@ func (r *Resolver) cppMethodOf(e *graph.Edge, caller, class *graph.Node, candida
 	methods := selectNodes(candidates, func(c *graph.Node) bool {
 		return receiverEquals(c, class.Name) && !others[c.FilePath] && cppMayShareNamespace(c, ns)
 	})
-	for _, base := range cppBases(class) {
+	for _, base := range r.cppBases(e, class) {
 		if len(methods) > 0 && nodeReceiverType(methods[0]) == class.Name {
 			break
 		}
@@ -192,21 +226,26 @@ func (r *Resolver) cppMethodOf(e *graph.Edge, caller, class *graph.Node, candida
 }
 
 // cppMethodOfCutClass returns the method of a class, or else of a base, that the parser read only the
-// start of. The methods behind that are plain functions below the class. With a base from outside,
-// the method can be from there, and the result is nil.
+// start of. The methods behind that are plain functions below the class. A base can be lost as a
+// whole, as with one that only has specializations. With a base from outside, the method can be from
+// there, and the result is nil.
 func (r *Resolver) cppMethodOfCutClass(e *graph.Edge, caller, class *graph.Node, candidates []*graph.Node) *graph.Node {
 	if class == nil {
 		return nil
 	}
 	classes := []*graph.Node{class}
+	var lost *graph.Node
 	for i := 0; i < len(classes); i++ {
-		for _, ref := range cppBases(classes[i]) {
+		for _, ref := range r.cppBases(e, classes[i]) {
 			if ref.name == "" {
 				continue
 			}
-			base, _ := r.cppClassMeant(e, caller, ref)
+			base, known := r.cppClassMeant(e, caller, ref)
 			if base == nil {
-				return nil
+				if lost = r.cppMethodOfLostClass(e, ref, candidates); known || lost == nil {
+					return nil
+				}
+				continue
 			}
 			if !slices.Contains(classes, base) {
 				classes = append(classes, base)
@@ -225,7 +264,7 @@ func (r *Resolver) cppMethodOfCutClass(e *graph.Edge, caller, class *graph.Node,
 		}
 		return methods[0]
 	}
-	return nil
+	return lost
 }
 
 // isLostCppMethod reports whether n can be a method whose class the parser lost.
@@ -234,16 +273,35 @@ func isLostCppMethod(n *graph.Node) bool {
 }
 
 // cppMethodOfLostClass returns the method of a class that the parser couldn't read, as with some
-// macros in its body. Its methods are plain functions then, and so are its constructors, which tell
-// the file it is in. The result is nil if there is no such file or are several.
-func (r *Resolver) cppMethodOfLostClass(e *graph.Edge, class string, candidates []*graph.Node) *graph.Node {
+// macros in its body. A method that is defined outside of that, as `StatusOr<T>::status()`, still has
+// its name. The others are plain functions then, and so are its constructors, which tell the file it
+// is in. The result is nil if there is no such file or are several.
+func (r *Resolver) cppMethodOfLostClass(e *graph.Edge, class cppClassRef, candidates []*graph.Node) *graph.Node {
+	named := r.cachedFindNodesByNameInRepoForEdge(class.name, r.callerRepoPrefix(e), e)
+	seen := func(n *graph.Node) bool { return n.FilePath == e.FilePath || !isCppSourceFile(n.FilePath) }
+	read := map[string]bool{} // the files with a class of this name that the parser could read
+	for _, n := range named {
+		if n.Kind == graph.KindType && n.Language == "cpp" && !scopeMetaBool(n.Meta, "declaration_only") {
+			read[n.FilePath] = true
+		}
+	}
+	outside := selectNodes(candidates, func(n *graph.Node) bool {
+		return n.Language == "cpp" && receiverEquals(n, class.name) && cppMayShareNamespace(n, class.ns) &&
+			!read[n.FilePath] && seen(n)
+	})
+	if len(outside) > 0 && !slices.ContainsFunc(outside, func(n *graph.Node) bool { return n.FilePath != outside[0].FilePath }) {
+		if best := ResolveCppOverload(scopePositionalArgHints(e.Meta), outside); best != nil {
+			return best
+		}
+		return outside[0]
+	}
 	methods := selectNodes(candidates, isLostCppMethod)
 	if len(methods) == 0 {
 		return nil
 	}
 	files := map[string]bool{}
-	for _, n := range r.cachedFindNodesByNameInRepoForEdge(class, r.callerRepoPrefix(e), e) {
-		if isLostCppMethod(n) && (n.FilePath == e.FilePath || !isCppSourceFile(n.FilePath)) {
+	for _, n := range named {
+		if isLostCppMethod(n) && seen(n) {
 			files[n.FilePath] = true
 		}
 	}
@@ -313,7 +371,7 @@ func (r *Resolver) cppMemberType(e *graph.Edge, caller *graph.Node, class cppCla
 					}
 				}
 			}
-			bases = append(bases, cppBases(n)...)
+			bases = append(bases, r.cppBases(e, n)...)
 		}
 		switch len(found) {
 		case 0:

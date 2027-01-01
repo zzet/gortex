@@ -277,8 +277,9 @@ func indexIncludes(t *testing.T, root, prefix string) (graph.Store, func(...stri
 
 // A member call in C++ goes to the class that its object is declared with, whatever class with such
 // a method the file includes. Without a declared class it stays open if several have the method. A
-// class behind a macro, which the parser loses, is known by its constructor. An untyped PHP call
-// keeps all the overrides that it can mean. That is so in a new index, after a save, and when an
+// class behind a macro, which the parser loses, is known by its constructor or by the methods that are
+// defined outside of it. A base can be named by an alias, in this file or in another class. An untyped
+// PHP call keeps all the overrides that it can mean. That is so in a new index, after a save, and when an
 // included file has been away.
 func TestMemberCallsGoByTheDeclaredClass(t *testing.T) {
 	files := map[string]string{
@@ -288,8 +289,8 @@ func TestMemberCallsGoByTheDeclaredClass(t *testing.T) {
 		"db/writer.h":       "#include \"batch.h\"\nnamespace db {\nclass Base {\n protected:\n  Batch* shared_;\n};\nclass Writer : public Base {\n public:\n  void Run();\n private:\n  Batch own_;\n};\n}\n",
 		"db/writer.cc":      "#include \"writer.h\"\n#include \"inserter.h\"\nnamespace db {\nvoid Writer::Run() {\n  own_.Put(1);\n  shared_->Put(1);\n}\n}\n",
 		"db/batch_test.cc":  "#include \"inserter.h\"\nnamespace db {\nclass Batch;\nvoid Build(Batch& batch, std::string& text) {\n  batch.Put(1);\n  Find()->Put(1);\n  text.Put(1);\n}\n}\n",
-		"include/queue.h":   "namespace db {\nDB_NAMESPACE_BEGIN\n\ntemplate <typename T, int Low = 0>\nclass Queue {\n public:\n  static constexpr int kLow = 1;\n  Queue() : Queue(Low) {}\n  void Put(int key) { ++size_; }\n};\n}\n",
-		"db/queue_test.cc":  "#include \"queue.h\"\n#include \"inserter.h\"\nvoid Fill(db::Queue<int>& queue) {\n  queue.Put(1);\n}\n",
+		"include/queue.h":   "namespace db {\nDB_NAMESPACE_BEGIN\n\ntemplate <typename T, int Low = 0>\nclass Queue {\n public:\n  static constexpr int kLow = 1;\n  Queue() : Queue(Low) {}\n  void Put(int key) { ++size_; }\n  int Text() const;\n};\n\ntemplate <typename T, int Low>\nint Queue<T, Low>::Text() const { return size_; }\n}\n",
+		"db/queue_test.cc":  "#include \"queue.h\"\n#include \"inserter.h\"\nvoid Fill(db::Queue<int>& queue) {\n  queue.Put(1);\n  queue.Text();\n}\n",
 		"include/slice.h":   "namespace db {\nclass Slice {\n public:\n  int Text() const { return 1; }\n};\nclass Status {\n public:\n  int Text() const { return 2; }\n};\n}\n",
 		"include/cursor.h":  "#include \"slice.h\"\nnamespace db {\nclass Cursor {\n public:\n  virtual Slice key() const = 0;\n  virtual const Status& state() const = 0;\n};\nclass Walker : public Cursor {\n};\n}\n",
 		"db/compact.cc":     "#include \"cursor.h\"\nnamespace db {\nCursor* Open();\nvoid Compact() {\n  Cursor* it = Open();\n  it->key().Text();\n  it->state().Text();\n}\n}\nvoid Dump(db::Walker& walker) {\n  walker.key().Text();\n}\n",
@@ -301,6 +302,10 @@ func TestMemberCallsGoByTheDeclaredClass(t *testing.T) {
 		"include/chunk.h":   "namespace db {\ntemplate <typename T> class Chunk {\n  T* ptr_;\n  using grow_fun = void (*)(Chunk& chunk, int size);\n  grow_fun grow_;\n\n protected:\n  DB_CONSTEXPR Chunk(grow_fun grow, int size) noexcept\n      : size_(size), grow_(grow) {\n    if (size != 0) ptr_ = nullptr;\n  }\n  constexpr Chunk(grow_fun grow, T* p = nullptr, int size = 0) noexcept\n      : ptr_(p), size_(size), grow_(grow) {}\n  DB_CONSTEXPR20 ~Chunk() = default;\n  Chunk(Chunk&&) = default;\n\n public:\n  void Set(T* p) { ptr_ = p; }\n  void Put(const T& value) { ptr_[size_++] = value; }\n};\nclass Bytes : public Chunk<char> {\n};\nclass Line : public Bytes {\n};\n}\n",
 		"db/chunk.cc":       "#include \"chunk.h\"\nnamespace db {\nvoid Fill(Chunk<char>& chunk, Line& line) {\n  chunk.Put('a');\n  line.Put('b');\n}\n}\n",
 		"db/lookup_test.cc": "#include \"lookup.h\"\nnamespace db {\nclass LookupTest {\n public:\n  Slice text_;\n};\nTEST_F(LookupTest, Reads) {\n  text_.Text();\n  Check(1).Text();\n}\n}\n",
+		"include/hash.h":    "namespace db {\ntemplate <typename P, typename... Rest>\nclass Hash;\ntemplate <typename P>\nstruct Find {\n  using type = typename Apply<Hash, List<void, int>, List<P>>::type;\n};\nclass HashBase {\n public:\n  int Text() const { return 1; }\n};\ntemplate <typename P, typename... Rest>\nclass Hash : public HashBase {\n public:\n  template <class K = P>\n  void Put(const K& key) {}\n};\n}\n",
+		"db/hash_test.cc":   "#include \"hash.h\"\n#include \"inserter.h\"\nnamespace db {\ntemplate <typename T>\nstruct Values : Find<Policy<T>>::type {\n  using Base = typename Values::Hash;\n};\nusing Ints = Values<int>;\nTEST(Hash, Fills) {\n  Ints t;\n  t.Put(1);\n  t.Text();\n}\n}\n",
+		"include/layout.h":  "namespace db {\nnamespace inner {\ntemplate <class Elements, class Sizes>\nclass Impl;\ntemplate <class... Elements, int... Sizes>\nclass Impl<std::tuple<Elements...>, std::index_sequence<Sizes...>> {\n public:\n  constexpr explicit Impl(int size) : size_(size) {}\n  template <class Char, int N = 1>\n  void Put(const Char* p) const {}\n  int size_;\n};\ntemplate <class Sizes, class... Ts>\nusing Type = Impl<std::tuple<Ts...>, Sizes>;\ntemplate <class Sizes, class... Ts>\nclass Static : public Type<Sizes, Ts...> {\n public:\n  using Type<Sizes, Ts...>::Type;\n};\n}\ntemplate <class... Ts>\nclass Layout : public inner::Static<std::make_index_sequence<0>, Ts...> {\n public:\n  using Super = inner::Static<std::make_index_sequence<0>, Ts...>;\n};\n}\n",
+		"db/layout_test.cc": "#include \"layout.h\"\n#include \"inserter.h\"\nclass Compact {\n public:\n  Compact() {\n    const L layout(1);\n    layout.Put(text_);\n  }\n private:\n  using L = db::Layout<int, char>;\n  char* text_;\n};\n",
 		"admin/screen.php":  "<?php\nrequire 'admin/boot.php';\n$table = make_table();\n$table->action();\n",
 		"admin/boot.php":    "<?php\nfunction boot() {}\n",
 		"admin/tables.php":  "<?php\nclass Table { function action() {} }\nclass Terms extends Table { function action() {} }\n",
@@ -331,6 +336,10 @@ func TestMemberCallsGoByTheDeclaredClass(t *testing.T) {
 		"db/lookup_test.cc:8": {"include/slice.h::Slice.Text"},
 		"db/lookup_test.cc:9": {"include/slice.h::Status.Text"},
 		"db/queue_test.cc:4":  {"include/queue.h::Put"},
+		"db/queue_test.cc:5":  {"include/queue.h::Queue.Text"},
+		"db/hash_test.cc:11":  {"include/hash.h::Hash.Put"},
+		"db/hash_test.cc:12":  {"include/hash.h::HashBase.Text"},
+		"db/layout_test.cc:7": {"include/layout.h::Put"},
 		"admin/screen.php:4":  {"admin/screens.php::Posts.action", "admin/tables.php::Table.action", "admin/tables.php::Terms.action"},
 	}
 	method := regexp.MustCompile(`\b(Put|Text|action)$`)

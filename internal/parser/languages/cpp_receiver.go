@@ -491,6 +491,72 @@ func stampCppOuterClass(meta map[string]any, class *sitter.Node, src []byte) {
 	}
 }
 
+// stampCppTypeAliases records what the aliases in a class stand for, as `type=Table,Base=ns::List`:
+// a class in another file can have `Find<int>::type` as its base.
+func stampCppTypeAliases(meta map[string]any, class *sitter.Node, src []byte, aliases cppScopeAliases) {
+	body := class.ChildByFieldName("body")
+	if body == nil {
+		return
+	}
+	var found []string
+	for child := range body.NamedChildren() {
+		name, _ := cppAlias(child, src)
+		if name == "" {
+			continue
+		}
+		target := child.ChildByFieldName("type")
+		scopes := cppAliasTarget(target, src)
+		if len(scopes) == 0 {
+			scopes = aliases.appliedTemplate(target, src)
+		}
+		if len(scopes) == 0 || len(scopes) == 1 && isCppPrimitive(scopes[0]) {
+			continue
+		}
+		found = append(found, name+"="+strings.Join(aliases.expandType(scopes, child.StartByte()), "::"))
+	}
+	if len(found) > 0 {
+		meta["cpp_type_aliases"] = strings.Join(found, ",")
+	}
+}
+
+// appliedTemplate returns Table for `typename Apply<Table, List<A, B>>::type`: a class template that
+// is handed over without arguments is there to get them. The result is nil if there are several.
+func (a cppScopeAliases) appliedTemplate(target *sitter.Node, src []byte) []string {
+	for target != nil && target.Type() != "qualified_identifier" {
+		switch target.Type() {
+		case "type_descriptor":
+			if target.ChildByFieldName("declarator") != nil {
+				return nil
+			}
+			target = target.ChildByFieldName("type")
+		case "dependent_type":
+			target = target.NamedChild(0)
+		default:
+			return nil
+		}
+	}
+	if target == nil {
+		return nil
+	}
+	var found []string
+	for target != nil && target.Type() == "qualified_identifier" {
+		if scope := target.ChildByFieldName("scope"); scope != nil && scope.Type() == "template_type" {
+			if args := scope.ChildByFieldName("arguments"); args != nil {
+				for arg := range args.NamedChildren() {
+					if name := strings.TrimSpace(arg.Content(src)); a.templates[name] {
+						found = append(found, name)
+					}
+				}
+			}
+		}
+		target = target.ChildByFieldName("name")
+	}
+	if len(found) != 1 {
+		return nil
+	}
+	return found
+}
+
 // stampCppMemberTypes records the types of the data members of a class and what its methods return,
 // as `batch_.WriteBatch,db_->DB,key().Slice`: the member, the operator, and the class where that
 // one looks.

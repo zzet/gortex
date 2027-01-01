@@ -195,11 +195,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				e.emitNamespace(m, filePath, fileID, result, seen)
 
 			case m.Captures["class.def"] != nil:
-				e.emitClass(m, "class", filePath, fileID, src, scopes, result, seen)
+				e.emitClass(m, "class", filePath, fileID, src, scopes, aliases, result, seen)
 				aliases.addType(m.Captures["class.name"].Text, m.Captures["class.def"].Node, src)
 
 			case m.Captures["struct.def"] != nil:
-				e.emitClass(m, "struct", filePath, fileID, src, scopes, result, seen)
+				e.emitClass(m, "struct", filePath, fileID, src, scopes, aliases, result, seen)
 				aliases.addType(m.Captures["struct.name"].Text, m.Captures["struct.def"].Node, src)
 
 			case m.Captures["enum.def"] != nil:
@@ -405,7 +405,7 @@ func (e *CppExtractor) emitNamespace(m parser.QueryResult, filePath, fileID stri
 // The inline body walk replaces legacy extractClassMethods and catches
 // declarators the outer function_definition query misses
 // (field_identifier, destructor_name, qualified_identifier).
-func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID string, src []byte, scopes *cppScopes, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID string, src []byte, scopes *cppScopes, aliases cppScopeAliases, result *parser.ExtractionResult, seen map[string]bool) {
 	className := m.Captures[flavor+".name"].Text
 	def := m.Captures[flavor+".def"]
 	classID := filePath + "::" + className
@@ -414,7 +414,8 @@ func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID 
 	if parent := extractCppParentClass(def.Node, src); parent != "" {
 		meta["scope_parent"] = parent
 	}
-	stampCppBases(meta, def.Node, src)
+	stampCppBases(meta, def.Node, src, aliases)
+	stampCppTypeAliases(meta, def.Node, src, aliases)
 	stampCppOuterClass(meta, def.Node, src)
 	stampCppMemberTypes(meta, def.Node, src)
 	if !emitCppTypeNode(def.Node, classID, className, filePath, fileID, def.StartLine+1, def.EndLine+1, meta, result, seen) {
@@ -1036,9 +1037,10 @@ func extractCppParentClass(classNode *sitter.Node, src []byte) string {
 }
 
 // stampCppBases records every direct base of a class or struct, qualified as
-// written and without template arguments (`ns::Base<int>` → `ns::Base`).
+// written and without template arguments (`ns::Base<int>` → `ns::Base`), or what
+// it stands for if it is an alias of the file.
 // scope_parent holds only the first one that is no template.
-func stampCppBases(meta map[string]any, typeNode *sitter.Node, src []byte) {
+func stampCppBases(meta map[string]any, typeNode *sitter.Node, src []byte, aliases cppScopeAliases) {
 	var bases []string
 	for i, _nc := 0, int(typeNode.NamedChildCount()); i < _nc; i++ {
 		clause := typeNode.NamedChild(i)
@@ -1055,7 +1057,8 @@ func stampCppBases(meta map[string]any, typeNode *sitter.Node, src []byte) {
 				base = base.ChildByFieldName("name")
 			}
 			if base != nil && (base.Type() == "type_identifier" || base.Type() == "template_type") {
-				bases = append(bases, strings.Join(append(parts, cppScopeSegment(base, src)), "::"))
+				parts = append(parts, cppScopeSegment(base, src))
+				bases = append(bases, strings.Join(aliases.expandType(parts, typeNode.StartByte()), "::"))
 			}
 		}
 	}

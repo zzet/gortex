@@ -19,6 +19,8 @@ type cppScopeAliases struct {
 	types  map[string][]cppScopeAlias // classes, which hide an alias further out
 	blocks map[string][]cppScopeBlock // by namespace
 	seen   map[string]bool            // what declares found
+
+	templates map[string]bool // classes declared as a template
 }
 
 // cppScopeAlias is one declaration, with the byte range it applies in. One in a
@@ -38,6 +40,8 @@ func newCppScopeAliases() cppScopeAliases {
 		types:  map[string][]cppScopeAlias{},
 		blocks: map[string][]cppScopeBlock{},
 		seen:   map[string]bool{},
+
+		templates: map[string]bool{},
 	}
 }
 
@@ -46,6 +50,11 @@ func (a cppScopeAliases) add(def *sitter.Node, src []byte) {
 	switch def.Type() {
 	case "template_declaration":
 		a.addTemplateParameters(def, src)
+		for child := range def.NamedChildren() {
+			if name := child.ChildByFieldName("name"); name != nil && (child.Type() == "class_specifier" || child.Type() == "struct_specifier") {
+				a.templates[name.Content(src)] = true
+			}
+		}
 		return
 	case "namespace_definition":
 		a.addNamespace(def, src)
@@ -257,10 +266,27 @@ func (a cppScopeAliases) declares(scope string, src []byte, nodes []*graph.Node)
 
 // expand replaces an alias at the front of the scopes of a call at byte pos.
 func (a cppScopeAliases) expand(scopes []string, pos uint32) []string {
+	return cppExpandScopes(scopes, func(name string) []string { return a.lookup(name, pos) })
+}
+
+// expandType is expand for a type that is written at pos itself, where an alias of some other class
+// says nothing. A template parameter stays as it is.
+func (a cppScopeAliases) expandType(scopes []string, pos uint32) []string {
+	expanded := cppExpandScopes(scopes, func(name string) []string {
+		target, _ := a.visible(name, pos)
+		return target
+	})
+	if expanded[0] == "typename" {
+		return scopes
+	}
+	return expanded
+}
+
+func cppExpandScopes(scopes []string, lookup func(name string) []string) []string {
 	seen := map[string]bool{"": true} // ::b names no alias
 	for !seen[scopes[0]] {
 		seen[scopes[0]] = true
-		target := a.lookup(scopes[0], pos)
+		target := lookup(scopes[0])
 		if target == nil {
 			break
 		}
@@ -274,24 +300,28 @@ func (a cppScopeAliases) expand(scopes []string, pos uint32) []string {
 // where C++ still finds the alias. A method defined outside its class is not in the
 // block of the class's aliases, so one that is declared once applies there too.
 func (a cppScopeAliases) lookup(name string, pos uint32) []string {
-	named := a.names[name]
-	var target []string
+	target, hidden := a.visible(name, pos)
+	if named := a.names[name]; target == nil && !hidden && len(named) == 1 && named[0].inClass {
+		return named[0].target
+	}
+	return target
+}
+
+// visible is lookup for the blocks around pos alone. hidden reports that a class hides the alias.
+func (a cppScopeAliases) visible(name string, pos uint32) (target []string, hidden bool) {
 	var best uint32
-	for _, alias := range named {
+	for _, alias := range a.names[name] {
 		if start, found := a.from(alias, pos); found && (target == nil || start >= best) {
 			target, best = alias.target, start
 		}
 	}
 	if target == nil {
-		if len(named) == 1 && named[0].inClass {
-			return named[0].target
-		}
-		return nil
+		return nil, false
 	}
 	for _, class := range a.types[name] {
 		if start, found := a.from(class, pos); found && start > best {
-			return nil
+			return nil, true
 		}
 	}
-	return target
+	return target, false
 }
