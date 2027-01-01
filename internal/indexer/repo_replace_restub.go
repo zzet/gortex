@@ -64,15 +64,10 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 				if graph.EdgeIdentityFor(e) != link {
 					continue
 				}
-				if stub := goModuleRestubTarget(e, ""); stub != "" && graph.IsResolvableRefEdge(e.Kind) {
-					// The module pass decides these again from the import.
-					graph.StashRestubProvenance(e)
-					e.To, e.CrossRepo, e.ConfidenceLabel = stub, false, ""
+				if parkOffReplacedRepo(e, nodes[e.To]) {
 					parkedGo = append(parkedGo, graph.EdgeIdentityFor(e))
-				} else {
-					graph.ParkReplacedTarget(e, unresolvedByName(e, nodes[e.To]))
 				}
-				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: link.To})
+				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: link.To, IfStored: true})
 				break
 			}
 		}
@@ -94,6 +89,32 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 		return parkedGo, checked.err
 	}
 	return parkedGo, nil
+}
+
+// parkOffReplacedRepo parks a link on node, its target in a repository being
+// replaced, and reports whether the Go module pass decides it again.
+func parkOffReplacedRepo(e *graph.Edge, node *graph.Node) bool {
+	if stub := goModuleRestubTarget(e, ""); stub != "" && graph.IsResolvableRefEdge(e.Kind) {
+		// The module pass decides these again from the import.
+		graph.StashRestubProvenance(e)
+		e.To, e.CrossRepo, e.ConfidenceLabel = stub, false, ""
+		return true
+	}
+	graph.ParkReplacedTarget(e, unresolvedByName(e, node))
+	return false
+}
+
+// parkLinksIntoCleared parks the links a file took over from its stored rows
+// when their target's repository was cleared after those rows were read.
+func parkLinksIntoCleared(edges []*graph.Edge, view incrementalPriorView, cleared func(repo string) bool) {
+	for _, e := range edges {
+		if e == nil || graph.IsUnresolvedTarget(e.To) {
+			continue
+		}
+		if repo := graph.RepoPrefixOfID(e.To); repo != "" && cleared(repo) {
+			parkOffReplacedRepo(e, view.nodesByID[e.To])
+		}
+	}
 }
 
 // unresolvedByName spells the unresolved target of a link by the name of what

@@ -34,6 +34,11 @@ type FileReplacement struct {
 	FenceRepo       string
 	// Target is a file whose committed node change the caller wants reported.
 	Target string
+	// Retirements is RepoRetirements from before Edges were read. When a
+	// repository was cleared since, Retired is called before anything is
+	// written and takes the links in Edges off it.
+	Retirements uint64
+	Retired     func(cleared func(repo string) bool)
 }
 
 // ReplaceFiles evicts files and writes their new rows in one transaction, so
@@ -59,6 +64,14 @@ func (s *Store) ReplaceFiles(next FileReplacement) (targetChanged bool, err erro
 		evicted bool
 	)
 	stats, err := s.addBatchAfterContext(context.Background(), next.Nodes, next.Edges, next.Target, &batchPrelude{
+		locked: func() {
+			if next.Retired == nil {
+				return
+			}
+			if cleared := s.repoRetiredSinceLocked(next.Retirements); cleared != nil {
+				next.Retired(cleared)
+			}
+		},
 		write: func(ctx context.Context, tx *sql.Tx) error {
 			var err error
 			if moved, err = s.moveEdgesTx(ctx, tx, next.Moves); err != nil {

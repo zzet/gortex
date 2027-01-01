@@ -669,6 +669,7 @@ func (s *Store) addBatchSetOrientedContext(ctx context.Context, nodes []*graph.N
 // the batch's transaction, and committed, still under writeMu, once it is
 // durable.
 type batchPrelude struct {
+	locked    func()
 	write     func(ctx context.Context, tx *sql.Tx) error
 	committed func()
 }
@@ -715,6 +716,9 @@ func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, e
 		return stats, err
 	}
 	defer s.writeMu.Unlock()
+	if prelude != nil && prelude.locked != nil {
+		prelude.locked()
+	}
 	var freshBuiltinKeys []string
 	builtinKeysCommitted := false
 	defer func() {

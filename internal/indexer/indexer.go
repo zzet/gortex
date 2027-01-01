@@ -4029,12 +4029,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					retErr = err
 					return
 				}
-				if _, err := parkRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
-					retErr = fmt.Errorf("indexer: park references from other repositories: %w", err)
-					return
-				}
-				shadowReplacementStarted = true
-				evictedNodes, evictedEdges, err = sqliteTarget.EvictRepoForShadowReplacement(ctx, idx.RepoPrefix())
+				evictedNodes, evictedEdges, err = sqliteTarget.EvictRepoForShadowReplacement(ctx, idx.RepoPrefix(), func() error {
+					if _, err := parkRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
+						return fmt.Errorf("park references from other repositories: %w", err)
+					}
+					shadowReplacementStarted = true
+					return nil
+				})
 				if err != nil {
 					retErr = fmt.Errorf("indexer: retire shadow replacement rows: %w", err)
 					return

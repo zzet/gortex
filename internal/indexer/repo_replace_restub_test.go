@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -125,4 +127,98 @@ func TestReplacedRepositoryStaysWhenItsIncomingLinksCannotBeRead(t *testing.T) {
 	require.ErrorContains(t, err, "disk I/O error")
 	require.NotNil(t, db.GetNode(target.ID))
 	require.Len(t, db.GetInEdges(target.ID), 1)
+}
+
+// rereadWhileParking reads a caller's file again after its links were read and
+// before they are parked, as another repository's save can.
+type rereadWhileParking struct {
+	*store_sqlite.Store
+	reread func()
+}
+
+func (s *rereadWhileParking) ReindexEdgesApplied(batch []graph.EdgeReindex) bool {
+	if s.reread != nil {
+		s.reread()
+		s.reread = nil
+	}
+	return s.Store.ReindexEdgesApplied(batch)
+}
+
+func TestParkRepoIncoming_LeavesOutCallsThatAreGone(t *testing.T) {
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "store.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	node := func(id, repo, file string) *graph.Node {
+		return &graph.Node{ID: id, Kind: graph.KindFunction, Name: id[strings.LastIndex(id, ":")+1:], RepoPrefix: repo, FilePath: file, Language: "go"}
+	}
+	call := func(from, to, file string) *graph.Edge {
+		return &graph.Edge{From: from, To: to, Kind: graph.EdgeCalls, FilePath: file, Line: 3}
+	}
+	store.AddBatch([]*graph.Node{
+		node("lib/lib.go::Old", "lib", "lib/lib.go"),
+		node("app/a.go::A", "app", "app/a.go"), node("app/b.go::B", "app", "app/b.go"),
+	}, []*graph.Edge{call("app/a.go::A", "lib/lib.go::Old", "app/a.go"), call("app/b.go::B", "lib/lib.go::Old", "app/b.go")})
+
+	_, err = parkRepoIncoming(&rereadWhileParking{Store: store, reread: func() {
+		store.EvictFile("app/a.go")
+		store.AddBatch([]*graph.Node{node("app/a.go::A", "app", "app/a.go")}, []*graph.Edge{call("app/a.go::A", "unresolved::*.New", "app/a.go")})
+	}}, "lib")
+	require.NoError(t, err)
+	targets := func(from string) (out []string) {
+		for _, e := range store.GetOutEdges(from) {
+			out = append(out, e.To)
+		}
+		return out
+	}
+	require.Equal(t, []string{"unresolved::*.New"}, targets("app/a.go::A"))
+	require.Equal(t, []string{"unresolved::lib/lib.go::Old"}, targets("app/b.go::B"))
+}
+
+// A save reads a file's links, and a replacement of their repository clears the
+// targets before the save is written. The links must not come back bound.
+func TestReplacedRepositoryTakesLinksOfAConcurrentSave(t *testing.T) {
+	idx, store := newSQLiteIndexer(t)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "use.py")
+	require.NoError(t, os.WriteFile(file, []byte("def run():\n    helper()\n"), 0o600))
+	idx.SetRepoPrefix("app")
+	_, err := idx.IndexCtx(context.Background(), dir)
+	require.NoError(t, err)
+
+	helper := &graph.Node{ID: "lib/lib.py::helper", Kind: graph.KindFunction, Name: "helper", RepoPrefix: "lib", FilePath: "lib/lib.py", Language: "python"}
+	store.AddNode(helper)
+	calls := func() (out []*graph.Edge) {
+		for _, e := range store.GetOutEdges("app/use.py::run") {
+			if e.Kind == graph.EdgeCalls {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	require.Len(t, calls(), 1)
+	bound := *calls()[0]
+	old := bound.To
+	bound.To, bound.Origin, bound.CrossRepo = helper.ID, graph.OriginASTResolved, true
+	store.ReindexEdges([]graph.EdgeReindex{{Edge: &bound, OldTo: old}})
+	require.Equal(t, helper.ID, calls()[0].To)
+
+	replaced := false
+	defer SetStructuralReplaceHookForTest(func(writer string, _ []string) {
+		if writer != "structuralBatch" || replaced {
+			return
+		}
+		replaced = true
+		_, _, err := store.EvictRepoForShadowReplacement(context.Background(), "lib", func() error {
+			_, err := parkRepoIncoming(store, "lib")
+			return err
+		})
+		assert.NoError(t, err)
+	})()
+	require.NoError(t, os.WriteFile(file, []byte("def run():\n    helper()\n\n\ndef more():\n    pass\n"), 0o600))
+	_, err = idx.IncrementalReindexPaths(dir, []string{file})
+	require.NoError(t, err)
+	require.True(t, replaced)
+	require.NotNil(t, store.GetNode("app/use.py::more"))
+	require.Len(t, calls(), 1)
+	require.True(t, graph.IsUnresolvedTarget(calls()[0].To), calls()[0].To)
 }

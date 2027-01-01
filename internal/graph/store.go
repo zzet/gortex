@@ -29,6 +29,10 @@ type EdgeReindex struct {
 	RefreshIdentity bool
 	OldFilePath     string
 	OldLine         int
+	// IfStored drops the entry when the old identity is no longer stored. A
+	// batch built outside the write it is applied in needs it: the file that
+	// records the edge can be read again in between.
+	IfStored bool
 }
 
 // ApplyEdgeReindexes returns the source files of a refused or partially

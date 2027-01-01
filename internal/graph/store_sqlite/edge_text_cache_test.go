@@ -439,7 +439,7 @@ func TestQueriesReadALostTextAsEmpty(t *testing.T) {
 	// source is known. The others stay as long as their generation.
 	_, err = s.ReplaceFiles(FileReplacement{Paths: []string{file, "lost.java"}, Nodes: nodes[:2], Edges: []*graph.Edge{{From: from, To: to, Kind: graph.EdgeCalls, FilePath: file, Line: 1}}})
 	require.NoError(t, err)
-	_, _, err = s.EvictRepoForShadowReplacement(ctx, "repo")
+	_, _, err = s.EvictRepoForShadowReplacement(ctx, "repo", nil)
 	require.NoError(t, err)
 	var left, lostSource int
 	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE `+edgeFromText+` = '') FROM edges`).Scan(&left, &lostSource))

@@ -102,7 +102,7 @@ func TestShadowReplacementAdmitsForegroundWriter(t *testing.T) {
 				var n, e int
 				var err error
 				if bounded {
-					n, e, err = s.EvictRepoForShadowReplacement(evictCtx, "shadow")
+					n, e, err = s.EvictRepoForShadowReplacement(evictCtx, "shadow", nil)
 				} else {
 					n, e, err = s.evictByPredicateResult(evictRepoPredicate, "shadow", evictThisGeneration)
 				}
@@ -255,7 +255,7 @@ func TestShadowReplacementRetiresLateIncomingEdges(t *testing.T) {
 		}
 	})
 	go func() {
-		n, e, err := s.EvictRepoForShadowReplacement(ctx, "shadow")
+		n, e, err := s.EvictRepoForShadowReplacement(ctx, "shadow", nil)
 		if err == nil && (n != 600 || e != 601) {
 			err = fmt.Errorf("counts %d/%d, want600/601", n, e)
 		}
@@ -310,7 +310,7 @@ func TestShadowReplacementCancelInvalidatesPriorProvenanceAndRetries(t *testing.
 		}
 	}})
 	shadowDeleteTrigger(t, s, "nodes", "OLD.id")
-	n, e, err := s.EvictRepoForShadowReplacement(ctx, "shadow")
+	n, e, err := s.EvictRepoForShadowReplacement(ctx, "shadow", nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 256, n)
 	require.Zero(t, e)
@@ -319,13 +319,13 @@ func TestShadowReplacementCancelInvalidatesPriorProvenanceAndRetries(t *testing.
 	require.Zero(t, states)
 	require.Equal(t, 600, checkout.NodeCount())
 	shadowDeleteObserver.Store(nil)
-	n, e, err = s.EvictRepoForShadowReplacement(t.Context(), "shadow")
+	n, e, err = s.EvictRepoForShadowReplacement(t.Context(), "shadow", nil)
 	require.NoError(t, err)
 	require.Equal(t, 344, n)
 	require.Zero(t, e)
 	require.Zero(t, s.NodeCount())
 	require.Equal(t, 600, checkout.NodeCount())
-	_, _, err = s.AtGeneration(checkout.viewGen).EvictRepoForShadowReplacement(t.Context(), "shadow")
+	_, _, err = s.AtGeneration(checkout.viewGen).EvictRepoForShadowReplacement(t.Context(), "shadow", nil)
 	require.Error(t, err)
 }
 
@@ -397,7 +397,7 @@ func TestShadowReplacementCompletesUnderUnrelatedWriters(t *testing.T) {
 	attempt, cancelAttempt := context.WithTimeout(t.Context(), testTimingSlack(2*time.Second))
 	defer cancelAttempt()
 	start := time.Now()
-	n, e, err := s.EvictRepoForShadowReplacement(attempt, "shadow")
+	n, e, err := s.EvictRepoForShadowReplacement(attempt, "shadow", nil)
 	t.Logf("retirement attempt: elapsed=%s nodes_removed=%d edges_removed=%d base_commits=%d checkout_commits=%d attempt_context=%v producer_context=%v errors=%v returned_error=%v", time.Since(start), n, e, baseWrites.Load()-beforeBase, checkoutWrites.Load()-beforeCheckout, attempt.Err(), ctx.Err(), producerErrorSnapshot(), err)
 	require.Empty(t, producerErrorSnapshot())
 	require.NoError(t, err)
@@ -470,7 +470,7 @@ func TestShadowReplacementTracksRetargetBehindPhysicalCursor(t *testing.T) {
 				}
 			})
 			go func() {
-				n, e, err := s.EvictRepoForShadowReplacement(ctx, "shadow")
+				n, e, err := s.EvictRepoForShadowReplacement(ctx, "shadow", nil)
 				if err == nil && (n != 600 || e != 701) {
 					err = fmt.Errorf("removed %d/%d want600/701", n, e)
 				}
@@ -543,7 +543,7 @@ func TestShadowReplacementHighFanoutWithoutEndpointIndexes(t *testing.T) {
 	buildMinimalAnalysisGeneration(t, s, "shadow-analysis", 0, true)
 	before := s.AnalysisMutationRevision()
 	baseToken, checkoutToken := s.BeginMutationReceipt(), checkout.BeginMutationReceipt()
-	n, e, err := s.EvictRepoForShadowReplacement(t.Context(), "shadow")
+	n, e, err := s.EvictRepoForShadowReplacement(t.Context(), "shadow", nil)
 	require.NoError(t, err)
 	require.Equal(t, 3, n)
 	require.Equal(t, 4000, e)
@@ -675,7 +675,7 @@ func TestShadowReplacementDoesNotReadUnrelatedEdges(t *testing.T) {
 	writeTextEdges(t, s.writerDB)
 	_, err := s.writerDB.Exec(`INSERT INTO edges_text(from_id,to_id,kind,view_gen) VALUES('other::a','other::b','calls','unread')`)
 	require.NoError(t, err)
-	n, e, err := s.EvictRepoForShadowReplacement(t.Context(), "shadow")
+	n, e, err := s.EvictRepoForShadowReplacement(t.Context(), "shadow", nil)
 	require.NoError(t, err)
 	require.Equal(t, 3, n)
 	require.Equal(t, 1, e)
@@ -701,7 +701,7 @@ func TestShadowReplacementReceiptNamesBothEndpointsAfterCancel(t *testing.T) {
 			}})
 			shadowDeleteTrigger(t, s, "edges", "CAST(OLD.id AS TEXT)")
 			token := s.BeginMutationReceipt()
-			_, removed, err := s.EvictRepoForShadowReplacement(ctx, "shadow")
+			_, removed, err := s.EvictRepoForShadowReplacement(ctx, "shadow", nil)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Equal(t, 1, removed)
 			receipt := s.EndMutationReceipt(token)
@@ -709,4 +709,34 @@ func TestShadowReplacementReceiptNamesBothEndpointsAfterCancel(t *testing.T) {
 			require.Contains(t, receipt.TargetIDs, n1)
 		})
 	}
+}
+
+// A file replacement learns of a repository cleared after its edges were read,
+// also while the clearing still runs.
+func TestReplaceFilesReportsRepositoriesClearedSince(t *testing.T) {
+	s, _ := shadowEvictionFixture(t, 1)
+	caller := &graph.Node{ID: "app/a.go::A", Kind: graph.KindFunction, Name: "A", FilePath: "app/a.go", RepoPrefix: "app", Language: "go"}
+	cleared := func(since uint64) (out []string) {
+		_, err := s.ReplaceFiles(FileReplacement{
+			Paths: []string{caller.FilePath}, Nodes: []*graph.Node{caller}, Retirements: since,
+			Retired: func(cleared func(string) bool) {
+				for _, repo := range []string{"app", "shadow"} {
+					if cleared(repo) {
+						out = append(out, repo)
+					}
+				}
+			},
+		})
+		require.NoError(t, err)
+		return out
+	}
+	before := s.RepoRetirements()
+	require.Empty(t, cleared(before))
+	_, _, err := s.EvictRepoForShadowReplacement(t.Context(), "shadow", func() error {
+		require.Equal(t, []string{"shadow"}, cleared(s.RepoRetirements()))
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"shadow"}, cleared(before))
+	require.Empty(t, cleared(s.RepoRetirements()))
 }

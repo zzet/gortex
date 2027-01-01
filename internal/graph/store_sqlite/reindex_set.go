@@ -52,6 +52,7 @@ type sqliteReindexMutation struct {
 	oldKey             sqliteReindexKey
 	newRow             sqliteReindexRow
 	resolvedConversion bool
+	ifStored           bool
 }
 
 type sqliteResolvedConversionPlan struct {
@@ -299,6 +300,9 @@ func (s *Store) reindexEdgesSetTransactionLocked(ctx context.Context, batch []gr
 // Repository removal uses the contextual simulator and commits with its purge.
 func (s *Store) applySQLiteReindexSetTx(ctx context.Context, tx *sql.Tx, mutations []sqliteReindexMutation, variableLimit *int, receipt *sqliteReindexReceipt, allowFastPath bool) (stats sqliteReindexSetStats, err error) {
 	var sqlTx sqliteReindexTx = tx
+	if mutations, err = dropSQLiteReindexUnstored(tx, s.viewGen, mutations, variableLimit); err != nil || len(mutations) == 0 {
+		return stats, err
+	}
 	var conversionPlan sqliteResolvedConversionPlan
 	var resolvedConversionFastPath bool
 	if allowFastPath {
@@ -429,8 +433,9 @@ func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation,
 		}
 		oldKey := sqliteReindexOldKey(reindex)
 		mutations = append(mutations, sqliteReindexMutation{
-			oldKey: oldKey,
-			newRow: newRow,
+			oldKey:   oldKey,
+			newRow:   newRow,
+			ifStored: reindex.IfStored,
 			resolvedConversion: !reindex.RefreshIdentity &&
 				graph.IsUnresolvedTarget(oldKey.toID) != graph.IsUnresolvedTarget(newRow.key.toID),
 		})
@@ -468,6 +473,31 @@ func sqliteReindexNewKey(edge *graph.Edge) sqliteReindexKey {
 		fromID: edge.From, toID: edge.To, kind: string(edge.Kind),
 		filePath: edge.FilePath, line: edge.Line,
 	}
+}
+
+// dropSQLiteReindexUnstored leaves out the mutations that only apply to a stored
+// row (EdgeReindex.IfStored) and have none.
+func dropSQLiteReindexUnstored(tx sqliteReindexTx, viewGen int64, mutations []sqliteReindexMutation, variableLimit *int) ([]sqliteReindexMutation, error) {
+	var keys []sqliteReindexKey
+	for _, mutation := range mutations {
+		if mutation.ifStored {
+			keys = append(keys, mutation.oldKey)
+		}
+	}
+	if len(keys) == 0 {
+		return mutations, nil
+	}
+	stored, _, err := sqliteReindexRowsTxLimited(tx, viewGen, keys, variableLimit)
+	if err != nil {
+		return nil, err
+	}
+	kept := make([]sqliteReindexMutation, 0, len(mutations))
+	for _, mutation := range mutations {
+		if _, ok := stored[mutation.oldKey]; ok || !mutation.ifStored {
+			kept = append(kept, mutation)
+		}
+	}
+	return kept, nil
 }
 
 // sqliteReindexKeys materializes the generic simulator's affected identity set.

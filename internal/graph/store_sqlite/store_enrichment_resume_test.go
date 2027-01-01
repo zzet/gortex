@@ -155,7 +155,7 @@ func TestRepoEvictionDropsEnrichmentResume(t *testing.T) {
 		{"current generation", func(_ *testing.T, s *Store) { s.EvictRepo("gone") }},
 		{"all generations", func(_ *testing.T, s *Store) { s.EvictRepoAllGenerations("gone") }},
 		{"shadow replacement", func(t *testing.T, s *Store) {
-			_, _, err := s.EvictRepoForShadowReplacement(t.Context(), "gone")
+			_, _, err := s.EvictRepoForShadowReplacement(t.Context(), "gone", nil)
 			require.NoError(t, err)
 		}},
 	}
