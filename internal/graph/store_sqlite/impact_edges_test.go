@@ -384,3 +384,33 @@ func TestReadImpactEdgesSQLiteCountsTheCutAnchorOnce(t *testing.T) {
 		})
 	}
 }
+
+func TestReadImpactEdgesSQLiteUnorderedDoesNotRevisitCutAnchor(t *testing.T) {
+	s, _ := openTempStore(t)
+	s.AddBatch(nil, []*graph.Edge{
+		{From: "c", To: "seed", Kind: graph.EdgeCalls},
+		{From: "a", To: "seed", Kind: graph.EdgeCalls},
+		{From: "b", To: "seed", Kind: graph.EdgeCalls},
+	})
+	seen := 0
+	q := graph.ImpactEdgeQuery{Limit: 2, ScanLimit: 2, Unordered: true}
+	q = q.WithVisibility(func(_ context.Context, edges []*graph.Edge) ([]*graph.Edge, error) {
+		seen += len(edges)
+		return edges, nil
+	})
+	batch, err := s.ReadImpactEdges(t.Context(), []string{"seed"}, q)
+	require.NoError(t, err)
+	require.True(t, batch.Truncated)
+	require.Equal(t, 2, batch.Scanned)
+	require.Equal(t, 2, seen, "the cut anchor must not be read and masked again in caller order")
+
+	q.Limit, q.ScanLimit = 4, 4
+	batch, err = s.ReadImpactEdges(t.Context(), []string{"seed"}, q)
+	require.NoError(t, err)
+	require.False(t, batch.Truncated)
+	var callers []string
+	for _, edge := range batch.Rows["seed"] {
+		callers = append(callers, edge.From)
+	}
+	require.ElementsMatch(t, []string{"a", "b", "c"}, callers)
+}

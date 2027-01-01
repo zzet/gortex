@@ -1661,7 +1661,7 @@ func buildWorkingSetClusters(nodes []*graph.Node) []map[string]any {
 
 // collectSymbolTests preserves the direct, transitive and self links in the
 // static result. Self links contribute a file, but no test function name.
-func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth int, files map[string]map[string]bool) bool {
+func (s *Server) collectSymbolTests(ctx context.Context, walk testTargetWalk, node *graph.Node, depth int, files map[string]map[string]bool) bool {
 	linked := false
 	link := func(n *graph.Node, includeName bool) {
 		linked = true
@@ -1672,14 +1672,13 @@ func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth
 			files[n.FilePath][n.Name] = true
 		}
 	}
-	eng := s.engineFor(ctx)
-	for _, n := range eng.GetTesters(node.ID) {
+	for _, n := range walk.engine.GetTesters(node.ID) {
 		if n != nil {
 			link(n, true)
 		}
 	}
 	testNodes := s.nodeGetterFor(ctx)
-	callers := eng.GetCallers(node.ID, query.QueryOptions{Depth: depth, Limit: 100, Detail: "full", Context: ctx})
+	callers := walk.callers(node.ID, query.QueryOptions{Depth: depth, Limit: 100, Detail: "full", Context: ctx})
 	for _, n := range callers.Nodes {
 		if graph.NodeIsTest(testNodes, n) {
 			link(n, true)
@@ -1715,15 +1714,18 @@ func (s *Server) testTargetsFor(ctx context.Context, ids []string, depth int) te
 	coveredSymbols := make(map[string]bool)
 	var inference rustTestInference
 	var rustSeeds []*graph.Node
-	eng := s.engineFor(ctx)
+	walk := newTestTargetWalk(ctx, s.engineFor(ctx), ids, depth)
 	for _, id := range ids {
-		node := eng.GetSymbol(id)
+		if ctx.Err() != nil {
+			break
+		}
+		node := walk.lookup(id)
 		if node == nil {
 			continue
 		}
 		if node.Language == "rust" {
 			rustSeeds = append(rustSeeds, node)
-		} else if s.collectSymbolTests(ctx, node, depth, testFiles) {
+		} else if s.collectSymbolTests(ctx, walk, node, depth, testFiles) {
 			coveredSymbols[id] = true
 		}
 	}
@@ -1793,9 +1795,13 @@ func (s *Server) testTargetsFor(ctx context.Context, ids []string, depth int) te
 
 	// Keep the legacy uncovered field scoped to missing static links.
 	var uncovered []string
-	for _, id := range ids {
-		if !coveredSymbols[id] {
-			uncovered = append(uncovered, id)
+	// A cut session phase retains positive links, but may not have visited
+	// every seed (including deferred Rust walks). Absence is not evidence.
+	if ctx.Err() == nil {
+		for _, id := range ids {
+			if !coveredSymbols[id] {
+				uncovered = append(uncovered, id)
+			}
 		}
 	}
 	return testTargetReport{
@@ -1819,6 +1825,9 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		ids[i] = s.resolveSymbolID(ctx, ids[i])
 	}
 	report := s.testTargetsFor(ctx, ids, req.GetInt("depth", 3))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Compact text for callers that paste this into a prompt or a hook
 	// briefing — notably the Stop hook, which has always passed compact:true
