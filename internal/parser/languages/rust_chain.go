@@ -191,7 +191,7 @@ type rustReceiverBindings struct {
 	fallible     map[string]string
 	locals       map[rustReceiverKey][]*rustDeferredLet
 	src          []byte
-	moduleConsts map[uint32]map[string]string
+	moduleConsts rustModuleConstIndex
 	blockConsts  map[rustVariantByteRange]map[string]*sitter.Node
 	blockImports map[rustVariantByteRange]map[string]string
 }
@@ -293,42 +293,46 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 	return "", "", site
 }
 
+// rustModuleConstIndex is keyed by name first: ordinary unresolved
+// receivers need only a map miss, not an ancestor walk or a module scan.
+// Populate it with the extractor's existing const/static declaration query.
+type rustModuleConstIndex map[string]map[uint32]string
+
+func (idx rustModuleConstIndex) add(item *sitter.Node, name string, src []byte) {
+	module := item.Parent()
+	if module == nil || (module.Type() != "source_file" &&
+		(module.Type() != "declaration_list" || module.Parent() == nil || module.Parent().Type() != "mod_item")) {
+		return
+	}
+	decls := idx[name]
+	if decls == nil {
+		decls = make(map[uint32]string)
+		idx[name] = decls
+	}
+	key := module.StartByte()
+	if _, duplicate := decls[key]; duplicate {
+		decls[key] = ""
+		return
+	}
+	decls[key] = ""
+	if ty := item.ChildByFieldName("type"); ty != nil {
+		decls[key] = rustReceiverType(ty.Content(src))
+	}
+}
+
 // moduleConstType supplies receiver evidence only for a written const/static
 // declaration in the callee's own module. Local bindings and local items
 // take precedence; imported and conditional duplicate declarations stay open.
 func (b rustReceiverBindings) moduleConstType(site *sitter.Node, name string) string {
-	if name == "" {
+	decls := b.moduleConsts[name]
+	if len(decls) == 0 {
 		return ""
 	}
 	module := rustModuleBody(site)
 	if module == nil {
 		return ""
 	}
-	key := module.StartByte()
-	decls, ok := b.moduleConsts[key]
-	if !ok {
-		decls = make(map[string]string)
-		for item := range module.NamedChildren() {
-			if item.Type() != "const_item" && item.Type() != "static_item" {
-				continue
-			}
-			nm := item.ChildByFieldName("name")
-			if nm == nil {
-				continue
-			}
-			id := nm.Content(b.src)
-			if _, duplicate := decls[id]; duplicate {
-				decls[id] = ""
-				continue
-			}
-			decls[id] = ""
-			if ty := item.ChildByFieldName("type"); ty != nil {
-				decls[id] = rustReceiverType(ty.Content(b.src))
-			}
-		}
-		b.moduleConsts[key] = decls
-	}
-	typ := decls[name]
+	typ := decls[module.StartByte()]
 	if typ == "" || rustCallHasLocalBinding(site, name, b.src) ||
 		rustBlockLocalConstDecl(site, name, b.src, b.blockConsts) != nil || b.blockImportShadows(site, name) {
 		return ""

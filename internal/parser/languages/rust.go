@@ -230,6 +230,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	var funcDefs []rustFuncDef
 	var impls []*sitter.Node
 	var implBlockEdges []*graph.Edge // edges sourced at an impl block's target type
+	moduleConsts := make(rustModuleConstIndex)
 
 	var sqlxQueries rustSQLxQueries
 	hasSQLx := rustHasSQLx(src)
@@ -270,9 +271,15 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 		case m.Captures["const.def"] != nil:
 			e.emitNamed(m, "const", filePath, fileID, src, result, seen, annotationSeen, containers)
+			if name := m.Captures["const.name"]; name != nil {
+				moduleConsts.add(m.Captures["const.def"].Node, name.Text, src)
+			}
 
 		case m.Captures["static.def"] != nil:
 			e.emitNamed(m, "static", filePath, fileID, src, result, seen, annotationSeen, containers)
+			if name := m.Captures["static.name"]; name != nil {
+				moduleConsts.add(m.Captures["static.def"].Node, name.Text, src)
+			}
 
 		case m.Captures["use.def"] != nil:
 			e.emitUse(m, filePath, fileID, src, result)
@@ -543,7 +550,6 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		name string
 	}
 	selectors := make(map[selectorSite]int)
-	moduleConsts := make(map[uint32]map[string]string)
 	blockConsts := make(map[rustVariantByteRange]map[string]*sitter.Node)
 	blockImports := make(map[rustVariantByteRange]map[string]string)
 	for _, c := range calls {
