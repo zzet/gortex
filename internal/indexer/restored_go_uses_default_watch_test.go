@@ -144,3 +144,60 @@ func TestIndexFile_DefaultWatchRefreshesRestoredGoUses(t *testing.T) {
 	assert.Empty(t, enrich, "ordinary watch enrichment must stay gated by semantic.enrich_on_watch")
 	assert.Equal(t, [][]string{{"caller.go"}}, refresh, "restub round-trip restore must refresh caller Go Use edges under default watch settings")
 }
+
+func TestMultiWatcher_DefaultWatchRefreshesRestoredGoUses(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/restoretest\n\ngo 1.22\n")
+	targetPath := filepath.Join(dir, "target.go")
+	callerPath := filepath.Join(dir, "caller.go")
+	targetSrc := "package restoretest\n\nfunc Target() int { return 1 }\n"
+	callerSrc := "package restoretest\n\nvar fn = Target\n"
+	writeTestFile(t, targetPath, targetSrc)
+	writeTestFile(t, callerPath, callerSrc)
+
+	g := graph.New()
+	idx := newTestIndexer(g)
+	idx.SetRepoPrefix("repo")
+	spy := &goUseRefreshSpy{}
+	mgr := semantic.NewManager(semantic.Config{Enabled: true, EnrichOnWatch: false}, zap.NewNop())
+	mgr.RegisterProvider(spy)
+	idx.SetSemanticManager(mgr)
+
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	mi := &MultiIndexer{
+		graph:    g,
+		repos:    map[string]*RepoMetadata{"repo": {RepoPrefix: "repo", RootPath: dir, FileMtimes: idx.FileMtimes()}},
+		indexers: map[string]*Indexer{"repo": idx},
+		logger:   zap.NewNop(),
+	}
+	idx.repositoryMutationOwner = mi
+
+	mw, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {DebounceMs: 60000}}, zap.NewNop())
+	require.NoError(t, err)
+	w := mw.watchers["repo"]
+	require.NotNil(t, w)
+	w.degradedNoFsnotify = true
+	t.Cleanup(func() { require.NoError(t, w.Stop()) })
+
+	// Delete target.go through the daemon watcher path.
+	require.NoError(t, os.Remove(targetPath))
+	delTicket, err := w.EnqueueFileMutation(context.Background(), targetPath)
+	require.NoError(t, err)
+	delResult := awaitMutationSetTicket(t, delTicket)
+	require.NoError(t, delResult.Err)
+	require.True(t, delResult.Reindexed)
+
+	// Restore target.go through the daemon watcher path under default EnrichOnWatch=false.
+	writeTestFile(t, targetPath, targetSrc)
+	restoreTicket, err := w.EnqueueFileMutation(context.Background(), targetPath)
+	require.NoError(t, err)
+	restoreResult := awaitMutationSetTicket(t, restoreTicket)
+	require.NoError(t, restoreResult.Err)
+	require.True(t, restoreResult.Reindexed)
+
+	enrich, refresh := spy.snapshot()
+	assert.Empty(t, enrich, "ordinary watch enrichment must stay gated by semantic.enrich_on_watch")
+	assert.Equal(t, [][]string{{"repo/caller.go"}}, refresh, "daemon watcher multi-repo catchup must preserve restored Go files separately from rebound files under default watch settings")
+}

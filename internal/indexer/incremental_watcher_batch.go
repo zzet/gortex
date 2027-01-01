@@ -1780,8 +1780,11 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			if len(caught.factFiles) > 0 {
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, caught.factFiles...)
 			}
-			if extra := reboundGoFiles(appendUniqueSorted(appendUniqueSorted(nil, caught.rebound...), caught.restored...)); len(extra) > 0 {
+			if extra := reboundGoFiles(caught.rebound); len(extra) > 0 {
 				reboundSemanticFiles = appendUniqueSorted(reboundSemanticFiles, extra...)
+			}
+			if extra := reboundGoFiles(caught.restored); len(extra) > 0 {
+				restoredSemanticFiles = appendUniqueSorted(restoredSemanticFiles, extra...)
 			}
 		}
 	} else if needed && !fallbackWholeRepo && len(files) > 0 {
