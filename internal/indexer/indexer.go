@@ -261,6 +261,9 @@ type Indexer struct {
 	// warmupWriteBoundary belongs only to a not-yet-published restored indexer.
 	// ReconcileRepoCtx clears it before publication; edits never inherit waits.
 	warmupWriteBoundary func() error
+	// oweStartupPasses has the same lifetime. It records durably that this
+	// repository needs the startup's shared passes (WithStartupPasses).
+	oweStartupPasses func() error
 	// Contract followups use accepted selected-view evidence exclusively. These
 	// fields are installed only on the private analysis Indexer, never the core
 	// publisher; a missing source callback is an incomplete analysis input.
@@ -8914,6 +8917,13 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	newlyOwed := false
 	if slices.ContainsFunc(sourceStaleFiles, enriched) {
 		if newlyOwed, err = idx.oweFullEnrich(); err != nil {
+			return nil, err
+		}
+	}
+	// A startup resolves these files only after every repository is loaded.
+	// Record that before the first one is replaced, for the same reason.
+	if idx.oweStartupPasses != nil && len(staleFiles)+len(deletedFiles) > 0 {
+		if err := idx.oweStartupPasses(); err != nil {
 			return nil, err
 		}
 	}

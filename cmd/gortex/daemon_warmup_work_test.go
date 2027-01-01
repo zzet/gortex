@@ -117,10 +117,66 @@ func TestWarmupGlobalWorkLifecycle(t *testing.T) {
 		assert.True(t, found, "the record stays so status can report it")
 	})
 
+	t.Run("loads_join_the_record_an_earlier_startup_left", func(t *testing.T) {
+		store := openWarmupWorkStore(t)
+		newWarmupGlobalWork(store, zap.NewNop()).begin(map[string]struct{}{"a": {}}, false)
+		// Three startups stopped while they load their repositories.
+		for range graph.RepoWorkRecoveryLimit {
+			w := newWarmupGlobalWork(store, zap.NewNop())
+			require.NoError(t, w.owe("b"))
+			require.NoError(t, w.owe("a"))
+			stopped, stop := context.WithCancel(context.Background())
+			stop()
+			w.settle(stopped)
+		}
+		row, found := globalWorkRow(t, store)
+		require.True(t, found)
+		assert.Equal(t, []string{"a", "b"}, row.Passes)
+		assert.Equal(t, 0, row.Attempts, "a startup that never reached the passes used up an attempt")
+		prefixes, whole, ok := newWarmupGlobalWork(store, zap.NewNop()).resume(nil)
+		require.True(t, ok)
+		assert.False(t, whole)
+		assert.Equal(t, []string{"a", "b"}, prefixes)
+	})
+
+	t.Run("a_new_repository_restarts_a_used_up_count", func(t *testing.T) {
+		store := openWarmupWorkStore(t)
+		newWarmupGlobalWork(store, zap.NewNop()).begin(map[string]struct{}{"a": {}}, false)
+		require.NoError(t, store.SetRepoWorkAttempts("", graph.RepoWorkGlobalPasses, graph.RepoWorkRecoveryLimit))
+
+		require.NoError(t, newWarmupGlobalWork(store, zap.NewNop()).owe("a"))
+		row, _ := globalWorkRow(t, store)
+		assert.Equal(t, graph.RepoWorkRecoveryLimit, row.Attempts, "a repository already in the record restarted the count")
+
+		require.NoError(t, newWarmupGlobalWork(store, zap.NewNop()).owe("b"))
+		// Killed here. The next startup:
+		prefixes, _, ok := newWarmupGlobalWork(store, zap.NewNop()).resume(nil)
+		require.True(t, ok, "b was never tried and is not resolved")
+		assert.Equal(t, []string{"a", "b"}, prefixes)
+	})
+
+	t.Run("own_loads_are_not_resumed", func(t *testing.T) {
+		store := openWarmupWorkStore(t)
+		w := newWarmupGlobalWork(store, zap.NewNop())
+		require.NoError(t, w.owe("a"))
+		_, _, ok := w.resume(nil)
+		assert.False(t, ok, "a startup took its own record for an interrupted one")
+	})
+
+	t.Run("loads_keep_a_whole_workspace_record", func(t *testing.T) {
+		store := openWarmupWorkStore(t)
+		newWarmupGlobalWork(store, zap.NewNop()).begin(nil, true)
+		require.NoError(t, newWarmupGlobalWork(store, zap.NewNop()).owe("a"))
+		row, _ := globalWorkRow(t, store)
+		assert.Equal(t, graph.GlobalPassesPhaseWorkspace, row.Phase)
+		assert.Empty(t, row.Passes)
+	})
+
 	t.Run("store_without_the_capability", func(t *testing.T) {
 		w := newWarmupGlobalWork(nil, nil)
 		_, _, ok := w.resume(nil)
 		assert.False(t, ok)
+		assert.NoError(t, w.owe("a"))
 		w.begin(map[string]struct{}{"a": {}}, false)
 		w.end()
 		w.settle(context.Background())

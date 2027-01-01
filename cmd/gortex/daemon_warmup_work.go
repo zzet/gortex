@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -15,17 +18,24 @@ import (
 // load. A kill in that window used to leave every repository looking current,
 // so the next start skipped the passes the changed repositories still owed.
 //
-// The record is written once warmup knows which repositories changed, and
-// removed once the end-of-batch passes are done. A startup that finds one
-// left behind adds its repositories to its own changed set, so the passes run
-// again with a bounded scope. Resuming counts against the same attempt bound
-// as a repository's own recovery; past it the record forces nothing.
+// Each repository joins the record before its first file is replaced (owe),
+// and the record is removed once the end-of-batch passes are done. A startup
+// that finds one left behind adds its repositories to its own changed set, so
+// the passes run again with a bounded scope. Resuming counts against the same
+// attempt bound as a repository's own recovery; past it the record forces
+// nothing.
 type warmupGlobalWork struct {
 	ws      graph.RepoWorkStore
 	logger  *zap.Logger
 	resumed bool
-	prev    graph.RepoWork
-	done    bool
+	// prev is the record an earlier startup left, read before this startup
+	// writes its own; found says there was one.
+	prev  graph.RepoWork
+	found bool
+	done  bool
+
+	mu   sync.Mutex
+	owed []string
 }
 
 func newWarmupGlobalWork(store graph.Store, logger *zap.Logger) *warmupGlobalWork {
@@ -33,10 +43,49 @@ func newWarmupGlobalWork(store graph.Store, logger *zap.Logger) *warmupGlobalWor
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &warmupGlobalWork{ws: ws, logger: logger}
+	w := &warmupGlobalWork{ws: ws, logger: logger}
+	if ws != nil {
+		w.prev, w.found = graph.FindRepoWork(ws.RepoWork(""), graph.RepoWorkGlobalPasses)
+	}
+	return w
 }
 
-// resume reads a workspace record an earlier startup left. It returns the
+// owe adds one repository to the record. What an earlier startup left in it
+// stays. Loads run in parallel, so repositories join one after the other. A
+// record past the attempt bound counts from zero again once a repository joins
+// that was not in it: that one never failed. One for the whole workspace names
+// no repository, so nothing joins it and its count stays.
+func (w *warmupGlobalWork) owe(prefix string) error {
+	if w == nil || w.ws == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if (w.found && w.prevWhole()) || slices.Contains(w.prev.Passes, prefix) || slices.Contains(w.owed, prefix) {
+		return nil
+	}
+	if err := w.ws.BeginRepoWork(graph.RepoWork{
+		Kind:   graph.RepoWorkGlobalPasses,
+		Passes: slices.Concat(w.prev.Passes, w.owed, []string{prefix}),
+	}); err != nil {
+		return fmt.Errorf("record outstanding workspace passes for %s: %w", prefix, err)
+	}
+	if w.prev.RecoveryExhausted() && len(w.owed) == 0 {
+		if err := w.ws.SetRepoWorkAttempts("", graph.RepoWorkGlobalPasses, 0); err != nil {
+			return fmt.Errorf("restart the attempts of the workspace passes for %s: %w", prefix, err)
+		}
+	}
+	w.owed = append(w.owed, prefix)
+	return nil
+}
+
+// prevWhole reports whether the earlier startup's record covers the whole
+// workspace.
+func (w *warmupGlobalWork) prevWhole() bool {
+	return w.prev.Phase == graph.GlobalPassesPhaseWorkspace || len(w.prev.Passes) == 0
+}
+
+// resume takes over the workspace record an earlier startup left. It returns the
 // repository prefixes the passes still owe (only those tracked is true for),
 // and whole when that startup could not name them. ok is false when there is
 // nothing to resume, including a record past the attempt bound.
@@ -44,8 +93,8 @@ func (w *warmupGlobalWork) resume(tracked func(string) bool) (prefixes []string,
 	if w == nil || w.ws == nil {
 		return nil, false, false
 	}
-	row, found := graph.FindRepoWork(w.ws.RepoWork(""), graph.RepoWorkGlobalPasses)
-	if !found {
+	row := w.prev
+	if !w.found {
 		return nil, false, false
 	}
 	if row.RecoveryExhausted() {
@@ -58,8 +107,8 @@ func (w *warmupGlobalWork) resume(tracked func(string) bool) (prefixes []string,
 	if err := w.ws.SetRepoWorkAttempts("", graph.RepoWorkGlobalPasses, row.Attempts+1); err != nil {
 		w.logger.Warn("daemon: record workspace pass attempt failed", zap.Error(err))
 	}
-	w.resumed, w.prev = true, row
-	whole = row.Phase == graph.GlobalPassesPhaseWorkspace || len(row.Passes) == 0
+	w.resumed = true
+	whole = w.prevWhole()
 	for _, prefix := range row.Passes {
 		if tracked == nil || tracked(prefix) {
 			prefixes = append(prefixes, prefix)
@@ -74,7 +123,7 @@ func (w *warmupGlobalWork) resume(tracked func(string) bool) (prefixes []string,
 
 // begin records that this startup owes the workspace passes for changed, or
 // for the whole workspace when whole is set. An existing record keeps its
-// start time and attempt count.
+// start time and attempt count, and is not written again when it says the same.
 func (w *warmupGlobalWork) begin(changed map[string]struct{}, whole bool) {
 	if w == nil || w.ws == nil {
 		return
@@ -86,6 +135,10 @@ func (w *warmupGlobalWork) begin(changed map[string]struct{}, whole bool) {
 		for prefix := range changed {
 			work.Passes = append(work.Passes, prefix)
 		}
+	}
+	if row, ok := graph.FindRepoWork(w.ws.RepoWork(""), graph.RepoWorkGlobalPasses); ok &&
+		row.Phase == work.Phase && slices.Equal(row.Passes, graph.NormalizeRepoWorkPasses(work.Passes)) {
+		return
 	}
 	if err := w.ws.BeginRepoWork(work); err != nil {
 		// Without the record a kill before the passes finish goes unnoticed

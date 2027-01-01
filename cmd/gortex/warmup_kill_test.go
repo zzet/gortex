@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
@@ -243,4 +245,136 @@ func TestWarmupColdKillRearmsAfterReady(t *testing.T) {
 			assert.Equal(t, control, readWarmupKillRows(t, path), "the recovered graph differs from an uninterrupted cold startup")
 		})
 	}
+}
+
+// readWarmupCalls lists the base generation's call links.
+func readWarmupCalls(t *testing.T, path string) []string {
+	t.Helper()
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	defer db.Close()
+	rows, err := db.Query(`SELECT from_id, to_id FROM edges_text WHERE view_gen = 0 AND kind = 'calls' ORDER BY from_id, to_id`)
+	require.NoError(t, err)
+	defer rows.Close()
+	var calls []string
+	for rows.Next() {
+		var from, to string
+		require.NoError(t, rows.Scan(&from, &to))
+		calls = append(calls, from+" -> "+to)
+	}
+	require.NoError(t, rows.Err())
+	return calls
+}
+
+// A warm startup replaces the changed files first and resolves what they
+// reference once every repository is loaded. Killed in between, the files are
+// current on disk and in the store, so the next startup has no changed file
+// to go by and must still resolve them.
+func TestWarmupKilledAfterReplacingFilesResolvesThemNextStart(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
+	t.Setenv("GORTEX_WARMUP_FULL_RETRACK", "")
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
+	repo := filepath.Join(root, "repo")
+	require.NoError(t, os.Mkdir(repo, 0o700))
+	write := func(name, body string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(repo, name), []byte("package main\n"+body), 0o600))
+	}
+	write("main.go", "func Main() { helper() }\n")
+	write("helper.go", "func helper() {}\n")
+	// Never changed, but it calls into a file that is.
+	write("caller.go", "func Caller() { helper() }\n")
+	// Enough unchanged files that the startup replaces only the changed ones.
+	for i := range 20 {
+		write(fmt.Sprintf("other%d.go", i), fmt.Sprintf("func other%d() {}\n", i))
+	}
+	configPath := filepath.Join(root, "config.yaml")
+	cm, err := config.NewConfigManager(configPath)
+	require.NoError(t, err)
+	require.NoError(t, cm.Global().AddRepo(config.RepoEntry{Path: repo}))
+	require.NoError(t, cm.Global().Save(), "the helper reads the roster from the file")
+
+	boot := func(path string) *observer.ObservedLogs {
+		t.Helper()
+		store, err := store_sqlite.Open(path)
+		require.NoError(t, err)
+		logs := warmupWorkBoot(t, store, cm)
+		require.Empty(t, store.AllRepoWork(), "a completed startup owes nothing")
+		require.NoError(t, store.Close())
+		return logs
+	}
+	stores := t.TempDir()
+	controlPath := filepath.Join(stores, "control.sqlite")
+	killedPath := filepath.Join(stores, "killed.sqlite")
+	boot(controlPath)
+	boot(killedPath)
+
+	write("main.go", "func Main() { helper(); added(); other3() }\n")
+	write("helper.go", "func added() { other4() }\nfunc helper() { added() }\n")
+
+	logs := boot(controlPath)
+	frontier := logs.FilterMessage("daemon: warmup delta frontier").All()
+	require.Len(t, frontier, 1)
+	assert.Equal(t, true, frontier[0].ContextMap()["exact"], "an uninterrupted startup resolves the changed files only")
+	assert.Empty(t, logs.FilterMessage("daemon: resuming workspace passes an interrupted startup left").All(),
+		"an uninterrupted startup has nothing to resume")
+	wantCalls := readWarmupCalls(t, controlPath)
+	require.Contains(t, wantCalls, "repo/main.go::Main -> repo/helper.go::added")
+	require.Contains(t, wantCalls, "repo/caller.go::Caller -> repo/helper.go::helper")
+
+	killWarmupAt(t, killedPath, configPath, "warmup_files_replaced")
+	require.NotEqual(t, wantCalls, readWarmupCalls(t, killedPath), "the kill came after the resolve")
+	require.Equal(t, readWarmupKillRows(t, controlPath).nodes, readWarmupKillRows(t, killedPath).nodes,
+		"the kill came before the files were replaced")
+
+	store, err := store_sqlite.Open(killedPath)
+	require.NoError(t, err)
+	work, _ := globalWorkRow(t, store)
+	assert.Equal(t, []string{"repo"}, work.Passes, "the kill left no record of what is owed")
+	require.NoError(t, store.Close())
+
+	boot(killedPath)
+	assert.Equal(t, wantCalls, readWarmupCalls(t, killedPath), "the next startup left links open")
+	assert.Equal(t, readWarmupKillRows(t, controlPath), readWarmupKillRows(t, killedPath),
+		"the recovered graph differs from an uninterrupted startup")
+}
+
+// A changed file that cannot be read replaces nothing. The startup ends
+// without a record all the same.
+func TestWarmupWithOnlyUnreadableChangesLeavesNoRecord(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod does not deny the read here")
+	}
+	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
+	t.Setenv("GORTEX_WARMUP_FULL_RETRACK", "")
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
+	repo := filepath.Join(root, "repo")
+	require.NoError(t, os.Mkdir(repo, 0o700))
+	for i := range 5 {
+		require.NoError(t, os.WriteFile(filepath.Join(repo, fmt.Sprintf("f%d.go", i)),
+			fmt.Appendf(nil, "package main\nfunc f%d() {}\n", i), 0o600))
+	}
+	store := openWarmupWorkStore(t)
+	cm, err := config.NewConfigManager(filepath.Join(root, "config.yaml"))
+	require.NoError(t, err)
+	require.NoError(t, cm.Global().AddRepo(config.RepoEntry{Path: repo}))
+	warmupWorkBoot(t, store, cm)
+
+	changed := filepath.Join(repo, "f0.go")
+	require.NoError(t, os.WriteFile(changed, []byte("package main\nfunc f0() { f1() }\n"), 0o600))
+	require.NoError(t, os.Chmod(changed, 0))
+	t.Cleanup(func() { _ = os.Chmod(changed, 0o600) })
+	logs := warmupWorkBoot(t, store, cm)
+	reconciled := logs.FilterMessage("daemon: reconciled repo from snapshot").All()
+	require.Len(t, reconciled, 1)
+	assert.Equal(t, "scoped", reconciled[0].ContextMap()["route"])
+	assert.Empty(t, store.AllRepoWork())
 }
