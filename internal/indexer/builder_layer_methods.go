@@ -27,10 +27,13 @@ type lowerLayerMethods struct {
 
 // layerMethodLookupBelow returns nil where the pass doesn't ask: an index of
 // the whole tree has nothing below it, and a save of source files keeps the
-// links of the commit it stands on. A save that also changes go.mod resolves
-// again without this lookup and can still make such a link.
+// links of the commit it stands on. A save that also changes a go.mod or go.work
+// asks: it can take unchanged files along (collectRebound), whose calls would
+// else bind to the only method of a name that the pass happens to have read.
 func layerMethodLookupBelow(ctx context.Context, req BuildRequest, plan buildPlan) *lowerLayerMethods {
-	if req.Base == nil || req.Identity.GenerationKind == DirtyLayerGenerationKind || layerBaseIsEmpty(req.Base) {
+	keepsLinks := req.Identity.GenerationKind == DirtyLayerGenerationKind &&
+		!slices.ContainsFunc(req.Changes, func(c LayerPathChange) bool { return changeSetHasManifest([]string{c.Path}) })
+	if req.Base == nil || keepsLinks || layerBaseIsEmpty(req.Base) {
 		return nil
 	}
 	return &lowerLayerMethods{ctx: ctx, base: req.Base, repo: req.RepoPrefix, superseded: supersededPaths(req, plan)}

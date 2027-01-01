@@ -198,7 +198,10 @@ import (
 // file restores the member registration.
 // Saved worktree declarations rederive the importers that use them.
 // Introduced-name rebinding bounds the total incident call rows it reads.
-const ResolutionSemanticsVersion = 57
+// An edit of go.mod or go.work rederives the importers that it binds to another folder, so
+// stored layers that kept the old one must rebuild, and a go.work directive that only picks
+// a version takes the place of a folder in go.mod.
+const ResolutionSemanticsVersion = 58
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

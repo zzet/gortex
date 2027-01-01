@@ -19,11 +19,18 @@ const goManifestMaxBytes = 64 << 10
 
 // goReplacement is a replace directive as this repository sees it: the
 // repo-relative directory that provides the module, or external when the
-// module's source is somewhere else.
+// module's source is somewhere else. own is a directive that only picks another
+// version of the module: it replaces nothing here, but one in go.work still
+// takes the place of a folder that a go.mod names for the module.
+//
+// A directive limited to one version (`a v1.2.3 => ./x`) counts for every
+// version, since nothing here tells which one is selected. It can bind an import
+// to the folder that the go command takes from elsewhere, never the reverse.
 type goReplacement struct {
 	module   string
 	dir      string
 	external bool
+	own      bool
 }
 
 // goModuleManifest is a directory's go.mod. A file that is there but cannot be
@@ -84,19 +91,28 @@ func (m *goManifests) module(ctx context.Context, dir string) (goModuleManifest,
 	}
 	manifest := goModuleManifest{boundary: !errors.Is(refused, fs.ErrNotExist)}
 	if refused == nil {
-		// Parse the selected module as an owner, not as a dependency whose
-		// replace directives may be ignored. Unknown syntax leaves this
-		// boundary uncertified instead of inheriting an outer root.
-		if parsed, parseErr := modfile.Parse(name, data, nil); parseErr == nil && parsed.Module != nil {
-			identity := parsed.Module.Mod.Path
-			if module.CheckImportPath(identity) == nil && path.Clean(identity) == identity && !strings.Contains(identity, "\\") {
-				manifest.modulePath = identity
-				manifest.replacements = goReplacementsFrom(dir, parsed.Replace)
-			}
-		}
+		manifest = parseGoModuleManifest(dir, data)
 	}
 	m.modules[dir] = manifest
 	return manifest, nil
+}
+
+// parseGoModuleManifest reads the content of dir's go.mod. It parses the
+// selected module as an owner, not as a dependency whose replace directives
+// may be ignored. Unknown syntax leaves this boundary uncertified instead of
+// inheriting an outer root.
+func parseGoModuleManifest(dir string, data []byte) goModuleManifest {
+	manifest := goModuleManifest{boundary: true}
+	parsed, err := modfile.Parse(path.Join(dir, "go.mod"), data, nil)
+	if err != nil || parsed.Module == nil {
+		return manifest
+	}
+	identity := parsed.Module.Mod.Path
+	if module.CheckImportPath(identity) == nil && path.Clean(identity) == identity && !strings.Contains(identity, "\\") {
+		manifest.modulePath = identity
+		manifest.replacements = goReplacementsFrom(dir, parsed.Replace)
+	}
+	return manifest
 }
 
 // owner finds the module a directory belongs to: the nearest go.mod at or
@@ -125,15 +141,7 @@ func (m *goManifests) workspace(ctx context.Context, dir string) (goWorkspaceMan
 			}
 			manifest.present = !errors.Is(refused, fs.ErrNotExist)
 			if refused == nil {
-				if parsed, parseErr := modfile.ParseWork(name, data, nil); parseErr == nil {
-					manifest.valid = true
-					manifest.replacements = goReplacementsFrom(dir, parsed.Replace)
-					for _, use := range parsed.Use {
-						if used, local, inside := goLocalDir(dir, use.Path); local && inside {
-							manifest.uses = append(manifest.uses, used)
-						}
-					}
-				}
+				manifest = parseGoWorkspaceManifest(dir, data)
 			}
 			m.workspaces[dir] = manifest
 		}
@@ -142,6 +150,23 @@ func (m *goManifests) workspace(ctx context.Context, dir string) (goWorkspaceMan
 		}
 		dir = goParentDir(dir)
 	}
+}
+
+// parseGoWorkspaceManifest reads the content of dir's go.work.
+func parseGoWorkspaceManifest(dir string, data []byte) goWorkspaceManifest {
+	manifest := goWorkspaceManifest{present: true}
+	parsed, err := modfile.ParseWork(path.Join(dir, "go.work"), data, nil)
+	if err != nil {
+		return manifest
+	}
+	manifest.valid = true
+	manifest.replacements = goReplacementsFrom(dir, parsed.Replace)
+	for _, use := range parsed.Use {
+		if used, local, inside := goLocalDir(dir, use.Path); local && inside {
+			manifest.uses = append(manifest.uses, used)
+		}
+	}
+	return manifest
 }
 
 // goBuildContext is what the go command reads imports against when it builds
@@ -195,6 +220,9 @@ func (b *goBuildContext) replacementFor(importPath string) (goReplacement, bool)
 	for _, replacement := range b.replacements {
 		if !goModuleCovers(replacement.module, importPath) {
 			continue
+		}
+		if replacement.own {
+			return goReplacement{}, false
 		}
 		for _, main := range b.mains {
 			if len(main) >= len(replacement.module) && goModuleCovers(main, importPath) {
@@ -257,10 +285,10 @@ func goReplacementsFrom(dir string, directives []*modfile.Replace) []goReplaceme
 	for _, directive := range directives {
 		replacement := goReplacement{module: directive.Old.Path}
 		if directive.New.Version != "" {
-			if directive.New.Path == directive.Old.Path {
-				continue // another version of a module whose source may be here
-			}
-			replacement.external = true
+			// Another version of a module whose source may be here leaves it
+			// where it is.
+			replacement.own = directive.New.Path == directive.Old.Path
+			replacement.external = !replacement.own
 		} else {
 			target, local, inside := goLocalDir(dir, directive.New.Path)
 			if !local {

@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -17,6 +18,12 @@ func TestGoPackageOwnershipFollowsReplacementsAndWorkspace(t *testing.T) {
 		different = resolver.GoPackageOwnershipDifferent
 		workspace = "go 1.23\nuse (\n ./app\n ./lib\n)\n"
 	)
+	// Go reads a directory with backslashes on Windows only. Elsewhere the
+	// go.mod doesn't parse, so nothing certifies its module.
+	backslashes := unknown
+	if runtime.GOOS == "windows" {
+		backslashes = exact
+	}
 	for _, tc := range []struct {
 		name, importerExtra, candidateExtra, workspace string
 		// The verdict on lib/pkg for an import of example.test/imported/pkg and
@@ -35,6 +42,10 @@ func TestGoPackageOwnershipFollowsReplacementsAndWorkspace(t *testing.T) {
 		{"parent_workspace_without_replace", "", "", workspace, different, exact},
 		{"workspace_module_replace", "", "replace example.test/imported => ../lib\n", workspace, exact, exact},
 		{"workspace_module_is_never_replaced", "replace example.test/local => example.test/fork v1.0.0\n", "", workspace, different, exact},
+		{"workspace_version_overrides_module_replace", "replace example.test/imported => ../lib\n", "", workspace + "replace example.test/imported => example.test/imported v1.2.0\n", different, exact},
+		{"version_keeps_a_module_out_of_a_shorter_replace", "replace (\n example.test => ../other\n example.test/local => example.test/local v1.2.0\n)\n", "", "", different, exact},
+		{"replace_of_one_version_counts_for_all", "require example.test/imported v1.3.0\nreplace example.test/imported v1.2.3 => ../lib\n", "", "", exact, exact},
+		{"replace_with_backslashes", "replace example.test/imported => ..\\lib\n", "", "", backslashes, backslashes},
 		{"workspace_of_other_modules", "", "", "go 1.23\nuse ./lib\nreplace example.test/imported => ./lib\n", different, exact},
 		{"workspace_with_a_module_outside_repository", "", "", "go 1.23\nuse (\n ./app\n ../outside\n)\n", different, exact},
 		{"workspace_with_a_missing_module", "", "", "go 1.23\nuse (\n ./app\n ./missing\n)\n", unknown, unknown},

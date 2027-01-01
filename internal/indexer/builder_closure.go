@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -463,6 +464,13 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	if err := b.collectGoModDependents(ctx, req, seedNodeIDs.goMod, dependents); err != nil {
 		return nil, err
 	}
+	// Importers that an edit of go.mod or go.work binds to another folder.
+	reboundFiles := make(map[string]struct{})
+	rebound, err := walk.collectRebound(reboundFiles)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(dependents, reboundFiles)
 	clock.lap("closure_dependents")
 	// A changed file's clone counterparts are dependents: a body edit can make
 	// or break a near-duplicate pair whose other half is recorded in the
@@ -475,7 +483,13 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 		return nil, err
 	}
 	walk.knownDependents = dependents
-	admittedDependents := walk.admitAll(dependents, closureDependent)
+	// The cap serves the importers known to move first: an edit of go.mod can
+	// offer every importer of every requirement beside them.
+	admittedDependents := walk.admitAll(reboundFiles, closureDependent)
+	admittedDependents = append(admittedDependents, walk.admitAll(dependents, closureDependent)...)
+	if err := walk.placeRebound(rebound, declared); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
