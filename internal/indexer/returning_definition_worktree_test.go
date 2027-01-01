@@ -71,11 +71,23 @@ func TestWorktreeLinksFollowAPythonClass(t *testing.T) {
 		coordinatorReconcile(t, c)
 		return &typeScriptWorktree{coordinatorFixture: f, reconciler: c}
 	}
+	commit := func(t *testing.T, w *typeScriptWorktree, content string) {
+		t.Helper()
+		builderWriteFile(t, w.worktree, "app/options.py", content)
+		builderGit(t, w.worktree, "commit", "-a", "-m", "options")
+		out := coordinatorReconcile(t, w.reconciler)
+		require.True(t, out.CommitBuilt)
+	}
 	for _, saved := range []bool{false, true} {
 		name := map[bool]string{false: "the main checkout never had it", true: "a save took it out of the main checkout"}[saved]
 		t.Run(name, func(t *testing.T) {
 			w := worktree(t, tree, index(saved))
 			w.save(t, "app/options.py", with)
+			requireClean(t, w)
+		})
+		t.Run(name+", committed", func(t *testing.T) {
+			w := worktree(t, tree, index(saved))
+			commit(t, w, with)
 			requireClean(t, w)
 		})
 	}
@@ -86,6 +98,16 @@ func TestWorktreeLinksFollowAPythonClass(t *testing.T) {
 		w.save(t, "app/options.py", gone)
 		requireClean(t, w)
 		w.save(t, "app/options.py", with+"\n# back\n")
+		requireClean(t, w)
+	})
+	t.Run("commits take it out and put it back", func(t *testing.T) {
+		full := maps.Clone(tree)
+		full["app/options.py"] = with
+		w := worktree(t, full, index(false))
+		// Without the class, calls of insert end at the built-in one of a list here, where a clean
+		// index takes the only other class that has it. So only the return is compared.
+		commit(t, w, gone)
+		commit(t, w, with+"\n# back\n")
 		requireClean(t, w)
 	})
 }
