@@ -463,6 +463,13 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	if err := b.collectGoModDependents(ctx, req, seedNodeIDs.goMod, dependents); err != nil {
 		return nil, err
 	}
+	// Kept apart from the dependents: the change moves the module these files'
+	// imports are linked to and nothing else in them. One the cap leaves out
+	// may therefore still be read as declared context.
+	relinked := make(map[string]struct{})
+	if err := b.collectRelinkedImporters(ctx, req, relinked); err != nil {
+		return nil, err
+	}
 	clock.lap("closure_dependents")
 	// A changed file's clone counterparts are dependents: a body edit can make
 	// or break a near-duplicate pair whose other half is recorded in the
@@ -476,6 +483,13 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	}
 	walk.knownDependents = dependents
 	admittedDependents := walk.admitAll(dependents, closureDependent)
+	// Both caps serve the relinked files last. One widely imported package can
+	// fill them, and must not cut what the change moves in code, or the context
+	// that is read for it.
+	rounds := [][]string{admittedDependents}
+	if admittedRelinked := walk.admitAll(relinked, closureDependent); len(admittedRelinked) > 0 {
+		rounds = append(rounds, admittedRelinked)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -483,16 +497,18 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	// the same definitions the layer below bound them to. A dependent's clone
 	// counterpart is read for the same reason: its content did not change, so
 	// the pair re-derives only if both halves are in the corpus.
-	if len(admittedDependents) > 0 {
-		nodeIDs, err := builderSeedNodeIDsContext(ctx, req.Base, admittedDependents)
-		if err != nil {
-			return nil, err
+	for _, admitted := range rounds {
+		if len(admitted) > 0 {
+			nodeIDs, err := builderSeedNodeIDsContext(ctx, req.Base, admitted)
+			if err != nil {
+				return nil, err
+			}
+			if err := b.collectDependencies(ctx, req, admitted, nodeIDs, declared); err != nil {
+				return nil, err
+			}
 		}
-		if err := b.collectDependencies(ctx, req, admittedDependents, nodeIDs, declared); err != nil {
-			return nil, err
-		}
+		walk.markDeclared(walk.admitAll(declared, closureDeclared))
 	}
-	walk.markDeclared(walk.admitAll(declared, closureDeclared))
 	clock.lap("closure_forward_hop")
 
 	closure := append([]string(nil), walk.order...)
