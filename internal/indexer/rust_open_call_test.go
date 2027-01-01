@@ -303,6 +303,33 @@ func (w *startWorkspace) saveRustSteps(t *testing.T, files map[string]string, st
 	return now
 }
 
+func TestRustModuleImportForcedEviction(t *testing.T) {
+	const caller = "app/src/user.rs"
+	const module = "app/src/a.rs"
+	files := unrelatedRustFiles()
+	files["app/src/lib.rs"] = "mod user; mod a;\n"
+	files[caller] = "use crate::a::Config;\npub fn run() { Config::new(); }\n"
+	files[module] = "pub struct Config;\nimpl Config { pub fn new() -> Self { Config } }\n"
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	check := func(want string) {
+		t.Helper()
+		var imports []string
+		for _, e := range w.store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeImports {
+				imports = append(imports, e.To)
+			}
+		}
+		require.Equal(t, []string{want}, imports)
+	}
+	check(module)
+	require.NoError(t, os.Remove(filepath.Join(w.repos[0].Path, "src/a.rs")))
+	_, _, err := w.mi.incrementalEvictRepoRaw("app", "src/a.rs")
+	require.NoError(t, err)
+	check("external::crate/a/Config")
+	w.saveRustSteps(t, files, []map[string]string{{module: files[module]}}, "together")
+	check(module)
+}
+
 func TestRustModuleImportBinaryRoot(t *testing.T) {
 	const caller = "app/src/bin/tool/main.rs"
 	const module = "app/src/bin/tool/b.rs"

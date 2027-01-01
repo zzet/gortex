@@ -2124,18 +2124,31 @@ func restubFrontierForStage(
 	return restubFrontier{survivingIDs: survivingIDs, changedNames: changedNames}
 }
 
-// parkMarkdownPathLinks moves Markdown path links into a removed file to the external stub a whole index gives a missing target.
-func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[string]struct{}, moves []graph.EdgeReindex) []graph.EdgeReindex {
+// parkFilePathLinks keeps the source path when the target file disappears.
+// A Rust importer may survive a forced eviction without being read again.
+// Its use still constrains calls even while that module is absent.
+func parkFilePathLinks(edges []*graph.Edge, fileID string, evicted map[string]struct{}, moves []graph.EdgeReindex) []graph.EdgeReindex {
 	for _, e := range edges {
 		if e == nil || e.To != fileID {
 			continue
 		}
-		target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string)
-		if _, gone := evicted[e.From]; gone || target == "" {
+		if _, gone := evicted[e.From]; gone {
 			continue
 		}
-		moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: e.To})
-		e.To = "external::" + target
+		target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string)
+		if e.Kind == graph.EdgeImports && e.Meta["resolved_via"] == "rust_module" {
+			source, _ := e.Meta["rust_source_use_path"].(string)
+			if source == "" {
+				continue
+			}
+			target = strings.ReplaceAll(source, "::", "/")
+			delete(e.Meta, "resolved_via")
+			e.Origin, e.Tier, e.Confidence, e.ConfidenceLabel = graph.OriginASTInferred, "", 0, ""
+		}
+		if target != "" {
+			moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: e.To})
+			e.To = "external::" + target
+		}
 	}
 	return moves
 }
@@ -2659,7 +2672,7 @@ func planIncomingRestub(
 						}
 					}
 				} else {
-					reindexes = parkMarkdownPathLinks(view.inByNode[node.ID], node.ID, evicted, reindexes)
+					reindexes = parkFilePathLinks(view.inByNode[node.ID], node.ID, evicted, reindexes)
 				}
 				continue
 			}
