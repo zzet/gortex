@@ -1258,6 +1258,53 @@ func applyProvenFreshness(res *mcp.CallToolResult, fields map[string]any) {
 	}
 }
 
+// applyHandlerTierVerdict preserves a handler-stage tier verdict merged
+// into _meta during the read (a pending/unknown consumer proof, in any
+// wire format): it is later than the selection-time route outcome in
+// fields, so the real tier, reason and duration win instead of the
+// selection values (fresh:true, or
+// committed_base_advance_unimplemented with the selection wait). Only
+// actual tier verdicts (complete:false) qualify — a source-only
+// file/text rider reporting a pending graph is not relations-tier
+// evidence and must never downgrade a source-only fresh claim.
+func applyHandlerTierVerdict(res *mcp.CallToolResult, fields map[string]any) {
+	if res == nil || res.Meta == nil {
+		return
+	}
+	prior, ok := res.Meta.AdditionalFields["freshness"].(map[string]any)
+	if !ok {
+		return
+	}
+	if complete, ok := prior["complete"].(bool); !ok || complete {
+		return
+	}
+	state := freshnessGraphState(prior)
+	if state == "" || state == "fresh" {
+		return
+	}
+	fields["graph_freshness"] = state
+	if fresh, hasFresh := fields["fresh"].(bool); hasFresh {
+		fields["fresh"] = false
+		// A proof carrying its own reason wins; bare tier evidence only
+		// replaces a fresh claim, never a specific non-fresh outcome
+		// reason such as deadline_exceeded.
+		if reason, _ := prior["fresh_reason"].(string); reason != "" {
+			fields["fresh_reason"] = reason
+		} else if fresh {
+			fields["fresh_reason"] = "graph_" + state
+		}
+	}
+	if waited, ok := prior["waited_ms"]; ok {
+		fields["waited_ms"] = waited
+	}
+	if count, ok := prior["pending_file_count"]; ok {
+		fields["pending_file_count"] = count
+	}
+	if files, ok := prior["pending_files"]; ok {
+		fields["pending_files"] = files
+	}
+}
+
 type explicitFreshnessPinKey struct{}
 
 type explicitFreshnessWitness struct {
