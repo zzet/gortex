@@ -147,7 +147,7 @@ func TestDetectPendingForeverStormLane(t *testing.T) {
 	for range foreverAttempts {
 		w.drainStorm()
 		w.stormMu.Lock()
-		w.stopStormTimerLocked()
+		w.stopStormTimerLocked(&w.stormQueue)
 		w.stormMu.Unlock()
 	}
 	recorder.await(t, "storm")
