@@ -149,6 +149,28 @@ func TestExploreRefinementRoutesRequireHydratedProductionCallable(t *testing.T) 
 	}
 }
 
+func TestExploreRefinementRoutesKeepCallableWithLocalInterface(t *testing.T) {
+	handler := &graph.Node{
+		ID: "repo/src/response.ts::resolveResponse", Name: "resolveResponse",
+		Kind: graph.KindFunction, FilePath: "src/response.ts",
+	}
+	targets := []exploreTarget{{
+		node: handler,
+		source: `async function resolveResponse(input: Request) {
+			interface Result { body: string }
+			if (input.method !== "GET") {
+				return new Response(null, {status: 405});
+			}
+			const result: Result = await dispatch(input);
+			return new Response(result.body);
+		}`,
+	}}
+	route, ok := exploreLocalizationRefinementRoutes(targets)[handler.ID]
+	if !ok || route != (localizationRefinementRoute{}) {
+		t.Fatalf("concrete handler route = %#v, present=%v, want an advisory source read", route, ok)
+	}
+}
+
 func TestExploreRefinementRoutesTreatEveryPlausibleCallableAsAmbiguity(t *testing.T) {
 	wrapper := &graph.Node{ID: "repo/wrapper", Name: "replace", Kind: graph.KindMethod, FilePath: "src/wrapper.rs"}
 	concrete := &graph.Node{ID: "repo/concrete", Name: "replace_all", Kind: graph.KindMethod, FilePath: "src/replace.rs"}
