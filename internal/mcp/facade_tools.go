@@ -33,10 +33,10 @@ var facadeDescriptions = map[string]string{
 	"trace":           "Trace graph/data flow.",
 	"analyze":         "Analyze the code graph.",
 	"ask":             "Ask the research agent.",
-	"change":          "Assess changes.",
+	"change":          "source.scope, options.base_ref.",
 	"edit":            `Guarded edits. batch changes:[{op:"edit_file",path,old_string,new_string}].`,
 	"refactor":        "Semantic refactors.",
-	"review":          "Review code or patches.",
+	"review":          "source.scope, options.base_ref.",
 	"publish_review":  "Publish a forge review.",
 	"pr":              "Inspect PRs.",
 	"recall":          "Read notes/memories.",
@@ -203,7 +203,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			// (e.g. Antigravity/Gemini) preserve object fields instead of
 			// dropping them to null, while keeping the per-op field combinations
 			// concise in the description instead of a kilobyte-heavy oneOf union.
-			mcpgo.WithArray("changes", mcpgo.Description("By op: edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. Whole files: move_file{source,destination,expected_sha256?}, delete_file{path,expected_sha256?}."), mcpgo.Items(facadeEditChangeItemSchema())),
+			mcpgo.WithArray("changes", mcpgo.Description("edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. move_file{source,destination,expected_sha256?}, delete_file{path,expected_sha256?}."), mcpgo.Items(facadeEditChangeItemSchema())),
 			mcpgo.WithBoolean("dry_run"), batchEvidenceOption(), options, output,
 		}
 	case "refactor":

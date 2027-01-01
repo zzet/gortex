@@ -266,6 +266,19 @@ func TestFacadeChangeSchemaAdvertisesSymbolTargets(t *testing.T) {
 	require.Contains(t, targetProperties, "symbols")
 }
 
+// The compact tools/list schema is what a client sees before any
+// capabilities round-trip, so it must show the envelope placement the
+// capabilities schema specifies: source.scope and options.base_ref.
+// The short tool descriptions name both dotted fields so the guidance
+// fits the existing tools/list byte ceiling.
+func TestFacadeChangeSchemaAdvertisesSourceScopeAndOptionsBaseRef(t *testing.T) {
+	for _, name := range []string{"change", "review"} {
+		tool := facadeToolDefinition(name)
+		require.Contains(t, tool.Description, "source.scope", name)
+		require.Contains(t, tool.Description, "options.base_ref", name)
+	}
+}
+
 func TestIdentifiedClientsShareDefaultSurface(t *testing.T) {
 	clients := make([]string, 0, len(knownAgentClients)+3)
 	for client := range knownAgentClients {
