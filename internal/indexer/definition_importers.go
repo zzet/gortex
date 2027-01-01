@@ -218,12 +218,21 @@ func (idx *Indexer) linksOfNamesakes(graphPath string, after, before map[pythonD
 			if e == nil || !idx.ownPythonFile(e.FilePath) || !graph.IsResolvableRefEdge(e.Kind) {
 				continue
 			}
-			if strings.HasPrefix(graph.LastLink(e).ID, graphPath+"::") || e.Kind == graph.EdgeCalls && e.Origin == "" && graph.RecordedOnObject(e) {
+			last, alone := graph.LastLink(e).ID, e.Kind == graph.EdgeCalls && e.Origin == "" && graph.RecordedOnObject(e)
+			if alone || strings.HasPrefix(last, graphPath+"::") && !sameMember(last, e.To) {
 				links = append(links, e)
 			}
 		}
 	}
 	return links
+}
+
+// sameMember reports whether two IDs are of one member of one class (`Rect.area`), in two files: the
+// class has moved, and its old file gets no calls back by declaring it again.
+func sameMember(a, b string) bool {
+	_, inA, _ := strings.Cut(a, "::")
+	_, inB, _ := strings.Cut(b, "::")
+	return inA == inB && strings.Contains(inA, ".")
 }
 
 // symbolName is the last name in the ID of a definition.
