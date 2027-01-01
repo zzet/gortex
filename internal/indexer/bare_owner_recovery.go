@@ -308,8 +308,8 @@ func (l *CheckoutLifecycle) stageBareOwner(ctx context.Context, i int, entry con
 	if g.FamilyID != FamilyIDFor(m.inventory.CommonDir) || !samePathOrDirectory(old.GitDir, m.inventory.CommonDir) || g.RepoPrefix != prefix {
 		return zero, false, fmt.Errorf("%w: former owner belongs to a different Git family", errBareOwnerMapping)
 	}
-	if pub.AttemptState != "adopted" || pub.Claim.GenerationID != g.ActiveGenerationID || g.ActiveGenerationID == 0 {
-		return zero, false, fmt.Errorf("published owner %s has no stable adopted generation", old.CheckoutID)
+	if !pub.StableHead(g.ActiveGenerationID) {
+		return zero, false, fmt.Errorf("published owner %s has no stable adopted or released head", old.CheckoutID)
 	}
 	if meta := l.mi.GetMetadata(prefix); meta != nil && !samePathOrDirectory(meta.RootPath, bare) && !samePathOrDirectory(meta.RootPath, m.entry.Path) {
 		return zero, false, graphview.ErrRepositoryOwnerConflict
