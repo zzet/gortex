@@ -490,6 +490,31 @@ func TestRunnerDarwinSelectedIndexerKeepsIndependentWatcherRace(t *testing.T) {
 		t.Fatal("watcher owner was lost or unrelated rest work ran")
 	}
 }
+
+// The race job builds the indexer's file shards in turn, because one race build
+// of every test file does not fit in the runner's memory. Every watcher test
+// still runs once, wherever its file is.
+func TestRunnerDarwinWatcherRaceRunsEveryFileShard(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("native macOS watcher-race contract")
+	}
+	f := newFixture(t)
+	for _, k := range []int{1, 2} {
+		f.write(fmt.Sprintf("internal/indexer/shard%d_test.go", k), fmt.Sprintf(
+			"//go:build !gortex_indexer_sharded || gortex_indexer_shard%d\n\npackage indexer\n\nimport \"testing\"\n\nfunc TestStorm%d(t *testing.T) {}\n\nfunc TestOther%d(t *testing.T) {}\n", k, k, k))
+	}
+	m := f.planWith(f.commit(), macOSLabel)
+	var out bytes.Buffer
+	report, err := RunPartition(t.Context(), RunOptions{Root: f.root, Partition: "indexer-race", SelectionFile: writeManifest(t, f, m), Target: nativeTarget(t), Workers: 2, Env: fixtureEnv(), Output: &out})
+	if err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	want := []string{"indexer-race:1/2 TestStorm1", "indexer-race:1/2 TestWatchFixture", "indexer-race:2/2 TestStorm2"}
+	if got := slices.Sorted(maps.Keys(report.Durations)); !slices.Equal(got, want) {
+		t.Fatalf("watcher tests that ran: %v, want %v", got, want)
+	}
+}
+
 func TestRunnerCancellationReapsOwnedGoTestChildAndRetainsLogs(t *testing.T) {
 	f := newFixture(t)
 	f.pkg("hang", "func Value()int{return 42}", "TestValue")
