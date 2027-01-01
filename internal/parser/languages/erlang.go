@@ -170,12 +170,12 @@ func extractErlangTree(root *sitter.Node, filePath string, src []byte, res *pars
 				}
 			}
 		case "call":
-			if to := erlangCallTarget(n, src); to != "" && caller != "" {
+			if to, module := erlangCallTarget(n, filePath, src); to != "" && caller != "" {
 				edge := &graph.Edge{
 					From: caller, To: to, Kind: graph.EdgeCalls,
 					FilePath: filePath, Line: int(n.StartPoint().Row) + 1,
 				}
-				if module := erlangCallModule(n, filePath, src); module != "" {
+				if module != "" {
 					edge.Meta = map[string]any{"erlang_module": module}
 				}
 				res.Edges = append(res.Edges, edge)
@@ -189,41 +189,36 @@ func extractErlangTree(root *sitter.Node, filePath string, src []byte, res *pars
 }
 
 // erlangCallTarget returns the unresolved target of a call node, or "" when
-// the callee is not a name.
-func erlangCallTarget(call *sitter.Node, src []byte) string {
+// the callee is not a name, and the module in front of the call, which is "" for
+// a local call. A module that is an atom is part of the target. ?MODULE in a
+// source file is the module of that file. Any other expression names no module:
+// it is kept as written and the call stays open.
+func erlangCallTarget(call *sitter.Node, filePath string, src []byte) (to, module string) {
 	name := call.ChildByFieldName("expr")
 	if name == nil || name.Type() != "atom" {
-		return ""
+		return "", ""
 	}
-	if p := call.Parent(); p != nil && p.Type() == "remote" {
-		return "unresolved::*." + name.Content(src)
-	}
-	return "unresolved::" + name.Content(src)
-}
-
-// erlangCallModule returns the module in front of a call, or "" for a local call.
-// ?MODULE in a source file is the module of that file. Any other expression is
-// kept as written: it names no module, so the call stays open.
-func erlangCallModule(call *sitter.Node, filePath string, src []byte) string {
 	p := call.Parent()
 	if p == nil || p.Type() != "remote" {
-		return ""
+		return "unresolved::" + name.Content(src), ""
 	}
-	module := p.ChildByFieldName("module")
-	if module == nil {
-		return ""
+	member := "unresolved::*." + name.Content(src)
+	expr := p.ChildByFieldName("module")
+	if expr == nil {
+		return member, ""
 	}
-	if inner := module.ChildByFieldName("module"); inner != nil {
-		module = inner
+	if inner := expr.ChildByFieldName("module"); inner != nil {
+		expr = inner
 	}
-	text := module.Content(src)
-	if module.Type() == "atom" {
-		return strings.Trim(text, "'")
+	module = expr.Content(src)
+	if expr.Type() == "atom" {
+		module = strings.Trim(module, "'")
+	} else if own, source := strings.CutSuffix(path.Base(filePath), ".erl"); source && module == "?MODULE" {
+		module = own
+	} else {
+		return member, module
 	}
-	if own, isSource := strings.CutSuffix(path.Base(filePath), ".erl"); isSource && text == "?MODULE" {
-		return own
-	}
-	return text
+	return graph.ErlangRemoteStub(module, name.Content(src)), module
 }
 
 var _ parser.Extractor = (*ErlangExtractor)(nil)

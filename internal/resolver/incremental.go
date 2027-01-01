@@ -102,6 +102,9 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 			recv += "\x1flambda"
 		}
 	}
+	if module := erlangModule(e); module != "" {
+		recv += "\x1ferlang:" + module
+	}
 	if e.Kind == graph.EdgeMemberOf {
 		// The file may take the name from another place now.
 		path, _ := e.Meta["rust_path"].(string)

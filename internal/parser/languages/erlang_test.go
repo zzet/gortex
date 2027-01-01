@@ -186,12 +186,12 @@ k(M, F) -> M:run(1), erlang:F(1), Fn = fun() -> z() end, Fn().
 	assert.ElementsMatch(t, []string{
 		"f -> is_integer L3",
 		"f -> g L4",
-		"f -> *.map L5",
+		"f -> erlang::lists::map L5",
 		"f -> h L5",
-		"f -> *.format L6",
+		"f -> erlang::io::format L6",
 		"f -> other L9",
 		"h -> g L13",
-		"h -> *.g L13",
+		"h -> erlang::m::g L13",
 		"k -> *.run L14",
 		"k -> z L14",
 	}, got)
@@ -214,10 +214,11 @@ func TestErlangExtractor_CallModule(t *testing.T) {
 		}
 		return got
 	}
-	want := map[string]any{"*.one": "a", "*.two": "b.c", "*.three": "m", "*.four": "?OTHER", "*.five": "M", "six": nil}
+	want := map[string]any{"erlang::a::one": "a", "erlang::b.c::two": "b.c", "erlang::m::three": "m", "*.four": "?OTHER", "*.five": "M", "six": nil}
 	assert.Equal(t, want, modules("src/m.erl"))
 
 	// ?MODULE in a header is the module that includes it.
+	delete(want, "erlang::m::three")
 	want["*.three"] = "?MODULE"
 	assert.Equal(t, want, modules("include/m.hrl"))
 }

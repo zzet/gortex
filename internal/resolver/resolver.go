@@ -4246,6 +4246,7 @@ func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) 
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return
 	}
+	r.rebindErlangModulesLocked([]string{filePath}, stats)
 
 	// Establish whether this edit left any work before building the four
 	// graph-wide pass indexes. Generated assets and source saves that carry
@@ -4755,6 +4756,7 @@ func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *Resolv
 	}
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
+	r.rebindErlangModulesLocked(filePaths, stats)
 	frontier = r.collectIncrementalFileFrontier(filePaths)
 	r.parkOverriddenCalls(&frontier, stats)
 	if stats.WriteRefused {

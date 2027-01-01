@@ -500,6 +500,9 @@ func lineReuseRecv(e *graph.Edge) string {
 	if expr := stringMeta(e.Meta, "rust_recv_expr"); expr != "" {
 		return "rust:" + expr
 	}
+	if module := stringMeta(e.Meta, "erlang_module"); module != "" {
+		return "erlang:" + module
+	}
 	return ""
 }
 
@@ -1259,6 +1262,8 @@ type bindingQualifier struct {
 	// binds the first to the caller's own file and may leave the second
 	// unresolved, so they must not share a reused binding.
 	receiverSelf bool
+	// maps:get and config:get are calls of two functions.
+	erlangModule string
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
@@ -1277,6 +1282,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
+		erlangModule:     stringMeta(e.Meta, "erlang_module"),
 	}
 	// Async descriptors replace ordinary receiver expressions and use
 	// their own pipe-delimited grammar. Never reuse a previous factory.
@@ -1313,7 +1319,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport, q.erlangModule} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}
@@ -1348,7 +1354,7 @@ func reuseIdentifier(target string) string {
 	switch {
 	case strings.HasPrefix(target, "*."):
 		return strings.TrimPrefix(target, "*.")
-	case strings.HasPrefix(target, "extern::"):
+	case strings.HasPrefix(target, "extern::"), strings.HasPrefix(target, graph.ErlangRemotePrefix):
 		spec := strings.TrimPrefix(target, "extern::")
 		if sep := strings.LastIndex(spec, "::"); sep >= 0 {
 			return spec[sep+2:]

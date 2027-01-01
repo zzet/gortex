@@ -2168,6 +2168,11 @@ func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (
 			return graph.UnresolvedMarker + local, local != node.Name
 		}
 	}
+	if edge != nil {
+		if module := stringMeta(edge.Meta, "erlang_module"); module != "" {
+			return graph.ErlangRemoteStub(module, node.Name), false
+		}
+	}
 	member := graph.RecordedOnObject(edge)
 	if edge != nil && !member {
 		switch node.Kind {
