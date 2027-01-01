@@ -51,6 +51,14 @@ func TestSaveKeepsForeignImports(t *testing.T) {
 			lib:   []string{"go.mod", "module example.org/other\n", "other.go", "package other\n\nfunc All() {}\n", "deep/deep.go", "package deep\n"},
 			want:  "lib/other.go",
 		},
+		"root package, another workspace": {
+			file:      "main.go",
+			text:      "package app\n\nimport \"example.org/other\"\n\nfunc Use() { other.All() }\n",
+			added:     "\nfunc Later() { other.All() }\n",
+			lib:       []string{"go.mod", "module example.org/other\n", "other.go", "package other\n\nfunc All() {}\n", "deep/deep.go", "package deep\n"},
+			workspace: "other",
+			want:      "external::example.org/other",
+		},
 		"no go.mod": {
 			file:  "main.go",
 			text:  "package app\n\nimport \"example.org/lib/names\"\n\nfunc Use() { names.All() }\n",
