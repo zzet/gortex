@@ -174,7 +174,7 @@ func TestMultiWatcher_DefaultWatchRefreshesRestoredGoUses(t *testing.T) {
 	}
 	idx.repositoryMutationOwner = mi
 
-	mw, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {DebounceMs: 60000}}, zap.NewNop())
+	mw, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {DebounceMs: 10}}, zap.NewNop())
 	require.NoError(t, err)
 	w := mw.watchers["repo"]
 	require.NotNil(t, w)
