@@ -1,0 +1,308 @@
+#!/bin/bash
+set -euo pipefail
+export CGO_ENABLED=1 CGO_CFLAGS='-O2 -g -fno-strict-aliasing' CGO_CXXFLAGS='-O2 -g -fno-strict-aliasing'
+export LINK_RUN="$RUNNER_TEMP/foreign-save" FIELD_GO_TYPES=0 FOLDER=zap-other
+base=5229fe292a31c25e694decf83f4da476fd2c3b33
+pin=e4ce4c620e74826bac2e91265dec6d647b4a348e
+mkdir -p "$LINK_RUN/bin"
+git fetch -q origin +refs/pull/3712/head:refs/remotes/pr/3712
+test "$(git rev-parse refs/remotes/pr/3712)" = "$pin"
+for arm in base trial; do git worktree add -q --detach "$LINK_RUN/src-$arm" "$base"; done
+git -C "$LINK_RUN/src-trial" -c user.name=Validation -c user.email=validation@example.invalid -c commit.gpgsign=false merge -q --no-ff --no-edit "$pin"
+test "$(git -C "$LINK_RUN/src-trial" rev-parse 'HEAD^{tree}')" = 4574a9e9a77f6ce8f3c6995c89b82bf799578460
+for arm in base trial; do
+  (cd "$LINK_RUN/src-$arm" && go build -trimpath -buildvcs=false -o "$LINK_RUN/bin/$arm" ./cmd/gortex/)
+done
+case "$PART" in
+  1) export FOLDER=zap ;;
+  2) export FOLDER=zap-other ;;
+  *) exit 2 ;;
+esac
+fixture() {
+  local name=$1 repo=$2 pin=$3
+  local dest="$LINK_RUN/$name"
+  mkdir -p "$dest"
+  curl -fsSL --retry 2 "https://codeload.github.com/$repo/tar.gz/$pin" -o "$dest/source.tar.gz"
+  gzip -dc "$dest/source.tar.gz" > "$dest/source.tar"
+  test "$(git get-tar-commit-id < "$dest/source.tar")" = "$pin"
+  tar -xf "$dest/source.tar" -C "$dest" --strip-components=1 --exclude='source.tar' --exclude='source.tar.gz'
+  rm "$dest/source.tar" "$dest/source.tar.gz"
+}
+fixture caddy caddyserver/caddy 0d98caea58f794f88e709b1bef2880996a471bca
+fixture zap uber-go/zap 5b81b37b81b8e2ed447a6f57991e372ee4fa5c8f
+grep -q '"go.uber.org/zap"' "$LINK_RUN/caddy/admin.go"
+grep -q '^module go.uber.org/zap$' "$LINK_RUN/zap/go.mod"
+test ! -e "$LINK_RUN/caddy/.gortex.yaml"
+test ! -e "$LINK_RUN/zap/.gortex.yaml"
+printf 'workspace: service\n' > "$LINK_RUN/caddy/.gortex.yaml"
+scope=isolated
+printf 'workspace: %s\n' "$scope" > "$LINK_RUN/zap/.gortex.yaml"
+cat > "$LINK_RUN/portable_links.py" <<'PYLINK'
+import os, shutil, subprocess, sys, time, urllib.request
+
+def say(*args):
+    print(*args, flush=True)
+
+def cpu(pid):
+    """CPU seconds of a process and whether it has running children."""
+    if os.path.isdir('/proc/self'):
+        ticks, kids = 0, False
+        for d in os.listdir('/proc'):
+            if d.isdigit():
+                try:
+                    s = open(f'/proc/{d}/stat').read().rsplit(')', 1)[1].split()
+                except OSError:
+                    continue
+                if int(d) == pid:
+                    ticks = int(s[11]) + int(s[12])
+                elif int(s[1]) == pid and s[0] != 'Z':
+                    kids = True
+        return ticks / os.sysconf('SC_CLK_TCK'), kids
+    t = subprocess.run(['ps', '-o', 'time=', '-p', str(pid)], capture_output=True, text=True).stdout.strip().split(':')
+    kids = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True).returncode == 0
+    return (sum(float(x) * 60 ** n for n, x in enumerate(reversed(t))) if t != [''] else 0), kids
+
+
+class Daemon:
+    def __init__(self, root, binary, port, trees):
+        self.root, self.binary, self.port, self.store, self.repo = root, binary, port, root / 'store.sqlite', root / os.environ.get('FOLDER', 'repo')
+        for d in ('home', 'tmp', self.repo.name):
+            (root / d).mkdir(parents=True)
+        config_root, drop = str(root / 'home'), ('GORTEX_', 'GIT_', 'XDG_', 'GITHUB_', 'RUNNER_', 'ACTIONS_')
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
+        for name in ('GOCACHE', 'GOMODCACHE', 'GOPATH'):
+            self.env[name] = subprocess.run(['go', 'env', name], capture_output=True, text=True, check=True).stdout.strip()
+        self.env.update({k: config_root for k in ('XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR')})
+        self.env["GORTEX_GO_TYPES"] = os.environ["FIELD_GO_TYPES"]
+        self.env.update(TMPDIR=str(root / 'tmp'), GORTEX_DAEMON_SOCKET=str(root / 'd.sock'), GORTEX_DAEMON_PIDFILE=str(root / 'd.pid'),
+                        GORTEX_DAEMON_LOGFILE=str(root / 'daemon.log'), GORTEX_POTION_DOWNLOAD='0', GORTEX_DAEMON_HTTP_TOKEN='trial-only')
+        self.git('init', '-q', '-b', 'start', '.')
+        for branch, tree in reversed(trees):  # the first one stays checked out
+            for x in self.repo.iterdir():
+                if x.name != '.git':
+                    shutil.rmtree(x) if x.is_dir() else x.unlink()
+            shutil.copytree(tree, self.repo, dirs_exist_ok=True)
+            self.git('checkout', '-q', '-B', branch)
+            self.git('add', '-A', '-f', '.')
+            self.git('commit', '-qm', branch)
+        self.log = open(root / 'stdout.txt', 'w')
+        self.p = subprocess.Popen([binary, 'daemon', 'start', '--backend-path', str(self.store), '--http-addr', f'127.0.0.1:{port}'],
+                                  cwd=root, env=self.env, stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT)
+        self.wait(lambda: urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/v1/health', headers={'Authorization': 'Bearer trial-only'}), timeout=5).status == 200, 'the daemon did not answer')
+        self.wait(lambda: subprocess.run([binary, 'track', '--loading-wait', '30m', str(self.repo)], cwd=self.repo, env=self.env,
+                                         stdout=subprocess.DEVNULL, stderr=self.log).returncode == 0, 'the repository could not be tracked')
+        self.settle(15)
+
+    def fail(self, why):
+        self.log.flush()
+        say(why, '\n'.join((self.root / 'stdout.txt').read_text(errors='replace').split('\n')[-25:]))
+        self.p.poll() is None and self.p.kill()
+        sys.exit(1)
+
+    def wait(self, ready, failed, limit=600):
+        start = time.time()
+        while time.time() - start < limit and self.p.poll() is None:
+            try:
+                if ready():
+                    return
+            except OSError:
+                pass
+            time.sleep(1)
+        self.fail(failed)
+
+    def git(self, *a):
+        own = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'core.autocrlf=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false']
+        subprocess.run(['git', *own, *a], cwd=self.repo, env=self.env, check=True, stdout=subprocess.DEVNULL)
+
+    def settle(self, seconds, limit=1800):
+        """Waits until the daemon has no child process and uses less than a fifth of one CPU for that long."""
+        time.sleep(4)
+        start = began = time.time()
+        used, _ = cpu(self.p.pid)
+        while time.time() - began < seconds:
+            time.sleep(1)
+            now, kids = cpu(self.p.pid)
+            if now - used > .2 or kids:
+                began = time.time()
+            used = now
+            if self.p.poll() is not None or time.time() - start > limit:
+                self.fail('the daemon stopped or never went idle')
+
+    def put(self, tree, name):
+        """Writes one file of a tree in one step, or removes it."""
+        source, target = tree / name, self.repo / name
+        if source.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, self.root / 'tmp' / 'next')
+            os.replace(self.root / 'tmp' / 'next', target)
+        elif target.exists():
+            target.unlink()
+
+    def stop(self):
+        if self.p.poll() is None:
+            subprocess.run([self.binary, 'daemon', 'stop'], cwd=self.repo, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                self.p.wait(300)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+        self.log.close()
+
+
+PYLINK
+cat > "$LINK_RUN/observe.py" <<'PYOBS'
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import urllib.request
+
+sys.path.insert(0, str(Path(__file__).parent))
+from portable_links import Daemon
+
+root = Path(os.environ["LINK_RUN"])
+primary = root / "caddy"
+lib = root / "zap"
+caller = "caddy/admin.go"
+lib_prefix = os.environ["FOLDER"] + "/"
+logger = lib_prefix + "logger.go"
+new_func = b"""
+func validationCrossRepositoryLogger() {
+    validationLog := zap.NewNop()
+    _ = validationLog.Sync()
+}
+"""
+
+
+def graph(d, sql, *params):
+    with sqlite3.connect(f"{d.store.resolve().as_uri()}?mode=ro", uri=True, timeout=30) as db:
+        return db.execute(sql, params).fetchall()
+
+
+def file_nodes(d, filename):
+    return graph(d, "SELECT count(*) FROM nodes WHERE view_gen=0 AND file_path=? AND kind='file'", filename)[0][0]
+
+
+def report(d, arm, phase):
+    rows = graph(d, """SELECT e.kind, f.text, t.text FROM edges e
+        JOIN edge_paths p ON p.key=e.file_key
+        JOIN symbol_ids f ON f.key=e.from_key
+        JOIN symbol_ids t ON t.key=e.to_key
+        WHERE p.text=? AND e.view_gen=0
+        AND (e.kind='imports' OR (e.kind='calls' AND f.text LIKE '%::validationCrossRepositoryLogger'))
+        ORDER BY e.kind, f.text, t.text""", caller)
+    imports = sorted({target for kind, _, target in rows if kind == "imports" and (
+        target.startswith(lib_prefix) or "go.uber.org/zap" in target)})
+    calls = sorted({target for kind, _, target in rows if kind == "calls"})
+    assert imports, (arm, phase, rows)
+    print("CADDY FOREIGN", arm, phase, "imports", imports, "calls", calls, flush=True)
+    return imports, calls
+
+
+def reopen(d, binary):
+    d.binary = str(binary)
+    d.log = (d.root / "stdout.txt").open("a")
+    d.p = subprocess.Popen(
+        [d.binary, "daemon", "start", "--backend-path", str(d.store), "--http-addr", f"127.0.0.1:{d.port}"],
+        cwd=d.root, env=d.env, stdin=subprocess.DEVNULL, stdout=d.log, stderr=subprocess.STDOUT,
+    )
+    def healthy():
+        request = urllib.request.Request(f"http://127.0.0.1:{d.port}/v1/health", headers={"Authorization": "Bearer trial-only"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status == 200
+    d.wait(healthy, "reopened graph did not answer")
+    d.settle(12)
+
+
+def track_app(d):
+    app = d.root / "caddy"
+    shutil.copytree(primary, app)
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["add", "-A", "-f", "."],
+        ["commit", "--quiet", "-m", "original fixture"],
+    ):
+        subprocess.run(["git", "-c", "user.name=Validation", "-c", "user.email=validation@example.invalid", *args],
+                       cwd=app, env=d.env, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([d.binary, "track", "--loading-wait", "18m", "--wait", "--wait-timeout", "18m", str(app)],
+                   cwd=app, env=d.env, check=True, stdout=d.log, stderr=subprocess.STDOUT)
+    d.wait(lambda: file_nodes(d, caller) > 0, "Caddy admin file was not indexed")
+    d.settle(12)
+    return app
+
+
+def edit_and_wait(d, path, text):
+    temp = d.root / "tmp" / "new-source"
+    temp.write_bytes(text)
+    os.replace(temp, path)
+    d.settle(12)
+
+
+def linked_to_zap(answer):
+    return any(target.startswith(lib_prefix) for target in answer[0])
+
+
+def grounds(arm, release_binary, port, negative):
+    current = root / "bin" / arm
+    initial = release_binary or current
+    case = root / arm
+    d = Daemon(case, str(initial), port, [("main", lib)])
+    captures = {}
+    try:
+        assert file_nodes(d, logger) > 0
+        checkout = track_app(d)
+        source = checkout / "admin.go"
+        original = source.read_bytes()
+        captures["initial"] = report(d, arm, "initial")
+        assert linked_to_zap(captures["initial"]) != negative, captures["initial"]
+        edit_and_wait(d, source, original + new_func)
+        d.wait(lambda: graph(d, "SELECT count(*) FROM nodes WHERE view_gen=0 AND file_path=? AND name='validationCrossRepositoryLogger'", caller)[0][0] > 0,
+               "new Caddy caller was not indexed")
+        captures["old-save"] = report(d, arm, "old-save")
+        if release_binary is not None:
+            d.stop()
+            reopen(d, current)
+            captures["upgraded"] = report(d, arm, "upgraded")
+        edit_and_wait(d, source, original + new_func + b"\n// Unrelated ordinary edit.\n")
+        captures["saved"] = report(d, arm, "saved")
+        target = d.repo / "logger.go"
+        parked = d.root / "parked.go"
+        target.rename(parked)
+        try:
+            d.wait(lambda: file_nodes(d, logger) == 0, "removed zap logger was still in the graph", limit=120)
+            d.settle(12)
+            captures["away"] = report(d, arm, "away")
+        finally:
+            parked.rename(target)
+        d.wait(lambda: file_nodes(d, logger) > 0, "restored zap logger file was missing", limit=120)
+        d.settle(12)
+        captures["back"] = report(d, arm, "back")
+        d.stop()
+        reopen(d, current)
+        captures["restarted"] = report(d, arm, "restarted")
+        return captures
+    finally:
+        d.stop()
+
+
+part = int(os.environ["PART"])
+negative = True
+release = None
+observed = {arm: grounds(arm, release, 27620 + shift, negative)
+            for shift, arm in enumerate(("base", "trial"), 1)}
+if negative:
+    assert all(not linked_to_zap(state) and not any(target.startswith(lib_prefix) for target in state[1])
+               for states in observed.values() for state in states.values()), observed
+else:
+    expected_states = ("saved", "back", "restarted")
+    if release is not None:
+        expected_states = ("upgraded", *expected_states)
+    for phase in expected_states:
+        got = observed["trial"][phase]
+        assert linked_to_zap(got), (phase, got)
+        assert any(target == logger + "::Logger.Sync" for target in got[1]), (phase, got)
+    assert not any(target.startswith(logger + "::") for target in observed["trial"]["away"][1]), observed["trial"]["away"]
+print("RESULT real cross-repository Caddy and zap lifecycle", part, flush=True)
+PYOBS
+python3 -I "$LINK_RUN/observe.py"
