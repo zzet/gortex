@@ -6,12 +6,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
@@ -244,14 +247,149 @@ func isGeneratedConfigPath(rel string) bool {
 	return false
 }
 
+type ignoreCacheKey struct {
+	repoDir  string
+	pathsKey string
+}
+
+type fileStamp struct {
+	exists  bool
+	size    int64
+	modNano int64
+	mode    os.FileMode
+}
+
+type ignoreCacheEntry struct {
+	watchPaths []string
+	stamps     []fileStamp
+	ignored    map[string]bool
+}
+
+const maxIgnoreCacheEntries = 1024
+
+var (
+	ignoreCacheMu sync.RWMutex
+	ignoreCache   = make(map[ignoreCacheKey]ignoreCacheEntry)
+)
+
+func statIgnoreFile(p string) (fileStamp, bool) {
+	info, err := os.Stat(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fileStamp{}, true
+		}
+		return fileStamp{}, false
+	}
+	return fileStamp{
+		exists:  true,
+		size:    info.Size(),
+		modNano: info.ModTime().UnixNano(),
+		mode:    info.Mode(),
+	}, true
+}
+
+func captureFileStamps(paths []string) ([]fileStamp, bool) {
+	stamps := make([]fileStamp, len(paths))
+	for i, p := range paths {
+		s, ok := statIgnoreFile(p)
+		if !ok {
+			return nil, false
+		}
+		stamps[i] = s
+	}
+	return stamps, true
+}
+
+func ignoreWatchPaths(repoDir string, rels []string) ([]string, bool) {
+	if os.Getenv("GIT_INDEX_FILE") != "" {
+		return nil, false
+	}
+	common := gitstate.CheckoutCommonDir(repoDir)
+	if common == "" {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	var paths []string
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	add(filepath.Join(common, "index"))
+	add(filepath.Join(common, "info", "exclude"))
+	add(filepath.Join(common, "config"))
+	for _, rel := range rels {
+		dir := path.Dir(rel)
+		for {
+			if dir == "." || dir == "/" || dir == "" {
+				add(filepath.Join(repoDir, ".gitignore"))
+				break
+			}
+			add(filepath.Join(repoDir, filepath.FromSlash(dir), ".gitignore"))
+			next := path.Dir(dir)
+			if next == dir {
+				break
+			}
+			dir = next
+		}
+	}
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		add(filepath.Join(xdg, "git", "ignore"))
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".config", "git", "ignore"))
+	}
+	if globalCfg := os.Getenv("GIT_CONFIG_GLOBAL"); globalCfg != "" && globalCfg != "/dev/null" {
+		add(globalCfg)
+	}
+	slices.Sort(paths)
+	return paths, true
+}
+
+func storeIgnoreCache(key ignoreCacheKey, watchPaths []string, stamps []fileStamp, ignored map[string]bool) {
+	ignoreCacheMu.Lock()
+	if len(ignoreCache) >= maxIgnoreCacheEntries {
+		clear(ignoreCache)
+	}
+	ignoreCache[key] = ignoreCacheEntry{
+		watchPaths: watchPaths,
+		stamps:     stamps,
+		ignored:    maps.Clone(ignored),
+	}
+	ignoreCacheMu.Unlock()
+}
+
 // gitIgnoredPaths asks git which of rels the checkout at repoDir ignores.
 // A path git does not ignore — a tracked file, or one no rule covers — is
 // left out, and so is every path when git cannot answer: a tracked file the
-// commit lacks must stay missing.
+// commit lacks must stay missing. Results are memoized while the index and
+// relevant ignore files keep the same stat stamps so repeated ready reads
+// do not spawn git check-ignore.
 func gitIgnoredPaths(repoDir string, rels []string) map[string]bool {
 	ignored := map[string]bool{}
 	if repoDir == "" || len(rels) == 0 {
 		return ignored
+	}
+	watchPaths, watchable := ignoreWatchPaths(repoDir, rels)
+	var (
+		key    ignoreCacheKey
+		before []fileStamp
+	)
+	if watchable {
+		sorted := slices.Clone(rels)
+		slices.Sort(sorted)
+		key = ignoreCacheKey{repoDir: repoDir, pathsKey: strings.Join(sorted, "\x00")}
+		if stamps, ok := captureFileStamps(watchPaths); ok {
+			before = stamps
+			ignoreCacheMu.RLock()
+			entry, hit := ignoreCache[key]
+			ignoreCacheMu.RUnlock()
+			if hit && slices.Equal(entry.watchPaths, watchPaths) && slices.Equal(entry.stamps, stamps) {
+				return maps.Clone(entry.ignored)
+			}
+		} else {
+			watchable = false
+		}
 	}
 	var stdin bytes.Buffer
 	for _, rel := range rels {
@@ -265,13 +403,21 @@ func gitIgnoredPaths(repoDir string, rels []string) map[string]bool {
 			cmd.Stdin = &stdin
 			cmd.Stdout = &stdout
 		})
+	var exitErr *exec.ExitError
+	cacheable := err == nil || (errors.As(err, &exitErr) && exitErr.ExitCode() == 1)
 	if err != nil {
+		if watchable && cacheable {
+			storeIgnoreCache(key, watchPaths, before, ignored)
+		}
 		return ignored
 	}
 	for _, rel := range bytes.Split(stdout.Bytes(), []byte{0}) {
 		if len(rel) > 0 {
 			ignored[string(rel)] = true
 		}
+	}
+	if watchable && cacheable {
+		storeIgnoreCache(key, watchPaths, before, ignored)
 	}
 	return ignored
 }
