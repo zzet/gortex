@@ -476,6 +476,12 @@ use provider::prepare;
 	require.True(t, ok)
 	base := "cargo test --manifest-path " + manifest + " -p client --lib -- --exact "
 	require.Equal(t, []string{base + "imported", base + "qualified"}, got.runCommands)
+
+	ctx := outlineBoundContext(s, "provider-only", "", map[string]bool{"provider": true})
+	restricted := s.testTargetsFor(ctx, []string{"provider/src/lib.rs::prepare"}, 1)
+	require.Empty(t, restricted.targets)
+	require.Empty(t, restricted.runCommands)
+	require.Zero(t, restricted.covered)
 }
 
 func TestRustInferenceScreensOnlyStructuralRunMethods(t *testing.T) {

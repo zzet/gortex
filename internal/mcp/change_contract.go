@@ -149,15 +149,19 @@ type prediction struct {
 	repoPrefixes      []string
 
 	// Kept by impactWalk and guardFindings (change_analysis.go).
-	walk    *analysis.ImpactResult
-	guards  []analysis.GuardViolation
-	guarded bool // guards holds a finished evaluation, possibly an empty one
+	walk      *analysis.ImpactResult
+	guards    []analysis.GuardViolation
+	guarded   bool           // guards holds a finished evaluation, possibly an empty one
+	rustLinks *rustTestLinks // when tests already ran at the contract depth on these seeds
 }
 
 // whole reports whether the prediction read all it was asked about: every seed
-// is in the graph, and neither the simulation nor the impact walk stopped early.
+// is in the graph, and no simulation, impact or linked-test walk stopped early.
 func (p *prediction) whole() bool {
 	if len(p.nodes) != len(p.impactIDs) || p.step != nil && p.step.issues != 0 {
+		return false
+	}
+	if p.rustLinks != nil && len(p.rustLinks.truncated) != 0 {
 		return false
 	}
 	return p.impact == nil || !p.impact.LowerBound && !p.impact.Pending && p.impact.Risk != riskUnknown
@@ -474,7 +478,16 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 		ids[i] = s.resolveSymbolID(ctx, id)
 	}
 	ids = dedupeStrings(ids)
-	nodes := s.nodesForIDs(ctx, ids)
+	p := symbolPrediction(ids, s.nodesForIDs(ctx, ids))
+	if len(p.impactIDs) > 0 {
+		s.predictImpact(ctx, p)
+	}
+	return p, nil
+}
+
+// symbolPrediction takes resolved, distinct IDs. A detect bundle already
+// has the walk for these exact seeds and supplies it instead of walking again.
+func symbolPrediction(ids []string, nodes []*graph.Node) *prediction {
 	changed := make([]changedSymbolRef, 0, len(nodes))
 	files := make([]string, 0, len(nodes))
 	// Like the diff and edit sources, keep locals and parameters (which
@@ -497,7 +510,7 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 			impactIDs = append(impactIDs, id)
 		}
 	}
-	p := &prediction{
+	return &prediction{
 		source:            "symbols",
 		changed:           changed,
 		changedIDs:        ids,
@@ -506,10 +519,6 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 		touchedFiles:      dedupeStrings(files),
 		verificationFiles: verificationFilesForNodes(seedNodes),
 	}
-	if len(impactIDs) > 0 {
-		s.predictImpact(ctx, p)
-	}
-	return p, nil
 }
 
 func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {

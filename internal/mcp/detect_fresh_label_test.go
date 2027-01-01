@@ -225,3 +225,30 @@ func TestDetectDerivedScopeRefusesAtDeadline(t *testing.T) {
 	require.True(t, res.IsError, resultText(res))
 	require.Contains(t, resultText(res), "derived: pending")
 }
+
+func TestDetectIncludeWaitsForTestThroughHelper(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	s, _, _, mutate := detectLabelFixture(t)
+	helper := viewRepoNode("repo/helper.go::Helper", "Helper", graph.KindFunction, "repo/helper.go", 1)
+	s.graph.AddNode(helper)
+	s.graph.AddEdge(&graph.Edge{From: helper.ID, To: "repo/edit.go::Old", Kind: graph.EdgeCalls, FilePath: helper.FilePath, Confidence: 1, Origin: graph.OriginASTResolved})
+	const path = "repo/late_test.go"
+	require.NoError(t, os.WriteFile(s.multiIndexer.ResolveFilePath(path), []byte("package repo\n\nfunc TestLate() { Helper() }\n"), 0644))
+	settle := setPendingFile(s, path, false)
+	onFreshnessWait(s, func() {
+		mutate()
+		late := viewRepoNode(path+"::TestLate", "TestLate", graph.KindFunction, path, 1)
+		late.Meta = map[string]any{"is_test": true}
+		s.graph.AddNode(late)
+		s.graph.AddEdge(&graph.Edge{From: late.ID, To: helper.ID, Kind: graph.EdgeCalls, FilePath: path, Confidence: 1, Origin: graph.OriginASTResolved})
+		settle()
+	})
+	args := freshLabelArgs(map[string]any{"operation": "detect", "target": map[string]any{"file": "edit.go"}, "options": map[string]any{"include": []string{"tests"}}}, 20*time.Second)
+	res := callFacadeThroughMiddleware(t, s, t.Context(), "change", args)
+	require.False(t, res.IsError, resultText(res))
+	payload := resultJSON(t, res)
+	require.Equal(t, true, payload["freshness"].(map[string]any)["fresh"], resultText(res))
+	tests := payload["tests"].(map[string]any)
+	require.Equal(t, []any{path}, tests["first_files"], resultText(res))
+	require.Equal(t, true, tests["complete"])
+}

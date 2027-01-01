@@ -67,17 +67,21 @@ func (s *Server) registerAnalysisTools() {
 
 	s.addTool(
 		mcp.NewTool("detect_changes",
-			mcp.WithDescription("Map Git changes to symbols and impact; wait using after_receipt or after_transaction. Check changed_files even without symbols. Only unstaged/all include untracked; ignored files are excluded."),
-			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
-			mcp.WithString("path", mcp.Description("One literal file in the selected working tree (either path of a rename).")),
-			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main). Omit scope or set it to compare.")),
-			mcp.WithString("repo", mcp.Description("Repository prefix or path (multi-repo mode); defaults to the lone tracked repo or the session's cwd-bound repo")),
-			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
-			mcp.WithNumber("offset", mcp.Description("Skip affected rows in depth order; page by_depth with limit.")),
-			mcp.WithNumber("limit", mcp.Description("Max affected rows to return in by_depth (default 100). by_depth_counts always reports the full per-depth totals.")),
+			mcp.WithDescription("Git diff to symbols and impact; wait via after_receipt or after_transaction; include tests and contract for one summary. Check changed_files even without symbols."),
+			mcp.WithString("scope", mcp.Description("unstaged (default), staged, all, compare. Untracked: unstaged/all only.")),
+			mcp.WithString("path", mcp.Description("One literal file (either side of a rename).")),
+			mcp.WithString("base_ref", mcp.Description("Git ref; implies compare (default: main).")),
+			mcp.WithString("repo", mcp.Description("Repo prefix or path; defaults to lone or cwd-bound repo.")),
+			mcp.WithBoolean("summary_only", mcp.Description("Return by_depth_counts without rows.")),
+			mcp.WithNumber("offset", mcp.Description("Skip by_depth rows.")),
+			mcp.WithNumber("limit", mcp.Description("Max by_depth rows (default 100) or cursor rows. Never limits seeds.")),
+			mcp.WithArray("include", mcp.Description("Compact JSON checks on all seeds; details via changeset_id and cursor."),
+				mcp.WithStringItems(mcp.Enum("tests", "contract")), mcp.MinItems(1), mcp.MaxItems(2), mcp.UniqueItems(true)),
+			mcp.WithString("changeset_id", mcp.Description("Saved detection in this session and view. Omit diff selectors.")),
+			mcp.WithString("cursor", mcp.Description("Pass next_cursor with changeset_id for detail only.")),
 			mcp.WithString("after_receipt", mcp.Description("Wait for mutation_receipt or reindex_receipt (5s or wait_deadline).")),
 			mcp.WithString("after_transaction", mcp.Description("Wait for a batch transaction_id instead.")),
-			mcp.WithString("answer_deadline", mcp.Description("Opt-in RFC3339 deadline: past it, return a partial (complete:false, files_pending:true) and cancel. Set after wait_deadline.")),
+			mcp.WithString("answer_deadline", mcp.Description("RFC3339 after wait_deadline; cancel and return files_pending:true on timeout.")),
 			withCompactParam(),
 		),
 		s.handleDetectChanges,
@@ -392,6 +396,13 @@ func detectFreshnessKeys(repoPrefix string, diff *analysis.DiffResult) []string 
 }
 
 func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if detectDetailRequested(req) {
+		return s.detectDetailPage(ctx, req)
+	}
+	include, refusal := s.detectIncludes(ctx, req)
+	if refusal != nil {
+		return refusal, nil
+	}
 	target, err := s.resolveDetectTarget(ctx, req)
 	if err != nil {
 		return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: err.Error()}), nil
@@ -402,7 +413,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			// Embedded handlers can run without request middleware. Never wait
 			// through an already selected reader on that path.
 			if requestViewFromContext(ctx) != nil {
-				return invalidDetectPublication("publication must be awaited before view selection"), nil
+				return invalidDetectArgument("publication must be awaited before view selection"), nil
 			}
 			var refusal *mcp.CallToolResult
 			publication, refusal = s.prepareDetectPublication(ctx, req, takeRequestFreshness(&req))
@@ -412,9 +423,10 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
 		}
 		if target != publication.target || !s.detectPublicationScopeCurrent(ctx) {
-			return invalidDetectPublication("selected repository or checkout changed during the publication wait"), nil
+			return invalidDetectArgument("selected repository or checkout changed during the publication wait"), nil
 		}
 	}
+	target.include = include
 	if result, answered := s.detectChangesByDeadline(ctx, req, target); answered {
 		return result, nil
 	}
@@ -484,6 +496,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		// Capture the admitted deadline before Git discovery or diffing can outlast it.
 		freshness = takeRequestFreshness(&req)
 	}
+	waitForTests := !checkoutScoped && freshness.requireFresh && target.include&detectTests != 0
 	// Discovery runs inside the cancellable run, so it needs no cap of its own.
 	if err := s.checkEmbeddedDiffRoot(ctx, repoRoot); err != nil {
 		return detectDiffError(err, repoRoot), nil
@@ -506,9 +519,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		pending, freshnessErr = s.mutationFreshnessSummaryForRepos(ctx, repoPrefix)
 		budget.record(detectPhaseFreshness, started)
 	} else {
-		// Diff the files first: they are the relation scope the wait below
-		// is bounded to, so an edit elsewhere in the repository neither
-		// delays nor labels this answer.
+		// Diff first so ordinary detection waits only for the selected files.
 		diff, err = s.detectGitDiff(ctx, budget, target, scope, baseRef)
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
@@ -519,7 +530,13 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		// The walk's own relation wait (detectCompute) ends at the same time.
 		relationsBy = relationWaitDeadline(ctx, freshness)
 		if len(keys) > 0 {
-			label = s.awaitRelationFreshness(ctx, nil, keys, budget.bound(relationsBy))
+			waitFiles := keys
+			if waitForTests {
+				// As in get_test_targets, a new test can call only a helper,
+				// not a changed declaration. Wait across the selected graph.
+				waitFiles = nil
+			}
+			label = s.awaitRelationFreshness(ctx, nil, waitFiles, budget.bound(relationsBy))
 			if freshness.requireFresh && label.state != "" {
 				return label.requireFreshError(), nil
 			}
@@ -528,7 +545,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			// budget bound still caps it at the answer deadline). The
 			// mandatory relations wait above is unchanged.
 			if freshness.requireFresh && freshness.scope == "derived" {
-				derived := s.awaitScopedFreshness(ctx, "derived", nil, keys, budget.bound(relationsBy))
+				derived := s.awaitScopedFreshness(ctx, "derived", nil, waitFiles, budget.bound(relationsBy))
 				budget.add(detectPhaseFreshness, derived.waited)
 				label.waited += derived.waited
 				if derived.state != "" {
@@ -554,6 +571,11 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	}
 	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
 	var unjoined, symbolIDs []string
+	comp := &detectComputation{diff: diff}
+	var snapshot detectSnapshot
+	if target.include != 0 {
+		snapshot = s.detectSnapshot(ctx, target)
+	}
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
 		result["impact_seed_ids"] = symbolIDs
 		if len(diff.PartialFiles) != 0 {
@@ -580,11 +602,31 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 				result["detail"] = detectWaitHint
 			}
 		}
-		result["timings_ms"] = budget.timingsMS()
 		publication.apply(result, graphStatus == "pending" || label.state == "pending")
-		var res *mcp.CallToolResult
+		var detail map[string]any
 		var err error
-		if isCompact(req) {
+		if target.include != 0 {
+			detail, err = s.includeDetectChecks(ctx, budget, snapshot, comp, result)
+			if err != nil {
+				return nil, err
+			}
+			if waitForTests && len(symbolIDs) != 0 {
+				// A test can also become pending during the walk, without a
+				// graph revision change. Recheck the full scope before saving.
+				scope := "relations"
+				if freshness.scope == "derived" {
+					scope = "derived"
+				}
+				if late := s.freshnessFor(ctx, scope, nil, nil); late.state != "" {
+					return late.requireFreshError(), nil
+				}
+			}
+		}
+		result["timings_ms"] = budget.timingsMS()
+		var res *mcp.CallToolResult
+		if target.include != 0 {
+			res, err = s.detectSummaryWithDetails(ctx, req, snapshot, result, detail)
+		} else if isCompact(req) {
 			files, _ := result["changed_files"].([]string)
 			symbols, _ := result["changed_symbols"].([]analysis.ChangedSymbol)
 			res = mcp.NewToolResultText(compactDetectConsumer(result, files, symbols, label))
@@ -592,7 +634,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			res, err = s.respondJSONOrTOON(ctx, req, result)
 		}
 		res = label.decorate(res)
-		if err == nil && !checkoutScoped && freshness.requireFresh && !isCompact(req) && label.state == "" && result["complete"] == true {
+		if err == nil && !checkoutScoped && freshness.requireFresh && (target.include != 0 || !isCompact(req)) && label.state == "" && result["complete"] == true {
 			res = s.proveConsumerFreshness(ctx, req, freshness, symbolIDs, keys, label.waited, res)
 		}
 		s.logDetect(repoPrefix, scope, result, budget)
@@ -605,7 +647,6 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		reader = nil
 	}
 
-	comp := &detectComputation{diff: diff}
 	var coalesced bool
 	var coalescedAge time.Duration
 	if reader != nil {
@@ -619,6 +660,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		})
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
+		}
+		if target.include != 0 {
+			comp = s.scopedDetectTests(ctx, comp)
 		}
 		diff = comp.diff
 	}
@@ -810,7 +854,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	}
 	markCoalesced(detectResult)
 	applyImpactDepthPaging(detectResult, impact.ByDepth,
-		req.GetBool("summary_only", false),
+		target.include != 0 || req.GetBool("summary_only", false),
 		req.GetInt("offset", 0),
 		req.GetInt("limit", 100))
 	return respond(detectResult)

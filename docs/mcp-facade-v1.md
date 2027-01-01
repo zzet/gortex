@@ -411,6 +411,47 @@ later if supplied. For a file list alone, omit the wait. An incomplete result
 with `graph_status:pending` on an automatic worktree or `graph_freshness:pending`
 on the primary does not mean no symbols changed.
 
+To check the whole set of changed declarations without sending IDs back in
+batches, request either or both checks on `change.detect`:
+
+```json
+{
+  "operation": "detect",
+  "source": {"scope": "all"},
+  "options": {"include": ["tests", "contract"]}
+}
+```
+
+This returns a compact JSON summary instead of inline symbol, seed and
+impact lists. `counts.seed_symbols` counts the distinct tracked declarations
+used for both checks. `tests` reports covered and uncovered seed counts,
+test files and suggested commands, with inferred candidates counted separately.
+Tests are **not run**. If the caller walk hits its limit, `tests.truncated`
+is true; seeds without a link in the visited subset count as `unresolved`,
+not `uncovered`. `contract` gives one verdict for the set, its risk,
+classification and leading finding. It enforces the configured risk gate
+without recording an acknowledgment. A co-change
+rule sees both sides even when they are far apart in the diff. Check `complete`:
+a lower bound can still expose a violation, but cannot produce an unconditional
+`allow`. `no_seeds` and `unavailable` are not verdicts.
+
+The summary needs no continuation. For detail only, pass both returned
+values in the same MCP session and view, without the original diff selectors,
+`include` or wait options:
+
+```json
+{
+  "operation": "detect",
+  "options": {"changeset_id": "<changeset_id>", "cursor": "<next_cursor>"}
+}
+```
+
+`evidence` contains the saved findings, test targets, commands, uncovered IDs
+and inventory. Follow `next_cursor` while present. A page reads the original
+results, **not** the current disk diff. Run a new detection to check subsequent
+edits, or on `stale_cursor` after a view or graph change, eviction or expiry.
+See [saved detection details](mcp.md#saved-detection-details) for limits.
+
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
 
@@ -439,13 +480,13 @@ pass `detect`'s nonempty `impact_seed_ids` as `target.symbols`.
 For a `Cargo.lock` without symbols, the error suggests a sibling `Cargo.toml`
 when it has indexed definitions. Manifest impact does not cover locked versions.
 
-`detect` returns the distinct IDs used for impact analysis, in inventory
+Without `include`, `detect` returns the distinct IDs used for impact analysis, in inventory
 order. `changed_symbols` keeps the full inventory, including locals,
 parameters and untracked symbols that do not seed impact. An empty
 `impact_seed_ids` array does not mean the tree is clean: check
 `changed_files` and `complete` before drawing that conclusion.
 
-The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use `impact_seed_ids` for declaration-level `tests` and `contract` checks. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
+The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, use `detect` with `options.include` for the whole set, or pass `impact_seed_ids` to individual checks for custom options. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
 
 ## 9. Capability discovery
 

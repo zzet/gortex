@@ -776,6 +776,9 @@ type Server struct {
 	// changes holds the change records of every session (see
 	// change_session.go).
 	changes changeStore
+	// Keep immutable detection pages separate: a read must never displace
+	// a planned change or make its evidence available via session.change.
+	detectPages changeStore
 }
 
 // sessionFor returns the session-scoped state for the current request.
@@ -812,6 +815,7 @@ func (s *Server) ReleaseSession(id string) {
 		s.sessions.release(id)
 	}
 	s.changes.drop(id)
+	s.detectPages.drop(id)
 	if s.diagBroadcaster != nil {
 		s.diagBroadcaster.unsubscribe(id)
 	}
@@ -1660,7 +1664,7 @@ Worktree and branch routing:
 // codingAgentInstructions is intentionally terse because some MCP hosts repeat
 // initialize instructions beside every rendered tool. It describes what to do,
 // not how the server versions or implements its tool surface.
-const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Diagnosis/change: explore(operation:"task"); 1 focused follow-up. For a location-only answer: explore(operation:"localize"); obey completion.required_action and stop at answer_ready. For change lookups, follow explicit continuation. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/contract. capabilities only if fields unknown.
+const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Diagnosis/change: explore(operation:"task"); 1 focused follow-up. location-only: explore(operation:"localize"); obey completion.required_action; stop at answer_ready. Changes: follow explicit continuation. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect") with options.include:["tests","contract"]. capabilities only if fields unknown.
 
 Worktree and branch routing:
 
@@ -3772,6 +3776,7 @@ func (s *Server) ServeStdio() error {
 func (s *Server) ServeStdioInDir(cwd string) error {
 	defer s.retireSymbolPages()
 	defer s.changes.drop("")
+	defer s.detectPages.drop("")
 	return server.ServeStdio(s.mcpServer, server.WithStdioContextFunc(func(ctx context.Context) context.Context {
 		return WithSessionCWD(withEmbeddedStdio(ctx), cwd)
 	}))

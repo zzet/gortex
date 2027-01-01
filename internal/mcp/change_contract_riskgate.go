@@ -33,9 +33,10 @@ const (
 // riskGateEnabled reports whether the per-symbol risk gate is active for this
 // call — either the request opted in or GORTEX_RISK_GATE is set.
 func riskGateEnabled(req mcp.CallToolRequest) bool {
-	if req.GetBool("risk_gate", false) {
-		return true
-	}
+	return req.GetBool("risk_gate", false) || configuredRiskGate()
+}
+
+func configuredRiskGate() bool {
 	switch os.Getenv("GORTEX_RISK_GATE") {
 	case "", "0", "false", "off", "no":
 		return false

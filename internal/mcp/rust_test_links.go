@@ -9,6 +9,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/query"
 )
 
 // Rust's test_role, is_test and derived tests edges also describe support
@@ -47,10 +48,11 @@ func rustRunner(fn *graph.Node, edges []*graph.Edge) *rustTestCase {
 // module membership. Keep alternative routes until the test target is known:
 // an invalid shortcut must not hide a real call through another helper.
 type rustTestWalk struct {
-	seed  *graph.Node
-	depth int
-	nodes map[string]*graph.Node
-	calls map[string][]*graph.Edge
+	truncated bool
+	seed      *graph.Node
+	depth     int
+	nodes     map[string]*graph.Node
+	calls     map[string][]*graph.Edge
 }
 
 func rustTestCall(e *graph.Edge) bool {
@@ -70,8 +72,8 @@ func rustTestCall(e *graph.Edge) bool {
 	return e.Meta["rust_resolution"] == "module_path" && strings.Contains(p, "::")
 }
 
-func rustTestCallers(ctx context.Context, g graph.Reader, seed *graph.Node, depth int, inference *rustTestInference) ([]*graph.Node, *rustTestWalk) {
-	const limit = 100 // same caller budget as change.tests
+func rustTestCallers(ctx context.Context, g graph.Reader, seed *graph.Node, depth int, inference *rustTestInference, scope query.QueryOptions) ([]*graph.Node, *rustTestWalk) {
+	const limit = testCallerLimit
 	var functions []*graph.Node
 	if seed.Kind == graph.KindFunction {
 		functions = append(functions, seed)
@@ -83,11 +85,17 @@ func rustTestCallers(ctx context.Context, g graph.Reader, seed *graph.Node, dept
 		var next []string
 		for _, id := range frontier {
 			for _, e := range incoming[id] {
-				if len(walk.nodes) == limit {
-					break
-				}
 				if !rustTestCall(e) {
 					continue
+				}
+				// Foreign callers outside a hard repo ceiling must not spend
+				// the walk's node budget. Check hydrated ownership below too.
+				if e.CrossRepo && len(scope.RepoAllow) != 0 && !scope.RepoAllow[graph.RepoPrefixOfID(e.From)] {
+					continue
+				}
+				if len(walk.nodes) == limit {
+					walk.truncated = true
+					break
 				}
 				walk.calls[e.From] = append(walk.calls[e.From], e)
 				if _, seen := walk.nodes[e.From]; !seen {
@@ -103,7 +111,7 @@ func rustTestCallers(ctx context.Context, g graph.Reader, seed *graph.Node, dept
 		frontier = next[:0]
 		for _, id := range next {
 			n := nodes[id]
-			if n == nil || n.Language != "rust" {
+			if n == nil || n.Language != "rust" || !scope.ScopeAllows(n) {
 				continue
 			}
 			walk.nodes[id] = n
@@ -113,6 +121,9 @@ func rustTestCallers(ctx context.Context, g graph.Reader, seed *graph.Node, dept
 			} else if level == 0 && inference != nil && n.RepoPrefix == seed.RepoPrefix {
 				inference.collect(seed, n)
 			}
+		}
+		if len(walk.nodes) == limit && level+1 < depth && len(frontier) != 0 {
+			walk.truncated = true
 		}
 	}
 	return functions, walk
@@ -153,9 +164,10 @@ func (w *rustTestWalk) reaches(fn *graph.Node, module string, target *rustTestTa
 }
 
 type rustTestLinks struct {
-	files    map[string]map[string]bool
-	covered  map[string]bool
-	commands []string
+	truncated map[string]bool
+	files     map[string]map[string]bool
+	covered   map[string]bool
+	commands  []string
 }
 
 func (r *rustTestLinks) link(test *rustTestCase, seed *graph.Node) {
@@ -170,7 +182,8 @@ func (s *Server) rustLinkedTests(ctx context.Context, seeds []*graph.Node, depth
 	if depth <= 0 {
 		depth = changeTestDepth
 	}
-	links := rustTestLinks{files: make(map[string]map[string]bool), covered: make(map[string]bool)}
+	links := rustTestLinks{files: make(map[string]map[string]bool), covered: make(map[string]bool), truncated: make(map[string]bool)}
+	scope, _ := s.sessionScopeOptions(ctx)
 	g := s.readerFor(ctx)
 	cases := make(map[string]*rustTestCase)
 	byRepo := make(map[string][]*rustTestCase)
@@ -178,7 +191,13 @@ func (s *Server) rustLinkedTests(ctx context.Context, seeds []*graph.Node, depth
 		if ctx.Err() != nil {
 			break
 		}
-		functions, walk := rustTestCallers(ctx, g, seed, depth, inference)
+		if !scope.ScopeAllows(seed) {
+			continue
+		}
+		functions, walk := rustTestCallers(ctx, g, seed, depth, inference, scope)
+		if walk.truncated {
+			links.truncated[seed.ID] = true
+		}
 		var ids []string
 		for _, fn := range functions {
 			if _, ok := cases[fn.ID]; !ok {
@@ -277,7 +296,11 @@ func (s *Server) rustContractTests(ctx context.Context, p *prediction) (*predict
 	if len(seeds) == 0 {
 		return p, nil
 	}
-	links := s.rustLinkedTests(ctx, seeds, changeTestDepth, nil)
+	if p.rustLinks == nil {
+		found := s.rustLinkedTests(ctx, seeds, changeTestDepth, nil)
+		p.rustLinks = &found
+	}
+	links := p.rustLinks
 	local, impact := *p, *p.impact
 	impact.TestFiles = slices.Sorted(maps.Keys(links.files))
 	for _, file := range p.impact.TestFiles {
@@ -286,5 +309,7 @@ func (s *Server) rustContractTests(ctx context.Context, p *prediction) (*predict
 		}
 	}
 	local.impact = &impact
-	return &local, links.commands
+	// The tests report may already have appended its own Go commands to
+	// this array. Appending contract verification must not overwrite those.
+	return &local, slices.Clip(links.commands)
 }

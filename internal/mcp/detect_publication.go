@@ -50,7 +50,7 @@ func detectPublicationRequested(req mcp.CallToolRequest) bool {
 	return receipt || transaction
 }
 
-func invalidDetectPublication(message string) *mcp.CallToolResult {
+func invalidDetectArgument(message string) *mcp.CallToolResult {
 	return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: message})
 }
 
@@ -64,11 +64,18 @@ func (s *Server) prepareDetectPublication(ctx context.Context, req mcp.CallToolR
 		}
 		req = s.normalizeFacadeFitRequest(req)
 	}
+	// Refuse invalid or blocked compositions before spending the publication wait.
+	if detectDetailRequested(req) {
+		return nil, invalidDetectArgument("saved detection details do not take a publication wait")
+	}
+	if _, refusal := s.detectIncludes(ctx, req); refusal != nil {
+		return nil, refusal
+	}
 	args := req.GetArguments()
 	raw, receipt := args["after_receipt"]
 	transaction, batch := args["after_transaction"]
 	if receipt == batch {
-		return nil, invalidDetectPublication("supply exactly one of after_receipt and after_transaction")
+		return nil, invalidDetectArgument("supply exactly one of after_receipt and after_transaction")
 	}
 	if batch {
 		raw = transaction
@@ -76,14 +83,14 @@ func (s *Server) prepareDetectPublication(ctx context.Context, req mcp.CallToolR
 	id, _ := raw.(string)
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return nil, invalidDetectPublication("after_receipt or after_transaction must be a non-empty string")
+		return nil, invalidDetectArgument("after_receipt or after_transaction must be a non-empty string")
 	}
 	if freshness.err != nil {
-		return nil, invalidDetectPublication(freshness.err.Error())
+		return nil, invalidDetectArgument(freshness.err.Error())
 	}
 	target, err := s.resolveDetectTarget(ctx, req)
 	if err != nil {
-		return nil, invalidDetectPublication(err.Error())
+		return nil, invalidDetectArgument(err.Error())
 	}
 	started := time.Now()
 	freshness.deadline, freshness.hasDeadline = freshness.effectiveDeadline(started, ctx), true
@@ -108,7 +115,7 @@ func (s *Server) prepareDetectPublication(ctx context.Context, req mcp.CallToolR
 		return nil, mcp.NewToolResultError(err.Error())
 	}
 	if p.status == detectPublicationUnavailable {
-		return nil, invalidDetectPublication("this daemon has no usable publication evidence for that ID in the selected repository and checkout. Check the ID and view; after a restart or expiry, run change.detect without after_receipt or after_transaction")
+		return nil, invalidDetectArgument("this daemon has no usable publication evidence for that ID in the selected repository and checkout. Check the ID and view; after a restart or expiry, run change.detect without after_receipt or after_transaction")
 	}
 	return p, nil
 }

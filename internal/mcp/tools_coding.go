@@ -1659,10 +1659,11 @@ func buildWorkingSetClusters(nodes []*graph.Node) []map[string]any {
 	return clusters
 }
 
+const testCallerLimit = 100 // per seed, shared with the Rust caller walk
+
 // collectSymbolTests preserves the direct, transitive and self links in the
 // static result. Self links contribute a file, but no test function name.
-func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth int, files map[string]map[string]bool) bool {
-	linked := false
+func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, opts query.QueryOptions, files map[string]map[string]bool) (linked, truncated bool) {
 	link := func(n *graph.Node, includeName bool) {
 		linked = true
 		if files[n.FilePath] == nil {
@@ -1674,12 +1675,12 @@ func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth
 	}
 	eng := s.engineFor(ctx)
 	for _, n := range eng.GetTesters(node.ID) {
-		if n != nil {
+		if n != nil && opts.ScopeAllows(n) {
 			link(n, true)
 		}
 	}
 	testNodes := s.nodeGetterFor(ctx)
-	callers := eng.GetCallers(node.ID, query.QueryOptions{Depth: depth, Limit: 100, Detail: "full", Context: ctx})
+	callers := eng.GetCallers(node.ID, opts)
 	for _, n := range callers.Nodes {
 		if graph.NodeIsTest(testNodes, n) {
 			link(n, true)
@@ -1688,7 +1689,7 @@ func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth
 	if graph.NodeIsTest(testNodes, node) {
 		link(node, false)
 	}
-	return linked
+	return linked, callers.Truncated
 }
 
 // testTarget is one test file and the tests in it that reach the change.
@@ -1699,6 +1700,8 @@ type testTarget struct {
 
 // testTargetReport is what the graph says about the tests of a change set.
 type testTargetReport struct {
+	rustLinks        *rustTestLinks
+	truncated        map[string]bool // seeds whose caller walk hit the node cap
 	targets          []testTarget
 	runCommands      []string
 	uncovered        []string // symbols with no static test link, in request order
@@ -1709,27 +1712,47 @@ type testTargetReport struct {
 
 // testTargetsFor selects the tests that reach ids within depth caller hops.
 func (s *Server) testTargetsFor(ctx context.Context, ids []string, depth int) testTargetReport {
+	return s.testTargetsWithLookup(ctx, ids, depth, s.engineFor(ctx).GetSymbol)
+}
+
+func (s *Server) testTargetsWithLookup(ctx context.Context, ids []string, depth int, lookup func(string) *graph.Node) testTargetReport {
 	// Map: test file -> set of test function names.
 	testFiles := make(map[string]map[string]bool)
 	// Track which changed symbols are covered.
 	coveredSymbols := make(map[string]bool)
 	var inference rustTestInference
 	var rustSeeds []*graph.Node
-	eng := s.engineFor(ctx)
+	var rustLinks *rustTestLinks
+	truncated := make(map[string]bool)
+	opts, _ := s.sessionScopeOptions(ctx)
+	opts.Depth, opts.Limit, opts.Detail, opts.Context = depth, testCallerLimit, "full", ctx
 	for _, id := range ids {
-		node := eng.GetSymbol(id)
-		if node == nil {
+		if ctx.Err() != nil {
+			return testTargetReport{}
+		}
+		node := lookup(id)
+		if node == nil || !opts.ScopeAllows(node) {
 			continue
 		}
 		if node.Language == "rust" {
 			rustSeeds = append(rustSeeds, node)
-		} else if s.collectSymbolTests(ctx, node, depth, testFiles) {
+			continue
+		}
+		linked, cut := s.collectSymbolTests(ctx, node, opts, testFiles)
+		if linked {
 			coveredSymbols[id] = true
+		}
+		if cut {
+			truncated[id] = true
 		}
 	}
 	var runCommands []string
 	if len(rustSeeds) != 0 {
 		links := s.rustLinkedTests(ctx, rustSeeds, depth, &inference)
+		rustLinks = &links
+		for id := range links.truncated {
+			truncated[id] = true
+		}
 		for file, names := range links.files {
 			testFiles[file] = names
 		}
@@ -1799,6 +1822,8 @@ func (s *Server) testTargetsFor(ctx context.Context, ids []string, depth int) te
 		}
 	}
 	return testTargetReport{
+		rustLinks:        rustLinks,
+		truncated:        truncated,
 		targets:          targets,
 		runCommands:      runCommands,
 		uncovered:        uncovered,

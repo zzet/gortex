@@ -1139,7 +1139,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 |------|-------------|
 | `get_communities` | Functional clusters (Louvain). Without `id`: list all. With `id`: members and cohesion for one community. Members and files are clamped to the session workspace; the partition is global, so a `repo`/`project`/`scope` narrowing is widened to the workspace and the response discloses it |
 | `get_processes` | Discovered execution flows. Without `id`: list all. With `id`: step-by-step trace. Clamped to the session workspace and narrowed further by `repo`/`project`/`scope` — out-of-scope steps are excised by subtree so the surviving chain keeps its real call shape |
-| `detect_changes` | Git diff mapped to `changed_symbols`, plus `impact_seed_ids` (one `impact_seed_id` row per seed in compact output) for follow-up analysis without locals, parameters or untracked symbols. The file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) stays populated for changes carrying no indexed symbol. Optional `path` (`change.detect` → `target.file`) selects one file, including both sides of a rename. `unstaged` and `all` include non-ignored untracked files; `staged` and `compare` use tracked diff entries only. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
+| `detect_changes` | Optional `include:["tests","contract"]` returns a [summary with saved details](#saved-detection-details). By default: Git diff mapped to `changed_symbols`, plus `impact_seed_ids` (one `impact_seed_id` row per seed in compact output) for follow-up analysis without locals, parameters or untracked symbols. The file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) stays populated for changes carrying no indexed symbol. Optional `path` (`change.detect` → `target.file`) selects one file, including both sides of a rename. `unstaged` and `all` include non-ignored untracked files; `staged` and `compare` use tracked diff entries only. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
 | `index_repository` | Index or re-index a repository path |
 | `reindex_repository` | Incrementally re-index a tracked repository — whole-root, or scoped to an optional `paths` subset. Multi-repo aware |
 | `contracts` | API contracts. `action: "list"` (default): detected HTTP/gRPC/GraphQL/topics/WebSocket/env/OpenAPI. `action: "check"`: orphan providers/consumers |
@@ -1152,6 +1152,39 @@ On an automatic worktree, `detect_changes` can report Git files before the graph
 Outside automatic worktrees, `detect_changes` and `explain_change_impact` wait up to 250 ms for edits in the answer's relation scope: the symbols' files, their callers, files naming the symbols, and the diff's changed files. Edits outside that scope do not delay the answer. Pending or failed edits return the usual analysis with `complete:false`, `graph_freshness:pending|failed`, `freshness_scope:relations`, `pending_files` (at most 16), and `pending_file_count`; failures include a recovery hint. Every answer reports `barrier_wait_ms`. An earlier `wait_deadline` shortens the wait; `require_fresh:true` instead waits until its request deadline and returns an error if the scope is still lagging. With `require_fresh:true`, a complete `detect_changes` answer reports `fresh:true` and `graph_freshness:fresh` when the graph stayed current during its read, and so do a `change_contract` answer that found every named symbol and finished its caller walk, and a `preview_edit` answer whose simulation is complete; otherwise, and in compact output, it still reports `fresh:false`. `wait_deadline` also bounds the impact walk's wait for a graph publication in flight. Without one, `explain_change_impact` stops waiting after the same 250 ms, or up to 100 ms later when it has found no callers; `detect_changes` waits up to 3 s and then answers without callers. After a wait that a deadline or the 250 ms ended, the walk reads beside the publication, which may be replacing rows, so callers can be missing: the answer carries `complete:false`, `graph_freshness:pending` and `reason:publication_in_flight`, and its `summary` says that a save is running. An empty list in such an answer is not evidence that there are no callers. For a symbol missing from the graph, `explain_change_impact` waits up to 3 s for the publication before it lists the id in `unresolved_ids`. `require_fresh:true` returns an error instead. Text answers begin with `relations: pending|failed (N files)`; GCX preserves `GCX1` on line 1 and puts the relations comment on line 2. Stop and post-edit briefings bound detection to 300 ms and report pending relations instead of silently omitting the briefing. An opt-in absolute RFC3339 `answer_deadline` makes `detect_changes` answer by that time even when the full answer is not ready, with `files_pending:true`, `complete:false` and the `repo_root` it diffs instead of a file list, cancelling the full run; the briefings set it after their `wait_deadline`.
 
 `detect_changes` carries a completeness envelope on normal answers: `complete` (on the full answer the same rule as `explain_change_impact`, `!lower_bound`, narrowed by every phase that ran out of time; `true` on an empty symbol set only when every changed file was joined; `false` on the file-only answer), `timings_ms` (`freshness`, `git_diff`, `lower`, `impact`, `memberships`, `serialize`), and `counts` (`repos`, `hunks`, `files`, `seed_symbols`, `affected`). When impact ran it adds `truncated`, `lower_bound`, `boundaries` (at most 16), `reach_mode` (`index` or `live_walk`) and `enrichment` (`complete`, `partial` or `unavailable` community and process labels). When reachability analysis is skipped, including on zero-symbol and file-only answers, the response omits `reach_mode`. Each phase gets the smaller of its fixed cap and a share of what is left of the request deadline minus a 2 s reserve (git 40 % up to 30 s, symbol lowering 25 % up to 30 s, impact 25 % up to 3 s, memberships the rest). An earlier `answer_deadline` also bounds phases after the Git diff, with a shorter serialization reserve when needed. If the answer timer fires first, the outer fallback still reports `files_pending:true` without `timings_ms` or `counts`. A phase that runs out answers with what it has: lowering returns the symbols joined so far with `lowering_truncated:true` and `unjoined_files` (at most 32), and an empty prefix reports `risk:UNKNOWN`, never `NONE`; impact returns a truncated lower bound; memberships return `enrichment:unavailable`. Each of these sets `complete:false`. A git diff that runs out stays a tool error, and so does a caller's cancel. `diff_context` and `pr_review_context` share one impact budget across their per-file risk tiers: files it does not reach score `UNKNOWN`, and incomplete impact is reported with `complete:false`. In PR context, an incomplete impact result cannot pass its gate.
+
+#### Saved detection details
+
+`detect_changes` accepts `include:["tests","contract"]` or either check alone
+([`change.detect` examples](mcp-facade-v1.md#85-representative-calls)). The checks
+use all `impact_seed_ids` from this detection, not a page or the full symbol
+inventory. They share the request's view, freshness barrier, impact result and
+time budget. With `tests` and `require_fresh:true`, the primary checkout waits
+for the selected graph, not just changed files: a pending test may call a
+helper rather than a seed directly. `timings_ms` also records `seeds` and the
+checks that ran. Test discovery stays inside the session's workspace and
+repository limits. A blocked `get_test_targets` or `change_contract` blocks
+including that check and reading its saved evidence. This does not create a
+`session.change` record.
+
+The summary shows up to eight changed paths (`more_files` counts the rest),
+impact counts (including `boundary_count` when present), and the requested
+checks. If a caller walk reaches the 100-node limit, `tests.truncated:true`
+marks the test list incomplete. `tests.unresolved` counts seeds where that
+walk found no static link; their IDs are under `evidence.unresolved` rather
+than `evidence.uncovered`. A `budget_exhausted`, `missing_seeds` or
+`snapshot_changed` status means the affected check could not finish; retry
+detection rather than treating it as passing. For individual impact rows,
+use ordinary detection without `include`.
+
+When details are available, send `changeset_id` and `cursor` (the returned
+`next_cursor`) to `detect_changes`. `limit` on this call bounds evidence rows;
+`max_bytes` or `max_tokens` bounds the page. These are saved JSON rows, not
+new analysis. Handles are session-scoped, expire after 30 idle minutes and can
+be evicted earlier (up to four snapshots and 8 MiB per session, subject to a
+server-wide ceiling). `detail_unavailable` explains when no session or storage
+is available; the check summaries still apply. Without `include` no snapshot
+is saved and the usual response formats are unchanged.
 
 #### Waiting for an edit
 
@@ -1166,7 +1199,7 @@ Outside automatic worktrees, `detect_changes` and `explain_change_impact` wait u
 
 Unpublished answers are incomplete and have no symbols or impact seeds. The daemon keeps individual receipts in memory. A terminal batch journal can survive a restart, but missing or expired evidence cannot be waited on. Verify the selected checkout and run detection without either selector; do not submit a committed edit as a new transaction.
 
-Identical concurrent `detect_changes` calls on a repository's primary checkout share one computation of the symbol join and impact walk while the graph stays the same, so a client that retries after a timeout does not start a second one. A call that starts after a change was indexed computes its own answer. Each call still runs its own git diff and freshness wait and shapes its own response. A call that joined another's computation carries `coalesced:true` and `coalesced_age_ms`; if its deadline comes first it answers with the changed files, no symbols, `lowering_truncated:true` and `complete:false`. The computation stops when the last waiting call leaves, and nothing is cached once it ends.
+Identical concurrent `detect_changes` calls on a repository's primary checkout share one computation of the symbol join and impact walk while the graph stays the same, so a client that retries after a timeout does not start a second one. A call that starts after a change was indexed computes its own answer. Each call still runs its own git diff and freshness wait and shapes its own response. A call that joined another's computation carries `coalesced:true` and `coalesced_age_ms`; if its deadline comes first it answers with the changed files, no symbols, `lowering_truncated:true` and `complete:false`. The computation stops when the last waiting call leaves. No finished computation is reused for a new detection; only explicit detail pages read saved results.
 
 ## Proactive safety
 

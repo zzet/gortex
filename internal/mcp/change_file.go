@@ -76,6 +76,7 @@ type detectTarget struct {
 	root, prefix, file string
 	// What to compare, resolved by requestDiffScope.
 	scope, baseRef string
+	include        detectInclude
 }
 
 // resolveDetectRoot returns the working tree, and its prefix, that a repository

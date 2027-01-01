@@ -411,7 +411,9 @@ func facadePublicCapabilitySchema(
 		ensureContainer("arguments")["anyOf"] = changeArgumentSchemas()
 	}
 	if spec.Legacy == "detect_changes" {
-		ensureContainer("options")["not"] = map[string]any{"required": []string{"after_receipt", "after_transaction"}}
+		options := ensureContainer("options")
+		options["not"] = map[string]any{"required": []string{"after_receipt", "after_transaction"}}
+		options["dependentRequired"] = map[string]any{"changeset_id": []string{"cursor"}, "cursor": []string{"changeset_id"}}
 	}
 	if spec.Facade == "edit" && spec.Operation == "batch" {
 		// Execution and preview need changes. Read-only status needs an ID.

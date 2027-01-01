@@ -571,6 +571,7 @@ func (s *Server) DrainBackground() {
 	s.backgroundDrainOnce.Do(func() {
 		s.retireSymbolPages()
 		s.changes.close()
+		s.detectPages.close()
 		s.backgroundMaintenance.Wait()
 		started := time.Now()
 		if s.logger != nil {

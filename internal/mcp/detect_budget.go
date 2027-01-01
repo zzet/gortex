@@ -288,7 +288,10 @@ func (b *detectBudget) timingsMS() map[string]int64 {
 	b.timings[detectPhaseSerialize] = time.Since(b.lastEnd)
 	out := make(map[string]int64, len(detectPhases))
 	for _, phase := range detectPhases {
-		out[phase] = b.timings[phase].Milliseconds()
+		out[phase] = 0
+	}
+	for phase, elapsed := range b.timings {
+		out[phase] = elapsed.Milliseconds()
 	}
 	return out
 }

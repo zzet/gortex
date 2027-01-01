@@ -138,21 +138,53 @@ func (cs *changeStore) clock() time.Time {
 	return time.Now()
 }
 
+func newChangeRecord() (*changeRecord, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return nil, err
+	}
+	return &changeRecord{id: "cs_" + hex.EncodeToString(raw[:])}, nil
+}
+
 // start claims a new record. It is listed, and counts against the limits, only
 // once the operation has published into it or while it runs.
 func (cs *changeStore) start(ctx context.Context, owner string) (*changeOp, context.Context, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+	rec, err := newChangeRecord()
+	if err != nil {
 		return nil, nil, err
 	}
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	if err := cs.insertLocked(ctx, owner, rec, changeOpReserve); err != nil {
+		return nil, nil, err
+	}
+	op, opCtx := cs.claimLocked(ctx, owner, rec)
+	return op, opCtx, nil
+}
+
+// saveClosed admits immutable evidence in one step, charging its exact size.
+// Preparing the ID and rendering the answer do not evict prior snapshots.
+func (cs *changeStore) saveClosed(ctx context.Context, owner string, rec *changeRecord) error {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	rec.closed = true
+	return cs.insertLocked(ctx, owner, rec, 0)
+}
+
+func (cs *changeStore) insertLocked(ctx context.Context, owner string, rec *changeRecord, reserve int64) error {
 	if cs.closed {
-		return nil, nil, errChangeClosing
+		return errChangeClosing
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cost := changeRecordOverhead + int64(len(rec.state))
+	if cost+reserve > cs.limit() {
+		return errChangeStoreFull
 	}
 	cs.expireLocked()
-	if err := cs.admitLocked(owner, nil, changeRecordOverhead+changeOpReserve, 1); err != nil {
-		return nil, nil, err
+	if err := cs.admitLocked(owner, nil, cost+reserve, 1); err != nil {
+		return err
 	}
 	if cs.owners == nil {
 		cs.owners = make(map[string]map[string]*changeRecord)
@@ -160,12 +192,11 @@ func (cs *changeStore) start(ctx context.Context, owner string) (*changeOp, cont
 	if cs.owners[owner] == nil {
 		cs.owners[owner] = make(map[string]*changeRecord, changeRecordsPerSession)
 	}
-	rec := &changeRecord{id: "cs_" + hex.EncodeToString(raw[:])}
+	rec.used = cs.clock()
 	cs.owners[owner][rec.id] = rec
-	cs.chargeLocked(rec, changeRecordOverhead)
-	op, opCtx := cs.claimLocked(ctx, owner, rec)
+	cs.chargeLocked(rec, cost)
 	cs.armLocked()
-	return op, opCtx, nil
+	return nil
 }
 
 // resume claims an existing record. A record another session owns answers like

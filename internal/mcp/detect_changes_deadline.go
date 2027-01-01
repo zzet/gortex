@@ -183,6 +183,14 @@ func (s *Server) detectDeadlinePending(ctx context.Context, req mcp.CallToolRequ
 	if target.file != "" {
 		pending["target_file"] = target.file
 	}
+	if target.include != 0 {
+		target.include.skip(pending, "unavailable")
+		res, err := detectSummaryJSON(ctx, req, pending)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error())
+		}
+		return res
+	}
 	if isCompact(req) {
 		return mcp.NewToolResultText(compactDetectConsumer(pending, nil, nil, relationFreshness{}))
 	}
