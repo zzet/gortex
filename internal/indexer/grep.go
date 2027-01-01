@@ -60,22 +60,31 @@ func (idx *Indexer) prepareTrigramSearcher(allowBuild bool) *trigram.Searcher {
 		idx.trigramMu.Unlock()
 		return nil
 	}
-	if idx.trigramSearcher != nil && idx.trigramGen != gen && idx.canPatchTrigramLocked() {
+	if idx.trigramSearcher != nil && idx.trigramGen != gen {
 		// An incremental pass moved the generation but only touched a few
 		// files. Re-reading those beats re-reading the corpus.
-		for rel := range idx.trigramDirty {
-			idx.trigramSearcher.Update(rel)
-		}
-		clear(idx.trigramDirty)
-		idx.trigramGen = gen
+		idx.patchTrigramLocked(context.Background(), gen, trigramPatchLimit)
 	}
 	if idx.trigramSearcher == nil || idx.trigramGen != gen {
 		if root := idx.rootPath; root != "" {
-			idx.trigramSearcher = trigram.Build(root, idx.knownFilePaths())
+			// Saves do not wait for the build. Record them before the first
+			// file is read and before the generation the build counts for.
+			idx.trigramDirty.record()
+			gen = idx.indexGen.Load()
+			idx.trigramSearcher = trigram.BuildUnless(root, idx.knownFilePaths(), idx.extractionLifecycle.closing)
 			idx.trigramGen = gen
-			clear(idx.trigramDirty)
+			if idx.trigramSearcher == nil {
+				idx.trigramDirty.stop()
+			}
 		}
 	}
+	return idx.useTrigramSearcherAndUnlock()
+}
+
+// useTrigramSearcherAndUnlock applies tool writes to the current searcher,
+// refreshes its cache lease and returns it. The caller holds trigramMu, which
+// this releases, and has brought the searcher to the index generation.
+func (idx *Indexer) useTrigramSearcherAndUnlock() *trigram.Searcher {
 	searcher := idx.trigramSearcher
 	var release func()
 	var bytes int64
@@ -101,11 +110,29 @@ func (idx *Indexer) prepareTrigramSearcher(allowBuild bool) *trigram.Searcher {
 // a repo, rebuilding from a single pass wins.
 const trigramPatchLimit = 256
 
-// canPatchTrigramLocked reports whether the pending dirty set is small
-// enough to apply file by file. The caller must hold trigramMu.
-func (idx *Indexer) canPatchTrigramLocked() bool {
-	n := len(idx.trigramDirty)
-	return n > 0 && n <= trigramPatchLimit
+// patchTrigramLocked re-reads the changed files into the live searcher and
+// reports whether that brought it to gen. It does nothing when more than limit
+// files changed, or when none was named: then the pass that moved the
+// generation cannot be patched in. When ctx ends first, the files read so far
+// stay patched and the next search goes on with the rest.
+//
+// The caller holds trigramMu and has loaded gen before the call, so a file
+// noted for a later generation is at worst read early.
+func (idx *Indexer) patchTrigramLocked(ctx context.Context, gen uint64, limit int) bool {
+	changed := idx.trigramDirty.take(limit)
+	if len(changed) == 0 {
+		return false
+	}
+	for rel := range changed {
+		if ctx.Err() != nil {
+			idx.trigramDirty.putBack(changed)
+			return false
+		}
+		idx.trigramSearcher.Update(rel)
+		delete(changed, rel)
+	}
+	idx.trigramGen = gen
+	return true
 }
 
 // noteTrigramDirty records that an incremental pass changed these
@@ -113,8 +140,9 @@ func (idx *Indexer) canPatchTrigramLocked() bool {
 // searcher instead of rebuilding the corpus. Deletions are included: the
 // patch re-stats each path and drops one that is gone.
 //
-// Paths accumulate only while a searcher is live; with none built there is
-// nothing to patch and the next search builds from the current corpus.
+// Paths accumulate only while a searcher is live or being built; with neither
+// there is nothing to patch and the next search builds from the current corpus.
+// A save calls this, so it never takes trigramMu.
 //
 // Tool-write notes outlive this call: the pass moves the generation only
 // after it returns, and until then a live searcher learns of an edit from
@@ -123,19 +151,10 @@ func (idx *Indexer) noteTrigramDirty(paths ...string) {
 	if idx == nil || len(paths) == 0 {
 		return
 	}
-	idx.trigramMu.Lock()
-	defer idx.trigramMu.Unlock()
-	if idx.trigramSearcher == nil {
-		idx.toolWrites.retire(idx.toolWrites.snapshot(), idx.toolWriteSettled)
-		return
-	}
-	if idx.trigramDirty == nil {
-		idx.trigramDirty = make(map[string]struct{}, len(paths))
-	}
-	for _, p := range paths {
-		if p != "" {
-			idx.trigramDirty[p] = struct{}{}
-		}
+	// Taken first: a write noted after a build has started keeps its note.
+	written := idx.toolWrites.snapshot()
+	if !idx.trigramDirty.note(paths) {
+		idx.toolWrites.retire(written, idx.toolWriteSettled)
 	}
 }
 
@@ -274,7 +293,7 @@ func (idx *Indexer) releaseTrigramSearcher() {
 	idx.trigramLease++
 	idx.trigramSearcher = nil
 	idx.trigramGen = 0
-	clear(idx.trigramDirty)
+	idx.trigramDirty.stop()
 	idx.trigramMu.Unlock()
 }
 
@@ -292,7 +311,7 @@ func (idx *Indexer) releaseTrigramSearcherLease(lease uint64) {
 	if idx.trigramLease == lease {
 		idx.trigramSearcher = nil
 		idx.trigramGen = 0
-		clear(idx.trigramDirty)
+		idx.trigramDirty.stop()
 	}
 	idx.trigramMu.Unlock()
 }

@@ -21,26 +21,28 @@ type trigram uint32
 type Index struct {
 	mu     sync.RWMutex
 	post   map[trigram][]uint32 // trigram -> docIDs containing it
-	perDoc map[uint32][]trigram // docID -> its trigrams, for O(doc) removal
+	perDoc map[uint32][]byte    // docID -> its trigrams (appendPacked), for O(doc) removal
 	docs   map[uint32]struct{}  // known docIDs
 	// pairs counts distinct (document, trigram) pairs. It is the size
 	// driver of the whole index — every pair is one posting and one
 	// per-document trigram — and is maintained incrementally so a memory
 	// budget can size the index in O(1) instead of walking the maps.
 	pairs int64
+	// packedBytes is the total size of the perDoc values, kept the same way.
+	packedBytes int64
 }
 
 // New returns an empty index.
 func New() *Index {
 	return &Index{
 		post:   make(map[trigram][]uint32),
-		perDoc: make(map[uint32][]trigram),
+		perDoc: make(map[uint32][]byte),
 		docs:   make(map[uint32]struct{}),
 	}
 }
 
-// trigrams returns the distinct trigrams of content. Content shorter
-// than three bytes has none.
+// trigrams returns the distinct trigrams of content, ascending. Content
+// shorter than three bytes has none.
 func trigrams(content []byte) []trigram {
 	if len(content) < 3 {
 		return nil
@@ -54,6 +56,7 @@ func trigrams(content []byte) []trigram {
 	for tg := range seen {
 		out = append(out, tg)
 	}
+	slices.Sort(out)
 	return out
 }
 
@@ -62,6 +65,7 @@ func trigrams(content []byte) []trigram {
 // Add doubles as the re-index path for a changed file.
 func (ix *Index) Add(docID uint32, content []byte) {
 	tgs := trigrams(content)
+	packed := slices.Clip(appendPacked(make([]byte, 0, 2*len(tgs)), tgs))
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.removeLocked(docID)
@@ -69,8 +73,9 @@ func (ix *Index) Add(docID uint32, content []byte) {
 	for _, tg := range tgs {
 		ix.post[tg] = append(ix.post[tg], docID)
 	}
-	ix.perDoc[docID] = tgs
+	ix.perDoc[docID] = packed
 	ix.pairs += int64(len(tgs))
+	ix.packedBytes += int64(len(packed))
 }
 
 // Remove drops docID from every posting list it appears in.
@@ -81,11 +86,12 @@ func (ix *Index) Remove(docID uint32) {
 }
 
 func (ix *Index) removeLocked(docID uint32) {
-	tgs, ok := ix.perDoc[docID]
+	packed, ok := ix.perDoc[docID]
 	if !ok {
 		return
 	}
-	for _, tg := range tgs {
+	for tg := range unpacked(packed) {
+		ix.pairs--
 		list := ix.post[tg]
 		for i, d := range list {
 			if d == docID {
@@ -97,36 +103,32 @@ func (ix *Index) removeLocked(docID uint32) {
 			delete(ix.post, tg)
 		}
 	}
-	ix.pairs -= int64(len(tgs))
+	ix.packedBytes -= int64(len(packed))
 	delete(ix.perDoc, docID)
 	delete(ix.docs, docID)
 }
 
 // approxBytes estimates the heap this index retains.
 //
-// Every distinct (document, trigram) pair costs one posting and one entry
-// in that document's trigram slice; every distinct trigram in the corpus
-// additionally costs one slot in the posting map, which is the dominant
-// term for high-entropy content. Go's append growth leaves slack in both
-// slices, charged here as a flat multiplier.
-//
-// Calibrated against measured heap: a single 2.02 MiB PNG (1,729,086
-// pairs) estimates 98.9 MiB against 101.14 MiB measured. The estimate
-// errs high for very small indexes, where map bucket granularity
-// dominates — the safe direction for a budget.
+// Every distinct (document, trigram) pair costs one posting and a byte or two
+// in that document's packed trigrams; every distinct trigram in the corpus
+// additionally costs one slot in the posting map. For three freshly built
+// repositories of 1,337 to 10,453 files the estimate was within 5% of the
+// measured heap. Lists that later updates grow carry some append slack on top.
 func (ix *Index) approxBytes() int64 {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	const (
-		postMapSlotBytes   = 48 // one map[trigram][]uint32 slot at Go's load factor
-		perDocMapSlotBytes = 48 // one map[uint32][]trigram slot
+		postMapSlotBytes   = 80 // one map[trigram][]uint32 slot, half-empty groups included
+		perDocMapSlotBytes = 64 // one map[uint32][]byte slot and its allocation's rounding
 		docSlotBytes       = 16 // one map[uint32]struct{} slot
-		pairBytes          = 12 // 4-byte posting + 4-byte trigram, 1.5x append slack
+		postingBytes       = 4
 	)
 	return int64(len(ix.post))*postMapSlotBytes +
 		int64(len(ix.perDoc))*perDocMapSlotBytes +
 		int64(len(ix.docs))*docSlotBytes +
-		ix.pairs*pairBytes
+		ix.pairs*postingBytes +
+		ix.packedBytes
 }
 
 // Candidates returns the docIDs that could contain query: every

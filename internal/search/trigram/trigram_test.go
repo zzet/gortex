@@ -199,3 +199,24 @@ func TestSearcher_GrepRegexp_Nil(t *testing.T) {
 		t.Fatalf("GrepRegexp(nil) = %+v, want nil", hits)
 	}
 }
+
+func TestBuildUnlessGivesUp(t *testing.T) {
+	root := t.TempDir()
+	files := []string{"a.txt", "b.txt", "c.txt"}
+	for _, name := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("needle\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := 0
+	if s := BuildUnless(root, files, func() bool { asked++; return asked == 2 }); s != nil {
+		t.Fatal("a stopped build must return no searcher")
+	}
+	if asked != 2 {
+		t.Fatalf("asked %d times, want a stop at the second file", asked)
+	}
+	s := BuildUnless(root, files, func() bool { return false })
+	if got := s.Grep("needle", 0); len(got) != len(files) {
+		t.Fatalf("got %d matches, want %d", len(got), len(files))
+	}
+}

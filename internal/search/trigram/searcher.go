@@ -71,15 +71,25 @@ type Searcher struct {
 // (a stale on-disk file list, a caller building its own relPaths) from
 // turning this searcher into an arbitrary-file-read primitive.
 func Build(root string, relPaths []string) *Searcher {
+	return BuildUnless(root, relPaths, nil)
+}
+
+// BuildUnless is Build that gives up and returns nil once stopped reports
+// true. It asks before each file, so an owner that is closing does not wait
+// for the rest of a large corpus. A nil stopped never gives up.
+func BuildUnless(root string, relPaths []string, stopped func() bool) *Searcher {
 	s := &Searcher{
 		root:       root,
-		ix:         New(),
 		paths:      make([]string, len(relPaths)),
 		pathIndex:  make(map[string]uint32, len(relPaths)),
 		pathSorted: true,
 	}
+	b := newBuilder()
 	confine := pathguard.NewConfiner(root)
 	for i, rel := range relPaths {
+		if stopped != nil && stopped() {
+			return nil
+		}
 		rel = filepath.ToSlash(rel)
 		s.paths[i] = rel
 		s.pathIndex[rel] = uint32(i)
@@ -100,15 +110,16 @@ func Build(root string, relPaths []string) *Searcher {
 		if err != nil || info.IsDir() || info.Size() > maxIndexedBytes {
 			continue
 		}
-		content, err := os.ReadFile(abs)
+		content, err := b.read(abs, info.Size())
 		if err != nil {
 			continue
 		}
 		if IsBinary(content) {
 			continue
 		}
-		s.ix.Add(uint32(i), content)
+		b.add(uint32(i), content)
 	}
+	s.ix = b.finish()
 	return s
 }
 

@@ -48,6 +48,13 @@ func (l *extractionLifecycle) admit() (func(), error) {
 	}, nil
 }
 
+// closing reports whether close has begun, for admitted work that can stop early.
+func (l *extractionLifecycle) closing() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
+}
+
 func (l *extractionLifecycle) closeAndWait() {
 	l.mu.Lock()
 	if l.cond == nil {

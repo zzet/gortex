@@ -425,7 +425,7 @@ func TestWarmTrigramSearcherPatchesDirtyFiles(t *testing.T) {
 
 	require.NotNil(t, idx.warmTrigramSearcher())
 	require.Same(t, built, idx.trigramSearcher, "a small delta must patch, not rebuild")
-	require.Empty(t, idx.trigramDirty, "the dirty set is consumed by the patch")
+	require.Zero(t, idx.trigramDirty.size(), "the dirty set is consumed by the patch")
 	require.NotEmpty(t, idx.GrepText(t.Context(), "Renamed", 10), "the edit is visible")
 	require.Empty(t, idx.GrepText(t.Context(), "Original", 10), "the old content is gone")
 }
