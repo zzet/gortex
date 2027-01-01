@@ -157,7 +157,7 @@ var extractorVersions = map[string]int{
 // that raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
 	"csharp": 30, // re-read partial fragments so each part records the outgoing rows an older merge collapsed
-	"go":     18, // re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again)
+	"go":     25, // re-derive argument links from current Go type checking (was: re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again))
 	"rust":   19, // re-derive receiver links using Self annotations and typed closure bindings
 	"php":    10, // drop calls on parent that an earlier save bound to self
 	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
