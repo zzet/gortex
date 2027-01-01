@@ -818,3 +818,64 @@ func stampCppReceiver(edge *graph.Edge, c cppReceiver, pos uint32, class string,
 	set("receiver_scope", scope)
 	set("receiver_type", name)
 }
+
+// separateCppMemberCalls keeps apart the calls of one name on one line that have different objects, as
+// in `v.size() == span.size()`. Unresolved they would be the same link, of which one would be kept.
+// Those on a second object are spelled without the `*.`, unless a plain call on the line is. The
+// declared objects go first, and the calls that are left over are dropped.
+func separateCppMemberCalls(calls []*graph.Edge) []*graph.Edge {
+	type site struct {
+		from, name string
+		line       int
+	}
+	members, plain := map[site][]*graph.Edge{}, map[site]bool{}
+	for _, e := range calls {
+		name := graph.UnresolvedName(e.To)
+		if member, ok := strings.CutPrefix(name, "*."); ok {
+			at := site{e.From, member, e.Line}
+			members[at] = append(members[at], e)
+		} else {
+			plain[site{e.From, name, e.Line}] = true
+		}
+	}
+	object := func(e *graph.Edge) string {
+		of := ""
+		for _, key := range []string{"receiver_type", "receiver_scope", "cpp_receiver", "scope_temporary"} {
+			value, _ := e.Meta[key].(string)
+			of += value + "\x1f"
+		}
+		return strings.Trim(of, "\x1f")
+	}
+	rank := func(e *graph.Edge) int {
+		switch {
+		case e.Meta["receiver_type"] != nil:
+			return 0
+		case object(e) != "":
+			return 1
+		}
+		return 2
+	}
+	dropped := map[*graph.Edge]bool{}
+	for at, edges := range members {
+		if len(edges) < 2 {
+			continue
+		}
+		slices.SortStableFunc(edges, func(a, b *graph.Edge) int { return rank(a) - rank(b) })
+		first := object(edges[0])
+		second := slices.IndexFunc(edges, func(e *graph.Edge) bool { return object(e) != first })
+		for _, e := range edges {
+			switch {
+			case object(e) == first:
+			case plain[at] || object(e) != object(edges[second]):
+				dropped[e] = true
+			default:
+				if e.Meta == nil {
+					e.Meta = map[string]any{}
+				}
+				e.To = graph.UnresolvedMarker + at.name
+				e.Meta[graph.CppMemberCallMeta] = true
+			}
+		}
+	}
+	return slices.DeleteFunc(calls, func(e *graph.Edge) bool { return dropped[e] })
+}

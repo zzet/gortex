@@ -2172,6 +2172,8 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 			*e = before
 			e.To = oldTo
 		}
+	case e.Meta[graph.CppMemberCallMeta] == true:
+		cr.resolveMethodCall(e, target, stats)
 	case strings.HasPrefix(target, "*."):
 		cr.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
 	case e.Meta["rust_value_path"] != nil && (e.Kind == graph.EdgeInstantiates || e.Kind == graph.EdgeReferences):

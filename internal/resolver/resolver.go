@@ -6169,6 +6169,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// argument for the caller. bindDataflowCalleeRefs sends it where the
 		// call at its site goes.
 		stats.Unresolved++
+	case e.Meta[graph.CppMemberCallMeta] == true:
+		r.resolveMethodCall(e, target, stats)
 	case strings.HasPrefix(target, "*."):
 		// Method call or method-value reference (e.g. h.handleHealth)
 		r.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)

@@ -321,6 +321,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 			namespaces[n.ID] = ns
 		}
 	}
+	firstCall := len(result.Edges)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -370,6 +371,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		}
 		result.Edges = append(result.Edges, edge)
 	}
+	result.Edges = append(result.Edges[:firstCall], separateCppMemberCalls(result.Edges[firstCall:])...)
 
 	captureCFnPointerDispatch(result, root, filePath, src, false)
 	root.WithScratch(func() {

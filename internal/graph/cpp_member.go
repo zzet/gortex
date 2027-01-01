@@ -5,6 +5,11 @@ import (
 	"strings"
 )
 
+// CppMemberCallMeta marks a member call in C++ whose target is spelled without the `*.`. Of two
+// calls like `v.size()` and `span.size()` on one line, the second one is, as they would be the same
+// link otherwise until they are resolved.
+const CppMemberCallMeta = "cpp_member_call"
+
 // CppMember is a step from an object in C++ to the next one: a data member, an element of it as
 // `list[]`, or a method as `key()` for what it returns, and the operator behind it. `pair:first`
 // is a part of a pair, `map{}:second` that of a map's entry in a loop, and `(*list)[]` an element
