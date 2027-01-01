@@ -26,10 +26,11 @@ import (
 // guesses the method-set guess no longer makes (methodSetGuessPairAllowed):
 // those for languages in which a type implements an interface only by
 // declaring it, and those linking a type to an interface of a language it
-// cannot implement. The overrides links derived from them go too. It returns
-// the number of edges removed. Rows of any other kind, rows without the
-// method-set marker and rows the guess still makes are ignored, so the caller
-// can pass a file's whole prior hierarchy.
+// cannot implement. So are those of a Go type that can get no method from
+// another one to an interface with an unexported method of another package. The overrides links
+// derived from them go too. It returns the number of edges removed. Rows of any
+// other kind, rows without the method-set marker and rows the guess still makes
+// are ignored, so the caller can pass a file's whole prior hierarchy.
 func (r *Resolver) DropDeclaredLanguageGuesses(rows []*graph.Edge) int {
 	var guesses []*graph.Edge
 	for _, e := range rows {
@@ -46,11 +47,15 @@ func (r *Resolver) DropDeclaredLanguageGuesses(rows []*graph.Edge) int {
 		idSet[e.To] = struct{}{}
 	}
 	nodes := r.graph.GetNodesByIDs(sortedIDSet(idSet))
-	var pairs []guessedPair
+	var pairs, elsewhere []guessedPair
 	seen := make(map[string]struct{}, len(guesses))
 	for _, e := range guesses {
 		from, to := nodes[e.From], nodes[e.To]
-		if from == nil || to == nil || methodSetGuessPairAllowed(from, to) {
+		if from == nil || to == nil {
+			continue
+		}
+		allowed := methodSetGuessPairAllowed(from, to)
+		if allowed && !goUnexportedMethodElsewhere(from, to) {
 			continue
 		}
 		key := inferencePairKey(e.From, e.To)
@@ -58,16 +63,21 @@ func (r *Resolver) DropDeclaredLanguageGuesses(rows []*graph.Edge) int {
 			continue
 		}
 		seen[key] = struct{}{}
-		pairs = append(pairs, guessedPair{typeID: e.From, ifaceID: e.To})
+		pair := guessedPair{typeID: e.From, ifaceID: e.To}
+		if allowed {
+			elsewhere = append(elsewhere, pair)
+		} else {
+			pairs = append(pairs, pair)
+		}
 	}
-	return r.dropGuessedPairs(pairs, false)
+	return r.dropGuessedPairs(append(pairs, r.pairsWithoutPromotion(elsewhere)...), false)
 }
 
 // dropGuessesInScope is the cleanup for the whole and scoped inference passes:
 // every guess in repos that the guess no longer makes, limited to pairs with
 // a side in scope when a scope is given. Only a scope given checks the methods.
 func (r *Resolver) dropGuessesInScope(repos []string, scopeTypes, scopeIfaces map[string]bool) int {
-	var pairs []guessedPair
+	var pairs, elsewhere []guessedPair
 	var scoped []*graph.Edge
 	for row := range graph.EdgesInScopeSeq(r.graph, repos, nil, graph.EdgeImplements) {
 		if row.Edge != nil && (scopeTypes[row.Edge.From] || scopeIfaces[row.Edge.To]) && isMethodSetGuess(row.Edge) {
@@ -76,14 +86,21 @@ func (r *Resolver) dropGuessesInScope(repos []string, scopeTypes, scopeIfaces ma
 		if !isRemovableMethodSetGuess(row.Edge) || row.Source == nil || row.Target == nil {
 			continue
 		}
-		if methodSetGuessPairAllowed(row.Source, row.Target) {
+		allowed := methodSetGuessPairAllowed(row.Source, row.Target)
+		if allowed && !goUnexportedMethodElsewhere(row.Source, row.Target) {
 			continue
 		}
 		if scopeTypes != nil && !scopeTypes[row.Edge.From] && !scopeIfaces[row.Edge.To] {
 			continue
 		}
-		pairs = append(pairs, guessedPair{typeID: row.Edge.From, ifaceID: row.Edge.To})
+		pair := guessedPair{typeID: row.Edge.From, ifaceID: row.Edge.To}
+		if allowed {
+			elsewhere = append(elsewhere, pair)
+		} else {
+			pairs = append(pairs, pair)
+		}
 	}
+	pairs = append(pairs, r.pairsWithoutPromotion(elsewhere)...)
 	return r.dropGuessedPairs(pairs, false) + r.dropOutdatedGuesses(scoped)
 }
 
@@ -180,6 +197,22 @@ func (r *Resolver) pairsWithoutParents(pairs []guessedPair) []guessedPair {
 		return slices.ContainsFunc(out[p.typeID], func(e *graph.Edge) bool {
 			return e != nil && (e.Kind == graph.EdgeExtends || e.Kind == graph.EdgeComposes)
 		})
+	})
+}
+
+// pairsWithoutPromotion is the pairs whose Go type can get no method from
+// another type.
+func (r *Resolver) pairsWithoutPromotion(pairs []guessedPair) []guessedPair {
+	if len(pairs) == 0 {
+		return nil
+	}
+	typeSet := make(map[string]struct{}, len(pairs))
+	for _, p := range pairs {
+		typeSet[p.typeID] = struct{}{}
+	}
+	promoting := r.goTypesWithPromotion(typeSet)
+	return slices.DeleteFunc(pairs, func(p guessedPair) bool {
+		return promoting[p.typeID]
 	})
 }
 

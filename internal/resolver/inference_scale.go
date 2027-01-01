@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -17,6 +19,7 @@ const inferenceMutationBatchSize = 512
 
 type implementationInterface struct {
 	id      string
+	node    *graph.Node
 	methods []string
 	// language is the interface node's language, which decides the types it
 	// can be matched against (methodSetGuessAllowed).
@@ -26,6 +29,12 @@ type implementationInterface struct {
 type implementationType struct {
 	node    *graph.Node
 	methods map[string]struct{}
+}
+
+// implementationMatch is a type that has every method name of an interface.
+type implementationMatch struct {
+	typeInfo *implementationType
+	iface    implementationInterface
 }
 
 type overrideCandidate struct {
@@ -251,6 +260,57 @@ func MethodSetGuessPairAllowed(typeNode, ifaceNode *graph.Node) bool {
 	return methodSetGuessPairAllowed(typeNode, ifaceNode)
 }
 
+// goUnexportedMethodElsewhere reports whether a Go interface asks for an
+// unexported method and the Go type is declared in another package. The type's
+// own method of that name is then a different method, so the interface's method
+// can only reach the type from another one (mayPromoteGoMethods). A node
+// without a recorded package clause decides nothing.
+func goUnexportedMethodElsewhere(typeNode, ifaceNode *graph.Node) bool {
+	if typeNode == nil || ifaceNode == nil || typeNode.Language != "go" || ifaceNode.Language != "go" {
+		return false
+	}
+	typePkg, ifacePkg := nodeGoPackage(typeNode), nodeGoPackage(ifaceNode)
+	if typePkg == "" || ifacePkg == "" ||
+		typePkg == ifacePkg && path.Dir(typeNode.FilePath) == path.Dir(ifaceNode.FilePath) {
+		return false
+	}
+	return slices.ContainsFunc(InterfaceMethodNames(ifaceNode.Meta), func(name string) bool {
+		return !isExportedGoName(name)
+	})
+}
+
+// mayPromoteGoMethods reports whether the edge can give a Go type the methods
+// of another one: an embedding, or a definition on a type that may have them.
+// `type Level int` also records an extends edge, but a predeclared type has no
+// method to pass on.
+func mayPromoteGoMethods(e *graph.Edge) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == graph.EdgeComposes {
+		return true
+	}
+	if e.Kind != graph.EdgeExtends || graph.IsBuiltinStub(e.To) {
+		return false
+	}
+	_, predeclared := goBuiltinTypes[graph.UnresolvedName(e.To)]
+	return !predeclared
+}
+
+// goTypesWithPromotion is the types among ids that have such an edge.
+func (r *Resolver) goTypesWithPromotion(ids map[string]struct{}) map[string]bool {
+	if len(ids) == 0 {
+		return nil
+	}
+	promoting := make(map[string]bool)
+	for id, edges := range r.graph.GetOutEdgesByNodeIDs(sortedIDSet(ids)) {
+		if slices.ContainsFunc(edges, mayPromoteGoMethods) {
+			promoting[id] = true
+		}
+	}
+	return promoting
+}
+
 func collectImplementationInterfaces(store graph.Store, repos []string) map[string][]implementationInterface {
 	byRepo := make(map[string][]implementationInterface)
 	for node := range graph.NodesInScopeSeq(store, repos, nil, graph.KindInterface) {
@@ -262,7 +322,7 @@ func collectImplementationInterfaces(store graph.Store, repos []string) map[stri
 			continue
 		}
 		byRepo[node.RepoPrefix] = append(byRepo[node.RepoPrefix], implementationInterface{
-			id: node.ID, methods: methods, language: node.Language,
+			id: node.ID, node: node, methods: methods, language: node.Language,
 		})
 	}
 	for repo := range byRepo {
@@ -470,26 +530,43 @@ func (r *Resolver) inferImplementationsByRepo(scopeTypes, scopeIfaces map[string
 		r.graph.AddBatch(nil, batch)
 		batch = make([]*graph.Edge, 0, inferenceMutationBatchSize)
 	}
+	emit := func(typeInfo *implementationType, iface implementationInterface) {
+		key := inferencePairKey(typeInfo.node.ID, iface.id)
+		if _, found := existing[key]; found {
+			return
+		}
+		existing[key] = struct{}{}
+		batch = append(batch, &graph.Edge{
+			From:     typeInfo.node.ID,
+			To:       iface.id,
+			Kind:     graph.EdgeImplements,
+			FilePath: typeInfo.node.FilePath,
+			Line:     typeInfo.node.StartLine,
+			Meta:     map[string]any{"via": MetaViaMethodSetInference},
+		})
+		added++
+		if len(batch) == inferenceMutationBatchSize {
+			flush()
+		}
+	}
+	// Set aside, so that the edges of their types are read in one batch.
+	var elsewhere []implementationMatch
+	elsewhereTypes := make(map[string]struct{})
 	visitImplementationMatches(typesByRepo, ifacesByRepo, scopeTypes, scopeIfaces,
 		func(typeInfo *implementationType, iface implementationInterface) {
-			key := inferencePairKey(typeInfo.node.ID, iface.id)
-			if _, found := existing[key]; found {
+			if goUnexportedMethodElsewhere(typeInfo.node, iface.node) {
+				elsewhere = append(elsewhere, implementationMatch{typeInfo: typeInfo, iface: iface})
+				elsewhereTypes[typeInfo.node.ID] = struct{}{}
 				return
 			}
-			existing[key] = struct{}{}
-			batch = append(batch, &graph.Edge{
-				From:     typeInfo.node.ID,
-				To:       iface.id,
-				Kind:     graph.EdgeImplements,
-				FilePath: typeInfo.node.FilePath,
-				Line:     typeInfo.node.StartLine,
-				Meta:     map[string]any{"via": MetaViaMethodSetInference},
-			})
-			added++
-			if len(batch) == inferenceMutationBatchSize {
-				flush()
-			}
+			emit(typeInfo, iface)
 		})
+	promoting := r.goTypesWithPromotion(elsewhereTypes)
+	for _, match := range elsewhere {
+		if promoting[match.typeInfo.node.ID] {
+			emit(match.typeInfo, match.iface)
+		}
+	}
 	flush()
 	return added
 }
