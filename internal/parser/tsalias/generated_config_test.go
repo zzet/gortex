@@ -72,6 +72,11 @@ func TestReadGeneratedInputsReadsOnlyIgnoredGeneratedFiles(t *testing.T) {
 			".svelte-kit/tsconfig.json": generated,
 		},
 		nil)
+	forceAdd := exec.Command("git", "-C", trackedRoot, "add", "-f", ".svelte-kit/tsconfig.json")
+	forceAdd.Env = append(os.Environ(),
+		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	forceOut, err := forceAdd.CombinedOutput()
+	require.NoError(t, err, "git add -f: %s", forceOut)
 	require.Empty(t, ReadGeneratedInputs(trackedRoot, committed).Files)
 
 	// Force-adding a generated file to the Git index also blocks reading it.
