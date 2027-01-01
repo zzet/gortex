@@ -560,8 +560,9 @@ func (t diskManifestTree) topLevelDirs(exts ...string) map[string]bool {
 // touches the working copy, and a nil source answers nothing, because a
 // build that declared source authority must not silently fall back to disk.
 type sourceManifestTree struct {
-	rootPath string
-	src      source.ContentSource
+	rootPath  string
+	src       source.ContentSource
+	generated *tsalias.GeneratedInputs
 }
 
 var (
@@ -571,6 +572,17 @@ var (
 
 func (t sourceManifestTree) root() string  { return t.rootPath }
 func (t sourceManifestTree) sourced() bool { return true }
+
+// repoDir is the checkout the snapshot was opened from. A git tree names it;
+// any other source has none, and a committed build then reads no generated
+// file from disk.
+func (t sourceManifestTree) repoDir() string {
+	type fromCheckout interface{ RepoDir() string }
+	if src, ok := t.src.(fromCheckout); ok {
+		return src.RepoDir()
+	}
+	return ""
+}
 
 // Files, Read and Exists are the tsalias.Tree view of the snapshot: they let
 // the tsconfig / jsconfig path-alias scan read the tree the generation

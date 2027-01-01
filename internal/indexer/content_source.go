@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 )
 
 // maxSourceReadHint bounds the buffer a source-backed read preallocates
@@ -22,6 +23,7 @@ const maxSourceReadHint = 64 << 20
 type contentSourceRef struct {
 	src       source.ContentSource
 	manifests source.ContentSource
+	generated *tsalias.GeneratedInputs
 }
 
 // SetContentSource routes every content read this Indexer makes through

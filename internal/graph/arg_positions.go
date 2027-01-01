@@ -14,6 +14,10 @@ const (
 	// more than one. Each edge the dataflow pass derives from it keeps the list,
 	// so any of them can lead back to all the parameters.
 	MetaArgPositions = "arg_positions"
+	// MetaArgSharedLine marks an arg_of edge of a method call whose line has
+	// another call of that name on a different receiver. The line alone does not
+	// say which of them takes the value.
+	MetaArgSharedLine = "arg_shared_line"
 )
 
 // AddArgPosition records that the value of an arg_of edge is passed at position too.

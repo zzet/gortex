@@ -229,8 +229,8 @@ func (r *Resolver) withMethodsBelow(e *graph.Edge, name string, candidates []*gr
 			methods++
 		}
 	}
-	receiver := r.receiverTypeOf(e)
-	if methods != 1 && (receiver == "" || !slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+	receiver, stdlib := r.receiverTypeOf(e)
+	if stdlib || methods != 1 && (receiver == "" || !slices.ContainsFunc(candidates, func(c *graph.Node) bool {
 		return c.Kind == graph.KindMethod && nodeReceiverType(c) == receiver
 	})) {
 		return candidates, false

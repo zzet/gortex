@@ -225,6 +225,55 @@ func TestWalkSourceAdmitsTheSameSetAsTheFilesystemWalk(t *testing.T) {
 	require.Equal(t, osAdmitted, srcAdmitted)
 }
 
+func TestWalkSourceCommittedPayloadIgnoresCheckoutSymlink(t *testing.T) {
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	const ref = "refs/heads/feature"
+	f.setRef(ref, commit)
+	link := filepath.Join(f.repo, "added.go")
+	if err := os.Symlink("missing.go", link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	m := f.certifiedManager(nil, nil)
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+	branch := f.selectReady(m, f.request(ref))
+	require.NoError(t, os.Remove(link))
+	exact := f.selectReady(m, f.commitRequest(commit))
+	require.Equal(t, branch.GenerationID, exact.GenerationID)
+	require.NotNil(t, f.store.AtGeneration(exact.GenerationID).GetNode(builderRepoPrefix+"/added.go::Added"))
+}
+
+func TestWalkSourceConfinesOnlyFilesystemLinks(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	if err := os.Symlink("missing.go", filepath.Join(dir, "link.go")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	builderGit(t, dir, "add", "link.go")
+	tree := builderGit(t, dir, "write-tree")
+	idx := newSymlinkTestIndexer(t, dir)
+	admitted := func(src source.ContentSource) []string {
+		t.Helper()
+		t.Cleanup(func() { _ = src.Close() })
+		idx.SetContentSource(src)
+		var paths []string
+		require.NoError(t, idx.walkSource(t.Context(), src, func(f walkedFile, _ walkAdmission) error {
+			paths = append(paths, filepath.Base(f.path))
+			return nil
+		}))
+		return paths
+	}
+	checkout, err := source.NewFilesystemSource(dir)
+	require.NoError(t, err)
+	require.Empty(t, admitted(checkout))
+	committed, err := source.NewGitTreeSource(t.Context(), dir, tree)
+	require.NoError(t, err)
+	require.Equal(t, []string{"link.go"}, admitted(committed))
+}
+
 // The size cap is the one rejection the shared gate reports back instead
 // of swallowing, because the bulk walk tells the user about it.
 func TestAdmitWalkEntryReportsOversize(t *testing.T) {

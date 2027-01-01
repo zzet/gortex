@@ -7,12 +7,13 @@ import (
 )
 
 // receiverTypeOf returns the name of the type that a call's receiver has, or ""
-// if it isn't known.
-func (r *Resolver) receiverTypeOf(e *graph.Edge) string {
+// if it isn't known. stdlib says that the standard library made the receiver, so
+// that no type of the repository is meant (goStdlibReceiver).
+func (r *Resolver) receiverTypeOf(e *graph.Edge) (name string, stdlib bool) {
 	if constructed := r.goConstructedType(e); constructed != "" {
-		return constructed
+		return constructed, false
 	}
-	return edgeReceiverType(e)
+	return edgeReceiverType(e), goStdlibReceiver(e)
 }
 
 // goConstructedType returns the type that the constructor behind a Go call's
@@ -46,6 +47,14 @@ func (r *Resolver) goConstructedType(e *graph.Edge) string {
 		constructed = result
 	}
 	return constructed
+}
+
+// goStdlibReceiver reports whether a constructor of the standard library made the
+// receiver of a Go call. A type of the repository that has the guessed name is
+// another one then: `time.NewTimer()` returns no Timer of ours.
+func goStdlibReceiver(e *graph.Edge) bool {
+	importPath, _ := e.Meta["receiver_ctor_import"].(string)
+	return isGoStdlibImport(importPath)
 }
 
 // goFirstResultType returns the name of the first type that a Go function returns.

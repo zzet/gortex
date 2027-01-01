@@ -3568,7 +3568,7 @@ func (idx *Indexer) materializeDataflowParamsForStages(stages []*incrementalBatc
 			}
 		}
 	}
-	rewriteDataflowBatchLegs(idx.graph, edges, nil, idx.dataflowParams)
+	rewriteDataflowBatchLegs(idx.graph, edges, nil, idx.dataflowParams, nil)
 }
 
 // materializeDataflowParamsForFiles is the receipt-frontier counterpart of the
@@ -3593,7 +3593,7 @@ func (idx *Indexer) materializeDataflowParamsForFiles(graphPaths []string) {
 		paths := graphPaths[start:end]
 		edges := callDataflowEdgesAt(idx.graph, paths)
 		legs.lap("out_edges")
-		rewriteDataflowBatchLegs(idx.graph, edges, legs, idx.dataflowParams)
+		rewriteDataflowBatchLegs(idx.graph, edges, legs, idx.dataflowParams, nil)
 	}
 }
 

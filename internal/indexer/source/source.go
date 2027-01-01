@@ -65,11 +65,13 @@ var (
 // fs.ModeSymlink bit is meaningful, since the permission bits of a link
 // differ by platform and are ignored by git. Symlink is the flag to
 // branch on, and SymlinkTarget is the raw, unresolved target text.
+// SymlinkBlob means Open serves that text instead of following the link.
 type FileMeta struct {
 	Path          string
 	Size          int64
 	Mode          fs.FileMode
 	Symlink       bool
+	SymlinkBlob   bool
 	SymlinkTarget string
 }
 
