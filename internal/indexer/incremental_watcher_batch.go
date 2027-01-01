@@ -1143,8 +1143,16 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 	step(func() {
 		if mode.forceExplicitFiles || !idx.deferGlobalPasses.Load() {
 			if result == nil || result.resolutionErr == nil {
+				var semanticTargets []string
+				if result != nil {
+					semanticTargets = result.DerivedInvalidation.Files
+				}
+				extraRebound := reboundGoFiles(caught.rebound)
+				if len(extraRebound) > 0 {
+					semanticTargets = appendUniqueSorted(semanticTargets, extraRebound...)
+				}
 				if mode.exactPointSemantic {
-					idx.runIncrementalPointSemantic(result.DerivedInvalidation.Files)
+					idx.runIncrementalPointSemantic(semanticTargets)
 				} else {
 					if repairedAll {
 						if result != nil && len(result.DerivedInvalidation.Files) > 0 {
@@ -1155,7 +1163,10 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 					} else if len(repairedFiles) > 0 {
 						idx.markPendingEnrichFiles(repairedFiles)
 					}
-					idx.runIncrementalWatcherSemantic(result.DerivedInvalidation.Files)
+					if len(extraRebound) > 0 {
+						idx.markPendingEnrichFiles(extraRebound)
+					}
+					idx.runIncrementalWatcherSemantic(semanticTargets)
 				}
 			}
 			batch.includeParentRebinds(&result.DerivedInvalidation)
@@ -1603,11 +1614,15 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			result.resolutionErr = batch.resolution.catchupErr
 		}
 	}
+	var reboundSemanticFiles []string
 	recordStats := func(stats *resolver.ResolveStats) {
 		if stats == nil {
 			return
 		}
 		batch.recordResolveStats(stats)
+		if idx != nil {
+			reboundSemanticFiles = appendUniqueSorted(reboundSemanticFiles, reboundGoFiles(idx.reboundFactFiles(stats))...)
+		}
 		if (stats.WriteRefused || len(stats.DroppedFiles) > 0) && result != nil && result.resolutionErr == nil {
 			result.resolutionErr = resolver.ErrReindexWriteRefused
 		}
@@ -1764,8 +1779,9 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		masterFailed := fenceFailed || (result != nil && result.resolutionErr != nil)
 		var semanticFiles []string
 		if !masterFailed && idx != nil && result != nil {
+			semanticTargets := appendUniqueSorted(result.DerivedInvalidation.Files, reboundSemanticFiles...)
 			if exactPointSemantic {
-				semanticFiles = idx.runIncrementalPointSemantic(result.DerivedInvalidation.Files)
+				semanticFiles = idx.runIncrementalPointSemantic(semanticTargets)
 			} else {
 				if carriedRetryFull || (hadCarriedRetry && fallbackWholeRepo) {
 					if len(result.DerivedInvalidation.Files) > 0 {
@@ -1776,7 +1792,10 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				} else if len(ownRetryFiles) > 0 {
 					idx.markPendingEnrichFiles(result.DerivedInvalidation.Files)
 				}
-				semanticFiles = idx.runIncrementalWatcherSemantic(result.DerivedInvalidation.Files)
+				if len(reboundSemanticFiles) > 0 {
+					idx.markPendingEnrichFiles(reboundSemanticFiles)
+				}
+				semanticFiles = idx.runIncrementalWatcherSemantic(semanticTargets)
 			}
 			if len(semanticFiles) > 0 {
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, semanticFiles...)

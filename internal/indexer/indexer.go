@@ -6634,6 +6634,16 @@ func (idx *Indexer) indexFile(
 				} else {
 					reEnriched = true
 				}
+				for _, reboundPath := range reboundGoFiles(idx.reboundFactFiles(resolveStats)) {
+					if reboundPath == graphPath {
+						continue
+					}
+					if _, err := idx.semanticMgr.EnrichFile(idx.graph, idx.rootPath, reboundPath); err != nil {
+						idx.logger.Debug("indexer: rebound Go semantic enrichment failed",
+							zap.String("file", reboundPath),
+							zap.Error(err))
+					}
+				}
 				enrichDuration = time.Since(enrichStarted)
 			}
 			// Record whether this live re-parse left the file below the

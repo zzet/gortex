@@ -4,6 +4,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -136,6 +137,20 @@ func (idx *Indexer) reboundFactFiles(stats *resolver.ResolveStats) []string {
 		return nil
 	}
 	return filterSameRepoPaths(idx.repoPrefix, slices.Collect(maps.Keys(stats.ReboundFiles)))
+}
+
+// reboundGoFiles returns the Go files among files whose waiting references
+// just rebound to a restored or newly declared target. Those files were not
+// modified themselves, so semantic enrichment would otherwise skip them and
+// leave semantic calls/reads downgraded to AST-resolved edges.
+func reboundGoFiles(files []string) []string {
+	var out []string
+	for _, f := range files {
+		if strings.HasSuffix(f, ".go") {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // catchUpReboundFiles finishes the references a pass over names bound in files
