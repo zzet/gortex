@@ -822,7 +822,7 @@ func createGraphCoreIndexes(db schemaColumnDB) error {
 // created afterwards too (createGraphCoreIndexes), because the v16 step rebuilds
 // both tables and a dropped table takes its indexes with it.
 var schemaSQL = graphSchemaSQL + sidecarSchemaSQL + generationMaskSchemaSQL +
-	generationInputManifestSchemaSQL +
+	generationInputManifestSchemaSQL + deferredLSPPagesSchemaSQL +
 	analysisGenerationSchemaSQL + checkoutCatalogSchemaSQL + "\n" +
 	dedicatedBasePublicationsSchemaSQL + ";\n" + bareOwnerTransitionsSchemaSQL +
 	repoWorkOutstandingSchemaSQL + ";\n" + checkoutUseSchemaSQL

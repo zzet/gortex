@@ -318,6 +318,7 @@ type MultiIndexer struct {
 	// constructing the LSP router; a multi-repo composite helper
 	// dispatches per-file by repo prefix.
 	resolverLSPHelper resolver.LSPHelper
+	masterLSP         resolver.LSPContinuation
 
 	// onRepoTracked, when non-nil, is invoked after a fresh
 	// TrackRepoCtx call has resolved the repo's prefix and
@@ -2103,6 +2104,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 	// ran and replaying synchronous definition lookups dominates cold startup.
 	if useLSP && mi.resolverLSPHelper != nil {
 		master.SetLSPHelper(mi.resolverLSPHelper)
+		master.SetLSPContinuation(&mi.masterLSP)
 	}
 	master.SetNpmAliasResolver(mi.npmAliasResolver())
 	master.SetNpmDependencyLookup(mi.npmDependencyLookup())
@@ -2185,6 +2187,44 @@ func (mi *MultiIndexer) runMasterResolveHookedContext(ctx context.Context, scope
 		zap.Int("pending_scanned", stats.PendingBefore),
 		zap.Int("pending_admitted", stats.PendingAfter),
 		zap.Error(err))
+	return mi.finishMasterResolve(ctx, master, err)
+}
+
+// ResumeStartupLSP refines only the unanswered lookups from a previous startup.
+// A whole master pass already does this under its own attempt budget.
+func (mi *MultiIndexer) ResumeStartupLSP(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mi.resolverLSPHelper == nil {
+		return nil
+	}
+	// Avoid preparing repository and module snapshots on a clean, empty store.
+	if store, ok := mi.graph.(interface {
+		HasDeferredLSP(context.Context) (bool, error)
+	}); ok {
+		pending, err := store.HasDeferredLSP(ctx)
+		if err == nil && !pending {
+			return nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// The probe is only an optimization. Let the normal loader
+			// diagnose an unreadable checkpoint and clear it if necessary.
+			mi.logger.Warn("startup resolve: deferred LSP checkpoint probe failed", zap.Error(err))
+		}
+	}
+	master := mi.newMasterResolver(true)
+	if master == nil {
+		return nil
+	}
+	err := master.ResumeStartupLSP(ctx)
+	return mi.finishMasterResolve(ctx, master, err)
+}
+
+func (mi *MultiIndexer) finishMasterResolve(ctx context.Context, master *resolver.Resolver, err error) error {
 	retargetedFiles := master.TakeRetargetedTestCallFiles()
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		// A canceled resolve must not start another graph projection while
@@ -2552,6 +2592,14 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		// The whole-graph pass does this itself (runMasterResolveHookedContext).
 		if err := mi.materializeStartDataflow(ctx, files); err != nil {
 			return err
+		}
+		// Only the exact master skipped the saved queue. A failed precision
+		// upgrade must not cause a retry of the completed startup resolve.
+		if err := mi.ResumeStartupLSP(ctx); err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			mi.logger.Warn("startup resolve: resuming deferred LSP lookups failed", zap.Error(err))
 		}
 	}
 	mi.startReboundFiles = nil

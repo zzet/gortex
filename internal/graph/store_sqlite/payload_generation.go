@@ -1196,12 +1196,16 @@ func refusalReason(refs ViewGenerationReferences) string {
 	}
 }
 
-// payloadSweepTables is every generation-keyed table the sweep walks, taken
-// from the three registries that declare them (sidecars, ownership masks, and
-// the admitted-input manifest), so a table added to any of them later is
-// collected without being named here as well.
+// A resolver checkpoint belongs to a single pass over one generation. Retire
+// it with that generation, but never carry it into a copy or a folded chain.
 func payloadSweepTables() []string {
-	tables := make([]string, 0, len(viewGenSidecars)+len(generationMaskTables)+len(generationInputManifestTables))
+	return append(payloadCopyTables(), "deferred_lsp_pages")
+}
+
+// payloadCopyTables enumerates the sidecars, masks and manifests shared by
+// copy and retirement. Leave a slot for the sweep-only table.
+func payloadCopyTables() []string {
+	tables := make([]string, 0, len(viewGenSidecars)+len(generationMaskTables)+len(generationInputManifestTables)+1)
 	for _, sidecar := range viewGenSidecars {
 		tables = append(tables, sidecar.table)
 	}

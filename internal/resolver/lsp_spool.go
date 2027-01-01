@@ -1,11 +1,13 @@
 package resolver
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -65,6 +67,7 @@ CREATE TABLE work (
   target TEXT NOT NULL,
   current_to TEXT NOT NULL,
   carried INTEGER NOT NULL DEFAULT 0,
+  missed INTEGER NOT NULL DEFAULT 0,
   confidence REAL NOT NULL,
   confidence_label TEXT NOT NULL,
   origin TEXT NOT NULL,
@@ -96,10 +99,76 @@ func removeLSPSpoolFiles(path string) {
 	_ = os.Remove(path + "-shm")
 }
 
-// SetSinglePass tells the resolver that its owner drops it after one
-// ResolveAll. Questions for the language servers that are left then have no
-// next pass to wait for, so their temporary database goes with the pass,
-// however it ends.
+// LSPContinuation belongs to one MultiIndexer. Only its LSP-enabled full
+// resolves borrow the temporary spool; a different owner starts empty.
+// A master can yield the graph lock between chunks, so ownership spans
+// those yields. Never wait for another master while holding the graph lock.
+type LSPContinuation struct {
+	mu        sync.Mutex
+	busy      chan struct{}
+	closed    bool
+	spool     *deferredLSPSpool
+	cursor    deferredLSPWorkKey
+	cursorSet bool
+	persisted bool
+}
+
+// SetLSPContinuation hands unanswered questions between single-pass masters
+// over the same store. Configure it before ResolveAll.
+func (r *Resolver) SetLSPContinuation(c *LSPContinuation) {
+	r.lspContinuation = c
+}
+
+func (c *LSPContinuation) acquire(ctx context.Context) error {
+	c.mu.Lock()
+	for c.busy != nil && !c.closed {
+		done := c.busy
+		c.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		c.mu.Lock()
+	}
+	defer c.mu.Unlock()
+	if c.closed {
+		return context.Canceled
+	}
+	c.busy = make(chan struct{})
+	return nil
+}
+
+// release runs under the graph lock, before single-pass cleanup. Never
+// leave a fresh, interrupted compute spool behind as pending LSP work.
+func (c *LSPContinuation) release(r *Resolver) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed && (c.spool != nil || r.lspDeferredCursorSet) {
+		c.spool, r.lspDeferredSpool = r.lspDeferredSpool, nil
+		c.cursor, c.cursorSet = r.lspDeferredCursor, r.lspDeferredCursorSet && c.spool != nil
+		r.lspSpoolOpen.Store(false)
+	} else {
+		c.spool = nil
+	}
+	close(c.busy)
+	c.busy = nil
+}
+
+// Close discards idle work immediately. During a pass the master still
+// owns the file and deletes it when it returns, without delaying shutdown.
+func (c *LSPContinuation) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	if c.busy == nil {
+		c.spool.close()
+		c.spool = nil
+	}
+}
+
+// SetSinglePass discards temporary work at the end of ResolveAll unless
+// the owner has taken it for another master.
 func (r *Resolver) SetSinglePass(on bool) {
 	r.singlePass = on
 }
@@ -185,27 +254,37 @@ func (s *deferredLSPSpool) append(edges []deferredLSPEdge) error {
 	if s == nil || len(edges) == 0 {
 		return nil
 	}
+	return s.appendRecords(len(edges), func(i int) lspSpoolRecord {
+		de := edges[i]
+		if de.edge == nil {
+			return lspSpoolRecord{}
+		}
+		return lspSpoolRecord{key: deferredLSPWorkKeyFor(de), currentTo: de.edge.To, carried: de.carried, payload: snapshotPersistedEdge(de.edge)}
+	})
+}
+
+func (s *deferredLSPSpool) appendRecords(count int, record func(int) lspSpoolRecord) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	const chunkSize = 400
-	for start := 0; start < len(edges); start += chunkSize {
+	for start := 0; start < count; start += chunkSize {
 		end := start + chunkSize
-		if end > len(edges) {
-			end = len(edges)
+		if end > count {
+			end = count
 		}
 		values := make([]string, 0, end-start)
 		args := make([]any, 0, (end-start)*13)
-		for _, deferred := range edges[start:end] {
-			if deferred.edge == nil {
+		for i := start; i < end; i++ {
+			rec := record(i)
+			if !rec.payload.valid {
 				continue
 			}
-			key := deferredLSPWorkKeyFor(deferred)
-			payload := snapshotPersistedEdge(deferred.edge)
+			key, payload := rec.key, rec.payload
 			values = append(values, "(?,?,?,?,?,?,?,?,?,?,?,?,?)")
 			args = append(args, key.filePath, key.line, key.from, string(key.kind), key.target,
-				deferred.edge.To, boolInt(deferred.carried), payload.confidence,
+				rec.currentTo, boolInt(rec.carried), payload.confidence,
 				payload.confidenceLabel, payload.origin, payload.tier, boolInt(payload.crossRepo), payload.meta)
 		}
 		if len(values) == 0 {
@@ -216,6 +295,7 @@ func (s *deferredLSPSpool) append(edges []deferredLSPEdge) error {
   confidence,confidence_label,origin,tier,cross_repo,meta
 ) VALUES ` + strings.Join(values, ",") + `
 ON CONFLICT(file_path,line,from_id,kind,target) DO UPDATE SET
+  missed=CASE WHEN current_to=excluded.current_to THEN missed ELSE 0 END,
   current_to=excluded.current_to, carried=excluded.carried,
   confidence=excluded.confidence, confidence_label=excluded.confidence_label,
   origin=excluded.origin, tier=excluded.tier, cross_repo=excluded.cross_repo,
@@ -228,12 +308,17 @@ ON CONFLICT(file_path,line,from_id,kind,target) DO UPDATE SET
 	return tx.Commit()
 }
 
+func (s *deferredLSPSpool) pendingCount() (int, error) {
+	var count int
+	err := s.db.QueryRow("SELECT COUNT(*) FROM work WHERE missed=0").Scan(&count)
+	return count, err
+}
+
 func (s *deferredLSPSpool) count() int {
 	if s == nil {
 		return 0
 	}
-	var count int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM work`).Scan(&count)
+	count, _ := s.pendingCount()
 	return count
 }
 
@@ -244,7 +329,7 @@ func (s *deferredLSPSpool) hasForScope(scope map[string]struct{}) bool {
 	if len(scope) == 0 {
 		return s.count() > 0
 	}
-	rows, err := s.db.Query(`SELECT from_id, current_to, kind, file_path, line FROM work`)
+	rows, err := s.db.Query(`SELECT from_id, current_to, kind, file_path, line FROM work WHERE missed=0`)
 	if err != nil {
 		return false
 	}
@@ -290,6 +375,7 @@ func (it *deferredLSPSpoolIter) next(limit int) ([]lspSpoolRecord, bool, error) 
 	}
 	for {
 		where, args := it.bounds()
+		where = unaskedLSPRows(where)
 		args = append(args, limit)
 		rows, err := it.spool.db.Query(`SELECT
   file_path,line,from_id,kind,target,current_to,carried,
@@ -397,7 +483,7 @@ func (s *deferredLSPSpool) keysPage(after, before *deferredLSPWorkKey, limit int
 		appendKey(before)
 	}
 	args = append(args, limit)
-	rows, err := s.db.Query(`SELECT file_path,line,from_id,kind,target FROM work `+where+`
+	rows, err := s.db.Query(`SELECT file_path,line,from_id,kind,target FROM work `+unaskedLSPRows(where)+`
 ORDER BY file_path,line,from_id,kind,target LIMIT ?`, args...)
 	if err != nil {
 		return nil, false, err
@@ -483,6 +569,20 @@ func (s *deferredLSPSpool) refreshRevertedEdges(reverts []lspSpoolRevert) error 
 		}
 	}
 	return nil
+}
+
+// A failed lookup can still be in the next master's unresolved scan. Do
+// not put it back ahead of the waiting tail. A changed target reopens the
+// lookup on append, and draining the queue discards all misses with it.
+func (s *deferredLSPSpool) markMissed(keys []deferredLSPWorkKey) error {
+	return s.mutateKeys("UPDATE work SET missed=1 WHERE ", "", keys)
+}
+
+func unaskedLSPRows(bounds string) string {
+	if bounds == "" {
+		return "WHERE missed=0"
+	}
+	return bounds + " AND missed=0"
 }
 
 func (s *deferredLSPSpool) deleteKeys(keys []deferredLSPWorkKey) error {

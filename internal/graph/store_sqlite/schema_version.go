@@ -37,10 +37,12 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = edgeTextsOnceSchemaVersion
+const currentSchemaVersion = deferredLSPSchemaVersion
 
-// edgeTextsOnceSchemaVersion is the step that stores each edge text once. The
-// step and currentSchemaVersion both name it.
+// deferredLSPSchemaVersion adds the resolver's per-generation checkpoint.
+const deferredLSPSchemaVersion = 55
+
+// edgeTextsOnceSchemaVersion is the step that stores each edge text once.
 const edgeTextsOnceSchemaVersion = 54
 
 // generationRowsTogetherSchemaVersion is the step that converts the graph
@@ -206,6 +208,7 @@ var schemaMigrations = []schemaMigration{
 	{version: contractPublishedCohortSchemaVersion, name: "persist published contract cohorts", inPlace: createContractPublishedCohortTable, preserveAnalysis: true},
 	{version: generationRowsTogetherSchemaVersion, name: "keep one generation's graph rows together", inPlace: keepGenerationRowsTogether, preserveAnalysis: true, convertsGraph: true},
 	{version: edgeTextsOnceSchemaVersion, name: "store each edge text once", inPlace: storeEdgeTextsOnce, preserveAnalysis: true, convertsGraph: true},
+	{version: deferredLSPSchemaVersion, name: "checkpoint deferred LSP work", inPlace: createDeferredLSPPages, preserveAnalysis: true},
 }
 
 // renameBuiltinStubLanguages gives stored builtin stubs the language names

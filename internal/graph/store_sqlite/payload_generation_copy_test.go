@@ -233,7 +233,7 @@ func ftsDocuments(t *testing.T, store *Store, docidMap ftsDocidMap, generationID
 //
 // The oracle is not a row COUNT: a copy that dropped a column, collapsed rows
 // onto one key, or carried a stale generation stamp would keep every count
-// right. Every writable column of every generation-keyed table is compared,
+// right. Every writable column of every generation-keyed payload table is compared,
 // with only the three values a copy must NOT carry verbatim excluded — the
 // generation stamp, the physical edge rowid, and the FTS docids.
 func TestCopyPayloadGenerationCarriesEveryGenerationKeyedTable(t *testing.T) {
@@ -1096,9 +1096,8 @@ func measureCopyArm(t *testing.T, seed, name string, nNodes, nEdges int, window,
 // A copied generation retires without residue.
 //
 // This is the invariant that keeps the copy and the sweep in agreement: the
-// copy writes into exactly the tables payloadSweepTables walks plus the two FTS
-// projections addressed through their docid maps, which is the same
-// enumeration RetirePayloadGeneration deletes through. A copy that wrote
+// copy writes only into tables RetirePayloadGeneration sweeps, including the
+// two FTS projections addressed through their docid maps. A copy that wrote
 // anywhere else would leave rows no later call could reach — the residue the
 // sweep exists to prevent — and nothing about the copy itself would look wrong.
 func TestACopiedGenerationRetiresWithoutResidue(t *testing.T) {

@@ -16,14 +16,15 @@ func TestUpgradePhaseSelectionUsesActualPendingSteps(t *testing.T) {
 		stored int
 		steps  []int
 	}{
-		{"eight_pending", 45, []int{46, 50, edgeTextsOnceSchemaVersion}},
-		{"six_pending", 47, []int{48, 51, edgeTextsOnceSchemaVersion}},
-		{"five_pending", 48, []int{49, 51, edgeTextsOnceSchemaVersion}},
-		{"four_pending", 49, []int{50, 52, edgeTextsOnceSchemaVersion}},
-		{"three_pending", 50, []int{51, 52, edgeTextsOnceSchemaVersion}},
-		{"two_pending", 51, []int{52, edgeTextsOnceSchemaVersion}},
-		{"one_pending", 52, []int{edgeTextsOnceSchemaVersion}},
-		{"conversion_pending", generationRowsTogetherSchemaVersion, []int{edgeTextsOnceSchemaVersion}},
+		{"nine_pending", 45, []int{46, 50, deferredLSPSchemaVersion}},
+		{"seven_pending", 47, []int{48, 51, deferredLSPSchemaVersion}},
+		{"six_pending", 48, []int{49, 52, deferredLSPSchemaVersion}},
+		{"five_pending", 49, []int{50, 52, deferredLSPSchemaVersion}},
+		{"four_pending", 50, []int{51, edgeTextsOnceSchemaVersion, deferredLSPSchemaVersion}},
+		{"three_pending", 51, []int{52, edgeTextsOnceSchemaVersion, deferredLSPSchemaVersion}},
+		{"two_pending", 52, []int{edgeTextsOnceSchemaVersion, deferredLSPSchemaVersion}},
+		{"conversion_pending", generationRowsTogetherSchemaVersion, []int{edgeTextsOnceSchemaVersion, deferredLSPSchemaVersion}},
+		{"one_pending", edgeTextsOnceSchemaVersion, []int{deferredLSPSchemaVersion}},
 		{"current", currentSchemaVersion, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
