@@ -202,7 +202,7 @@ func TestRelinkContentToFiles_SkipsWorkWithoutDocuments(t *testing.T) {
 	}, nil)
 
 	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
-	idx.relinkContentToFiles([]string{"main.go"}, nil)
+	idx.relinkContentToFiles([]string{"main.go"}, nil, nil)
 
 	require.Zero(t, g.fileNodesCalls, "no content documents: saved-file nodes must not even be read")
 }
@@ -244,11 +244,11 @@ func TestRelinkContentToFiles_RespectsExistingBudget(t *testing.T) {
 	// contentLinkEdgeBudget floors at 2000: 2000 existing content links
 	// exhaust it entirely.
 	g := fixture(2000)
-	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"}, nil)
+	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"}, nil, nil)
 	require.Zero(t, specLinks(g), "exhausted budget: relink must add nothing")
 
 	// One edge of budget remains: at most one of the two candidate links.
 	g = fixture(1999)
-	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"}, nil)
+	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"}, nil, nil)
 	require.Equal(t, 1, specLinks(g), "one remaining budget edge: relink adds at most one new link")
 }
