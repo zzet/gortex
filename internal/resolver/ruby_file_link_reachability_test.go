@@ -140,7 +140,7 @@ func TestRubyRequiredReceiverAllowsReopenedTopLevelClass(t *testing.T) {
 	e := &graph.Edge{From: caller, FilePath: caller, Kind: graph.EdgeCalls, Meta: map[string]any{"recv_const": "Post"}}
 	matched := r.rubyRequiredReceiver(e, "all")
 	require.NotNil(t, matched)
-	require.Equal(t, reopen+"::Post", matched.ID)
+	require.Equal(t, model+"::Post", matched.ID)
 }
 
 func TestOrdinaryRubyLoadPathEvidence(t *testing.T) {

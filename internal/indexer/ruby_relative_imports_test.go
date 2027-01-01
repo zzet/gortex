@@ -328,7 +328,7 @@ func TestRubyRequireReopenedModelAndRestore(t *testing.T) {
 	check := func(label string) {
 		t.Helper()
 		postTarget := callTarget(caller, 7)
-		assert.Equal(t, idx.prefixPath(reopen)+"::Post", postTarget, label)
+		assert.Equal(t, idx.prefixPath(model)+"::Post", postTarget, label)
 		assert.NotEqual(t, idx.prefixPath(nested)+"::Post", postTarget, label)
 		assert.Equal(t, idx.prefixPath(model)+"::FirstPost", callTarget(relation, 7), label)
 		for _, file := range extra {

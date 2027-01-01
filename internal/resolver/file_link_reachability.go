@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"cmp"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -269,8 +270,18 @@ func (r *Resolver) rubyRequiredReceiver(e *graph.Edge, method string) *graph.Nod
 	// A Ruby class can be reopened in several files that the caller requires.
 	// Those declarations name one class, so pick a canonical declaration
 	// instead of leaving the call to ranking, where an unrelated nested class
-	// of the same name could win.
-	slices.SortFunc(owners, func(a, b *graph.Node) int { return cmp.Compare(a.ID, b.ID) })
+	// of the same name could win. The usual class file (post.rb for Post)
+	// comes first, then the smallest id.
+	recvFile := strings.ToLower(recv) + ".rb"
+	ownerRank := func(n *graph.Node) int {
+		if strings.EqualFold(filepath.Base(n.FilePath), recvFile) {
+			return 0
+		}
+		return 1
+	}
+	slices.SortFunc(owners, func(a, b *graph.Node) int {
+		return cmp.Or(cmp.Compare(ownerRank(a), ownerRank(b)), cmp.Compare(a.ID, b.ID))
+	})
 	owner := owners[0]
 	ownerFiles := map[string]bool{}
 	for _, o := range owners {
