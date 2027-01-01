@@ -116,6 +116,7 @@ var extractorVersions = map[string]int{
 	"shader":       2, // calls are recorded with their function, a declaration has its own start and end, HLSL resources and interface blocks are indexed, and comments give nothing (was: unversioned, the implicit baseline 1)
 	"nix":          2, // comments and string contents define and import nothing, a comparison is no binding, and a binding starts at its own line after a blank line (was: unversioned, the implicit baseline 1)
 	"assembly":     2, // a call has its own line and its target no @PLT suffix, a global or extern list gives every name, and block comments give nothing (was: unversioned, the implicit baseline 1)
+	"sas":          2, // a macro called without arguments is recorded, the statements and functions of the macro language are not calls, a declaration has its own line, comments give nothing, and a single-quoted string holds no calls (was: unversioned, the implicit baseline 1)
 	"coffeescript": 2, // a function whose default value has parentheses, such as `f = (a, b = (1)) -> a`, is a function, and `f = (g (x) -> x)` is not (was: unversioned, the implicit baseline 1)
 	"nim":          2, // every module of a comma list, a `std/[os, strutils]` group or a list that goes on at the next line has its own import (was: unversioned, the implicit baseline 1)
 
@@ -235,6 +236,7 @@ var extractorSaltExtLang = map[string]string{
 	".nasm":   "assembly",
 	".masm":   "assembly",
 	".a65":    "assembly",
+	".sas":    "sas",
 	".ahk":    "autohotkey",
 	".ahkl":   "autohotkey",
 	".ah2":    "autohotkey",

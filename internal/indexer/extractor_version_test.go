@@ -537,6 +537,21 @@ func TestNixExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestSASExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewSASExtractor().Extensions() {
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "sas" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|sas@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "sas")); !reflect.DeepEqual(got, []string{"sas"}) {
+		t.Fatalf("an index without a sas version must restage sas only: got %v", got)
+	}
+}
+
 func TestAssemblyExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for _, ext := range languages.NewAssemblyExtractor().Extensions() {
 		if ext == ".inc" {
