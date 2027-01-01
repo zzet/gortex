@@ -984,7 +984,7 @@ func (idx *Indexer) manifestTreeWithRef() (manifestTree, *contentSourceRef) {
 		if src == nil {
 			src = ref.src
 		}
-		return sourceManifestTree{rootPath: idx.rootPath, src: src}, ref
+		return sourceManifestTree{rootPath: idx.rootPath, src: src, generated: ref.generated}, ref
 	}
 	if idx.contentProof.active() {
 		// A build that proves its reads puts every manifest-tree answer in

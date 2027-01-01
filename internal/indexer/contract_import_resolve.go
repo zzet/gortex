@@ -560,8 +560,9 @@ func (t diskManifestTree) topLevelDirs(exts ...string) map[string]bool {
 // touches the working copy, and a nil source answers nothing, because a
 // build that declared source authority must not silently fall back to disk.
 type sourceManifestTree struct {
-	rootPath string
-	src      source.ContentSource
+	rootPath  string
+	src       source.ContentSource
+	generated *tsalias.GeneratedInputs
 }
 
 var (

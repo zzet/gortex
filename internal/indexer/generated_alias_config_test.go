@@ -60,7 +60,6 @@ func TestCommittedAliasAgreesWithTheLiveIndex(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".svelte-kit"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, generated), []byte(alias), 0o644))
 	treeA := headTree(t, dir)
-	t.Cleanup(forgetGeneratedAliasReads)
 
 	store := builderOpenStore(t, "base")
 	builderIndex(t, store, dir)
@@ -131,7 +130,6 @@ func TestNuxtAliasesAndAutoImports(t *testing.T) {
 		[]byte(`{"compilerOptions":{"paths":{"~/*":["../app/*"]}}}`+"\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, ".nuxt", "imports.d.ts"),
 		[]byte("export { useFoo } from '../app/composables/foo';\n"), 0o644))
-	t.Cleanup(forgetGeneratedAliasReads)
 
 	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, headTree(t, dir))})
 	require.Equal(t, "app/composables/foo",
@@ -158,7 +156,6 @@ func TestTrackedConfigMissingFromTheCommitIsNotRead(t *testing.T) {
 	builderGit(t, dir, "commit", "-m", "no shared config")
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "shared.json"),
 		[]byte(`{"compilerOptions":{"paths":{"~/*":["src/*"]}}}`), 0o644))
-	t.Cleanup(forgetGeneratedAliasReads)
 
 	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, headTree(t, dir))})
 	require.Equal(t, []tsalias.MissingParent{{Config: "tsconfig.json", Parent: "shared.json"}}, inputs.missingParents,
@@ -183,7 +180,6 @@ func TestAbsentGeneratedConfigStaysIncomplete(t *testing.T) {
 	builderGit(t, dir, "add", "-A")
 	builderGit(t, dir, "commit", "-m", "base")
 	treeA := headTree(t, dir)
-	t.Cleanup(forgetGeneratedAliasReads)
 
 	store := builderOpenStore(t, "base")
 	builderIndex(t, store, dir)
@@ -234,7 +230,6 @@ func TestCommittedConfigsReadNothingAndKeepTheirIdentity(t *testing.T) {
 	builderGit(t, dir, "add", "-A")
 	builderGit(t, dir, "commit", "-m", "all committed")
 	tree := headTree(t, dir)
-	t.Cleanup(forgetGeneratedAliasReads)
 
 	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, tree)})
 	require.NotNil(t, inputs.generated)
@@ -258,7 +253,6 @@ func TestGeneratedIdentityTracksTheFile(t *testing.T) {
 	builderGit(t, dir, "add", "-A")
 	builderGit(t, dir, "commit", "-m", "names a generated config")
 	tree := headTree(t, dir)
-	t.Cleanup(forgetGeneratedAliasReads)
 
 	absent := generatedConfigIdentity(context.Background(), dir, tree)
 	require.NotEmpty(t, absent, "the absence is part of the identity")
@@ -300,9 +294,124 @@ func TestLinkedWorktreeReadsTheMainCheckout(t *testing.T) {
 	linked := builderTempDir(t, "linked")
 	builderGit(t, main, "worktree", "add", "--detach", linked, "HEAD")
 	require.NoFileExists(t, filepath.Join(linked, ".svelte-kit", "tsconfig.json"))
-	t.Cleanup(forgetGeneratedAliasReads)
 
 	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: linked, src: gitTreeOf(t, linked, headTree(t, linked))})
 	require.Equal(t, "src/lib/util", resolveTSPathAlias(inputs.aliases, "", "src/app.ts", "$lib/util"),
 		"a linked worktree resolves through the main checkout's generated file")
+}
+
+// TestSameCommitRebuiltWhenGeneratedConfigAppearsChangesOrDisappears rebuilds
+// the same committed tree as the gitignored generated config appears, changes
+// target directory, and disappears, checking both the identity snapshot and the
+// resolved import link itself in each generation.
+func TestSameCommitRebuiltWhenGeneratedConfigAppearsChangesOrDisappears(t *testing.T) {
+	const (
+		generated = ".svelte-kit/tsconfig.json"
+		libCfg    = `{"compilerOptions":{"paths":{"$lib/*":["../src/lib/*"]}}}` + "\n"
+		otherCfg  = `{"compilerOptions":{"paths":{"$lib/*":["../src/other/*"]}}}` + "\n"
+		config    = `{"extends":"./.svelte-kit/tsconfig.json"}` + "\n"
+	)
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	builderWriteTree(t, dir, map[string]string{
+		".gitignore":        ".svelte-kit/\n",
+		"tsconfig.json":     config,
+		"src/lib/util.ts":   "export function Render() { return 1; }\n",
+		"src/other/util.ts": "export function Render() { return 2; }\n",
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "base")
+	baseTree := headTree(t, dir)
+
+	store := builderOpenStore(t, "same-commit-rebuild")
+	builderIndex(t, store, dir)
+
+	builderWriteTree(t, dir, map[string]string{
+		"src/app.ts": "import { Render } from '$lib/util';\nexport const view = Render();\n",
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "caller")
+	targetTree := headTree(t, dir)
+
+	ctx := context.Background()
+	genPath := filepath.Join(dir, generated)
+	from := builderRepoPrefix + "/src/app.ts"
+
+	buildWith := func(layerID string, snap *tsalias.GeneratedInputs) (int64, BuildReport) {
+		t.Helper()
+		id, report, err := builderNewBuilder(store).BuildCommitLayer(ctx, CommitLayerRequest{
+			Identity: GenerationIdentity{
+				OwnerKind:  "dedicated_graph",
+				GraphID:    "graph-fixture",
+				LayerID:    layerID,
+				CheckoutID: "checkout-fixture",
+				ConfigHash: checkoutConfigHashWithGenerated("fp", nil, snap.Identity()),
+			},
+			generatedConfigs: snap,
+			Base:             store,
+			RepoDir:          dir,
+			BaseTreeOID:      baseTree,
+			TargetTreeOID:    targetTree,
+			RootPath:         dir,
+			RepoPrefix:       builderRepoPrefix,
+			WorkspaceID:      builderRepoPrefix,
+			ProjectID:        builderRepoPrefix,
+		})
+		require.NoError(t, err)
+		return id, report
+	}
+
+	hasAliasEdge := func(r graph.Reader) (string, bool) {
+		for _, e := range r.AllEdges() {
+			if e != nil && e.From == from && e.Kind == graph.EdgeImports &&
+				(strings.Contains(e.To, "src/lib/util") || strings.Contains(e.To, "src/other/util")) {
+				return e.To, true
+			}
+		}
+		return "", false
+	}
+
+	// Absent: missing parent reported and no resolved target link.
+	absentSnap := readGeneratedConfigInputs(ctx, dir, targetTree)
+	require.NotNil(t, absentSnap)
+	absentID, absentReport := buildWith("layer-absent", absentSnap)
+	require.Equal(t, []tsalias.MissingParent{{Config: "tsconfig.json", Parent: generated}}, absentReport.MissingExtendedConfigs)
+	_, ok := hasAliasEdge(builderComposed(t, store, absentID))
+	require.False(t, ok, "absent generated config must not resolve the alias")
+
+	// Appears pointing at src/lib/*.
+	require.NoError(t, os.MkdirAll(filepath.Dir(genPath), 0o755))
+	require.NoError(t, os.WriteFile(genPath, []byte(libCfg), 0o644))
+	libSnap := readGeneratedConfigInputs(ctx, dir, targetTree)
+	require.NotNil(t, libSnap)
+	require.NotEqual(t, absentSnap.Identity(), libSnap.Identity())
+	libID, libReport := buildWith("layer-lib", libSnap)
+	require.Empty(t, libReport.MissingExtendedConfigs)
+	require.Equal(t, builderRepoPrefix+"/src/lib/util.ts", importTarget(t, builderComposed(t, store, libID), from, "src/lib/util"))
+
+	// Changes on disk to point at src/other/* on the SAME commit.
+	require.NoError(t, os.WriteFile(genPath, []byte(otherCfg), 0o644))
+	otherSnap := readGeneratedConfigInputs(ctx, dir, targetTree)
+	require.NotNil(t, otherSnap)
+	require.NotEqual(t, libSnap.Identity(), otherSnap.Identity())
+	otherID, otherReport := buildWith("layer-other", otherSnap)
+	require.Empty(t, otherReport.MissingExtendedConfigs)
+	require.Equal(t, builderRepoPrefix+"/src/other/util.ts", importTarget(t, builderComposed(t, store, otherID), from, "src/other/util"))
+
+	// Rebuilding with the earlier snapshot still resolves against that snapshot,
+	// not the file that has since moved on disk.
+	pinnedID, pinnedReport := buildWith("layer-pinned-lib", libSnap)
+	require.Empty(t, pinnedReport.MissingExtendedConfigs)
+	require.Equal(t, builderRepoPrefix+"/src/lib/util.ts", importTarget(t, builderComposed(t, store, pinnedID), from, "src/lib/util"))
+
+	// Removed: same commit rebuilds back to missing with no resolved link.
+	require.NoError(t, os.Remove(genPath))
+	removedSnap := readGeneratedConfigInputs(ctx, dir, targetTree)
+	require.NotNil(t, removedSnap)
+	require.Equal(t, absentSnap.Identity(), removedSnap.Identity())
+	removedID, removedReport := buildWith("layer-removed", removedSnap)
+	require.Equal(t, []tsalias.MissingParent{{Config: "tsconfig.json", Parent: generated}}, removedReport.MissingExtendedConfigs)
+	_, ok = hasAliasEdge(builderComposed(t, store, removedID))
+	require.False(t, ok, "removed generated config must clear the alias edge")
 }

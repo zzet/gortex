@@ -35,9 +35,9 @@ type resolutionInputs struct {
 	// from the main checkout. Nil for a working-copy build and for a tree
 	// that names no such file.
 	generated *tsalias.GeneratedInputs
-	nuxt           *nuxtimports.Collection
-	reads          map[string]string
-	digest         string
+	nuxt      *nuxtimports.Collection
+	reads     map[string]string
+	digest    string
 	// stats lets a save skip rereading an input whose size and mtime have not
 	// moved since it was read. Each stat is taken before its read, so a
 	// rewrite after the stat only costs a reread. Shared snapshots are

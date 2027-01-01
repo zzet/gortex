@@ -597,13 +597,13 @@ type CheckoutCoordinator struct {
 	// loop carries the claim to the gate's wake instead of dropping it.
 	admissionDeferred atomic.Bool
 
-	quiet           time.Duration
-	poll            time.Duration
-	retain          int
+	quiet             time.Duration
+	poll              time.Duration
+	retain            int
 	configHash        string
 	configFingerprint string
 	extractors        string
-	resolverVersion string
+	resolverVersion   string
 
 	// config is the FROZEN index configuration this coordinator's generations
 	// are built under — the deep snapshot, not the ConfigManager's shallow
@@ -3847,7 +3847,8 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		}
 	}
 	identity := c.commitIdentity(base, targetTree)
-	identity.ConfigHash = c.configHashForTree(ctx, targetTree)
+	var generatedConfigs *tsalias.GeneratedInputs
+	identity.ConfigHash, generatedConfigs = c.configHashForTree(ctx, targetTree)
 	requireComplete := base.pinAnchor > 0
 	// A repair looks for a layer that has what the routed one lacks.
 	onlyWhole := requireComplete || repair != nil
@@ -3956,6 +3957,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		resumeSlot:             &flight,
 		offLane:                offLane,
 		allowAdoptGen:          allowAdoptGen,
+		generatedConfigs:       generatedConfigs,
 		closureBudgetChanges:   budgetChanges,
 		rejectTruncatedClosure: requireComplete,
 		Identity:               identity,
@@ -6035,16 +6037,33 @@ func (c *CheckoutCoordinator) commitIdentity(base primaryBase, targetTree string
 
 // configHashForTree widens the checkout's configuration digest with the
 // gitignored generated configs a committed build of targetTree reads from the
-// main checkout. A tree that names none keeps c.configHash exactly, so a
-// project whose configs are all committed is not rebuilt by an upgrade. The
-// same digest is what the dedicated base of this checkout carries, so a base
-// and the layers over it agree on when the generated files changed.
-func (c *CheckoutCoordinator) configHashForTree(ctx context.Context, targetTree string) string {
-	generated := generatedConfigIdentity(ctx, c.root, targetTree)
-	if generated == "" {
-		return c.configHash
+// main checkout, and returns the exact snapshot it read so the build resolves
+// against those same bytes. A tree that names none keeps c.configHash exactly,
+// so a project whose configs are all committed is not rebuilt by an upgrade.
+// The same digest is what the dedicated base of this checkout carries, so a
+// base and the layers over it agree on when the generated files changed.
+func (c *CheckoutCoordinator) configHashForTree(ctx context.Context, targetTree string) (string, *tsalias.GeneratedInputs) {
+	generated := readGeneratedConfigInputs(ctx, c.root, targetTree)
+	if generated == nil || generated.Identity() == "" {
+		return c.configHash, generated
 	}
-	return checkoutConfigHashWithGenerated(c.configFingerprint, c.configSections, generated)
+	return checkoutConfigHashWithGenerated(c.configFingerprint, c.configSections, generated.Identity()), generated
+}
+
+// readGeneratedConfigInputs reads the gitignored generated configs a committed
+// build of treeOID reads from repoDir's main checkout. Nil when the tree
+// cannot be opened or the arguments are invalid.
+func readGeneratedConfigInputs(ctx context.Context, repoDir, treeOID string) *tsalias.GeneratedInputs {
+	if repoDir == "" || !validGitOID(treeOID) {
+		return nil
+	}
+	src, err := source.NewGitTreeSource(ctx, repoDir, treeOID)
+	if err != nil {
+		return nil
+	}
+	defer src.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
+	inputs := tsalias.ReadGeneratedInputs(repoDir, sourceManifestTree{rootPath: repoDir, src: src})
+	return &inputs
 }
 
 // generatedConfigIdentity is the path-and-content identity of the gitignored
@@ -6052,15 +6071,11 @@ func (c *CheckoutCoordinator) configHashForTree(ctx context.Context, targetTree 
 // checkout. Empty when the tree names no such file or the tree cannot be
 // opened, which leaves the caller's configuration digest untouched.
 func generatedConfigIdentity(ctx context.Context, repoDir, treeOID string) string {
-	if repoDir == "" || !validGitOID(treeOID) {
+	inputs := readGeneratedConfigInputs(ctx, repoDir, treeOID)
+	if inputs == nil {
 		return ""
 	}
-	src, err := source.NewGitTreeSource(ctx, repoDir, treeOID)
-	if err != nil {
-		return ""
-	}
-	defer src.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
-	return tsalias.ReadGeneratedInputs(repoDir, sourceManifestTree{rootPath: repoDir, src: src}).Identity()
+	return inputs.Identity()
 }
 
 // dirtyIdentity is the catalog identity of the working-tree layer. The three

@@ -112,7 +112,7 @@ func TestGeneratedPathsNamedFollowsReferencesAndNuxtImports(t *testing.T) {
 
 func TestOverlayResolvesTheGeneratedAlias(t *testing.T) {
 	committed := memTree{files: map[string]string{
-		"tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}`,
+		"tsconfig.json":   `{"extends":"./.svelte-kit/tsconfig.json"}`,
 		"src/lib/util.ts": "export const util = 1;\n",
 	}}
 	reads := map[string][]byte{

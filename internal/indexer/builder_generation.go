@@ -227,6 +227,10 @@ type BuildRequest struct {
 	// deltaResolution pins the working-copy resolution inputs for the whole
 	// delta. Nil when neither the base nor the change set has a JS/TS caller.
 	deltaResolution *resolutionInputs
+	// generatedConfigs pins the gitignored generated configs read when
+	// computing Identity.ConfigHash so identity and resolution share one
+	// snapshot for this build.
+	generatedConfigs *tsalias.GeneratedInputs
 	// semanticMotion brackets only the actual unbounded enrichment call.
 	semanticMotion func() func(error)
 
@@ -1348,7 +1352,7 @@ func (b *SparseGenerationBuilder) runPass(
 		idx.parseAdmission.Store(b.Admissions.parseAdmission.Load())
 		idx.nativeParseAdmission.Store(b.Admissions.nativeParseAdmission.Load())
 	}
-	idx.setContentSourceWithManifests(report.Work.extractionSource(newFileSetSource(req.Target, plan.indexed)), req.Target)
+	idx.setContentSourceWithGenerated(report.Work.extractionSource(newFileSetSource(req.Target, plan.indexed)), req.Target, req.generatedConfigs)
 
 	result, err := idx.IndexCtx(ctx, req.RootPath)
 	if err != nil {
