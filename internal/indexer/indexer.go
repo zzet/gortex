@@ -441,6 +441,11 @@ type Indexer struct {
 	// restatement it stops the batch; batchRefusal reads both.
 	bindingWriteErr error
 	passStopped     func() bool
+	// stopCtx is the owning Watcher's stop context, published atomically:
+	// replacement indexers are first used concurrently (relation reads and
+	// watcher callbacks), so a plain field stamp races. Nil means no
+	// watcher owns this Indexer yet.
+	stopCtx         atomic.Pointer[stopContextHolder]
 	passUnread      []string
 	passMustRead    map[string]struct{}
 	unreadAfterStop atomic.Bool
@@ -6872,9 +6877,53 @@ func (idx *Indexer) ResolveAll() {
 	}
 }
 
+// stopContextHolder publishes a stop context through an atomic pointer so
+// concurrent first use of a replacement indexer cannot race the stamp
+// (PR #3738 race run: currentMutationIndexer read/write at watcher.go).
+type stopContextHolder struct {
+	ctx context.Context
+}
+
+// stopContext returns the owning watcher's stop context, or Background when
+// no watcher owns this Indexer (startup/track indexing).
+func (idx *Indexer) stopContext() context.Context {
+	if held := idx.stopCtx.Load(); held != nil {
+		return held.ctx
+	}
+	return context.Background()
+}
+
+// setStopContext publishes the owning watcher's stop context. Safe to call
+// concurrently; re-stamping the same context is a no-op.
+func (idx *Indexer) setStopContext(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if held := idx.stopCtx.Load(); held != nil && held.ctx == ctx {
+		return
+	}
+	idx.stopCtx.Store(&stopContextHolder{ctx: ctx})
+}
+
+// stopping reports whether this Indexer is being shut down: its watcher's
+// stop context is canceled, or every waiter of the current pass stopped.
+func (idx *Indexer) stopping() bool {
+	if idx.stopContext().Err() != nil {
+		return true
+	}
+	return idx.passStopped != nil && idx.passStopped()
+}
+
 func (idx *Indexer) resolveAll() error {
+	// Refuse to launch a whole-graph pass once stopping: watcher stop waits
+	// unbounded for claimed work, so a fresh pass here hangs shutdown
+	// (2027-01-01 daemon-stop incident). In flight, the resolver observes
+	// the same context per super-chunk and aborts.
+	if err := idx.stopContext().Err(); err != nil {
+		return err
+	}
 	idx.populateCppIncludeDirs(true)
-	resolveStats, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	resolveStats, resolveErr := idx.resolver.ResolveAllContext(idx.stopContext())
 	if resolveErr == nil && resolveStats != nil && resolveStats.AttributionSkipped {
 		resolveErr = idx.resolver.MergeCSharpPartialTypes()
 	}
@@ -9162,7 +9211,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	if !markerBatch.deferResolverCatchup && !idx.deferResolve.Load() {
 		var carriedRetryFiles []string
 		var retryFull bool
-		if retryFiles, full, retryDerived := idx.takePendingResolutionRetry(); full || len(retryFiles) > 0 {
+		if retryFiles, full, retryDerived := idx.takePendingResolutionRetryUnlessStopping(); full || len(retryFiles) > 0 {
 			carriedRetryFiles = retryFiles
 			retryFull = full
 			result.retriedResolution = true

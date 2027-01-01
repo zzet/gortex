@@ -133,10 +133,15 @@ type MultiWatcher struct {
 	logger               *zap.Logger
 	events               chan GraphChangeEvent
 	done                 chan struct{}
-	mu                   sync.Mutex
-	stopped              bool
-	stopDone             chan struct{}
-	stopErr              error
+	// stopCtx is canceled at StopContext entry, before any wait, so
+	// whole-graph passes claimed by watcher callbacks abort instead of
+	// holding the stop waits unbounded.
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	mu         sync.Mutex
+	stopped    bool
+	stopDone   chan struct{}
+	stopErr    error
 
 	// Immutable after construction; inherited by later AddRepo watchers.
 	configManagedExcludes bool
@@ -191,6 +196,10 @@ func NewMultiWatcher(
 	configs map[string]config.WatchConfig,
 	logger *zap.Logger,
 ) (*MultiWatcher, error) {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	if mi != nil {
+		mi.setStopContext(stopCtx)
+	}
 	mw := &MultiWatcher{
 		watchers:             make(map[string]*Watcher),
 		gitWatchers:          make(map[string]*GitWatcher),
@@ -206,6 +215,8 @@ func NewMultiWatcher(
 		logger:               logger,
 		events:               make(chan GraphChangeEvent, 128),
 		done:                 make(chan struct{}),
+		stopCtx:              stopCtx,
+		stopCancel:           stopCancel,
 		watchStatusEntries:   make(map[string]multiWatchStatusEntry),
 		promoteSem:           make(chan struct{}, defaultWatcherPromoteConcurrency),
 	}
@@ -1059,6 +1070,9 @@ func (mw *MultiWatcher) StopContext(ctx context.Context) error {
 	mw.stopped = true
 	mw.stopDone = make(chan struct{})
 	close(mw.done)
+	if mw.stopCancel != nil {
+		mw.stopCancel()
+	}
 
 	for _, family := range mw.topologyFamilies {
 		mw.invalidateTopologyDispatchEpochLocked(family)

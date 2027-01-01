@@ -577,7 +577,15 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 		}
 	} else if fallbackWholeRepo {
 		idx.observeIncrementalCatchup("resolve", nil)
-		resolveErr := idx.resolveAll()
+		var resolveErr error
+		if idx.stopping() {
+			// Retain the whole-graph demand queued; launching now would
+			// hang the in-progress watcher stop (see resolveAll).
+			resolutionRefused = true
+			retryFull = true
+		} else {
+			resolveErr = idx.resolveAll()
+		}
 		if resolveErr != nil {
 			idx.logger.Error("indexer: full resolution failed", zap.Error(resolveErr))
 			eviction.batch.recordCatchupErr(resolveErr)
@@ -842,6 +850,17 @@ func (idx *Indexer) takePendingResolutionRetry() ([]string, bool, DerivedInvalid
 	return files, full, derived
 }
 
+// takePendingResolutionRetryUnlessStopping is the shutdown guard for the
+// retry take sites: once this Indexer is stopping, the queued retry stays
+// queued instead of launching a fresh whole-graph pass that watcher stop
+// would wait on unbounded (2027-01-01 daemon-stop incident).
+func (idx *Indexer) takePendingResolutionRetryUnlessStopping() ([]string, bool, DerivedInvalidationPlan) {
+	if idx.stopping() {
+		return nil, false, DerivedInvalidationPlan{}
+	}
+	return idx.takePendingResolutionRetry()
+}
+
 func (idx *Indexer) hasPendingResolutionRetry() bool {
 	if idx == nil {
 		return false
@@ -894,7 +913,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 	var retryDerivedCopy DerivedInvalidationPlan
 	hadCarriedRetry := false
 	carriedRetryFull := false
-	if retryFiles, retryFull, retryDerived := idx.takePendingResolutionRetry(); retryFull || len(retryFiles) > 0 {
+	if retryFiles, retryFull, retryDerived := idx.takePendingResolutionRetryUnlessStopping(); retryFull || len(retryFiles) > 0 {
 		hadCarriedRetry = true
 		carriedRetryFull = retryFull
 		carriedRetryFiles = retryFiles
@@ -1042,7 +1061,11 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 	} else if fallbackWholeRepo {
 		idx.observeIncrementalCatchup("resolve", nil)
 		resolve := mode.publication.beginPatchLap(patchResolve)
-		if err := idx.resolveAll(); err != nil {
+		if idx.stopping() {
+			// Retain the whole-graph demand queued instead of launching a
+			// pass the in-progress watcher stop would wait on unbounded.
+			idx.recordPendingResolutionRetry(carriedRetryFiles, true, retryDerivedCopy)
+		} else if err := idx.resolveAll(); err != nil {
 			idx.logger.Error("indexer: full resolution failed", zap.Error(err))
 			batch.recordCatchupErr(err)
 		}
@@ -1508,7 +1531,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	carriedRetryFull := false
 	idx := mi.GetIndexer(repoPrefix)
 	if idx != nil {
-		if retryFiles, retryFull, retryDerived := idx.takePendingResolutionRetry(); retryFull || len(retryFiles) > 0 {
+		if retryFiles, retryFull, retryDerived := idx.takePendingResolutionRetryUnlessStopping(); retryFull || len(retryFiles) > 0 {
 			hadCarriedRetry = true
 			carriedRetryFull = retryFull
 			carriedRetryFiles = retryFiles
@@ -1709,7 +1732,13 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			scope = nil
 		}
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
-		if err := mi.runMasterResolveHookedContext(context.Background(), scope, false, nil); err != nil {
+		if idx != nil && (idx.stopping() || mi.stopContext().Err() != nil) {
+			// Retain the whole-graph demand queued instead of launching a
+			// master pass the in-progress watcher stop would wait on
+			// unbounded. The derived plan rides along with the retry; the
+			// pending edges themselves are durable.
+			idx.recordPendingResolutionRetry(carriedRetryFiles, true, retryDerivedCopy)
+		} else if err := mi.runMasterResolveHookedContext(mi.stopContext(), scope, false, nil); err != nil {
 			mi.logger.Error("indexer: full resolution failed", zap.Error(err))
 			recordErr(err)
 		}
