@@ -188,8 +188,14 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 	case "ask":
 		opts = []mcpgo.ToolOption{mcpgo.WithString("question", mcpgo.Required()), options, output}
 	case "change":
+		selectors := facadeTargetProperties()
+		// Keep the catalog compact: no change operation accepts artifact
+		// or query. capabilities supplies the bounds for impact's file list.
+		delete(selectors, "artifact")
+		delete(selectors, "query")
+		selectors["files"] = selectors["symbols"]
 		opts = []mcpgo.ToolOption{
-			operation, target,
+			operation, mcpgo.WithObject("target", mcpgo.Properties(selectors), mcpgo.AdditionalProperties(false)),
 			freeObject("source", "Diff, working tree, ranges, symbols, or other change source."),
 			options, output,
 		}
@@ -1443,8 +1449,18 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	}
 	handler := legacy.handler
 	targetFile, byFile := normalized["path"]
+	target, _ := req.GetArguments()["target"].(map[string]any)
 	byFile = byFile && spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation)
+	var batch *impactFileBatch
+	if spec.Legacy == "explain_change_impact" && target["files"] != nil {
+		batch = &impactFileBatch{}
+		ctx = context.WithValue(ctx, impactFileBatchKey{}, batch)
+		byFile = true
+	}
 	lookUpFile := func() *mcpgo.CallToolResult {
+		if batch != nil {
+			return s.lowerImpactFiles(ctx, target["files"], batch, normalized)
+		}
 		handler = legacy.handler
 		selected, refusal := s.changeFileSymbols(ctx, targetFile, normalized)
 		if refusal != nil && spec.Operation == "impact" && selected.Partial {
@@ -1467,12 +1483,6 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		}
 		return refusal
 	}
-	if byFile {
-		if refusal := lookUpFile(); refusal != nil {
-			outcome = facadeOutcomeInvalidArgument
-			return refusal, nil
-		}
-	}
 	forwarded := req
 	forwarded.Params.Name = spec.Legacy
 	forwarded.Params.Arguments = normalized
@@ -1482,6 +1492,16 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	if byFile && freshness.requireFresh {
 		// The rounds below share one budget.
 		ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
+	}
+	if batch != nil {
+		batch.freshness = freshness
+		batch.deadline = relationWaitDeadline(ctx, freshness)
+	}
+	if byFile {
+		if refusal := lookUpFile(); refusal != nil {
+			outcome = facadeOutcomeInvalidArgument
+			return refusal, nil
+		}
 	}
 	for {
 		if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil {
@@ -1495,6 +1515,14 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
 			return refusal, nil
 		}
+		recheck := byFile && freshness.requireFresh
+		if batch != nil {
+			published, refusal := s.settleImpactFiles(ctx, batch)
+			if refusal != nil {
+				return refusal, nil
+			}
+			recheck = recheck || published
+		}
 		// The middleware took its witnesses before this wait. The edit just waited
 		// for voids them, so the answer needs ones taken after it.
 		pinned, releaseExplicitFreshness := s.captureExplicitFreshness(ctx, forwarded)
@@ -1502,7 +1530,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 			defer releaseExplicitFreshness()
 		}
 		ctx = pinned
-		if !byFile || !freshness.requireFresh {
+		if !recheck {
 			break
 		}
 		// An edit published since the lookup can have changed which symbols the
@@ -1513,6 +1541,11 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 			return refusal, nil
 		}
 		if normalized["ids"] == before {
+			break
+		}
+		if batch != nil && !time.Now().Before(batch.deadline) {
+			// Do not spin on an inventory changing under a busy writer.
+			batch.label = batch.label.relationsPending()
 			break
 		}
 	}
@@ -1809,6 +1842,9 @@ func changeSelectorReaches(spec facadeOperationSpec, selector string, properties
 // facadeSelectorReaches reports whether a public selector actually arrives at
 // the selected legacy handler as a field that handler declares and reads.
 func (s *Server) facadeSelectorReaches(spec facadeOperationSpec, selector string) bool {
+	if selector == "files" {
+		return spec.Legacy == "explain_change_impact"
+	}
 	if facadeBespokeSelectorOperations[spec.Facade+"."+spec.Operation] {
 		return true
 	}
@@ -2115,7 +2151,7 @@ func (s *Server) validateFacadeInput(spec facadeOperationSpec, input map[string]
 	}
 	for _, field := range []string{"target", "to"} {
 		if raw, present := input[field]; present && (raw != nil || spec.Facade == "change") {
-			if invalid := validateFacadeSelector(field, raw); invalid != nil {
+			if invalid := validateFacadeSelector(spec, field, raw); invalid != nil {
 				return invalid
 			}
 		}
@@ -2126,7 +2162,7 @@ func (s *Server) validateFacadeInput(spec facadeOperationSpec, input map[string]
 				return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: "target must contain exactly one selector"})
 			}
 			for key, value := range target {
-				if _, ok := value.(string); key != "symbols" && !ok {
+				if _, ok := value.(string); key != "symbols" && key != "files" && !ok {
 					return NewStructuredErrorResult(StructuredError{
 						ErrorCode: ErrCodeInvalidArgument, Message: "target." + key + " must be a non-empty string",
 						Data: map[string]any{"field": "target." + key},
@@ -2184,6 +2220,7 @@ func (s *Server) validateFacadeInput(spec facadeOperationSpec, input map[string]
 func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map[string]any) *mcpgo.CallToolResult {
 	target, _ := input["target"].(map[string]any)
 	_, fileTarget := target["file"]
+	_, filesTarget := target["files"]
 	fileOperation := spec.Facade == "change" && (spec.Operation == "detect" || changeResolvesFileSymbols(spec.Operation))
 	canonicalPath := s.facadePublicRepositoryField(spec)
 	var searchFields map[string]any
@@ -2275,11 +2312,18 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 			// Check the original envelopes: flattening can overwrite one of
 			// two conflicting selectors before the handler sees either.
 			switch field {
+			case "files":
+				if spec.Operation == "impact" {
+					return NewStructuredErrorResult(StructuredError{
+						ErrorCode: ErrCodeInvalidArgument, Message: "change.impact: use target.files instead of " + path,
+						Data: map[string]any{"field": path, "suggested_field": "target.files"},
+					})
+				}
 			case "id", "ids", "symbol", "symbols":
-				if fileTarget || spec.Operation == "detect" {
+				if fileTarget || filesTarget || spec.Operation == "detect" {
 					return NewStructuredErrorResult(StructuredError{
 						ErrorCode: ErrCodeInvalidArgument,
-						Message:   fmt.Sprintf("change.%s cannot combine %s with file selection; use target.file alone", spec.Operation, path),
+						Message:   fmt.Sprintf("change.%s cannot combine %s with file selection; use only one selector", spec.Operation, path),
 						Data:      map[string]any{"field": path},
 					})
 				}
@@ -2553,7 +2597,7 @@ func facadeRepositorySelectorLike(field string) bool {
 	}
 }
 
-func validateFacadeSelector(field string, raw any) *mcpgo.CallToolResult {
+func validateFacadeSelector(spec facadeOperationSpec, field string, raw any) *mcpgo.CallToolResult {
 	target, ok := raw.(map[string]any)
 	if !ok {
 		return NewStructuredErrorResult(StructuredError{
@@ -2561,13 +2605,16 @@ func validateFacadeSelector(field string, raw any) *mcpgo.CallToolResult {
 			Data: map[string]any{"field": field},
 		})
 	}
-	allowed := map[string]bool{"file": true, "symbol": true, "symbols": true, "query": true, "artifact": true, "repo": true}
+	allowed := []string{"file", "symbol", "symbols", "query", "artifact", "repo"}
+	if field == "target" && spec.Facade == "change" {
+		allowed = append(allowed, "files")
+	}
 	selectors := make([]string, 0, len(target))
 	for key, value := range target {
-		if !allowed[key] {
+		if !slices.Contains(allowed, key) {
 			return NewStructuredErrorResult(StructuredError{
 				ErrorCode: ErrCodeInvalidArgument, Message: fmt.Sprintf("unknown %s selector %q", field, key),
-				Data: map[string]any{"field": field, "valid_selectors": []string{"file", "symbol", "symbols", "query", "artifact", "repo"}},
+				Data: map[string]any{"field": field, "valid_selectors": allowed},
 			})
 		}
 		if facadeSelectorPresent(value) {

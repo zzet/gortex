@@ -212,12 +212,18 @@ func outranks(edge, chosen *graph.Edge) bool {
 	return nameOnlyEdge(chosen) && !nameOnlyEdge(edge)
 }
 
-// walkImpact is the admission point for live, lazy, and published impact.
-// A visible incoming edge costs a candidate slot; every physical row, even
-// hidden rows and ownership evidence, costs part of the scan allowance.
-func walkImpact(ctx context.Context, r graph.Reader, seeds []string, limits walkLimits, consume func(int, []Entry) bool) Status {
-	var status Status
-	var inferredDepth map[string]int
+// An impactWalk owns one seed group's visited set, candidate budget and
+// inference decisions. Different groups can share a physical read, never
+// these decisions: a seed in one file can be a caller in another.
+type impactWalk struct {
+	current         []string
+	visited         map[string]bool
+	scan, remaining int
+	status          Status
+	inferredDepth   map[string]int
+}
+
+func newImpactWalk(seeds []string, limits walkLimits) impactWalk {
 	// Presence means already walked. A true value marks a wiring-only file
 	// that can still be listed by a subsequent call without walking it twice.
 	visited := make(map[string]bool, len(seeds))
@@ -233,156 +239,181 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, limits walk
 		scan = min(len(current), maxBatchLookupEdges/maxLookupEdges) * maxLookupEdges
 		remaining = scan
 	}
-	for depth := 1; depth <= 3 && len(current) > 0; depth++ {
-		if ctx.Err() != nil || remaining <= 0 || scan <= 0 {
-			status.Truncated = true
-			break
-		}
-		slices.Sort(current)
-		var batch graph.ImpactEdgeBatch
-		var err error
-		if depth == 1 && limits.lookup && len(current) > 1 {
-			batch, err = readSeedEdges(ctx, r, current, scan)
-		} else {
-			batch, err = graph.ReadImpactEdges(ctx, r, current, graph.ImpactEdgeQuery{
-				Accept: ReachableEdge, Limit: min(remaining, scan), ScanLimit: scan,
-			})
-		}
-		if err != nil {
-			status.Truncated = true
-			break
-		}
-		scan -= batch.Scanned
-		rows := batch.Rows
+	return impactWalk{current: current, visited: visited, scan: scan, remaining: remaining}
+}
 
-		var ids []string
-		var types []*graph.Edge
-		candidates := make(map[string]impactCandidate)
-		for _, target := range current {
-			remaining -= len(rows[target])
-			for _, e := range rows[target] {
-				if wiring, seen := visited[e.From]; seen && (!wiring || e.Kind != graph.EdgeCalls) {
-					continue
-				}
-				c := candidates[e.From]
-				if c.first == nil {
-					ids = append(ids, e.From)
-				}
-				if outranks(e, c.first) {
-					c.first = e
-				}
-				if e.Kind == graph.EdgeCalls && outranks(e, c.call) {
-					c.call = e
-				}
-				if depth == 1 && len(current) > 1 {
-					targets := &c.nameOnlyTargets
-					if !nameOnlyEdge(e) {
-						targets = &c.strongTargets
-					}
-					if !slices.Contains(*targets, e.To) {
-						*targets = append(*targets, e.To)
-					}
-				}
-				// A parameter can have several type targets in this frontier.
-				// Don't let an inconclusive edge hide a later verified one.
-				if e.Kind == graph.EdgeTypedAs && e.To == target {
-					c.hasType = true
-					types = append(types, e)
-				}
-				candidates[e.From] = c
-			}
-		}
-		if len(ids) == 0 {
-			status.Truncated = batch.Truncated || ctx.Err() != nil
+// walkImpact is the admission point for live, lazy, and published impact.
+// A visible incoming edge costs a candidate slot; every physical row, even
+// hidden rows and ownership evidence, costs part of the scan allowance.
+func walkImpact(ctx context.Context, r graph.Reader, seeds []string, limits walkLimits, consume func(int, []Entry) bool) Status {
+	w := newImpactWalk(seeds, limits)
+	for depth := 1; depth <= 3 && len(w.current) > 0; depth++ {
+		if ctx.Err() != nil || w.remaining <= 0 || w.scan <= 0 {
+			w.status.Truncated = true
 			break
 		}
-		kinds, err := graph.GetNodeKindsByIDsContext(ctx, r, ids)
+		slices.Sort(w.current)
+		batch, err := w.readFrontier(ctx, r, depth, limits.lookup)
 		if err != nil {
-			status.Truncated = true
+			w.status.Truncated = true
 			break
 		}
-		// Compact the frontier in discovery order. Bindings stop, wiring
-		// and absent kind rows traverse only, ordinary consumers do both.
-		next := ids[:0]
-		var tier []Entry
-		var params []string
-		for _, id := range ids {
-			row, known := kinds[id]
-			c := candidates[id]
-			if IsImpactBinding(row.Kind) {
-				if row.Kind == graph.KindParam && c.hasType {
-					params = append(params, id)
-				}
+		tier := w.advance(ctx, r, depth, batch, nil)
+		if (len(tier) > 0 && !consume(depth, tier)) || w.status.Truncated || ctx.Err() != nil {
+			w.status.Truncated = true
+			break
+		}
+	}
+	return w.finish()
+}
+
+func (w *impactWalk) readFrontier(ctx context.Context, reader graph.Reader, depth int, lookup bool) (graph.ImpactEdgeBatch, error) {
+	if depth == 1 && lookup && len(w.current) > 1 {
+		return readSeedEdges(ctx, reader, w.current, w.scan)
+	}
+	return graph.ReadImpactEdges(ctx, reader, w.current, graph.ImpactEdgeQuery{
+		Accept: ReachableEdge, Limit: min(w.remaining, w.scan), ScanLimit: w.scan,
+	})
+}
+
+// advance applies one frontier in target order. A grouped read supplies
+// kinds for the union of its callers; a single walk requests only its own.
+func (w *impactWalk) advance(ctx context.Context, r graph.Reader, depth int, batch graph.ImpactEdgeBatch, kinds map[string]graph.NodeKindRow) []Entry {
+	w.scan -= batch.Scanned
+	rows := batch.Rows
+
+	var ids []string
+	var types []*graph.Edge
+	candidates := make(map[string]impactCandidate)
+	for _, target := range w.current {
+		w.remaining -= len(rows[target])
+		for _, e := range rows[target] {
+			if wiring, seen := w.visited[e.From]; seen && (!wiring || e.Kind != graph.EdgeCalls) {
 				continue
 			}
-			if _, seen := visited[id]; !seen {
-				next = append(next, id)
+			c := candidates[e.From]
+			if c.first == nil {
+				ids = append(ids, e.From)
 			}
-			edge := c.first
-			if row.Kind == graph.KindFile && c.call != nil {
-				edge = c.call
+			if outranks(e, c.first) {
+				c.first = e
 			}
-			visited[id] = row.Kind == graph.KindFile && c.call == nil
-			if known && TierNode(row.Kind, edge.Kind) {
-				tier = append(tier, impactEntry(id, edge))
+			if e.Kind == graph.EdgeCalls && outranks(e, c.call) {
+				c.call = e
 			}
+			if depth == 1 && len(w.current) > 1 {
+				targets := &c.nameOnlyTargets
+				if !nameOnlyEdge(e) {
+					targets = &c.strongTargets
+				}
+				if !slices.Contains(*targets, e.To) {
+					*targets = append(*targets, e.To)
+				}
+			}
+			// A parameter can have several type targets in this frontier.
+			// Don't let an inconclusive edge hide a later verified one.
+			if e.Kind == graph.EdgeTypedAs && e.To == target {
+				c.hasType = true
+				types = append(types, e)
+			}
+			candidates[e.From] = c
 		}
-		if len(params) > 0 {
-			owners, scanned, incomplete := signatureOwners(ctx, r, params, scan, &status)
-			scan -= scanned
-			nodes, err := signatureEvidence(ctx, r, types, owners, visited)
-			batch.Truncated = batch.Truncated || incomplete || err != nil
-			// Direct references at this depth have already won.
-			for _, edge := range types {
-				owner := owners[edge.From]
-				if _, seen := visited[owner]; owner == "" || seen {
+	}
+	if len(ids) == 0 {
+		w.status.Truncated = batch.Truncated || ctx.Err() != nil
+		w.current = nil
+		return nil
+	}
+	if kinds == nil {
+		var err error
+		kinds, err = graph.GetNodeKindsByIDsContext(ctx, r, ids)
+		if err != nil {
+			w.status.Truncated = true
+			return nil
+		}
+	}
+	// Compact the frontier in discovery order. Bindings stop, wiring
+	// and absent kind rows traverse only, ordinary consumers do both.
+	next := ids[:0]
+	var tier []Entry
+	var params []string
+	for _, id := range ids {
+		row, known := kinds[id]
+		c := candidates[id]
+		if IsImpactBinding(row.Kind) {
+			if row.Kind == graph.KindParam && c.hasType {
+				params = append(params, id)
+			}
+			continue
+		}
+		if _, seen := w.visited[id]; !seen {
+			next = append(next, id)
+		}
+		edge := c.first
+		if row.Kind == graph.KindFile && c.call != nil {
+			edge = c.call
+		}
+		w.visited[id] = row.Kind == graph.KindFile && c.call == nil
+		if known && TierNode(row.Kind, edge.Kind) {
+			tier = append(tier, impactEntry(id, edge))
+		}
+	}
+	if len(params) > 0 {
+		owners, scanned, incomplete := signatureOwners(ctx, r, params, w.scan, &w.status)
+		w.scan -= scanned
+		nodes, err := signatureEvidence(ctx, r, types, owners, w.visited)
+		batch.Truncated = batch.Truncated || incomplete || err != nil
+		// Direct references at this depth have already won.
+		for _, edge := range types {
+			owner := owners[edge.From]
+			if _, seen := w.visited[owner]; owner == "" || seen {
+				continue
+			}
+			if !semanticParameterType(edge) {
+				verdict := localParameterType(nodes[edge.From], nodes[owner], nodes[edge.To])
+				if verdict == typeExcluded {
 					continue
 				}
-				if !semanticParameterType(edge) {
-					verdict := localParameterType(nodes[edge.From], nodes[owner], nodes[edge.To])
-					if verdict == typeExcluded {
-						continue
+				if verdict != typeVerified || edge.Origin != graph.OriginASTInferred || edge.NameOnly || edge.Provisional {
+					if w.inferredDepth == nil {
+						w.inferredDepth = make(map[string]int)
 					}
-					if verdict != typeVerified || edge.Origin != graph.OriginASTInferred || edge.NameOnly || edge.Provisional {
-						if inferredDepth == nil {
-							inferredDepth = make(map[string]int)
-						}
-						if inferredDepth[owner] == 0 {
-							inferredDepth[owner] = depth
-						}
-						continue
+					if w.inferredDepth[owner] == 0 {
+						w.inferredDepth[owner] = depth
 					}
+					continue
 				}
-				visited[owner] = false
-				next = append(next, owner)
-				tier = append(tier, impactEntry(owner, edge))
 			}
+			w.visited[owner] = false
+			next = append(next, owner)
+			tier = append(tier, impactEntry(owner, edge))
 		}
-		if depth == 1 && batch.Truncated && len(current) > 1 && len(tier) > MaxImpactEntriesPerTier {
-			tier = sampleDirectCallers(tier, candidates)
-		}
-		if (len(tier) > 0 && !consume(depth, tier)) || batch.Truncated || ctx.Err() != nil {
-			status.Truncated = true
-			break
-		}
-		current = next
 	}
+	if depth == 1 && batch.Truncated && len(w.current) > 1 && len(tier) > MaxImpactEntriesPerTier {
+		tier = sampleDirectCallers(tier, candidates)
+	}
+	w.current = next
+	w.status.Truncated = batch.Truncated || ctx.Err() != nil
+	return tier
+}
+
+func (w *impactWalk) finish() Status {
 	// Reconcile before capping: a later real path takes its own depth and
 	// must not consume an inference slot or leave a spurious overflow.
-	for id, depth := range inferredDepth {
-		if _, seen := visited[id]; !seen {
-			status.Inferred[depth-1] = append(status.Inferred[depth-1], id)
+	for id, depth := range w.inferredDepth {
+		if _, seen := w.visited[id]; !seen {
+			w.status.Inferred[depth-1] = append(w.status.Inferred[depth-1], id)
 		}
 	}
-	for i, ids := range status.Inferred {
+	for i, ids := range w.status.Inferred {
 		slices.Sort(ids)
 		if len(ids) > MaxImpactEntriesPerTier {
-			status.Truncated = true
+			w.status.Truncated = true
 			// Don't retain the hub-sized backing array in Node.Meta.
-			status.Inferred[i] = slices.Clone(ids[:MaxImpactEntriesPerTier])
+			w.status.Inferred[i] = slices.Clone(ids[:MaxImpactEntriesPerTier])
 		}
 	}
-	return status
+	return w.status
 }
 
 func semanticParameterType(e *graph.Edge) bool {

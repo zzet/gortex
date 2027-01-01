@@ -262,6 +262,9 @@ func facadePublicCapabilitySchema(
 		putPath(facadePublicPath{container: "target", field: "file"}, facadeTargetProperties()["file"])
 	}
 	if spec.Facade == "change" {
+		if spec.Operation == "impact" {
+			putPath(facadePublicPath{container: "target", field: "files"}, impactFilesSchema())
+		}
 		if changeSelectorReaches(spec, "file", legacyProperties) {
 			file := facadePublicPath{container: "target", field: "file"}
 			putPath(file, facadeTargetProperties()["file"])

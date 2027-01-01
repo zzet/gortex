@@ -936,6 +936,17 @@ func (s *Server) captureToolFreshness(ctx context.Context) context.Context {
 	return context.WithValue(ctx, toolFreshnessSnapshotKey{}, toolFreshnessSnapshot{receipts: receipts, paths: paths, startup: startup})
 }
 
+// After file expansion include paths even when they have no symbol IDs yet.
+// A file awaiting its first publication is part of the same relations scope.
+func loweredFreshnessTargets(ctx context.Context, name string, req mcp.CallToolRequest) (string, []string, []string) {
+	if name == "explain_change_impact" {
+		if batch := impactFilesFromContext(ctx); batch != nil {
+			return "relations", slices.Clone(batch.ids), batch.paths
+		}
+	}
+	return freshnessTargets(name, req)
+}
+
 func freshnessTargets(name string, req mcp.CallToolRequest) (scope string, ids, files []string) {
 	if file := targetRepoFileRaw(name, req); file != "" {
 		switch name {
@@ -1027,7 +1038,7 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 			return nil, annotateProjectionReadRefusal(projectionReadDecoration, projectionOwnerLive, err)
 		}
 	}
-	scope, ids, files := freshnessTargets(name, req)
+	scope, ids, files := loweredFreshnessTargets(ctx, name, req)
 	var diskFile string
 	if name == "read_file" && res != nil && !res.IsError {
 		if file, ok := ctx.Value(diskReadFileKey{}).(*string); ok {
@@ -1381,7 +1392,10 @@ func (s *Server) captureExplicitFreshness(ctx context.Context, req mcp.CallToolR
 type toolFreshnessBudgetKey struct{}
 
 type toolFreshnessBudget struct {
-	cap          int
+	cap int
+	// The reservation can grow on retry when a larger budget allows
+	// the full label instead of the compact one.
+	retryReserve int
 	source       budgetSource
 	sourceVal    int
 	textLineMode bool
@@ -1455,7 +1469,7 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 		return ctx, req
 	}
 	origSource, origVal := resolveBudgetSource(req)
-	scope, ids, files := freshnessTargets(name, req)
+	scope, ids, files := loweredFreshnessTargets(ctx, name, req)
 	if scope == "" && !isTextRead {
 		return ctx, req
 	}
@@ -1472,7 +1486,7 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 			label = s.explicitFreshness(ctx, req, label, explicitFreshnessIDs(name, req, ids), files)
 		}
 	}
-	var reserve int
+	var reserve, fullReserve int
 	if isTextRead {
 		seenLines := make(map[string]struct{}, 2)
 		lineReserve := 0
@@ -1516,12 +1530,13 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 			label.apply(compactFields)
 			delete(compactFields, "pending_files")
 			compactEncoded, _ := json.Marshal(compactFields)
-			reserve = min(lineReserve+len(compactEncoded)+32, maxReserve)
+			fullReserve = lineReserve + len(compactEncoded) + 32
+			reserve = min(fullReserve, maxReserve)
 		default:
 			fullFields := make(map[string]any)
 			label.apply(fullFields)
 			fullEncoded, _ := json.Marshal(fullFields)
-			fullReserve := lineReserve + 2*len(fullEncoded) + 64
+			fullReserve = lineReserve + 2*len(fullEncoded) + 64
 			if fullReserve <= maxReserve {
 				reserve = fullReserve
 			} else {
@@ -1535,6 +1550,7 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 	req = withMaxBytes(req, max(1, budget-reserve))
 	return context.WithValue(ctx, toolFreshnessBudgetKey{}, toolFreshnessBudget{
 		cap:          budget,
+		retryReserve: max(fullReserve, reserve),
 		source:       origSource,
 		sourceVal:    origVal,
 		textLineMode: isTextRead,
@@ -1847,6 +1863,10 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 	body, ok := singleTextContent(res)
 	if !ok || budget <= 0 || len(body) <= budget {
 		return res
+	}
+	if impactFilesFromContext(ctx) != nil && !res.IsError {
+		// A late freshness label cannot be paid for by dropping file verdicts.
+		return responseBudgetError(len(body), budget)
 	}
 	var fields map[string]any
 	if json.Unmarshal([]byte(body), &fields) == nil && fields != nil {
@@ -2200,7 +2220,7 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 	}); !ok {
 		return nil
 	}
-	scope, ids, files := freshnessTargets(name, req)
+	scope, ids, files := loweredFreshnessTargets(ctx, name, req)
 	if scope == "" {
 		return nil
 	}

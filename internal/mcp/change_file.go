@@ -190,11 +190,7 @@ type fileSymbols struct {
 	Partial bool
 }
 
-// fileSymbolIDs resolves a file selector to the localizable definitions indexed
-// in that file, within the session scope. change.impact/guards/tests and
-// read.symbols share this resolution so both list the same symbol inventory. A
-// file_not_indexed refusal still returns the path and why it has no symbols.
-func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.CallToolResult) {
+func (s *Server) resolveChangeFile(ctx context.Context, raw any) (string, error) {
 	file, err := changeFilePath(raw)
 	if err == nil {
 		view := requestViewPathRoot(ctx)
@@ -214,48 +210,69 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 			file = analysis.GraphKey(view.repoPrefix, file, analysis.RepoRelativePath)
 		}
 	}
+	return file, err
+}
+
+// fileSymbolIDs resolves a file selector to the localizable definitions indexed
+// in that file, within the session scope. change.impact/guards/tests and
+// read.symbols share this resolution so both list the same symbol inventory. A
+// file_not_indexed refusal still returns the path and why it has no symbols.
+func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.CallToolResult) {
+	file, err := s.resolveChangeFile(ctx, raw)
 	if err != nil {
 		return fileSymbols{}, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeInvalidArgument, Message: err.Error(), Data: map[string]any{"field": "target.file"},
 		})
 	}
+	reader := s.readerFor(ctx)
+	var nodes []*graph.Node
+	if reader != nil {
+		nodes = reader.GetFileNodes(file)
+	}
+	selected := s.indexedFileSymbols(ctx, file, nodes)
+	if len(selected.IDs) > 0 {
+		return selected, nil
+	}
+	state := selected.State
+	message := fmt.Sprintf("no indexed symbols found for file %q", file)
+	data := map[string]any{"file": file}
+	if state != "" {
+		data["file_state"] = state
+		message += unindexedFileReason[state]
+	}
+	if reader != nil && (state == fileStateUnindexed || state == fileStateNoSymbols) && filepath.Base(file) == "Cargo.lock" {
+		manifest := strings.TrimSuffix(file, ".lock") + ".toml"
+		for _, n := range reader.GetFileNodes(manifest) {
+			if n != nil && exploreLocalizableKind(n.Kind) && s.nodeInSessionScope(ctx, n) {
+				data["suggestion"] = fmt.Sprintf("The sibling manifest %q has indexed definitions. Check resolved versions separately in the lockfile.", manifest)
+				break
+			}
+		}
+	}
+	return selected, NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeFileNotIndexed, Message: message, Data: data,
+	})
+}
+
+func (s *Server) indexedFileSymbols(ctx context.Context, file string, nodes []*graph.Node) fileSymbols {
 	var ids []string
 	var partial bool
-	reader := s.readerFor(ctx)
-	if reader != nil {
-		for _, node := range reader.GetFileNodes(file) {
-			if node != nil && node.Kind == graph.KindFile && node.Meta["rust_verus_incomplete"] == true && s.nodeInSessionScope(ctx, node) {
-				partial = true
-			}
-			if node == nil || graph.IsRustAttribute(node) || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
-				continue
-			}
-			ids = append(ids, node.ID)
+	for _, node := range nodes {
+		if node != nil && node.Kind == graph.KindFile && node.Meta["rust_verus_incomplete"] == true && s.nodeInSessionScope(ctx, node) {
+			partial = true
 		}
+		if node == nil || graph.IsRustAttribute(node) || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
+			continue
+		}
+		ids = append(ids, node.ID)
 	}
+
+	selected := fileSymbols{File: file, IDs: ids, Partial: partial}
 	if len(ids) == 0 {
-		message := fmt.Sprintf("no indexed symbols found for file %q", file)
-		data := map[string]any{"file": file}
-		state := s.unindexedFileState(ctx, file)
-		if state != "" {
-			data["file_state"] = state
-			message += unindexedFileReason[state]
-		}
-		if reader != nil && (state == fileStateUnindexed || state == fileStateNoSymbols) && filepath.Base(file) == "Cargo.lock" {
-			manifest := strings.TrimSuffix(file, ".lock") + ".toml"
-			for _, n := range reader.GetFileNodes(manifest) {
-				if n != nil && exploreLocalizableKind(n.Kind) && s.nodeInSessionScope(ctx, n) {
-					data["suggestion"] = fmt.Sprintf("The sibling manifest %q has indexed definitions. Check resolved versions separately in the lockfile.", manifest)
-					break
-				}
-			}
-		}
-		return fileSymbols{File: file, State: state, Partial: partial}, NewStructuredErrorResult(StructuredError{
-			ErrorCode: ErrCodeFileNotIndexed, Message: message, Data: data,
-		})
+		selected.State = s.unindexedFileState(ctx, file, nodes)
 	}
 	sort.Strings(ids)
-	return fileSymbols{File: file, IDs: ids, Partial: partial}, nil
+	return selected
 }
 
 // Why a file selector found no definitions.
@@ -277,7 +294,7 @@ var unindexedFileReason = map[string]string{
 // claim about the working copy this request reads, so a committed tree, an
 // unresolvable path, and a repository outside the session get no state. A
 // missing file that HEAD still holds was deleted, not planned.
-func (s *Server) unindexedFileState(ctx context.Context, file string) string {
+func (s *Server) unindexedFileState(ctx context.Context, file string, nodes []*graph.Node) string {
 	if requestReadsCommittedTree(ctx) {
 		return ""
 	}
@@ -286,16 +303,13 @@ func (s *Server) unindexedFileState(ctx context.Context, file string) string {
 			return ""
 		}
 	}
-	if reader := s.readerFor(ctx); reader != nil {
-		nodes := reader.GetFileNodes(file)
-		for _, node := range nodes {
-			if node != nil && !s.nodeInSessionScope(ctx, node) {
-				return ""
-			}
+	for _, node := range nodes {
+		if node != nil && !s.nodeInSessionScope(ctx, node) {
+			return ""
 		}
-		if len(nodes) > 0 {
-			return fileStateNoSymbols
-		}
+	}
+	if len(nodes) > 0 {
+		return fileStateNoSymbols
 	}
 	abs, _, err := s.resolveFilePath(ctx, file)
 	if err != nil {
