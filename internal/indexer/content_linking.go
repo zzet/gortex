@@ -445,7 +445,7 @@ func contentLinkPriorNames(prior []string) []string {
 //   - Saved content documents: their chunks are rescanned against every
 //     same-named symbol in the workspace scope (names harvested from the
 //     new text), so edited mentions drop and add correctly.
-//   - Names whose declaration set changed: what the saved files declare
+//   - Names whose declaration set changed: what definitionFiles declare
 //     now, plus what they declared before the save (priorNames, the
 //     receipt's evicted names). Existing links to those names survive
 //     only when a rescan of the chunk against the FULL same-name
@@ -460,7 +460,7 @@ func contentLinkPriorNames(prior []string) []string {
 // cross-repo parallels are materialised for the new edges. Returns the
 // number of links changed (removed and added, parallels included) and
 // the touched files, for topology accounting by the caller.
-func (idx *Indexer) relinkContentToFiles(graphPaths []string, priorNames []string) (int, []string) {
+func (idx *Indexer) relinkContentToFiles(graphPaths, definitionFiles, priorNames []string) (int, []string) {
 	if idx == nil || len(graphPaths) == 0 {
 		return 0, nil
 	}
@@ -486,8 +486,10 @@ func (idx *Indexer) relinkContentToFiles(graphPaths []string, priorNames []strin
 
 	// Names whose declaration set this save may have changed: what the
 	// saved files declare now, plus what they declared before the save.
+	// graphPaths also has the files whose calls end in a saved one; what
+	// those declare is as it was.
 	affected := make(map[string]bool)
-	for name := range artifacts.SymbolInfosForFiles(g, graphPaths) {
+	for name := range artifacts.SymbolInfosForFiles(g, definitionFiles) {
 		affected[name] = true
 	}
 	for _, name := range contentLinkPriorNames(priorNames) {

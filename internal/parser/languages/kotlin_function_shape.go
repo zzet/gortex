@@ -354,5 +354,6 @@ func emitKotlinFunctionShape(ownerID string, funcNode *sitter.Node, src []byte, 
 		return
 	}
 	emitKotlinParamShape(ownerID, funcNode, src, filePath, declLine, result)
+	stampKotlinLambdaParams(ownerID, funcNode, src, filePath, result)
 	emitKotlinReturnEdges(ownerID, funcNode, src, filePath, declLine, result)
 }

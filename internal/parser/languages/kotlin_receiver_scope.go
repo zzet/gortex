@@ -26,6 +26,11 @@ type kotlinScope struct {
 	members, closed bool
 	// inLambda is true inside a lambda, which can have a receiver of its own.
 	inLambda bool
+	// lambda is set on the scope of a lambda. It has no callee for one that isn't
+	// passed directly, and for an object expression or anonymous function.
+	lambda *kotlinLambdaUse
+	// function marks the scope of a function declaration.
+	function bool
 }
 
 // kotlinVar is a declared name. typ is "" when the declaration has no type
@@ -42,11 +47,11 @@ type kotlinVar struct {
 // with Parent makes tree-sitter search down from the root at every step.
 func collectKotlinCallScopes(root *sitter.Node, src []byte) map[uintptr]*kotlinScope {
 	calls := map[uintptr]*kotlinScope{}
-	root.WithScratch(func() { walkKotlinScopes(root, nil, src, calls) })
+	root.WithScratch(func() { walkKotlinScopes(root, nil, src, calls, map[uintptr]kotlinLambdaUse{}) })
 	return calls
 }
 
-func walkKotlinScopes(n *sitter.Node, s *kotlinScope, src []byte, calls map[uintptr]*kotlinScope) {
+func walkKotlinScopes(n *sitter.Node, s *kotlinScope, src []byte, calls map[uintptr]*kotlinScope, lambdas map[uintptr]kotlinLambdaUse) {
 	if n.NamedChildCount() == 0 {
 		return
 	}
@@ -54,6 +59,7 @@ func walkKotlinScopes(n *sitter.Node, s *kotlinScope, src []byte, calls map[uint
 	switch typ {
 	case "call_expression":
 		calls[n.Id()] = s
+		kotlinLambdaUses(n, src, s, lambdas)
 	case "statements":
 		s = s.nest()
 		s.declareProperties(n, true, src)
@@ -69,11 +75,16 @@ func walkKotlinScopes(n *sitter.Node, s *kotlinScope, src []byte, calls map[uint
 		s = s.nest()
 		s.extends = ""
 		s.inLambda = true
+		use := lambdas[n.Id()]
+		s.lambda = &use
 	case "function_declaration", "anonymous_function", "secondary_constructor":
 		s = s.nest()
 		s.extends = ""
 		s.typeParams = kotlinTypeParams(n, src)
 		s.declareParameters(n, src)
+		if s.function = typ != "anonymous_function"; !s.function {
+			s.lambda = &kotlinLambdaUse{}
+		}
 		if recv := firstChildOfType(n, "receiver_type"); recv != nil && typ == "function_declaration" {
 			s.extends = s.typeOf(recv, src)
 		}
@@ -109,9 +120,9 @@ func walkKotlinScopes(n *sitter.Node, s *kotlinScope, src []byte, calls map[uint
 	}
 	for c := range n.NamedChildren() {
 		if kotlinRunsInConstructor(typ, c.Type()) {
-			walkKotlinScopes(c, init, src, calls)
+			walkKotlinScopes(c, init, src, calls, lambdas)
 		} else {
-			walkKotlinScopes(c, s, src, calls)
+			walkKotlinScopes(c, s, src, calls, lambdas)
 		}
 	}
 }

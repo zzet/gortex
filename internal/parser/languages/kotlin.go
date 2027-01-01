@@ -275,6 +275,8 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		})
 	}
 
+	emitKotlinFunctionAliases(root, src, filePath, fileID, result, seen)
+
 	funcRanges := buildFuncRanges(result)
 	// Companion-object properties (`companion object { const val NAME; val x }`)
 	// are statically accessible on the enclosing TYPE (`Foo.NAME`). Emit
@@ -308,6 +310,19 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	lambdaScopes := collectKotlinLambdaScopes(root, src)
 	callScopes := collectKotlinCallScopes(root, src)
 	funcOwners := kotlinFuncOwners(result)
+	stampKotlinImportedTypes(result, imports)
+	importedNames := map[string][]*graph.Node{} // the functions of the file with the name of an import
+	types := map[string]*graph.Node{}
+	for _, n := range result.Nodes {
+		switch n.Kind {
+		case graph.KindFunction, graph.KindMethod:
+			if imports[n.Name] != nil {
+				importedNames[n.Name] = append(importedNames[n.Name], n)
+			}
+		case graph.KindType, graph.KindInterface:
+			types[n.Name] = n
+		}
+	}
 
 	// Variable / property annotations (`val x: T` / `var x: T`) reference
 	// type T. Attribute each EdgeTypedAs to the enclosing function (so a
@@ -321,6 +336,44 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			ownerID = fileID
 		}
 		emitKotlinTypeUseEdges(ownerID, tu.typeText, filePath, tu.line, result)
+	}
+
+	// envFor is the type env for a receiver expression in scope.
+	envFor := func(scope *kotlinScope, receiver string, at uint32) typeEnv {
+		head := kotlinReceiverHead(receiver)
+		// `x().go()` calls a function x, whatever variables are in scope.
+		if !baseIsCall(receiver, head) {
+			if v, ok := scope.lookup(head, at); ok && !v.inEnv {
+				return typeEnv{head: v.typ}
+			}
+		}
+		return tenv
+	}
+	// typeOn is the type of what a function with a lambda is called on.
+	typeOn := func(use kotlinLambdaUse) string {
+		receiver := strings.TrimSuffix(use.on, "?")
+		if kotlinReceiverIsLambdaParam(lambdaScopes, receiver, use.line) {
+			return graph.KotlinUnknownReceiver
+		}
+		env := envFor(use.scope, receiver, use.at)
+		typ := env[receiver]
+		if head := kotlinReceiverHead(receiver); typ == "" {
+			switch {
+			case typeNames[receiver]:
+				typ = receiver
+			case isKotlinTypeName(head) && strings.HasPrefix(receiver, head+"(") && strings.Index(receiver, ")") == len(receiver)-1:
+				typ = head // a constructor call
+			case strings.ContainsAny(receiver, ".("):
+				typ = resolveChainType(receiver, env, result)
+			}
+		}
+		if typ == "" || strings.ContainsAny(typ, " \n") {
+			return graph.KotlinUnknownReceiver
+		}
+		return typ
+	}
+	describeLambda := func(use kotlinLambdaUse) graph.KotlinLambda {
+		return describeKotlinLambda(use, imports, typeOn)
 	}
 
 	for _, c := range calls {
@@ -343,14 +396,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		}
 		scope, at := callScopes[c.callNode.Id()], c.callNode.StartByte()
 		if c.isMember && !kotlinReceiverIsLambdaParam(lambdaScopes, c.receiver, c.line) {
-			env := tenv
-			head := kotlinReceiverHead(c.receiver)
-			// `x().go()` calls a function x, whatever variables are in scope.
-			if !baseIsCall(c.receiver, head) {
-				if v, ok := scope.lookup(head, at); ok && !v.inEnv {
-					env = typeEnv{head: v.typ}
-				}
-			}
+			env := envFor(scope, c.receiver, at)
 			switch {
 			case env[c.receiver] != "":
 				edge.Meta = map[string]any{"receiver_type": env[c.receiver]}
@@ -367,7 +413,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				edge.Meta = map[string]any{"receiver_type": recv}
 			}
 			// A function of the file or a variable can hide the import.
-			_, declared := funcOwners[c.name]
+			declared := kotlinFunctionHidesImport(imports[c.name], importedNames[c.name], types, c.line)
 			_, variable := scope.lookup(c.name, at)
 			if paths := imports[c.name]; len(paths) > 0 && !declared && !variable {
 				if len(paths) == 1 {
@@ -382,6 +428,16 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				if scope != nil && scope.inLambda {
 					edge.Meta["kotlin_lambda"] = true
 				}
+			}
+			if lambdas := scope.lambdasAround(describeLambda); len(lambdas) > 0 && !variable {
+				for i := range lambdas {
+					lambdas[i].On = kotlinImportedType(lambdas[i].On, imports)
+					lambdas[i].Receiver = kotlinImportedType(lambdas[i].Receiver, imports)
+				}
+				if edge.Meta == nil {
+					edge.Meta = map[string]any{}
+				}
+				edge.Meta[graph.MetaKotlinLambdas] = graph.EncodeKotlinLambdas(lambdas)
 			}
 		}
 		result.Edges = append(result.Edges, edge)

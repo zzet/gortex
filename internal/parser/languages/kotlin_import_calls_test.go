@@ -26,6 +26,7 @@ func TestKotlinExtractor_CallsCarryTheirImport(t *testing.T) {
 		{"call on a value", "fun m() { x.go() }", "go", nil, nil},
 		{"parameter hides the import", "fun m(go: () -> Unit) { go() }", "go", nil, nil},
 		{"function of the file hides the import", "class A {\n    fun go() {}\n    fun m() { go() }\n}", "go", nil, nil},
+		{"member of another class", "class A { fun go() {} }\n\nfun m() { go() }", "go", "lib.go", nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

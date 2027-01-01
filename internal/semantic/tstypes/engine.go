@@ -1552,6 +1552,9 @@ func (a *applier) applyCall(idx *fileIndex, cf callFact, res *semantic.EnrichRes
 	if caller == nil {
 		return
 	}
+	if nodeIsExtension(target) && typeNode.Meta[graph.MetaKotlinLambdaParams] != nil && !kotlinExtensionInScope(target, caller, idx.imports[cf.method]) {
+		return
+	}
 	strategy, confidence := strategyDirect, astConfidence
 	if inferred {
 		// The receiver type was derived through a chained return-type

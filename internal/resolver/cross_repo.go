@@ -3010,7 +3010,7 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	}
 
 	callerRepo := cr.callerRepoPrefix(e)
-	if named, ok := kotlinImportedCandidates(e, candidates); ok {
+	if named, ok := kotlinImportedCandidates(e, candidates, e.Meta["kotlin_lambda"] == true); ok {
 		// The main resolver has decided about the caller's own repository. It
 		// leaves a call open that may mean a member of the caller's class.
 		if len(named) == 0 || slices.ContainsFunc(named, func(c *graph.Node) bool { return c.RepoPrefix == callerRepo }) ||

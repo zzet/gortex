@@ -622,7 +622,7 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 		// links (and their cross-repo parallels) for the saved files:
 		// re-mint what eviction took and what the new declaration sets
 		// restore, drop what they make ambiguous.
-		if _, touched := idx.relinkContentToFiles(appendUniqueSorted(work.receipt.DefinitionFiles, work.receipt.ChangedFiles...), work.receipt.EvictedNames); len(touched) > 0 {
+		if _, touched := idx.relinkContentToFiles(appendUniqueSorted(work.receipt.DefinitionFiles, work.receipt.ChangedFiles...), work.receipt.DefinitionFiles, work.receipt.EvictedNames); len(touched) > 0 {
 			topology.add(true, touched)
 		}
 	}

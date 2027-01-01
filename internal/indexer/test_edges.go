@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"maps"
 	"path/filepath"
 	"strings"
 
@@ -361,11 +362,25 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 		return localTests[id] || isStampedTest(targetNodes[id])
 	}
 
+	type testedAt struct {
+		to, file, origin string
+		line             int
+	}
 	seenEdges := make(map[string]bool)
 	edges := make([]*graph.Edge, 0)
+	stale := make([]string, 0)
 	for _, source := range sourceIDs {
+		stored, wanted := make(map[testedAt]bool), make(map[testedAt]bool)
+		first := len(edges)
 		for _, edge := range sourceAdjacency[source] {
-			if edge == nil || edge.Kind != graph.EdgeCalls {
+			if edge == nil {
+				continue
+			}
+			if edge.Kind == graph.EdgeTests {
+				stored[testedAt{edge.To, edge.FilePath, edge.Origin, edge.Line}] = true
+				continue
+			}
+			if edge.Kind != graph.EdgeCalls {
 				continue
 			}
 			target := testedTarget(edge)
@@ -378,14 +393,25 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 				continue
 			}
 			seenEdges[key] = true
+			wanted[testedAt{target, edge.FilePath, graph.OriginASTInferred, edge.Line}] = true
 			edges = append(edges, &graph.Edge{
 				From: edge.From, To: target, Kind: graph.EdgeTests,
 				FilePath: edge.FilePath, Line: edge.Line, Origin: graph.OriginASTInferred,
 			})
 		}
+		if maps.Equal(stored, wanted) {
+			// Most saves change no call of the tests that call the file, which can be
+			// hundreds.
+			edges = edges[:first]
+			continue
+		}
+		stale = append(stale, source)
+	}
+	if len(stale) == 0 {
+		return markedTests, 0, publishTestProjectionLocked(g, changedNodes, nil, localNodes)
 	}
 	_, supported, err := graph.EvictEdgesFromSourcesByKindsBackground(
-		g, sourceIDs, []graph.EdgeKind{graph.EdgeTests},
+		g, stale, []graph.EdgeKind{graph.EdgeTests},
 	)
 	if err != nil || !supported {
 		g.AddBatch(changedNodes, nil)

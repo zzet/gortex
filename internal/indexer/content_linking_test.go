@@ -202,7 +202,7 @@ func TestRelinkContentToFiles_SkipsWorkWithoutDocuments(t *testing.T) {
 	}, nil)
 
 	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
-	idx.relinkContentToFiles([]string{"main.go"}, nil)
+	idx.relinkContentToFiles([]string{"main.go"}, []string{"main.go"}, nil)
 
 	require.Zero(t, g.fileNodesCalls, "no content documents: saved-file nodes must not even be read")
 }
@@ -244,11 +244,38 @@ func TestRelinkContentToFiles_RespectsExistingBudget(t *testing.T) {
 	// contentLinkEdgeBudget floors at 2000: 2000 existing content links
 	// exhaust it entirely.
 	g := fixture(2000)
-	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"}, nil)
+	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"}, []string{"main.go"}, nil)
 	require.Zero(t, specLinks(g), "exhausted budget: relink must add nothing")
 
 	// One edge of budget remains: at most one of the two candidate links.
 	g = fixture(1999)
-	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"}, nil)
+	New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop()).relinkContentToFiles([]string{"main.go"}, []string{"main.go"}, nil)
 	require.Equal(t, 1, specLinks(g), "one remaining budget edge: relink adds at most one new link")
+}
+
+// A save also touches the files whose calls end in the saved one. Their names keep
+// their declarations, so the documents aren't searched for them.
+func TestRelinkContentToFiles_LooksUpOnlySavedNames(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "main.go::ProcessOrder", Kind: graph.KindFunction, Name: "ProcessOrder", FilePath: "main.go"},
+		{ID: "caller.go::SecondSymbol", Kind: graph.KindFunction, Name: "SecondSymbol", FilePath: "caller.go"},
+		{ID: "spec.txt::doc:0", Kind: graph.KindDoc, FilePath: "spec.txt",
+			Meta: map[string]any{"data_class": "content", "section_text": "ProcessOrder and SecondSymbol cooperate."}},
+	}, nil)
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	links := func() (targets []string) {
+		for edge := range g.EdgesByKind(graph.EdgeMotivates) {
+			targets = append(targets, edge.To)
+		}
+		sort.Strings(targets)
+		return targets
+	}
+
+	idx.relinkContentToFiles([]string{"caller.go", "main.go"}, []string{"main.go"}, nil)
+	require.Equal(t, []string{"main.go::ProcessOrder"}, links())
+
+	// A saved document is read again for every name.
+	idx.relinkContentToFiles([]string{"spec.txt"}, nil, nil)
+	require.Equal(t, []string{"caller.go::SecondSymbol", "main.go::ProcessOrder"}, links())
 }

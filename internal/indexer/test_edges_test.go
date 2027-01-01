@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -431,6 +432,61 @@ func TestMarkTestSymbolsAndEmitEdgesScoped_NamesFunctionsOfOtherModules(t *testi
 		}
 		require.ElementsMatch(t, want, got, "changed files: %v", files)
 	}
+}
+
+type evictedTestSources struct {
+	*graph.Graph
+	sources []string
+}
+
+func (g *evictedTestSources) EvictEdgesFromSourcesByKinds(ctx context.Context, sourceIDs []string, kinds []graph.EdgeKind) (int, error) {
+	g.sources = append(g.sources, sourceIDs...)
+	return g.Graph.EvictEdgesFromSourcesByKinds(ctx, sourceIDs, kinds)
+}
+
+// Saving a file goes over every test that calls it. Only a test whose calls
+// differ from its test edges is written again.
+func TestMarkTestSymbolsAndEmitEdgesScoped_WritesOnlyChangedTests(t *testing.T) {
+	g := &evictedTestSources{Graph: graph.New()}
+	files := []string{"a_test.go", "b_test.go"}
+	g.AddNode(&graph.Node{ID: "foo.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "foo.go", Language: "go"})
+	g.AddNode(&graph.Node{ID: "foo.go::Bar", Kind: graph.KindFunction, Name: "Bar", FilePath: "foo.go", Language: "go"})
+	for _, file := range files {
+		g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, Name: file, FilePath: file, Language: "go"})
+		g.AddNode(&graph.Node{ID: file + "::TestFoo", Kind: graph.KindFunction, Name: "TestFoo", FilePath: file, Language: "go"})
+		g.AddEdge(&graph.Edge{From: file + "::TestFoo", To: "foo.go::Foo", Kind: graph.EdgeCalls, FilePath: file, Line: 10})
+	}
+	save := func() []string {
+		g.sources = nil
+		markTestSymbolsAndEmitEdgesScoped(g, nil, files...)
+		return g.sources
+	}
+	tested := func(file string) (rows []string) {
+		for _, e := range g.GetOutEdges(file + "::TestFoo") {
+			if e.Kind == graph.EdgeTests {
+				rows = append(rows, fmt.Sprintf("%s:%d", e.To, e.Line))
+			}
+		}
+		return rows
+	}
+
+	save()
+	require.Equal(t, []string{"foo.go::Foo:10"}, tested("a_test.go"))
+	require.Empty(t, save(), "no call changed")
+
+	g.AddEdge(&graph.Edge{From: "b_test.go::TestFoo", To: "foo.go::Bar", Kind: graph.EdgeCalls, FilePath: "b_test.go", Line: 11})
+	require.Equal(t, []string{"b_test.go::TestFoo"}, save())
+	require.ElementsMatch(t, []string{"foo.go::Foo:10", "foo.go::Bar:11"}, tested("b_test.go"))
+
+	g.RemoveEdge("a_test.go::TestFoo", "foo.go::Foo", graph.EdgeCalls)
+	require.Equal(t, []string{"a_test.go::TestFoo"}, save())
+	require.Empty(t, tested("a_test.go"))
+
+	// The same call on another line.
+	g.RemoveEdge("b_test.go::TestFoo", "foo.go::Bar", graph.EdgeCalls)
+	g.AddEdge(&graph.Edge{From: "b_test.go::TestFoo", To: "foo.go::Bar", Kind: graph.EdgeCalls, FilePath: "b_test.go", Line: 12})
+	require.Equal(t, []string{"b_test.go::TestFoo"}, save())
+	require.ElementsMatch(t, []string{"foo.go::Foo:10", "foo.go::Bar:12"}, tested("b_test.go"))
 }
 
 // The rebind sibling of the declaration-only test below: the subject moved

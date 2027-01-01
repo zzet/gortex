@@ -1044,3 +1044,15 @@ func kotlinLambdaParam(lambda *sitter.Node, src []byte) string {
 	}
 	return kotlinSimpleIdent(only, src)
 }
+
+// kotlinExtensionInScope reports whether caller sees an extension for an alias of a
+// function type. imported is the path that its file imports under the name. The
+// receiver of a lambda around the call can declare an extension for the alias too,
+// which isn't indexed as one, so the name alone doesn't tell.
+func kotlinExtensionInScope(ext, caller *graph.Node, imported string) bool {
+	pkg, _ := ext.Meta["scope_pkg"].(string)
+	if from, _ := caller.Meta["scope_pkg"].(string); from == pkg {
+		return true
+	}
+	return imported == strings.ReplaceAll(pkg, ".", "/")+"/"+ext.Name
+}
