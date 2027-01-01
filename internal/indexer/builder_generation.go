@@ -2471,6 +2471,9 @@ func (p *builderPathPayload) semanticCarryOver(
 			}
 			if builderEdgeEquivalentBelow(edge, below, changed, p.survivors) {
 				taken[i], found = true, true
+				if p.goLeft.staleFrom(below, carriedEdges) {
+					break // the pass's own link stands, unconfirmed
+				}
 				replaced = append(replaced, edge)
 				added = append(added, below)
 				break
@@ -2721,7 +2724,7 @@ func (p *builderPathPayload) matchesBase(
 		for _, edge := range leftover {
 			found := false
 			for i, candidate := range candidates.forEdge(edge) {
-				if !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
+				if !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) || p.goLeft.staleFrom(candidate, carriedEdges) {
 					continue
 				}
 				matched[i], found = true, true

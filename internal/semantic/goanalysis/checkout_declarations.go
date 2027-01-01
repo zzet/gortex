@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"maps"
 	"path"
 	"path/filepath"
 	"sort"
@@ -59,24 +60,9 @@ func mapCheckoutContextDeclarations(
 	if reader == nil || fset == nil {
 		return 0
 	}
-	modulePath := ""
-	for _, pkg := range pkgs {
-		if pkg == nil {
-			continue
-		}
-		if modulePath == "" && pkg.Module != nil && pkg.Module.Main {
-			modulePath = pkg.Module.Path
-		}
-	}
-	if modulePath == "" {
+	owned := checkoutOwnedPackages(pkgs, nested)
+	if owned == nil {
 		return 0
-	}
-	owned := func(importPath string) bool {
-		return mainModulePackage(importPath, modulePath) || nested.ownsPackage(importPath)
-	}
-	type pendingDeclaration struct {
-		obj types.Object
-		pos token.Position
 	}
 	byPath := make(map[string][]pendingDeclaration)
 	seen := make(map[types.Object]struct{})
@@ -126,8 +112,85 @@ func mapCheckoutContextDeclarations(
 			byPath[graphPath] = append(byPath[graphPath], pendingDeclaration{obj: obj, pos: pos})
 		}
 	}
+	return len(mapPendingDeclarations(byPath, reader, objToNode))
+}
+
+// pendingDeclaration is an object whose node the layer below serves.
+type pendingDeclaration struct {
+	obj types.Object
+	pos token.Position
+}
+
+// checkoutOwnedPackages returns the test for a package that the pass maps: one
+// of the main module or of an in-repo replace target. nil without a main module.
+func checkoutOwnedPackages(pkgs []*packages.Package, nested nestedBuildModules) func(importPath string) bool {
+	for _, pkg := range pkgs {
+		if pkg != nil && pkg.Module != nil && pkg.Module.Main && pkg.Module.Path != "" {
+			modulePath := pkg.Module.Path
+			return func(importPath string) bool {
+				return mainModulePackage(importPath, modulePath) || nested.ownsPackage(importPath)
+			}
+		}
+	}
+	return nil
+}
+
+// withContextInterfaces returns the two maps with the interfaces added that the
+// load holds in files the handle doesn't carry. A go.mod or go.work edit can
+// move a re-derived type to another module's copy of an interface. No use names
+// that interface, and the layer below links the type to the old copy.
+func withContextInterfaces(
+	pkgs []*packages.Package,
+	fset *token.FileSet,
+	paths *graphPaths,
+	handleFiles map[string]struct{},
+	objToNode map[types.Object]string,
+	nodesByID map[string]*graph.Node,
+	reader semantic.CheckoutDeclarationReader,
+	nested nestedBuildModules,
+) (map[types.Object]string, map[string]*graph.Node) {
+	owned := checkoutOwnedPackages(pkgs, nested)
+	if owned == nil || fset == nil {
+		return objToNode, nodesByID
+	}
+	byPath := make(map[string][]pendingDeclaration)
+	for _, pkg := range pkgs {
+		if pkg == nil || pkg.Types == nil || !owned(pkg.Types.Path()) {
+			continue
+		}
+		scope := pkg.Types.Scope()
+		for _, name := range scope.Names() {
+			obj, isType := scope.Lookup(name).(*types.TypeName)
+			if !isType || !types.IsInterface(obj.Type()) {
+				continue
+			}
+			if _, mapped := objToNode[obj]; mapped {
+				continue
+			}
+			pos, relPath := paths.relOfPos(fset, obj.Pos())
+			if relPath == "" || pos.Line <= 0 || !strings.HasSuffix(relPath, ".go") || excludedFromModuleLoad(relPath) {
+				continue
+			}
+			graphPath := scopedGraphPath(paths.repoPrefix, relPath)
+			if _, onHandle := handleFiles[normalizeRelPath(graphPath)]; !onHandle {
+				byPath[graphPath] = append(byPath[graphPath], pendingDeclaration{obj: obj, pos: pos})
+			}
+		}
+	}
+	objects, nodes := maps.Clone(objToNode), maps.Clone(nodesByID)
+	for _, node := range mapPendingDeclarations(byPath, reader, objects) {
+		nodes[node.ID] = node
+	}
+	return objects, nodes
+}
+
+// mapPendingDeclarations adds the objects that the layer below has a node for
+// and returns those nodes, one per object.
+func mapPendingDeclarations(
+	byPath map[string][]pendingDeclaration, reader semantic.CheckoutDeclarationReader, objToNode map[types.Object]string,
+) []*graph.Node {
 	if len(byPath) == 0 {
-		return 0
+		return nil
 	}
 	files := make([]string, 0, len(byPath))
 	for graphPath := range byPath {
@@ -135,7 +198,7 @@ func mapCheckoutContextDeclarations(
 	}
 	sort.Strings(files)
 	served := reader.GetFileNodesByPaths(files)
-	mapped := 0
+	var mapped []*graph.Node
 	for _, graphPath := range files {
 		fileNodes := served[graphPath]
 		if len(fileNodes) == 0 {
@@ -153,7 +216,7 @@ func mapCheckoutContextDeclarations(
 				continue
 			}
 			objToNode[want.obj] = node.ID
-			mapped++
+			mapped = append(mapped, node)
 		}
 	}
 	return mapped

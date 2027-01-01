@@ -332,3 +332,95 @@ func TestAGoBindingEditReplacesCompilerLinks(t *testing.T) {
 		})
 	}
 }
+
+// TestAGoBindingEditMovesCallersOfANestedModule pins, over an index that the Go
+// compiler confirmed, the links of files that a replace moves between two copies
+// of a module, each holding a nested module of its own. main.go also imports the
+// nested one, whose import stays where it was. The types of in and alias
+// implement an interface of the module that no file of the application names.
+func TestAGoBindingEditMovesCallersOfANestedModule(t *testing.T) {
+	builderIsolateGit(t)
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
+	t.Setenv("GOPROXY", "off")
+	tree := func(copied string, workspace bool) map[string]string {
+		const use = "func %s() {\n\tlib.String(\"a\")\n\tlib.Load().Apply()\n}\n"
+		files := map[string]string{
+			"go.work":    "go 1.23\n\nuse ./app\n",
+			"app/go.mod": "module example.test/app\n\ngo 1.23\n\nrequire example.test/lib v0.0.0\n",
+			"app/main.go": "package main\n\nimport (\n\t\"example.test/lib\"\n\t\"example.test/lib/exp/slog\"\n)\n\n" +
+				fmt.Sprintf(use, "main") + "\nfunc log() { slog.New() }\n",
+			"app/other.go":       "package main\n\nimport \"example.test/lib\"\n\n" + fmt.Sprintf(use, "other"),
+			"app/in/in.go":       "package in\n\nimport \"example.test/lib/core\"\n\ntype Head struct{}\n\nfunc (Head) MarshalIt(core.Encoder) error { return nil }\n",
+			"app/alias/alias.go": "package alias\n\nimport (\n\t\"example.test/app/in\"\n\t\"example.test/lib/core\"\n)\n\ntype Head = in.Head\n\nfunc Use(e core.Encoder) { _ = Head{}.MarshalIt(e) }\n",
+			"app/plain/plain.go": "package plain\n\ntype Job struct{}\n\nfunc (Job) Apply() int { return 1 }\n\nfunc (Job) String() string { return \"\" }\n",
+		}
+		if workspace {
+			files["go.work"] += "\nreplace example.test/lib => ./copies/" + copied + "/lib\n"
+		} else {
+			files["app/go.mod"] += "\nreplace example.test/lib => ../copies/" + copied + "/lib\n"
+		}
+		for _, dir := range []string{"copies/a/lib/", "copies/b/lib/"} {
+			files[dir+"go.mod"] = "module example.test/lib\n\ngo 1.23\n"
+			files[dir+"lib.go"] = "package lib\n\ntype Settings struct{}\n\nfunc (*Settings) Apply() int { return 1 }\n\nfunc Load() *Settings { return &Settings{} }\n\nfunc String(s string) string { return s }\n"
+			files[dir+"core/core.go"] = "package core\n\ntype Encoder interface{ Add(string) }\n\ntype Marshaler interface{ MarshalIt(Encoder) error }\n"
+			files[dir+"exp/go.mod"] = "module example.test/lib/exp\n\ngo 1.23\n"
+			files[dir+"exp/slog/slog.go"] = "package slog\n\nfunc New() int { return 1 }\n"
+		}
+		return files
+	}
+	mgr := goTypesManager(t)
+	index := semanticIndexOver(mgr, builderGoRegistry)
+	links := func(r graph.Reader) []string {
+		var out []string
+		for _, e := range r.AllEdges() {
+			if strings.HasPrefix(e.FilePath, builderRepoPrefix+"/app/") && strings.Contains(e.To, "/copies/") {
+				out = append(out, semanticRenderEdge(e))
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	for _, workspace := range []bool{false, true} {
+		for _, move := range [][2]string{{"a", "b"}, {"b", "a"}} {
+			t.Run(fmt.Sprintf("%s to %s, workspace=%t", move[0], move[1], workspace), func(t *testing.T) {
+				dir := builderTempDir(t, "repo")
+				builderGit(t, dir, "init", "--initial-branch=main")
+				builderWriteTree(t, dir, tree(move[0], workspace))
+				builderGit(t, dir, "add", "-A")
+				builderGit(t, dir, "commit", "-m", "A")
+				baseTree := builderGit(t, dir, "rev-parse", "HEAD^{tree}")
+				store, clean := builderOpenStore(t, "base"), builderOpenStore(t, "clean")
+				index(t, store, dir)
+				builderWriteTree(t, dir, tree(move[1], workspace))
+				index(t, clean, dir)
+				want := links(clean)
+				require.True(t, slices.ContainsFunc(want, func(link string) bool {
+					return strings.Contains(link, "app/alias/alias.go::Head") && strings.Contains(link, "copies/"+move[1]+"/lib/core/core.go::Marshaler")
+				}), want)
+				builder := builderNewBuilderOver(store, builderGoRegistry)
+				builder.Semantic = mgr
+
+				identity := builderDirtyIdentity()
+				identity.LayerID = "dirty"
+				generation, report, err := builder.BuildDirtyLayer(t.Context(), DirtyLayerRequest{
+					Identity: identity, Base: store, CheckoutRoot: dir,
+					RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+				})
+				require.NoError(t, err)
+				require.Equal(t, []string{"go"}, report.Enrichment.Ran)
+				builderSameStrings(t, "dirty links", links(builderComposed(t, store, generation)), want)
+
+				builderGit(t, dir, "add", "-A")
+				builderGit(t, dir, "commit", "-m", "B")
+				generation, report, err = builder.BuildCommitLayer(t.Context(), CommitLayerRequest{
+					Identity: builderDirtyIdentity(), Base: store, RepoDir: dir,
+					BaseTreeOID: baseTree, TargetTreeOID: builderGit(t, dir, "rev-parse", "HEAD^{tree}"),
+					RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+				})
+				require.NoError(t, err)
+				require.True(t, report.CommittedTypecheck.Ran)
+				builderSameStrings(t, "committed links", links(builderComposed(t, store, generation)), want)
+			})
+		}
+	}
+}

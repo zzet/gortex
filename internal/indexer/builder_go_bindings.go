@@ -224,17 +224,36 @@ type goReboundFiles struct {
 }
 
 // goLeftFolders are folders (graph paths) whose packages some importer got
-// before a go.mod or go.work edit and no longer gets.
-type goLeftFolders map[string]struct{}
+// before a go.mod or go.work edit and no longer gets. Each maps to the folders
+// of the modules nested below it, which the edit leaves where they are.
+type goLeftFolders map[string]map[string]struct{}
 
-// holding returns the left folder that a file is in or below.
+// holding returns the left folder whose module a file belongs to.
 func (l goLeftFolders) holding(file string) (string, bool) {
-	for dir := path.Dir(file); len(l) > 0 && dir != "." && dir != "/"; dir = path.Dir(dir) {
-		if _, left := l[dir]; left {
-			return dir, true
+	if len(l) == 0 {
+		return "", false
+	}
+	var passed []string
+	for dir := path.Dir(file); dir != "." && dir != "/"; dir = path.Dir(dir) {
+		if nested, left := l[dir]; left {
+			own := !slices.ContainsFunc(passed, func(below string) bool { _, module := nested[below]; return module })
+			return dir, own
 		}
+		passed = append(passed, dir)
 	}
 	return "", false
+}
+
+// imported reports whether one of a file's edges imports from a left folder's
+// module.
+func (l goLeftFolders) imported(folder string, edges []*graph.Edge) bool {
+	return slices.ContainsFunc(edges, func(edge *graph.Edge) bool {
+		if edge == nil || edge.Kind != graph.EdgeImports {
+			return false
+		}
+		from, left := l.holding(edge.To)
+		return left && from == folder
+	})
 }
 
 // staleFrom reports whether an edge that a compiler recorded in the layer below
@@ -250,15 +269,7 @@ func (l goLeftFolders) staleFrom(edge *graph.Edge, edgesNow []*graph.Edge) bool 
 	if !left || strings.HasPrefix(edge.FilePath, folder+"/") {
 		return false
 	}
-	return !importsInto(folder, edgesNow)
-}
-
-// importsInto reports whether one of a file's edges imports from a folder or
-// one below it.
-func importsInto(folder string, edges []*graph.Edge) bool {
-	return slices.ContainsFunc(edges, func(edge *graph.Edge) bool {
-		return edge != nil && edge.Kind == graph.EdgeImports && strings.HasPrefix(edge.To, folder+"/")
-	})
+	return !l.imported(folder, edgesNow)
 }
 
 // collectRebound finds the Go files with an import that the change set's go.mod
@@ -321,7 +332,7 @@ func (w *closureWalk) collectRebound(dependents map[string]struct{}) (goReboundF
 				if whole {
 					dir = module
 				}
-				rebound.left[dir] = struct{}{}
+				rebound.left[dir] = nil
 				if gained[dir] == nil {
 					gained[dir] = make(map[string]struct{})
 				}
@@ -329,10 +340,38 @@ func (w *closureWalk) collectRebound(dependents map[string]struct{}) (goReboundF
 			}
 		}
 	}
+	if err := w.findNestedInLeft(manifests, bindings, rebound.left); err != nil {
+		return none, err
+	}
 	if err := w.collectReachingLeft(bindings, rebound, gained, dependents); err != nil {
 		return none, err
 	}
 	return rebound, w.ctx.Err()
+}
+
+// findNestedInLeft fills in the modules nested below each left folder.
+func (w *closureWalk) findNestedInLeft(manifests *goManifests, bindings *goBindings, left goLeftFolders) error {
+	if len(left) == 0 {
+		return nil
+	}
+	for dir := range bindings.probes {
+		folder, held := left.holding(dir + "/")
+		rel, owned := builderRelPath(w.req.RepoPrefix, dir)
+		if !held || !owned || dir == folder {
+			continue
+		}
+		module, _, err := manifests.owner(w.ctx, rel)
+		if err != nil {
+			return err
+		}
+		if nested := builderGraphPath(w.req.RepoPrefix, module); module != "" && strings.HasPrefix(nested, folder+"/") {
+			if left[folder] == nil {
+				left[folder] = make(map[string]struct{})
+			}
+			left[folder][nested] = struct{}{}
+		}
+	}
+	return nil
 }
 
 // goModuleFolder returns the folder (graph path) of the module that dir belongs
@@ -411,7 +450,7 @@ func (w *closureWalk) collectReachingLeft(
 		stored := w.req.Base.GetOutEdgesByNodeIDs(batch)
 		for _, file := range batch {
 			for folder := range reaching[file] {
-				if importsInto(folder, stored[file]) {
+				if rebound.left.imported(folder, stored[file]) {
 					continue // its own import still provides the package
 				}
 				if rebound.folders[file] == nil {
