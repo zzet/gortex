@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -38,6 +39,11 @@ func (s *Server) retryFreshSymbolSearch(attempt mcpserver.ToolHandlerFunc) mcpse
 		legacy, known := s.legacyToolName(&req)
 		cursor, _ := requestRawArg(&req, "cursor")
 		if !known || !freshReadReplayAllowed(legacy) || !freshness.requireExact || !freshness.requireFresh || freshness.err != nil || (cursor != nil && cursor != "") {
+			// Replayed reads already own their arguments. Single-attempt strict
+			// reads also strip view fields and bind canonical leaf selectors.
+			if strictRelationRequest(legacy, freshness) {
+				req.Params.Arguments, req.Params.RawArguments = maps.Clone(req.GetArguments()), nil
+			}
 			return attempt(ctx, req)
 		}
 		started := time.Now()
