@@ -63,10 +63,24 @@ func TestReadGeneratedInputsReadsOnlyIgnoredGeneratedFiles(t *testing.T) {
 	require.Equal(t, []byte(generated), got.Reads[".svelte-kit/tsconfig.json"])
 	require.NotEmpty(t, got.Identity())
 
-	// A tracked config the commit lacks is not read, even from disk.
-	require.NoError(t, os.WriteFile(filepath.Join(root, "shared.json"), []byte(`{"compilerOptions":{"paths":{"~/*":["src/*"]}}}`), 0o644))
-	tracked := memTree{files: map[string]string{"tsconfig.json": `{"extends":"./shared.json"}`}}
-	require.Empty(t, ReadGeneratedInputs(root, tracked).Files)
+	// A supported generated config that is tracked in the Git index is not read
+	// from disk, even when the commit being inspected lacks it and .gitignore matches.
+	trackedRoot := generatedGitRepo(t,
+		map[string]string{
+			".gitignore":                ".svelte-kit/\n",
+			"tsconfig.json":             `{"extends":"./.svelte-kit/tsconfig.json"}`,
+			".svelte-kit/tsconfig.json": generated,
+		},
+		nil)
+	require.Empty(t, ReadGeneratedInputs(trackedRoot, committed).Files)
+
+	// Force-adding a generated file to the Git index also blocks reading it.
+	cmd := exec.Command("git", "-C", root, "add", "-f", ".svelte-kit/tsconfig.json")
+	cmd.Env = append(os.Environ(),
+		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "git add -f: %s", out)
+	require.Empty(t, ReadGeneratedInputs(root, committed).Files)
 
 	// A tree that holds every config it names reads nothing.
 	held := memTree{files: map[string]string{
@@ -125,6 +139,10 @@ func TestOverlayResolvesTheGeneratedAlias(t *testing.T) {
 	overlaid, missing := LoadTreeMissing(Overlay(committed, reads))
 	require.Empty(t, missing)
 	require.Equal(t, "src/lib/util", Resolve(overlaid.FindForFile("src/app.ts"), "$lib/util"))
+
+	var listed []string
+	Overlay(committed, reads).Files(func(rel string) { listed = append(listed, rel) })
+	require.Contains(t, listed, ".svelte-kit/tsconfig.json")
 }
 
 func TestReferencesFollowAGeneratedNuxtConfig(t *testing.T) {

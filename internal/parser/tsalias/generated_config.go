@@ -106,7 +106,7 @@ func checkoutGeneratedFiles(repoDir string, committed Tree) GeneratedInputs {
 	if len(needed) == 0 {
 		return GeneratedInputs{}
 	}
-	ignored := gitIgnoredPaths(repoDir, needed)
+	ignored := gitIgnoredPaths(main, needed)
 	var inputs GeneratedInputs
 	for _, rel := range needed {
 		if !ignored[rel] {
@@ -260,10 +260,32 @@ func Overlay(tree Tree, reads map[string][]byte) Tree {
 // overlayTree serves a committed tree with the generated files the main
 // checkout supplied laid over it. A path in reads is answered from those
 // bytes — the bytes that were hashed — and every other path from the tree.
-// Exists agrees with Read, so a multi-target alias probes the same files.
+// Exists and Files agree with Read, so multi-target alias probes and
+// discovery-based loaders such as nuxtimports.LoadTree see the generated files.
 type overlayTree struct {
 	Tree
 	reads map[string][]byte
+}
+
+func (t overlayTree) Files(visit func(string)) {
+	if visit == nil {
+		return
+	}
+	seen := make(map[string]bool, len(t.reads))
+	t.Tree.Files(func(rel string) {
+		seen[rel] = true
+		visit(rel)
+	})
+	var extra []string
+	for rel := range t.reads {
+		if !seen[rel] {
+			extra = append(extra, rel)
+		}
+	}
+	slices.Sort(extra)
+	for _, rel := range extra {
+		visit(rel)
+	}
 }
 
 func (t overlayTree) Read(rel string) ([]byte, bool) {

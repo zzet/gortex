@@ -136,29 +136,35 @@ func TestNuxtAliasesAndAutoImports(t *testing.T) {
 		resolveTSPathAlias(inputs.aliases, "", "app/page.ts", "~/composables/foo"),
 		"a Nuxt alias declared through references resolves")
 	require.NotNil(t, inputs.nuxt)
-	require.Equal(t, "app/composables/foo.ts", inputs.nuxt.Resolve("app/page.ts", "useFoo").File,
+	require.Equal(t, "app/composables/foo", inputs.nuxt.Resolve("app/page.ts", "useFoo").File,
 		"an auto-imported name resolves through the generated list")
 	require.Contains(t, inputs.generated.Files, ".nuxt/tsconfig.json")
 	require.Contains(t, inputs.generated.Files, ".nuxt/imports.d.ts")
 }
 
-// TestTrackedConfigMissingFromTheCommitIsNotRead plants a tracked config the
-// commit does not hold and checks the build never reads it from disk.
+// TestTrackedConfigMissingFromTheCommitIsNotRead plants a supported generated
+// config that is tracked in the Git index while absent from the commit being
+// inspected, and checks the build never reads it from disk.
 func TestTrackedConfigMissingFromTheCommitIsNotRead(t *testing.T) {
 	builderIsolateGit(t)
 	dir := builderTempDir(t, "repo")
 	builderGit(t, dir, "init", "--initial-branch=main")
 	builderWriteTree(t, dir, map[string]string{
-		"tsconfig.json": `{"extends":"./shared.json"}` + "\n",
+		".gitignore":    ".svelte-kit/\n",
+		"tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}` + "\n",
 		"src/app.ts":    "export const a = 1;\n",
 	})
 	builderGit(t, dir, "add", "-A")
-	builderGit(t, dir, "commit", "-m", "no shared config")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "shared.json"),
-		[]byte(`{"compilerOptions":{"paths":{"~/*":["src/*"]}}}`), 0o644))
+	builderGit(t, dir, "commit", "-m", "no generated config")
+	baseTree := headTree(t, dir)
 
-	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, headTree(t, dir))})
-	require.Equal(t, []tsalias.MissingParent{{Config: "tsconfig.json", Parent: "shared.json"}}, inputs.missingParents,
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".svelte-kit"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".svelte-kit", "tsconfig.json"),
+		[]byte(`{"compilerOptions":{"paths":{"$lib/*":["../src/lib/*"]}}}`), 0o644))
+	builderGit(t, dir, "add", "-f", ".svelte-kit/tsconfig.json")
+
+	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, baseTree)})
+	require.Equal(t, []tsalias.MissingParent{{Config: "tsconfig.json", Parent: ".svelte-kit/tsconfig.json"}}, inputs.missingParents,
 		"a tracked config the commit lacks stays missing")
 	require.NotNil(t, inputs.generated)
 	require.Empty(t, inputs.generated.Files, "nothing was read from disk")
@@ -298,6 +304,14 @@ func TestLinkedWorktreeReadsTheMainCheckout(t *testing.T) {
 	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: linked, src: gitTreeOf(t, linked, headTree(t, linked))})
 	require.Equal(t, "src/lib/util", resolveTSPathAlias(inputs.aliases, "", "src/app.ts", "$lib/util"),
 		"a linked worktree resolves through the main checkout's generated file")
+
+	// Tracking the generated file in the main checkout's index blocks reading
+	// it from disk even when the linked worktree's index does not track it.
+	builderGit(t, main, "add", "-f", ".svelte-kit/tsconfig.json")
+	blocked := resolutionInputsForTree(sourceManifestTree{rootPath: linked, src: gitTreeOf(t, linked, headTree(t, linked))})
+	require.Equal(t, []tsalias.MissingParent{{Config: "tsconfig.json", Parent: ".svelte-kit/tsconfig.json"}}, blocked.missingParents,
+		"tracked-file boundary is validated in the checkout supplying the bytes")
+	require.Empty(t, blocked.generated.Files)
 }
 
 // TestSameCommitRebuiltWhenGeneratedConfigAppearsChangesOrDisappears rebuilds
@@ -328,7 +342,11 @@ func TestSameCommitRebuiltWhenGeneratedConfigAppearsChangesOrDisappears(t *testi
 	builderIndex(t, store, dir)
 
 	builderWriteTree(t, dir, map[string]string{
-		"src/app.ts": "import { Render } from '$lib/util';\nexport const view = Render();\n",
+		".gitignore":        ".svelte-kit/\n",
+		"tsconfig.json":     config,
+		"src/lib/util.ts":   "export function Render() { return 1; }\n",
+		"src/other/util.ts": "export function Render() { return 2; }\n",
+		"src/app.ts":        "import { Render } from '$lib/util';\nexport const view = Render();\n",
 	})
 	builderGit(t, dir, "add", "-A")
 	builderGit(t, dir, "commit", "-m", "caller")
