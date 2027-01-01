@@ -303,6 +303,205 @@ func (w *startWorkspace) saveRustSteps(t *testing.T, files map[string]string, st
 	return now
 }
 
+func TestRustModuleImportForcedEviction(t *testing.T) {
+	const caller = "app/src/user.rs"
+	const module = "app/src/a.rs"
+	files := unrelatedRustFiles()
+	files["app/src/lib.rs"] = "mod user; mod a;\n"
+	files[caller] = "use crate::a::Config;\npub fn run() { Config::new(); }\n"
+	files[module] = "pub struct Config;\nimpl Config { pub fn new() -> Self { Config } }\n"
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	check := func(want string) {
+		t.Helper()
+		var imports []string
+		for _, e := range w.store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeImports {
+				imports = append(imports, e.To)
+			}
+		}
+		require.Equal(t, []string{want}, imports)
+	}
+	check(module)
+	require.NoError(t, os.Remove(filepath.Join(w.repos[0].Path, "src/a.rs")))
+	_, _, err := w.mi.incrementalEvictRepoRaw("app", "src/a.rs")
+	require.NoError(t, err)
+	check("external::crate/a/Config")
+	w.saveRustSteps(t, files, []map[string]string{{module: files[module]}}, "together")
+	check(module)
+}
+
+func TestRustModuleImportBinaryRoot(t *testing.T) {
+	const caller = "app/src/bin/tool/main.rs"
+	const module = "app/src/bin/tool/b.rs"
+	const part = "pub fn part() {}\n"
+	files := unrelatedRustFiles()
+	files["app/Cargo.toml"] = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+	files["app/src/lib.rs"] = "pub mod b;\n"
+	files["app/src/b.rs"] = part
+	files[caller] = "mod b;\nuse crate::b::part;\nfn main() { part(); }\n"
+	files[module] = part
+	w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
+	check := func(stage, wantImport, wantCall string) {
+		t.Helper()
+		var imports, calls []string
+		for _, e := range w.store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeImports {
+				imports = append(imports, e.To)
+			}
+		}
+		for _, e := range w.store.GetOutEdges(caller + "::main") {
+			if e.Kind == graph.EdgeCalls {
+				calls = append(calls, e.To)
+			}
+		}
+		require.Equal(t, []string{wantImport}, imports, "%s import", stage)
+		require.Equal(t, []string{wantCall}, calls, "%s call", stage)
+	}
+	check("fresh", module, module+"::part")
+	files = w.saveRustSteps(t, files, []map[string]string{{caller: "\n" + files[caller]}}, "together")
+	check("saved", module, module+"::part")
+	files = w.saveRustSteps(t, files, []map[string]string{{module: ""}}, "together")
+	check("deleted", "external::crate/b/part", "unresolved::part")
+	w.saveRustSteps(t, files, []map[string]string{{module: part}}, "together")
+	check("restored", module, module+"::part")
+}
+
+func TestRustModuleImportCustomBinary(t *testing.T) {
+	const caller = "app/src/custom/main.rs"
+	const module = "app/src/custom/b.rs"
+	files := unrelatedRustFiles()
+	files["app/Cargo.toml"] = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/custom/main.rs\"\n"
+	files["app/src/lib.rs"] = "pub mod b;\n"
+	files["app/src/b.rs"] = "pub fn part() {}\n"
+	files[caller] = "mod b;\nuse crate::b::part;\nfn main() { part(); }\n"
+	files[module] = "pub fn part() {}\n"
+	w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
+	check := func() {
+		t.Helper()
+		var imports []string
+		for _, e := range w.store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeImports {
+				imports = append(imports, e.To)
+			}
+		}
+		require.Equal(t, []string{"external::crate/b/part"}, imports)
+	}
+	check()
+	files = w.saveRustSteps(t, files, []map[string]string{{caller: "\n" + files[caller]}}, "together")
+	check()
+	part := files[module]
+	files = w.saveRustSteps(t, files, []map[string]string{{module: ""}}, "together")
+	check()
+	w.saveRustSteps(t, files, []map[string]string{{module: part}}, "together")
+	check()
+}
+
+// Deleting a module causes its importers to be read again. A method on
+// the result of get still needs both re-exports of Arg outside the save.
+func TestRustModuleRestoreKeepsReceiverChain(t *testing.T) {
+	const command = "app/src/command.rs"
+	const caller = "app/src/parse.rs"
+	files := unrelatedRustFiles()
+	files["app/src/lib.rs"] = "mod command; mod parse; mod parser;\n"
+	files[command] = "pub struct Command;\n"
+	files["app/src/parser/mod.rs"] = "mod matcher; mod matches;\npub use self::matcher::Matcher;\npub use self::matches::Arg;\n"
+	files["app/src/parser/matcher.rs"] = `use crate::parser::Arg;
+pub struct Matcher;
+impl Matcher {
+    pub fn get(&self) -> Option<&Arg> { None }
+}
+`
+	files["app/src/parser/matches/mod.rs"] = "mod arg;\npub use self::arg::Arg;\n"
+	files["app/src/parser/matches/arg.rs"] = "pub struct Arg;\nimpl Arg { pub fn values(&self) {} }\n"
+	files[caller] = `use crate::command::Command;
+use crate::parser::Matcher;
+fn parse(_cmd: &Command, matcher: &Matcher) {
+    if let Some(a) = matcher.get() {
+        a.values();
+    }
+}
+`
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	check := func() {
+		t.Helper()
+		var targets []string
+		for _, e := range w.store.GetOutEdges(caller + "::parse") {
+			if e.Kind == graph.EdgeCalls && e.Line == 5 {
+				targets = append(targets, e.To)
+			}
+		}
+		require.Equal(t, []string{"app/src/parser/matches/arg.rs::Arg.values"}, targets)
+	}
+	check()
+	body := files[command]
+	files = w.saveRustSteps(t, files, []map[string]string{{command: ""}}, "together")
+	check()
+	w.saveRustSteps(t, files, []map[string]string{{command: body}}, "together")
+	check()
+	w.startAgain(func() {}, nil)
+	check()
+}
+
+func TestRustMacroDoesNotCallMethodOnRestore(t *testing.T) {
+	const file = "app/src/command.rs"
+	files := unrelatedRustFiles()
+	files["app/src/lib.rs"] = "mod command;\n"
+	files[file] = `struct Error;
+impl Error { fn format(&self) {} }
+fn name() -> String { format!("cmd") }
+`
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	check := func() {
+		t.Helper()
+		var targets []string
+		for _, e := range w.store.GetOutEdges(file + "::name") {
+			if e.Kind == graph.EdgeCalls && e.Meta["rust_macro"] == true {
+				targets = append(targets, e.To)
+			}
+		}
+		require.Equal(t, []string{graph.UnresolvedMarker + "format"}, targets)
+	}
+	check()
+	body := files[file]
+	files = w.saveRustSteps(t, files, []map[string]string{{file: ""}}, "together")
+	w.saveRustSteps(t, files, []map[string]string{{file: body}}, "together")
+	check()
+}
+
+func TestRustModuleImportOnSave(t *testing.T) {
+	const caller = "app/src/lib.rs"
+	files := unrelatedRustFiles()
+	files["app/src/b.rs"] = "pub fn part() {}\n"
+	files["app/src/c/mod.rs"] = "pub fn part() {}\n"
+	source := func(module string) string {
+		return "mod b; mod c;\nuse crate::" + module + "::part;\nfn f() { part(); }\n"
+	}
+	files[caller] = source("b")
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	check := func(target string) {
+		t.Helper()
+		var got []string
+		for _, e := range w.store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeImports {
+				require.Equal(t, graph.OriginASTResolved, e.Origin)
+				got = append(got, e.To)
+			}
+		}
+		require.Equal(t, []string{target}, got)
+		for _, id := range []string{"app/src/b.rs", "app/src/c/mod.rs"} {
+			linked := slices.ContainsFunc(w.store.GetInEdges(id), func(e *graph.Edge) bool {
+				return e.Kind == graph.EdgeImports && e.From == caller
+			})
+			require.Equal(t, id == target, linked, "incoming imports of %s", id)
+		}
+	}
+	check("app/src/b.rs")
+	files = w.saveRustSteps(t, files, []map[string]string{{caller: source("c")}}, "together")
+	check("app/src/c/mod.rs")
+	fresh := newStartWorkspace(t, files, languages.NewRustExtractor())
+	require.Equal(t, rustCallRows(t, fresh.store), rustCallRows(t, w.store))
+}
+
 // A Rust call with a path that is open because its function is not there is
 // linked when the function appears, though the calling file is not saved again:
 // as a new index links it, whatever the order of the saves, and also when the

@@ -105,10 +105,28 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 	idx.examples = &rustExampleCache{}
 	idx.evidence = rustExampleEvidence{get: g.GetNode, out: g.GetOutEdges}
 	names := make(rustLibraryNames)
+	// On a save, the modules a changed file imports can re-export the
+	// types needed to follow a receiver chain. The full pass already
+	// reads every import.
+	store := g
+	if batch, ok := store.(*frameworkEdgeBatchStore); ok {
+		store = batch.Store
+	}
+	scoped, _ := store.(*frameworkScopedStore)
+	var files map[string]struct{}
+	if scoped != nil && len(scoped.scope.filePaths) != 0 {
+		files = make(map[string]struct{})
+	}
+
 	var page []*graph.Edge
 	for edge := range g.EdgesByKind(graph.EdgeImports) {
 		if edge == nil || !strings.HasSuffix(edge.From, ".rs") {
 			continue
+		}
+		if files != nil && edge.Meta["resolved_via"] == "rust_module" {
+			if _, local := scoped.scope.fileSet[edge.To]; !local {
+				files[edge.To] = struct{}{}
+			}
 		}
 		page = append(page, edge)
 		if len(page) == resolvePendingPageRows {
@@ -122,12 +140,7 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 	// A scoped store enumerates outgoing imports only for changed files.
 	// Field types belong to their declaring modules, which can be outside
 	// that set. Read their imports in a batch, using the same alias rules.
-	store := g
-	if batch, ok := store.(*frameworkEdgeBatchStore); ok {
-		store = batch.Store
-	}
-	if scoped, ok := store.(*frameworkScopedStore); ok && len(scoped.scope.filePaths) != 0 {
-		files := make(map[string]struct{})
+	if files != nil {
 		// A grouped use like crate::{Cell, Config} names the crate root,
 		// not the file that currently declares either type. Its re-exports
 		// are still needed when only the importer is being re-read.
@@ -155,14 +168,24 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 				files[n.FilePath] = struct{}{}
 			}
 		}
-		if len(files) > 0 {
+		// Follow only re-exports past the first hop. Read each module
+		// once, including when two modules re-export each other.
+		seen := make(map[string]bool)
+		for depth := 0; len(files) > 0 && depth < rustAliasDepthLimit; depth++ {
+			for file := range files {
+				seen[file] = true
+			}
 			rows := graph.OutEdgesByNodeIDsOfKinds(g, sortedKeys(files), []graph.EdgeKind{graph.EdgeImports})
+			clear(files)
 			page = page[:0]
 			for _, edges := range rows {
 				for _, edge := range edges {
 					target, _, _ := strings.Cut(edge.To, "::")
 					if _, included := scoped.scope.fileSet[target]; included {
 						continue // already in the incoming scope
+					}
+					if edge.Meta["reexport"] == true && edge.Meta["resolved_via"] == "rust_module" && !seen[edge.To] {
+						files[edge.To] = struct{}{}
 					}
 					page = append(page, edge)
 				}

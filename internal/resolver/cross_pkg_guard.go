@@ -1843,6 +1843,12 @@ func (r *Resolver) assembleImportClosure(
 			}
 		}
 		if target, ok := placements[e.To]; ok && target.FilePath != "" && callerFile != "" {
+			// A Rust use names a module dependency, not all the functions in
+			// its directory. The Rust path resolver checks scope and visibility.
+			if e.Origin == graph.OriginASTResolved && target.Kind == graph.KindFile &&
+				strings.HasSuffix(callerFile, ".rs") && strings.HasSuffix(target.FilePath, ".rs") {
+				continue
+			}
 			add(callerFile, filePathDir(target.FilePath))
 			if len(reexpTargets[target.FilePath]) == 0 {
 				continue

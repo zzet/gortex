@@ -68,6 +68,10 @@ func (idx *Indexer) cargoExampleImporters(before map[string]*graph.Node) []strin
 	return idx.forceImporterReads(importers)
 }
 
+func (idx *Indexer) rustImportRoot(file string) string {
+	return resolver.RustImportRoot(file, func(id string) bool { return idx.graph.GetNode(id) != nil })
+}
+
 // importersOfAddedFiles returns the absolute paths of the files with an import that led nowhere
 // and that means a file which the batch has added by now, and has them read again whatever their
 // fingerprints say. The files that the batch has read already are left out: their imports are
@@ -81,7 +85,7 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 		if strings.HasSuffix(file, ".rs") {
 			// Revisit explicit module imports only, never a guess by file name.
 			names.files[file] = struct{}{}
-			module := strings.TrimPrefix(file, rustCrateRoot(file)+"/")
+			module := strings.TrimPrefix(file, idx.rustImportRoot(file)+"/")
 			rustModules[strings.TrimSuffix(strings.TrimSuffix(module, ".rs"), "/mod")] = struct{}{}
 			continue
 		}
@@ -279,7 +283,10 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		if !ok {
 			return "", false
 		}
-		root := rustCrateRoot(importer)
+		root := idx.rustImportRoot(importer)
+		if root == "" {
+			return "", false
+		}
 		for ; module != "." && module != "/" && module != ""; module = path.Dir(module) {
 			stem := path.Join(root, module)
 			_, file := names.files[stem+".rs"]

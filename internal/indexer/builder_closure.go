@@ -3007,6 +3007,32 @@ func (w *closureWalk) importedFiles(importPath string, callers []string) []strin
 			closureUnionPlacements(w.qualNameImportedFiles(importPath),
 				w.cascadeImportedFiles(importPath, false)))
 	}
+	// A Rust use can name an item inside a module. The module file, not
+	// a directory named after that item, belongs in the derived layer.
+	var rustFiles []string
+	allRust := len(callers) != 0
+	for _, caller := range callers {
+		if !strings.HasSuffix(caller, ".rs") {
+			allRust = false
+			continue
+		}
+		from := builderGraphPath(w.req.RepoPrefix, caller)
+		// Retain both candidates on ambiguity so the derived resolver
+		// sees the same conflict as the full index.
+		_, anchored := resolver.RustModuleImportTarget(from, importPath, func(id string) bool {
+			_, ok := w.fileIndex[id]
+			if ok && id != from {
+				rustFiles = append(rustFiles, id)
+			}
+			return ok
+		})
+		allRust = allRust && anchored
+	}
+	slices.Sort(rustFiles)
+	rustFiles = slices.Compact(rustFiles)
+	if allRust {
+		return rustFiles
+	}
 	// The entry-point gate is the one narrowing the cascade authorises, and it
 	// is NOT conditioned on the qualified-name mirror. The gate filters the
 	// candidates the CASCADE reaches; the arm's own candidates are placed
@@ -3016,8 +3042,9 @@ func (w *closureWalk) importedFiles(importPath string, callers []string) []strin
 	// the arm is mirrored — so switching the gate off on some base shape would
 	// buy no coverage and would disable the issue-#450 cost control for every
 	// bare specifier of every build on that shape.
-	return closureUnionPlacements(w.qualNameImportedFiles(importPath),
+	other := closureUnionPlacements(w.qualNameImportedFiles(importPath),
 		w.cascadeImportedFiles(importPath, closureBareJSTSImport(importPath, callers)))
+	return closureUnionPlacements(rustFiles, other)
 }
 
 // closureQualNameLookup is the multi-valued qualified-name lookup the resolver's

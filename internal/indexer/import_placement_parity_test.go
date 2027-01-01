@@ -56,6 +56,29 @@ import (
 // path meta, only an `unresolved::import::<name>` edge endpoint that
 // closureRefs.addEndpoint reads.
 
+func TestRustModuleImportPlacement(t *testing.T) {
+	tree := map[string]string{
+		"src/lib.rs":           "mod b;\nuse crate::b::part;\nuse crate::both::item;\n",
+		"src/b.rs":             "pub fn part() {}\n",
+		"src/both.rs":          "pub fn item() {}\n",
+		"src/both/mod.rs":      "pub fn item() {}\n",
+		"src/bin/tool/main.rs": "mod b;\nuse crate::b::run;\n",
+		"src/bin/tool/b.rs":    "pub fn run() {}\n",
+		"src/custom/main.rs":   "mod b;\nuse crate::b::other;\n",
+		"src/custom/b.rs":      "pub fn other() {}\n",
+	}
+	_, walk := importParityCase(t, tree)
+	refs := importParityVocabulary(t, walk, tree)
+	for spec, want := range map[string][]string{
+		"crate/b/part":    {builderGraphPath(builderRepoPrefix, "src/b.rs")},
+		"crate/b/run":     {builderGraphPath(builderRepoPrefix, "src/bin/tool/b.rs")},
+		"crate/b/other":   nil,
+		"crate/both/item": {builderGraphPath(builderRepoPrefix, "src/both.rs"), builderGraphPath(builderRepoPrefix, "src/both/mod.rs")},
+	} {
+		assertImportPlacement(t, walk, spec, refs.importCallers(spec), want)
+	}
+}
+
 // TestImportPlacementParityWithResolverCascade is the differential harness.
 func TestImportPlacementParityWithResolverCascade(t *testing.T) {
 	store, walk := importParityCase(t, importParityFixture)
