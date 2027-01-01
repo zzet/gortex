@@ -48,6 +48,11 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 			if e.Kind == graph.EdgeImports && (isNeluaRequire(e) || isLuaRequireEdge(e)) {
 				continue
 			}
+			// This one waits beside a linked read of the same line, and a save
+			// puts both back into one row.
+			if sameLineReceivers(e) != nil {
+				continue
+			}
 			skip[r.edgeShape(e)] = struct{}{}
 			if !terminalOverflow && edgeTerminalFlag(e) && e.FilePath != "" && e.Line > 0 {
 				if r.incrementalTerminals == nil {
@@ -123,7 +128,7 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 // incrementalSkipped reports whether an unresolved edge should be left for the
 // incoming pass instead of re-running the forward cascade on it.
 func (r *Resolver) incrementalSkipped(e *graph.Edge) bool {
-	if r.incrementalSkip == nil || e == nil || jsCallHasScopeEvidence(e) {
+	if r.incrementalSkip == nil || e == nil || jsCallHasScopeEvidence(e) || sameLineReceivers(e) != nil {
 		return false
 	}
 	_, ok := r.incrementalSkip[r.edgeShape(e)]

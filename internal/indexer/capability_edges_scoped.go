@@ -549,7 +549,9 @@ func writeCapabilityEdgesForSources(
 			FilePath: spec.file, Line: spec.line, Origin: spec.origin, Meta: spec.meta,
 		})
 	}
-	g.AddBatch(nodes, collapseCapabilityIdentities(edges))
+	rows := collapseCapabilityIdentities(edges)
+	fieldAccess -= len(edges) - len(rows) // only these share a line and a target
+	g.AddBatch(nodes, rows)
 	return readsEnv, execProc, fieldAccess
 }
 
@@ -558,7 +560,10 @@ func writeCapabilityEdgesForSources(
 // field (`s.a(); s.b()` on one line) derive two indirect rows the store
 // keeps under one identity, and which one it kept depended on the order the
 // writer listed them — the whole-index pass and the per-save pass listed
-// them differently. The row with the smallest via wins, in both.
+// them differently. The row with the smallest via wins, in both. A read is no
+// rival to them: `s.count.Add(1)` reads count to call Add, and the row that
+// says Add changes it stays as it is. A pass over a part of the graph may
+// derive that row without the read, and must come to the same one.
 func collapseCapabilityIdentities(edges []*graph.Edge) []*graph.Edge {
 	type identity struct {
 		from, to, file string
@@ -571,11 +576,18 @@ func collapseCapabilityIdentities(edges []*graph.Edge) []*graph.Edge {
 		v, _ := e.Meta["via"].(string)
 		return v
 	}
+	plainRead := func(e *graph.Edge) bool {
+		return e.Meta["access"] == "read" && via(e) == ""
+	}
 	for _, e := range edges {
 		key := identity{from: e.From, to: e.To, file: e.FilePath, kind: e.Kind, line: e.Line}
 		if i, dup := at[key]; dup {
 			existing := out[i]
-			if e.Kind == graph.EdgeAccessesField {
+			if plainRead(existing) && via(e) != "" {
+				out[i] = e
+			} else if plainRead(e) && via(existing) != "" {
+				continue
+			} else if e.Kind == graph.EdgeAccessesField {
 				cur, _ := existing.Meta["access"].(string)
 				next, _ := e.Meta["access"].(string)
 				merged := mergeFieldAccess(cur, next)

@@ -337,6 +337,9 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if kotlinImportedCall(e) {
 		return nil // the import may be new, and the captured link made without it
 	}
+	if e.Meta[graph.MetaSameLineReceivers] != nil {
+		return nil // stands for several reads, and only the resolver gives each its row
+	}
 	if methodArgument(e) {
 		return nil // it goes where its call goes now
 	}
@@ -534,7 +537,7 @@ func lineReuseName(e *graph.Edge, target *graph.Node) string {
 }
 
 func lookupLineReuse(lines map[lineReuseKey]*reuseVal, e *graph.Edge) *reuseVal {
-	if len(lines) == 0 || e == nil || e.Line <= 0 || !graph.IsUnresolvedTarget(e.To) || methodArgument(e) {
+	if len(lines) == 0 || e == nil || e.Line <= 0 || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.MetaSameLineReceivers] != nil || methodArgument(e) {
 		return nil
 	}
 	name := lineReuseName(e, nil)
