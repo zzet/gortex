@@ -264,6 +264,39 @@ func TestCrossRepoResolveAll_SameRepoMethodNameStaysUnresolved(t *testing.T) {
 	}
 }
 
+// A Python call that was linked to the method of a class that is away does not go to the only other
+// method of the name. It follows its class into another file, and a call that remembers nothing has
+// only the name.
+func TestCrossRepoResolveAll_PythonCallKeepsItsClass(t *testing.T) {
+	for name, tc := range map[string]struct {
+		former string
+		linked bool
+	}{
+		"another class":          {"repo/log/log.py::Logger.info", false},
+		"a class that has moved": {"repo/log/log.py::Response.info", true},
+		"nothing remembered":     {"", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := graph.New()
+			for _, n := range []*graph.Node{
+				{ID: "repo/ui/ui.py", Kind: graph.KindFile}, {ID: "repo/ui/ui.py::use", Kind: graph.KindFunction, Name: "use"},
+				{ID: "repo/web/web.py", Kind: graph.KindFile}, {ID: "repo/web/web.py::Response.info", Kind: graph.KindMethod, Name: "info", Meta: map[string]any{"receiver": "Response"}},
+			} {
+				n.FilePath, _, _ = strings.Cut(n.ID, "::")
+				n.Language, n.RepoPrefix = "python", "repo"
+				g.AddNode(n)
+			}
+			meta := map[string]any{"py_object_receiver": true}
+			if tc.former != "" {
+				meta[graph.FormerTargetMeta] = map[string]any{"to": tc.former, "mark": "x"}
+			}
+			g.AddEdge(&graph.Edge{From: "repo/ui/ui.py::use", To: "unresolved::*.info", Kind: graph.EdgeCalls, FilePath: "repo/ui/ui.py", Line: 3, Meta: meta})
+			NewCrossRepo(g).ResolveAll()
+			require.Equal(t, tc.linked, !graph.IsUnresolvedTarget(g.GetOutEdges("repo/ui/ui.py::use")[0].To))
+		})
+	}
+}
+
 // A call by name into a folder the caller's file imports nothing from. Which
 // pass links it, if the name is declared once and if it is declared with
 // overloads? Two types with a method of that name, or two files, are several

@@ -200,6 +200,17 @@ func (r *Resolver) remembersAnotherMethod(e *graph.Edge, target *graph.Node) boo
 	})
 }
 
+// pythonCallOfAnotherClass reports whether a method call in Python was linked to the method of
+// another class than target until a save took that away. Then the call is known to mean that one.
+// That target is the only method left with the name makes it no better: a whole index leaves such a
+// call open. A class that has only moved to another file keeps its name.
+func pythonCallOfAnotherClass(e *graph.Edge, target *graph.Node) bool {
+	return target.Kind == graph.KindMethod && target.Language == "python" &&
+		slices.ContainsFunc(graph.FormerTargets(e), func(link graph.FormerTarget) bool {
+			return idWithoutLine(symbolOf(link.ID)) != idWithoutLine(symbolOf(target.ID))
+		})
+}
+
 // importsFrom reports whether a file imports something of this directory.
 func (r *Resolver) importsFrom(file, dir string) bool {
 	return slices.ContainsFunc(r.graph.GetOutEdges(file), func(up *graph.Edge) bool {

@@ -26,7 +26,11 @@ func linksOutOf(g graph.Reader, files, saved []string) []string {
 		if slices.Contains(files, strings.TrimPrefix(e.FilePath, builderRepoPrefix+"/")) {
 			link := fmt.Sprintf("%s:%d %s %s -> %s", e.FilePath, e.Line, e.Kind, e.From, e.To)
 			if file, _, _ := strings.Cut(e.To, "::"); slices.Contains(saved, strings.TrimPrefix(file, builderRepoPrefix+"/")) {
-				link += fmt.Sprintf(" %s %v %s", e.Origin, e.Confidence, slices.Sorted(maps.Keys(e.Meta)))
+				// A link keeps the note of a full pass that gave it up while it was open.
+				notes := slices.DeleteFunc(slices.Sorted(maps.Keys(e.Meta)), func(key string) bool {
+					return key == graph.EdgeMetaResolveTerminal || key == graph.EdgeMetaResolveTerminalReason
+				})
+				link += fmt.Sprintf(" %s %v %s", e.Origin, e.Confidence, notes)
 			}
 			out = append(out, link)
 		}
@@ -145,6 +149,75 @@ func TestLinksOfManyFilesFollowAClassThatGoesAndComesBack(t *testing.T) {
 	checkLinksAfterSaves(t, files, []map[string]string{{"app/options.py": rest}, {"app/options.py": class}}, saveInABatch)
 }
 
+// The calls of a logger in files that never name its class near the call: the logger is an
+// attribute, or a helper returns it. Another class has the only other method of the name, and
+// another module a class of the same name. That is how Twisted uses its Logger.
+func TestCallsThroughHelpersFollowAClassThatGoesAndComesBack(t *testing.T) {
+	type files = map[string]string
+	const (
+		helper = "\n\n_loggerFor = lambda obj: obj\n"
+		class  = "class Logger:\n    def info(self, text):\n        return self.emit(text)\n\n    def emit(self, text):\n        return text\n" + helper
+		source = "tw/logger/_logger.py"
+	)
+	tree := files{
+		"tw/__init__.py": "", "tw/web/__init__.py": "", "tw/python/__init__.py": "", "tw/net/__init__.py": "", source: class,
+		"tw/logger/__init__.py": "from ._logger import Logger, _loggerFor\n",
+		"tw/web/client.py":      "class FakeResponse:\n    def info(self):\n        return 1\n",
+		"tw/python/log.py":      "class Logger:\n    def prefix(self):\n        return '-'\n",
+		"docs/ad_hoc.py":        "from tw.logger import Logger\n\n\nclass AdHoc:\n    log = Logger(namespace='ad_hoc')\n\n    def logMessage(self):\n        self.log.info('message')\n",
+		"tw/net/protocol.py":    "from tw.logger import _loggerFor\n\n\nclass Factory:\n    def doStart(self):\n        _loggerFor(self).info('start')\n\n    def doStop(self):\n        _loggerFor(self).info('stop')\n",
+		"tw/net/signals.py":     "from tw.python import log\n\n\nclass Waker(log.Logger):\n    def wake(self):\n        return 1\n",
+		"tw/logger/_util.py":    "from typing import List\n\nfrom ._logger import Logger\n\n\ndef trace(items):\n    lineage: List[Logger] = []\n    return lineage\n",
+		"tw/logger/_io.py":      "from ._logger import Logger\n\n\nclass LoggingFile:\n    def __init__(self, logger: Logger):\n        self.log = logger\n\n    def write(self, text):\n        self.log.emit(text)\n",
+	}
+	gone, back := files{source: strings.TrimLeft(helper, "\n")}, files{source: class}
+	for name, tc := range map[string]struct {
+		first files // what differs at the start
+		steps []files
+	}{
+		"goes and comes back": {nil, []files{gone, back, gone, back}},
+		"first written later": {gone, []files{back, gone, back}},
+		"only the method":     {nil, []files{{source: strings.ReplaceAll(class, "def info", "def note")}, back}},
+		"saved while away":    {nil, []files{gone, {source: gone[source] + "\nX = 1\n"}, back}},
+	} {
+		files := maps.Clone(tree)
+		maps.Copy(files, tc.first)
+		if tc.first != nil {
+			// Its base class log.Logger is linked rightly until the other Logger comes. A new index
+			// takes that one then, by the name alone, and a save leaves the link as it is.
+			delete(files, "tw/net/signals.py")
+		}
+		for how, save := range map[string]func(idx *Indexer, dir string, saved []string) error{
+			"batch": saveInABatch,
+			"one file": func(idx *Indexer, dir string, saved []string) error {
+				return idx.IndexFile(filepath.Join(dir, filepath.FromSlash(saved[0])))
+			},
+		} {
+			t.Run(name+"/"+how, func(t *testing.T) {
+				t.Parallel()
+				checkLinksAfterSaves(t, files, tc.steps, save)
+			})
+		}
+		// The daemon looks at open calls once more after a save, across repositories.
+		t.Run(name+"/workspace", func(t *testing.T) {
+			root := builderTempDir(t, "repo")
+			builderWriteTree(t, root, files)
+			entry := config.RepoEntry{Name: builderRepoPrefix, Path: root}
+			mi, store := ambiguousCallIndexer(t, entry)
+			unchanged := slices.DeleteFunc(slices.Collect(maps.Keys(files)), func(name string) bool { return name == source })
+			for _, step := range tc.steps {
+				path := filepath.Join(root, filepath.FromSlash(source))
+				bumpMtime(t, path, step[source])
+				_, err := mi.IncrementalReindexRepo(builderRepoPrefix, []string{path})
+				require.NoError(t, err)
+				fresh := graph.New()
+				indexOfTree(t, fresh, root)
+				require.Equal(t, linksOutOf(fresh, unchanged, []string{source}), linksOutOf(store, unchanged, []string{source}))
+			}
+		})
+	}
+}
+
 // JavaScript and TypeScript files that import the class by its path or by the name of its package,
 // while another class has a method of the name.
 func TestScriptLinksFollowAClassThatGoesAndComesBack(t *testing.T) {
@@ -178,24 +251,26 @@ func saveInABatch(idx *Indexer, dir string, saved []string) error {
 	return err
 }
 
+func indexOfTree(t *testing.T, store graph.Store, dir string) *Indexer {
+	t.Helper()
+	idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
+	t.Cleanup(idx.Close)
+	idx.SetRepoPrefix(builderRepoPrefix)
+	idx.SetWorkspaceID(builderRepoPrefix)
+	idx.SetProjectID(builderRepoPrefix)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	return idx
+}
+
 // checkLinksAfterSaves indexes files, saves the files of each step, and compares the links of the
 // files that no step saves with those of a new index after every step.
 func checkLinksAfterSaves(t *testing.T, files map[string]string, steps []map[string]string, save func(idx *Indexer, dir string, saved []string) error) {
 	t.Helper()
 	dir := builderTempDir(t, "repo")
 	builderWriteTree(t, dir, files)
-	newIndex := func(store graph.Store) *Indexer {
-		idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
-		t.Cleanup(idx.Close)
-		idx.SetRepoPrefix(builderRepoPrefix)
-		idx.SetWorkspaceID(builderRepoPrefix)
-		idx.SetProjectID(builderRepoPrefix)
-		_, err := idx.Index(dir)
-		require.NoError(t, err)
-		return idx
-	}
 	store := builderOpenStore(t, "saves")
-	idx := newIndex(store)
+	idx := indexOfTree(t, store, dir)
 	var unchanged, definitions []string
 	for _, step := range steps {
 		definitions = append(definitions, slices.Collect(maps.Keys(step))...)
@@ -213,7 +288,7 @@ func checkLinksAfterSaves(t *testing.T, files map[string]string, steps []map[str
 		}
 		require.NoError(t, save(idx, dir, slices.Sorted(maps.Keys(step))))
 		clean := graph.New()
-		newIndex(clean)
+		indexOfTree(t, clean, dir)
 		got, want := linksOutOf(store, unchanged, definitions), linksOutOf(clean, unchanged, definitions)
 		for _, link := range got {
 			if !slices.Contains(want, link) {

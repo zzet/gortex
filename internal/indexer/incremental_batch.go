@@ -3109,6 +3109,7 @@ func planIncomingRestub(
 					}
 				} else {
 					graph.StashRestubProvenance(edge)
+					keepPythonTypeUse(edge)
 					if stage.result != nil && pythonImportTellsName(edge, node) {
 						graph.MarkRestub(edge, "", node.FilePath)
 					} else if !frontier.survivingIDs.keeps(node) {

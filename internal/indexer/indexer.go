@@ -7271,6 +7271,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				// rebinds to the same target (idempotent re-parse); a deleted or
 				// moved target leaves the stub honestly unresolved.
 				graph.StashRestubProvenance(e)
+				keepPythonTypeUse(e)
 				if result != nil && pythonImportTellsName(e, n) {
 					graph.MarkRestub(e, "", n.FilePath)
 				} else if !survivingIDs.keeps(n) {

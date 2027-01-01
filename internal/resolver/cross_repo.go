@@ -2552,7 +2552,7 @@ func (cr *CrossRepoResolver) onlyOwnDeclaration(e *graph.Edge, candidates []*gra
 		return c.RepoPrefix != caller.RepoPrefix || !slices.Contains(kinds, c.Kind) ||
 			c.Kind == graph.KindMethod && !memberCall && bareCallSkipsMethods(caller.Language)
 	})
-	if only == nil {
+	if only == nil || pythonCallOfAnotherClass(e, only) {
 		return ""
 	}
 	if overloaded && slices.ContainsFunc(candidates, func(c *graph.Node) bool {

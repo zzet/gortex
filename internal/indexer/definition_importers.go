@@ -3,6 +3,7 @@ package indexer
 import (
 	"cmp"
 	"maps"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -55,6 +56,19 @@ func openPythonImport(e *graph.Edge, name string) string {
 func pythonImportTellsName(e *graph.Edge, node *graph.Node) bool {
 	path := stringMeta(e.Meta, "py_import_path")
 	return pythonSourcePath(e.FilePath) && (strings.HasPrefix(path, graph.PyRelativeReexportSource) || strings.HasSuffix(path, "."+node.Name))
+}
+
+// keepPythonTypeUse gives a parked use of a class (`cast(C, x)`, `List[C]`, `class D(C)`, `x: C`)
+// the origin that the parser gives it. Without that the package guard takes the use for a guess from
+// the name, and refuses a class that a whole index links it to.
+func keepPythonTypeUse(e *graph.Edge) {
+	switch {
+	case !pythonSourcePath(e.FilePath):
+	case stringMeta(e.Meta, "ref_context") != "":
+		e.Origin = graph.OriginASTResolved
+	case e.Kind == graph.EdgeTypedAs:
+		e.Origin = graph.OriginASTInferred
+	}
 }
 
 // openedPythonImports are the targets under which moves have parked links through an import. The
@@ -112,6 +126,7 @@ func (idx *Indexer) reopenPythonLinks(graphPath string, prior, fresh []*graph.No
 		}
 		old := e.To
 		graph.StashRestubProvenance(e)
+		keepPythonTypeUse(e)
 		if stringMeta(e.Meta, "py_import_path") != "" {
 			// The import says where the link leads, and it is no call to outside now.
 			delete(e.Meta, graph.FormerTargetMeta)
@@ -122,9 +137,10 @@ func (idx *Indexer) reopenPythonLinks(graphPath string, prior, fresh []*graph.No
 	}
 	uses := map[string][]*graph.Edge{} // what refers to an added definition, as far as that is known
 	if len(names) > 0 {
+		lines := attributeLines{idx: idx}
 		importers := map[string]map[string]map[string]struct{}{} // the files, by definition and the name they give it
 		for _, link := range idx.importsWaitingFor(graphPath, names) {
-			if !link.star {
+			if !link.star && (link.target != "" || lines.mayName(link.edge, link.name)) {
 				open(link.edge, link.target)
 			}
 			if importers[link.definition] == nil {
@@ -157,16 +173,61 @@ func (idx *Indexer) reopenPythonLinks(graphPath string, prior, fresh []*graph.No
 			of = append(of, edges...)
 		}
 		for _, e := range idx.callsGivenAway(of, graphPath+"::"+class+".", added) {
-			target := ""
+			// The others are super().method(), which follows the base class.
 			if graph.RecordedOnObject(e) {
-				target = graph.UnresolvedMarker + "*." + e.To[strings.LastIndexAny(e.To, ".:")+1:]
+				open(e, graph.UnresolvedMarker+"*."+symbolName(e.To))
 			}
-			open(e, target)
 		}
+	}
+	for _, e := range idx.linksOfNamesakes(graphPath, after, before) {
+		target := openPythonImport(e, symbolName(e.To))
+		if target == "" {
+			target, _ = restubStubForEdge(e, &graph.Node{Name: symbolName(e.To)}, graph.UnresolvedMarker+symbolName(e.To))
+		}
+		open(e, target)
 	}
 	slices.Sort(targets)
 	return moves, slices.Compact(targets)
 }
+
+// linksOfNamesakes returns the links into other definitions of an added name that may lead to the
+// added one now. One remembers that it did before (graph.LastLink): it went to the namesake while
+// this definition was away. The other kind is a method call that was linked only because one method
+// of its name was left, which the added one puts an end to. That link has no origin. Neither needs
+// an import or the name of the class near the call: the value can come from a helper or an attribute.
+func (idx *Indexer) linksOfNamesakes(graphPath string, after, before map[pythonDefinition]*graph.Node) (links []*graph.Edge) {
+	added := map[string]struct{}{}
+	for def := range after {
+		if _, known := before[def]; !known {
+			added[def.name] = struct{}{}
+		}
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	var ids []string
+	for _, nodes := range nodesNamedInRepo(idx.graph, sortedStringKeys(added), idx.repoPrefix) {
+		for _, n := range nodes {
+			if n != nil && n.FilePath != graphPath && n.RepoPrefix == idx.repoPrefix && pythonSourcePath(n.FilePath) {
+				ids = append(ids, n.ID)
+			}
+		}
+	}
+	for _, edges := range idx.graph.GetInEdgesByNodeIDs(ids) {
+		for _, e := range edges {
+			if e == nil || !idx.ownPythonFile(e.FilePath) || !graph.IsResolvableRefEdge(e.Kind) {
+				continue
+			}
+			if strings.HasPrefix(graph.LastLink(e).ID, graphPath+"::") || e.Kind == graph.EdgeCalls && e.Origin == "" && graph.RecordedOnObject(e) {
+				links = append(links, e)
+			}
+		}
+	}
+	return links
+}
+
+// symbolName is the last name in the ID of a definition.
+func symbolName(id string) string { return id[strings.LastIndexAny(id, ".:")+1:] }
 
 // noteOpenedImports keeps the targets for the catch-up, and the files of the links that moves have
 // parked under them: if the catch-up is refused, the next one resolves these files.
@@ -269,7 +330,8 @@ type pythonDefinition struct{ receiver, name string }
 func pythonDefinitions(nodes []*graph.Node) map[pythonDefinition]*graph.Node {
 	defs := map[pythonDefinition]*graph.Node{}
 	for _, n := range nodes {
-		if n == nil || n.Name == "" {
+		// A decorator has a node in the results of every file that uses it, and belongs to none.
+		if n == nil || n.Name == "" || !strings.HasPrefix(n.ID, n.FilePath+"::") {
 			continue
 		}
 		switch n.Kind {
@@ -288,7 +350,39 @@ type waitingImport struct {
 	edge             *graph.Edge
 	target           string
 	definition, name string // in its module, and in the file that imports it
-	star             bool   // through a star import, which leads no call to its definition
+	star             bool   // by a star import or one of the module, which leads no call to it
+}
+
+// attributeLines reads the lines of links that do not tell what their source says.
+type attributeLines struct {
+	idx   *Indexer
+	files map[string][]string
+}
+
+// mayName reports whether the source of e can be a use of name as an attribute of a module. A call
+// to another name that the module lacks (`app.gone()`) looks the same in the graph, and such calls
+// can be many. In doubt, as with an expression over several lines, it is one.
+func (l *attributeLines) mayName(e *graph.Edge, name string) bool {
+	lines, read := l.files[e.FilePath]
+	if !read {
+		if text, err := os.ReadFile(l.idx.absOfGraphFile(e.FilePath)); err == nil {
+			lines = strings.Split(string(text), "\n")
+		}
+		if l.files == nil {
+			l.files = map[string][]string{}
+		}
+		l.files[e.FilePath] = lines
+	}
+	if e.Line < 1 || e.Line > len(lines) {
+		return true
+	}
+	line := lines[e.Line-1]
+	return !strings.Contains(line, ".") || strings.Contains(line, "."+name)
+}
+
+// absOfGraphFile is the place of a file of the graph on disk.
+func (idx *Indexer) absOfGraphFile(file string) string {
+	return filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(strings.TrimPrefix(file, idx.prefixPath("")))))
 }
 
 // importsWaitingFor returns the links that wait for one of the names in a module, by their import:
@@ -339,14 +433,19 @@ func (idx *Indexer) importsWaitingFor(graphPath string, names []string) (waiting
 		packages := map[string][]export{} // the __init__.py files, with what they import
 		for id, edges := range idx.graph.GetInEdgesByNodeIDs(ids) {
 			for _, e := range edges {
-				if e == nil || !idx.ownPythonFile(e.FilePath) {
+				if e == nil || e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeImports || !idx.ownPythonFile(e.FilePath) {
 					continue
 				}
 				if path.Base(e.FilePath) == "__init__.py" && e.Kind == graph.EdgeImports {
 					packages[e.FilePath] = append(packages[e.FilePath], exports[id]...)
 				}
-				// An import of the module as a whole waits for nothing.
-				if id != exports[id][0].module {
+				// An import of the module as a whole waits for nothing, but the file may name the
+				// definition: a relative import (`from .a import f`) has no link of its own for the name.
+				if id == exports[id][0].module {
+					for _, exp := range exports[id] {
+						waiting = append(waiting, waitingImport{e, "", exp.definition, exp.name, true})
+					}
+				} else {
 					target := targetOf(e, exports[id])
 					for _, exp := range exports[id] {
 						waiting = append(waiting, waitingImport{e, target, exp.definition, cmp.Or(stringMeta(e.Meta, "import_alias"), exp.name), exp.star})
@@ -465,7 +564,7 @@ func (idx *Indexer) callsGivenAway(uses []*graph.Edge, own string, names []strin
 			if e == nil || e.Kind != graph.EdgeCalls || graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, own) {
 				continue
 			}
-			if slices.Contains(names, e.To[strings.LastIndexAny(e.To, ".:")+1:]) {
+			if slices.Contains(names, symbolName(e.To)) {
 				calls = append(calls, e)
 			}
 		}
@@ -480,7 +579,7 @@ func (idx *Indexer) importersOfDefinitions() []string {
 	idx.definitionImporters, idx.definitionFiles = nil, nil
 	importers := map[string]struct{}{}
 	for file := range noted {
-		abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(strings.TrimPrefix(file, idx.prefixPath("")))))
+		abs := idx.absOfGraphFile(file)
 		if idx.importerOnDisk(abs) {
 			importers[abs] = struct{}{}
 		}
