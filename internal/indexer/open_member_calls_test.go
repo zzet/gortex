@@ -894,3 +894,46 @@ func (c *countingExistence) ExistingNodeIDs(ids []string) map[string]struct{} {
 	c.reads++
 	return graph.LookupExistingNodeIDs(c.Store, ids)
 }
+
+// A save that gives one call of a shared line its earlier link back through
+// its receiver type marks the other, left open, as the resolver's split does
+// (#3591). A link bound by name marks nothing, and neither does another
+// language.
+func TestReuseMarksTheCallLeftOpenBesideALinkedOne(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file, origin string
+		marked       bool
+	}{
+		"go receiver typed":   {"p/t.go", graph.OriginASTResolved, true},
+		"go by name":          {"p/t.go", graph.OriginTextMatched, false},
+		"java receiver typed": {"p/T.java", graph.OriginASTResolved, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			call := func(meta map[string]any) *graph.Edge {
+				return &graph.Edge{From: tc.file + "::use", To: "unresolved::*.Code", Kind: graph.EdgeCalls, FilePath: tc.file, Line: 3, Meta: meta}
+			}
+			untyped := call(map[string]any{"return_usage": "condition"})
+			typed := call(map[string]any{"receiver_type": "Status"})
+			out, reused := reuseThenMergeOpenMemberCalls([]*graph.Edge{untyped, typed}, nil, func(edges []*graph.Edge) int {
+				n := 0
+				for _, e := range edges {
+					if e.Meta["receiver_type"] == "Status" {
+						e.To, e.Origin = "p/status.go::Status.Code", tc.origin
+						n++
+					}
+				}
+				return n
+			})
+			require.Equal(t, 1, reused)
+			require.Len(t, out, 2)
+			for _, e := range out {
+				if graph.IsUnresolvedTarget(e.To) {
+					assert.Equal(t, tc.marked, graph.CoReceiverSplit(e), "the call left open")
+					assert.Nil(t, graph.CoReceivers(e))
+				} else {
+					assert.False(t, graph.CoReceiverSplit(e), "the linked call")
+				}
+			}
+		})
+	}
+}

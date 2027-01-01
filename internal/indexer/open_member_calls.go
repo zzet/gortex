@@ -165,7 +165,7 @@ func reuseThenMergeOpenMemberCalls(edges []*graph.Edge, priorOpen []*graph.Edge,
 		if len(members) < 2 {
 			continue
 		}
-		bound, open := false, false
+		bound, open, typed := false, false, false
 		for _, i := range members {
 			if _, h := held[i]; h {
 				bound, open = false, false
@@ -175,9 +175,20 @@ func reuseThenMergeOpenMemberCalls(edges []*graph.Edge, priorOpen []*graph.Edge,
 				open = true
 			} else {
 				bound = true
+				typed = typed || graph.BoundByReceiverType(edges[i])
 			}
 		}
 		if bound && open {
+			// As the resolver's split marks the next receiver of a row
+			// bound through its receiver type (graph.CoReceiverSplitMeta,
+			// #3591).
+			if typed {
+				for _, i := range members {
+					if graph.IsUnresolvedTarget(edges[i].To) {
+						graph.MarkCoReceiverSplit(edges[i])
+					}
+				}
+			}
 			if split == nil {
 				split = make(map[openMemberKey]*graph.Edge)
 			}

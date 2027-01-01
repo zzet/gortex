@@ -18,15 +18,15 @@ type coReceiverCall struct {
 // row, which then matches an index without the merge, and returns the next
 // receiver as an open call for the slot the row left: same caller, file, line
 // and placeholder, that receiver's own metadata, and the rest of the list.
+// The next receiver carries graph.CoReceiverSplitMeta when the row bound
+// through its receiver type (#3591).
 // A call that is still open keeps the whole list on its one row.
 func splitCoReceivers(pre, bound *graph.Edge) (coReceiverCall, bool) {
 	entries := graph.CoReceivers(pre)
 	if len(entries) == 0 || bound == nil || graph.IsUnresolvedTarget(bound.To) {
 		return coReceiverCall{}, false
 	}
-	if _, ok := bound.Meta[graph.CoReceiversMeta]; ok {
-		meta := maps.Clone(bound.Meta)
-		delete(meta, graph.CoReceiversMeta)
+	if meta, had := graph.WithoutCoReceiverMeta(bound.Meta); had {
 		bound.Meta = meta
 	}
 	next := *pre
@@ -38,6 +38,9 @@ func splitCoReceivers(pre, bound *graph.Edge) (coReceiverCall, bool) {
 		meta[graph.CoReceiversMeta] = entries[1:]
 	}
 	next.Meta = meta
+	if graph.BoundByReceiverType(bound) {
+		graph.MarkCoReceiverSplit(&next)
+	}
 	return coReceiverCall{parent: graph.EdgeIdentityFor(bound), call: &next}, true
 }
 
@@ -51,6 +54,11 @@ func splitCoReceivers(pre, bound *graph.Edge) (coReceiverCall, bool) {
 func (r *Resolver) resolveMergedEdge(e *graph.Edge, stats *ResolveStats) (pre graph.Edge, oldTo string, changed bool) {
 	pre = *e
 	oldTo, changed = r.resolveEdge(e, stats)
+	if graph.CoReceiverSplit(e) && !graph.IsUnresolvedTarget(e.To) {
+		// Bound, the call matches one alone on its line.
+		meta, _ := graph.WithoutCoReceiverMeta(e.Meta)
+		e.Meta = meta
+	}
 	entries := graph.CoReceivers(&pre)
 	if len(entries) == 0 || !graph.IsUnresolvedTarget(e.To) {
 		return pre, oldTo, changed
@@ -154,14 +162,13 @@ func (r *Resolver) liveCoReceiverCalls(calls []coReceiverCall) []coReceiverCall 
 	return live
 }
 
-// dropCoReceiversOnceBound drops the merged list from e if it bound.
+// dropCoReceiversOnceBound drops the merged list and the split mark from e
+// if it bound.
 func dropCoReceiversOnceBound(e *graph.Edge) {
 	if graph.IsUnresolvedTarget(e.To) {
 		return
 	}
-	if _, ok := e.Meta[graph.CoReceiversMeta]; ok {
-		meta := maps.Clone(e.Meta)
-		delete(meta, graph.CoReceiversMeta)
+	if meta, had := graph.WithoutCoReceiverMeta(e.Meta); had {
 		e.Meta = meta
 	}
 }

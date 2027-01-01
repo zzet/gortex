@@ -8176,8 +8176,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	methodCount := 0
 	// A Python attribute call on an object never lands on a free function
 	// (see pythonObjectReceiverCall); only a module-qualified call may. Nor does a
-	// Rust call that a save has parked and that led to a method (rustCallOnValue).
-	onObject := pythonObjectReceiverCall(e) || rustCallOnValue(e)
+	// Rust call that a save has parked and that led to a method (rustCallOnValue),
+	// nor a Go call beside a same-line call of its name that bound through
+	// its receiver type (graph.CoReceiverSplitMeta).
+	onObject := pythonObjectReceiverCall(e) || rustCallOnValue(e) || graph.CoReceiverSplit(e)
 	for _, c := range candidates {
 		// Extension methods are bound only by the type-directed extension
 		// rule above; a locality guess must never pick one, which would

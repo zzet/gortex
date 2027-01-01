@@ -3118,8 +3118,9 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	}
 	// A Python attribute call on an object never lands on a free function
 	// (see pythonObjectReceiverCall); only a module-qualified call may. Nor does a
-	// Rust call that a save has parked and that led to a method (rustCallOnValue).
-	if pythonObjectReceiverCall(e) || rustCallOnValue(e) {
+	// Rust call that a save has parked and that led to a method (rustCallOnValue),
+	// nor a Go call beside one bound through its receiver type (graph.CoReceiverSplitMeta).
+	if pythonObjectReceiverCall(e) || rustCallOnValue(e) || graph.CoReceiverSplit(e) {
 		stats.Unresolved++
 		return
 	}

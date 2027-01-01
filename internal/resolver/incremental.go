@@ -98,6 +98,11 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 	if self, _ := e.Meta["receiver_self"].(bool); self {
 		recv += "\x1fself"
 	}
+	if graph.CoReceiverSplit(e) {
+		// The mark keeps the call off package functions: a call that lost
+		// it (its line lost the call bound beside it) is tried again.
+		recv += "\x1fsplit"
+	}
 	if path, _ := e.Meta["kotlin_import"].(string); path != "" {
 		recv += "\x1f" + path
 		if e.Meta["kotlin_lambda"] == true {

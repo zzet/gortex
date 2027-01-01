@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -79,4 +80,107 @@ func TestCoReceiversDroppedByTheCrossRepoPass(t *testing.T) {
 	New(g).ResolveAll()
 	NewCrossRepo(g).ResolveAll()
 	assert.Equal(t, []string{"repoB/lib/b.go::A.Size"}, coReceiverCalls(t, g, "repoA/pkg/a.go::Caller"))
+}
+
+// A marked Go call (`s.Code()` left open beside `want.Code()`, whose link a
+// save gave back) may take a method by name but not a package function,
+// which an unmarked call still takes (#3591).
+func TestCoReceiverSplitTakesNoPackageFunction(t *testing.T) {
+	for name, tc := range map[string]struct {
+		split, method bool
+		want          string
+	}{
+		"split off, only a function":  {split: true, want: "unresolved::*.Code"},
+		"alone, only a function":      {want: "p/status.go::Code"},
+		"split off, a method as well": {split: true, method: true, want: "p/t.go::Status.Code"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: "p/use.go", Kind: graph.KindFile, Name: "use.go", FilePath: "p/use.go", Language: "go"})
+			g.AddNode(&graph.Node{ID: "p/use.go::use", Kind: graph.KindFunction, Name: "use", FilePath: "p/use.go", StartLine: 3, EndLine: 3, Language: "go"})
+			g.AddNode(&graph.Node{ID: "p/status.go", Kind: graph.KindFile, Name: "status.go", FilePath: "p/status.go", Language: "go"})
+			g.AddNode(&graph.Node{ID: "p/status.go::Code", Kind: graph.KindFunction, Name: "Code", FilePath: "p/status.go", StartLine: 3, EndLine: 3, Language: "go"})
+			if tc.method {
+				g.AddNode(&graph.Node{ID: "p/t.go", Kind: graph.KindFile, Name: "t.go", FilePath: "p/t.go", Language: "go"})
+				g.AddNode(&graph.Node{ID: "p/t.go::Status.Code", Kind: graph.KindMethod, Name: "Code", FilePath: "p/t.go", StartLine: 5, EndLine: 5, Language: "go", Meta: map[string]any{"receiver": "Status"}})
+			}
+			e := &graph.Edge{From: "p/use.go::use", To: "unresolved::*.Code", Kind: graph.EdgeCalls, FilePath: "p/use.go", Line: 3,
+				Meta: map[string]any{"return_usage": "condition"}}
+			if tc.split {
+				graph.MarkCoReceiverSplit(e)
+			}
+			g.AddEdge(e)
+			New(g).ResolveAll()
+			got := coReceiverCalls(t, g, "p/use.go::use")
+			assert.Equal(t, []string{tc.want}, got)
+			for _, out := range g.GetOutEdges("p/use.go::use") {
+				if !graph.IsUnresolvedTarget(out.To) {
+					assert.False(t, graph.CoReceiverSplit(out), "a bound row drops the mark: %v %s", out.Meta, out.Origin)
+				}
+			}
+		})
+	}
+}
+
+// The resolver's split marks the next receiver of a Go row that bound
+// through its receiver type, not of one bound by name alone, which a
+// cross-package guard may revert (#3591). The bound row drops the mark.
+func TestSplitCoReceiversMarksBesideAReceiverTypedBind(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file, origin string
+		marked       bool
+	}{
+		"receiver typed": {"p/use.go", graph.OriginASTResolved, true},
+		"by name":        {"p/use.go", graph.OriginTextMatched, false},
+		"not go":         {"p/Use.java", graph.OriginASTResolved, false},
+	} {
+		pre := &graph.Edge{From: tc.file + "::use", To: "unresolved::*.Code", Kind: graph.EdgeCalls, FilePath: tc.file, Line: 3,
+			Meta: map[string]any{"receiver_type": "Status", graph.CoReceiverSplitMeta: true, graph.CoReceiversMeta: []map[string]any{{"return_usage": "condition"}}}}
+		bound := *pre
+		bound.To, bound.Origin = "p/t.go::Status.Code", tc.origin
+		bound.Meta = maps.Clone(pre.Meta)
+		next, ok := splitCoReceivers(pre, &bound)
+		assert.True(t, ok, name)
+		assert.Equal(t, tc.marked, graph.CoReceiverSplit(next.call), name)
+		assert.Nil(t, graph.CoReceivers(next.call), name)
+		assert.False(t, graph.CoReceiverSplit(&bound), name)
+		assert.Nil(t, graph.CoReceivers(&bound), name)
+	}
+}
+
+// Nor does the cross-repo pass give a marked Go call a package function of
+// another repo by name (#3591).
+func TestCoReceiverSplitTakesNoPackageFunctionAcrossRepos(t *testing.T) {
+	for _, split := range []bool{true, false} {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "repoA/pkg/a.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "repoA/pkg/a.go", Language: "go", RepoPrefix: "repoA"})
+		g.AddNode(&graph.Node{ID: "repoA/pkg/a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "repoA/pkg/a.go", Language: "go", RepoPrefix: "repoA"})
+		g.AddNode(&graph.Node{ID: "repoB/lib/b.go", Kind: graph.KindFile, Name: "b.go", FilePath: "repoB/lib/b.go", Language: "go", RepoPrefix: "repoB"})
+		g.AddNode(&graph.Node{ID: "repoB/lib/b.go::Code", Kind: graph.KindFunction, Name: "Code", FilePath: "repoB/lib/b.go", StartLine: 3, EndLine: 3, Language: "go", RepoPrefix: "repoB"})
+		wireImport(g, "repoA/pkg/a.go", "repoB", "repoB/lib/b.go")
+		e := &graph.Edge{From: "repoA/pkg/a.go::Caller", To: "unresolved::*.Code", Kind: graph.EdgeCalls, FilePath: "repoA/pkg/a.go", Line: 10,
+			Meta: map[string]any{"return_usage": "condition"}}
+		if split {
+			graph.MarkCoReceiverSplit(e)
+		}
+		g.AddEdge(e)
+		New(g).ResolveAll()
+		NewCrossRepo(g).ResolveAll()
+		want := "repoB/lib/b.go::Code"
+		if split {
+			want = "unresolved::*.Code"
+		}
+		assert.Equal(t, []string{want}, coReceiverCalls(t, g, "repoA/pkg/a.go::Caller"), "split %v", split)
+	}
+}
+
+// The incremental skip must not carry a marked call over to one that lost the
+// mark with the call bound beside it: alone, the call may take a package
+// function (#3591).
+func TestEdgeShapeSeparatesCoReceiverSplit(t *testing.T) {
+	r := New(graph.New())
+	split := &graph.Edge{From: "p/use.go::use", To: "unresolved::*.Code", Kind: graph.EdgeCalls, FilePath: "p/use.go",
+		Meta: map[string]any{graph.CoReceiverSplitMeta: true}}
+	alone := &graph.Edge{From: split.From, To: split.To, Kind: split.Kind, FilePath: split.FilePath}
+	assert.NotEqual(t, r.edgeShape(split), r.edgeShape(alone))
 }
