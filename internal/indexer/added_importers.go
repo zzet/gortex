@@ -197,6 +197,32 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			imports[externalSpecifier(target)] = append(imports[externalSpecifier(target)], e.FilePath)
 		}
 	}
+	if len(exact.paths) > 0 {
+		// An ordinary Ruby require can already point at a project file that
+		// is not one of the added files (for example, a fixture the fallback
+		// resolver picked after the required file disappeared). Scan the
+		// repository's import edges by their literal load-path specifier,
+		// not only incoming edges of external targets, so such callers are
+		// read again when the required file returns.
+		for _, row := range graph.ReadRepoEdgesByKinds(idx.graph, []string{idx.repoPrefix}, []graph.EdgeKind{graph.EdgeImports}) {
+			e := row.Edge
+			if e == nil {
+				continue
+			}
+			requirePath, _ := e.Meta[graph.RubyRequirePathMeta].(string)
+			if requirePath == "" || !exact.matchesRequire(requirePath) {
+				continue
+			}
+			rel, own := builderRelPath(idx.repoPrefix, e.FilePath)
+			if !own {
+				continue
+			}
+			abs := filepath.Join(idx.rootPath, filepath.FromSlash(rel))
+			if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+				importers[abs] = struct{}{}
+			}
+		}
+	}
 	found := map[string]map[string]struct{}{} // by the name that importMeans returns
 	for specifier, files := range imports {
 		meansRoot := root.canMean(specifier) && idx.showsGoRootPath(specifier)

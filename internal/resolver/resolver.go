@@ -7841,6 +7841,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		stats.Resolved++
 		return
 	}
+	if r.rubyCoreReceiverWithoutOwner(e) {
+		stats.Unresolved++
+		return
+	}
 	// Same-repo gate first: the per-repo Resolver never resolves a
 	// method call across a repo boundary by name. A cross-repo method
 	// call is left unresolved for CrossRepoResolver, which carries the

@@ -222,6 +222,48 @@ func exactFileReachable(reachable map[string]struct{}, file string) bool {
 	return file != "" && ok
 }
 
+// rubyCoreReceiverConstants are the core Ruby constants whose methods the
+// language supplies itself. A repository may reopen one, but without an
+// in-repository owner a call such as File.expand_path has no project method
+// to bind to, and the generic name fallback must leave it open.
+var rubyCoreReceiverConstants = map[string]struct{}{
+	"ARGF": {}, "ARGV": {}, "BasicObject": {}, "Binding": {}, "Class": {},
+	"Comparable": {}, "Complex": {}, "ConditionVariable": {}, "Data": {},
+	"Dir": {}, "ENV": {}, "Encoding": {}, "Enumerable": {}, "Enumerator": {},
+	"Exception": {}, "FalseClass": {}, "Fiber": {}, "File": {}, "FileTest": {},
+	"Float": {}, "GC": {}, "Hash": {}, "IO": {}, "Integer": {}, "Kernel": {},
+	"Marshal": {}, "MatchData": {}, "Math": {}, "Method": {}, "Module": {},
+	"Mutex": {}, "NilClass": {}, "Numeric": {}, "Object": {}, "ObjectSpace": {},
+	"Proc": {}, "Process": {}, "Queue": {}, "Random": {}, "Range": {},
+	"Rational": {}, "Regexp": {}, "RubyVM": {}, "Signal": {}, "SizedQueue": {},
+	"String": {}, "Struct": {}, "Symbol": {}, "Thread": {}, "ThreadGroup": {},
+	"Time": {}, "TrueClass": {}, "UnboundMethod": {},
+}
+
+// rubyCoreReceiverWithoutOwner reports whether a Ruby call on an unqualified
+// core constant cannot name any class or module that the repository declares.
+// A nested declaration of the same name is not an unqualified owner unless it
+// shares the caller's file.
+func (r *Resolver) rubyCoreReceiverWithoutOwner(e *graph.Edge) bool {
+	if e == nil || e.Kind != graph.EdgeCalls || e.Meta == nil || e.Meta["recv_const_qualified"] == true {
+		return false
+	}
+	recv, _ := e.Meta["recv_const"].(string)
+	if _, core := rubyCoreReceiverConstants[recv]; !core {
+		return false
+	}
+	repo := r.callerRepoPrefix(e)
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge(recv, repo, e) {
+		if n.Language != "ruby" || (n.Kind != graph.KindType && n.Kind != graph.KindPackage) {
+			continue
+		}
+		if n.FilePath == e.FilePath || n.Meta["ruby_nested_constant"] != true {
+			return false
+		}
+	}
+	return true
+}
+
 // A constant receiver in a literally required Ruby file is stronger evidence
 // than a method of the same name in the caller's directory. Like the Rails
 // convention pass, bind the class when its method is inherited rather than

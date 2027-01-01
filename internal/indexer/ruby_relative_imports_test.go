@@ -289,6 +289,66 @@ func testRubyRequirePreservesCallerBindings(t *testing.T, spec string) {
 	check("restart")
 }
 
+func TestRubyBuiltinFileReceiverStaysUnresolved(t *testing.T) {
+	files := map[string]string{
+		"lib/rubocop/server/cache.rb":  "require_relative '../config_finder'\n\nmodule RuboCop\n  module Server\n    class Cache\n      class << self\n        def project_dir\n          File.expand_path('..')\n        end\n      end\n    end\n  end\nend\n",
+		"lib/rubocop/config_finder.rb": "module RuboCop\n  class ConfigFinder\n    class << self\n      def expand_path(path)\n        File.expand_path(path)\n      end\n    end\n  end\nend\n",
+		"lib/rubocop/todo_audit.rb":    "module RuboCop\n  class TodoAudit\n    private\n\n    def expand_path(path)\n      File.expand_path(path)\n    end\n  end\nend\n",
+	}
+	g, idx, _ := indexMarkdownFiles(t, "repo", files)
+	path := idx.prefixPath("lib/rubocop/server/cache.rb")
+	for e := range g.EdgesByKind(graph.EdgeCalls) {
+		if e.FilePath == path && e.Line == 8 {
+			assert.Equal(t, "unresolved::*.expand_path", e.To, "built-in File.expand_path must stay open")
+			return
+		}
+	}
+	t.Fatalf("no call at %s:8", path)
+}
+
+func TestRubyRequireRestoreAfterTargetingProjectFixture(t *testing.T) {
+	const (
+		relation = "activerecord/test/cases/relation_test.rb"
+		model    = "activerecord/test/models/post.rb"
+		fixture  = "actionpack/test/fixtures/post_test/post/index.html.erb"
+	)
+	files := map[string]string{
+		relation: "require \"models/post\"\n\nmodule ActiveRecord\n  class RelationTest\n    def test_query\n      FirstPost.all\n    end\n  end\nend\n",
+		model:    "class Post < ActiveRecord::Base\nend\n\nclass FirstPost < ActiveRecord::Base\nend\n",
+		fixture:  "<html></html>\n",
+	}
+	g, idx, dir := indexMarkdownFiles(t, "repo", files)
+	callTarget := func() string {
+		t.Helper()
+		path := idx.prefixPath(relation)
+		for e := range g.EdgesByKind(graph.EdgeCalls) {
+			if e.FilePath == path && e.Line == 6 {
+				return e.To
+			}
+		}
+		t.Fatalf("no call in %s", relation)
+		return ""
+	}
+	assert.Equal(t, idx.prefixPath(model)+"::FirstPost", callTarget(), "fresh")
+	modelPath := filepath.Join(dir, filepath.FromSlash(model))
+	modelBody, err := os.ReadFile(modelPath)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(modelPath))
+	_, err = idx.IncrementalReindexPaths(dir, []string{modelPath})
+	require.NoError(t, err)
+	assert.Equal(t, "unresolved::*.all", callTarget(), "removed model opens caller")
+	relationPath := idx.prefixPath(relation)
+	for e := range g.EdgesByKind(graph.EdgeImports) {
+		if e.FilePath == relationPath && e.Line == 1 {
+			assert.Equal(t, idx.prefixPath(fixture), e.To, "require targets a project fixture after the model is removed")
+		}
+	}
+	require.NoError(t, os.WriteFile(modelPath, modelBody, 0o644))
+	_, err = idx.IncrementalReindexPaths(dir, []string{modelPath})
+	require.NoError(t, err)
+	assert.Equal(t, idx.prefixPath(model)+"::FirstPost", callTarget(), "restore")
+}
+
 // A reopened top-level model stays bound across saves, removal and restore,
 // and restoring it refreshes every literal importer even when more than the
 // basename-guess cap require it. A nested Namespaced::Post never wins.
