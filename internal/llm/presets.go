@@ -56,6 +56,18 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Anubis Router (https://anubisrouter.com/docs) is an OpenAI-compatible
+	// gateway for Claude, GPT, Gemini, DeepSeek and other models, including
+	// uncensored open-weight ones; model ids carry a vendor prefix (list:
+	// GET /v1/models, needs the key). Prompt mode keeps open tool arguments
+	// out of Claude's response schema.
+	"anubis-router": {
+		BaseURL:       "https://api.anubisrouter.com/v1",
+		Model:         "anthropic/claude-haiku-5.5",
+		APIKeyEnv:     "ANUBIS_ROUTER_API_KEY",
+		SchemaMode:    "prompt",
+		PromptProfile: "frontier",
+	},
 	// API Route (https://www.api-route.com/docs/overview) uses the
 	// OpenAI Chat Completions API with bare model ids.
 	"api-route": {
