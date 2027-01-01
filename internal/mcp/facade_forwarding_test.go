@@ -34,6 +34,11 @@ var facadeOptionsNotForwarded = map[string]string{
 	"explore.task options.continue_task":  "read by the dispatcher to resume the localized task, then removed",
 }
 
+// facadeAnsweredWithoutDispatch lists the published options whose call
+// succeeds without reaching the handler. Any other call that does not reach
+// the handler must be refused, so the caller is told.
+var facadeAnsweredWithoutDispatch = map[string]string{}
+
 // facadeForwardedUndeclared lists the keys a legacy handler receives although
 // neither its schema nor facadeUndeclaredReads lists them (for analyze, the
 // kind's own options). Report-only, like facadeOptionsNotForwarded.
@@ -75,10 +80,13 @@ var facadeForwardedUndeclared = map[string]string{
 // Each available operation is called through the request middleware with
 // its published request_shape, then once more per published option.
 //
-// An option either changes what the handler receives, is refused (the caller
-// is told), or is listed in facadeOptionsNotForwarded. Every key the handler
-// receives outside what it declares is listed in facadeForwardedUndeclared.
-// Both lists are compared exactly, so a new entry or a stale one fails.
+// An option either changes what the handler receives, is refused with an
+// error result, or is listed in facadeOptionsNotForwarded. A call that
+// succeeds without reaching the handler is listed in
+// facadeAnsweredWithoutDispatch, and a handler that runs more than once for
+// one call fails the test. Every key the handler receives outside what it
+// declares is listed in facadeForwardedUndeclared. The lists are compared
+// exactly, so a new entry or a stale one fails.
 func TestFacadeOptionsReachTheHandler(t *testing.T) {
 	t.Setenv("GORTEX_TOOLS", FacadeSurfaceVersion)
 	srv, _ := setupTestServer(t)
@@ -100,6 +108,7 @@ func TestFacadeOptionsReachTheHandler(t *testing.T) {
 
 	operations, options, refused := 0, 0, 0
 	notForwarded := map[string]string{}
+	answered := map[string]string{}
 	undeclared := map[string]string{}
 	var problems []string
 	for _, facade := range facadeToolNames() {
@@ -131,7 +140,7 @@ func TestFacadeOptionsReachTheHandler(t *testing.T) {
 
 			res, baseGot, n := call(base)
 			if n != 1 {
-				problems = append(problems, fmt.Sprintf("%s: the published request_shape did not reach the handler: %.200s", name, resultText(res)))
+				problems = append(problems, fmt.Sprintf("%s: the published request_shape reached the handler %d times, not once: %.200s", name, n, resultText(res)))
 				continue
 			}
 			noteUndeclared := func(args map[string]any) {
@@ -160,9 +169,24 @@ func TestFacadeOptionsReachTheHandler(t *testing.T) {
 				}
 				propertySchema, _ := property.(map[string]any)
 
+				// A pinned collision: the handler must receive the target's
+				// symbol, in the request_shape call and in every probe.
+				key := name + " " + path
+				replaced := facadeOptionsNotForwarded[key] == facadeTargetReplacesOption
+				requireTarget := func(sent, received map[string]any) {
+					target, _ := sent["target"].(map[string]any)
+					want, have := target["symbol"], received[field]
+					if want == nil || !argsEqual(map[string]any{field: have}, map[string]any{field: want}) {
+						problems = append(problems, fmt.Sprintf("%s: %s is listed as replaced by target.symbol, but the handler receives %s=%v, not the target %v", name, path, field, have, want))
+					}
+				}
+				if replaced {
+					requireTarget(base, baseGot)
+				}
+
 				// Two different values, so a value that happens to equal
 				// the example or the default does not look dropped.
-				reached, changed := false, false
+				reached, changed, answeredOK := false, false, false
 				var optionGot map[string]any
 				for _, alternate := range []bool{false, true} {
 					args := cloneArgs(base)
@@ -177,37 +201,47 @@ func TestFacadeOptionsReachTheHandler(t *testing.T) {
 					} else {
 						args[path] = value
 					}
-					_, received, n := call(args)
-					if n != 1 {
+					res, received, n := call(args)
+					if n > 1 {
+						problems = append(problems, fmt.Sprintf("%s: with %s the handler ran %d times for one call", name, path, n))
+						continue
+					}
+					if n == 0 {
+						// Not dispatched: the caller must be told, or the
+						// option is listed as answered without dispatch.
+						if !res.IsError {
+							answeredOK = true
+						}
 						continue
 					}
 					reached = true
+					if replaced {
+						requireTarget(args, received)
+					}
 					if !argsEqual(received, baseGot) {
 						changed, optionGot = true, received
 						break
 					}
 				}
 				switch {
+				case answeredOK:
+					answered[key] = ""
 				case !reached:
 					refused++
 				case !changed:
-					notForwarded[name+" "+path] = ""
-					if facadeOptionsNotForwarded[name+" "+path] == facadeTargetReplacesOption {
-						if _, ok := baseGot[field]; !ok {
-							problems = append(problems, fmt.Sprintf("%s: %s is listed as replaced by target.symbol, but the handler receives no %s", name, path, field))
-						}
-					}
+					notForwarded[key] = ""
 				default:
 					noteUndeclared(optionGot)
 				}
 			}
 		}
 	}
-	t.Logf("%d operations, %d published options, %d refused, %d not forwarded, %d undeclared keys forwarded",
-		operations, options, refused, len(notForwarded), len(undeclared))
+	t.Logf("%d operations, %d published options, %d refused, %d answered without dispatch, %d not forwarded, %d undeclared keys forwarded",
+		operations, options, refused, len(answered), len(notForwarded), len(undeclared))
 	require.Greater(t, operations, 200, "the sweep must cover the real catalogue")
 	require.Empty(t, problems)
 	facadeRequireSameKeys(t, "facadeOptionsNotForwarded", notForwarded, facadeOptionsNotForwarded)
+	facadeRequireSameKeys(t, "facadeAnsweredWithoutDispatch", answered, facadeAnsweredWithoutDispatch)
 	facadeRequireSameKeys(t, "facadeForwardedUndeclared", undeclared, facadeForwardedUndeclared)
 }
 
