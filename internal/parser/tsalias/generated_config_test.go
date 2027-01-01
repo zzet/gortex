@@ -158,3 +158,75 @@ func TestReferencesFollowAGeneratedNuxtConfig(t *testing.T) {
 	m := LoadTree(memTree{files: files}).FindForFile("pages/index.ts")
 	require.Equal(t, "app/composables/auth", Resolve(m, "~/composables/auth"))
 }
+
+func TestReadGeneratedInputsTracksCoreExcludesFileAndIncludedConfig(t *testing.T) {
+	const generated = `{"compilerOptions":{"paths":{"$lib/*":["../src/lib/*"]}}}`
+	committed := memTree{files: map[string]string{
+		"tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}`,
+	}}
+
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	// Case 1: changing the file already named by core.excludesFile.
+	t.Run("core.excludesFile", func(t *testing.T) {
+		root := generatedGitRepo(t,
+			map[string]string{
+				"tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}`,
+			},
+			map[string]string{
+				".svelte-kit/tsconfig.json": generated,
+			})
+		excludes := filepath.Join(t.TempDir(), "excludes")
+		require.NoError(t, os.WriteFile(excludes, nil, 0o644))
+		cfgCmd := exec.Command("git", "-C", root, "config", "core.excludesFile", filepath.ToSlash(excludes))
+		cfgCmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cfgCmd.CombinedOutput()
+		require.NoError(t, err, "git config core.excludesFile: %s", out)
+
+		// Warm cache while unignored.
+		require.Empty(t, ReadGeneratedInputs(root, committed).Files)
+
+		// Adding a rule to core.excludesFile invalidates the cache.
+		require.NoError(t, os.WriteFile(excludes, []byte(".svelte-kit/\n"), 0o644))
+		got := ReadGeneratedInputs(root, committed)
+		require.Equal(t, gitstate.BlobSHA256([]byte(generated)), got.Files[".svelte-kit/tsconfig.json"])
+
+		// Removing the rule invalidates the cache again.
+		require.NoError(t, os.WriteFile(excludes, nil, 0o644))
+		require.Empty(t, ReadGeneratedInputs(root, committed).Files)
+	})
+
+	// Case 2: editing an included git config to select an excludes file.
+	t.Run("included config", func(t *testing.T) {
+		root := generatedGitRepo(t,
+			map[string]string{
+				"tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}`,
+			},
+			map[string]string{
+				".svelte-kit/tsconfig.json": generated,
+			})
+		extDir := t.TempDir()
+		included := filepath.Join(extDir, "included.gitconfig")
+		excludes := filepath.Join(extDir, "excludes")
+		require.NoError(t, os.WriteFile(included, nil, 0o644))
+		require.NoError(t, os.WriteFile(excludes, []byte(".svelte-kit/\n"), 0o644))
+		cfgCmd := exec.Command("git", "-C", root, "config", "include.path", filepath.ToSlash(included))
+		cfgCmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cfgCmd.CombinedOutput()
+		require.NoError(t, err, "git config include.path: %s", out)
+
+		// Warm cache while included config selects no excludes file.
+		require.Empty(t, ReadGeneratedInputs(root, committed).Files)
+
+		// Editing the included config to set core.excludesFile invalidates the cache.
+		require.NoError(t, os.WriteFile(included, []byte("[core]\n\texcludesFile = "+filepath.ToSlash(excludes)+"\n"), 0o644))
+		got := ReadGeneratedInputs(root, committed)
+		require.Equal(t, gitstate.BlobSHA256([]byte(generated)), got.Files[".svelte-kit/tsconfig.json"])
+
+		// Clearing the newly selected excludes file invalidates the cache too.
+		require.NoError(t, os.WriteFile(excludes, nil, 0o644))
+		require.Empty(t, ReadGeneratedInputs(root, committed).Files)
+	})
+}

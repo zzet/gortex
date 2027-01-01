@@ -1,6 +1,7 @@
 package tsalias
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -250,6 +251,7 @@ func isGeneratedConfigPath(rel string) bool {
 type ignoreCacheKey struct {
 	repoDir  string
 	pathsKey string
+	envKey   string
 }
 
 type fileStamp struct {
@@ -265,7 +267,11 @@ type ignoreCacheEntry struct {
 	ignored    map[string]bool
 }
 
-const maxIgnoreCacheEntries = 1024
+const (
+	maxIgnoreCacheEntries = 1024
+	maxGitConfigFiles     = 32
+	gitConfigLineLimit    = 64 << 10
+)
 
 var (
 	ignoreCacheMu sync.RWMutex
@@ -300,10 +306,201 @@ func captureFileStamps(paths []string) ([]fileStamp, bool) {
 	return stamps, true
 }
 
-func ignoreWatchPaths(repoDir string, rels []string) ([]string, bool) {
-	if os.Getenv("GIT_INDEX_FILE") != "" {
-		return nil, false
+func ignoreCacheEnvKey() (string, bool) {
+	for _, k := range []string{
+		"GIT_INDEX_FILE",
+		"GIT_CONFIG_COUNT",
+		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG",
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_COMMON_DIR",
+	} {
+		if os.Getenv(k) != "" {
+			return "", false
+		}
 	}
+	parts := make([]string, 0, 5)
+	for _, k := range []string{
+		"GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG_SYSTEM",
+		"GIT_CONFIG_NOSYSTEM",
+		"XDG_CONFIG_HOME",
+		"HOME",
+	} {
+		v, ok := os.LookupEnv(k)
+		if ok {
+			parts = append(parts, k+"="+v)
+		} else {
+			parts = append(parts, k+"<unset>")
+		}
+	}
+	return strings.Join(parts, "\x00"), true
+}
+
+func gitConfigNoSystem() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("GIT_CONFIG_NOSYSTEM"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func isDevNull(p string) bool {
+	return p == "/dev/null" || p == os.DevNull
+}
+
+func resolveGitConfigPath(base, raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	if strings.HasPrefix(raw, "~") {
+		if raw == "~" || strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
+			home, err := os.UserHomeDir()
+			if err != nil || home == "" {
+				return "", false
+			}
+			raw = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(raw, "~"), "/"))
+		} else {
+			// ~user/ expansion is not resolved here; let git answer.
+			return "", false
+		}
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(base, raw)
+	}
+	return filepath.Clean(raw), true
+}
+
+func parseGitConfigValue(raw string) (string, bool) {
+	var b strings.Builder
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			switch c {
+			case '\\', '"':
+				b.WriteByte(c)
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'b':
+				b.WriteByte('\b')
+			default:
+				return "", false
+			}
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			if i == len(raw)-1 {
+				// Line continuation is not parsed here; fall back to git.
+				return "", false
+			}
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && (c == '#' || c == ';') {
+			break
+		}
+		b.WriteByte(c)
+	}
+	if inQuote || escaped {
+		return "", false
+	}
+	return strings.TrimSpace(b.String()), true
+}
+
+func parseGitConfigIgnoreDeps(data []byte) (excludesFiles []string, includes []string, ok bool) {
+	section := ""
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 0, 64*1024), gitConfigLineLimit)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			end := strings.IndexByte(line, ']')
+			if end < 0 {
+				return nil, nil, false
+			}
+			header := strings.TrimSpace(line[1:end])
+			// Strip optional subsection name so "[includeIf \"...\"]" maps to "includeif".
+			if idx := strings.IndexAny(header, " \t\""); idx >= 0 {
+				header = header[:idx]
+			}
+			section = strings.ToLower(strings.TrimSpace(header))
+			continue
+		}
+		key, raw, hasEq := strings.Cut(line, "=")
+		if !hasEq {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		switch {
+		case section == "core" && key == "excludesfile":
+			val, parsed := parseGitConfigValue(strings.TrimSpace(raw))
+			if !parsed {
+				return nil, nil, false
+			}
+			if val != "" {
+				excludesFiles = append(excludesFiles, val)
+			}
+		case key == "path" && (section == "include" || section == "includeif"):
+			val, parsed := parseGitConfigValue(strings.TrimSpace(raw))
+			if !parsed {
+				return nil, nil, false
+			}
+			if val != "" {
+				includes = append(includes, val)
+			}
+		}
+	}
+	if scanner.Err() != nil {
+		return nil, nil, false
+	}
+	return excludesFiles, includes, true
+}
+
+func seedGitConfigFiles(common string) []string {
+	var configs []string
+	if !gitConfigNoSystem() {
+		if sysCfg, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok {
+			if sysCfg != "" && !isDevNull(sysCfg) {
+				configs = append(configs, sysCfg)
+			}
+		} else {
+			configs = append(configs, "/etc/gitconfig")
+		}
+	}
+	if globalCfg, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok {
+		if globalCfg != "" && !isDevNull(globalCfg) {
+			configs = append(configs, globalCfg)
+		}
+	} else {
+		if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+			configs = append(configs, filepath.Join(xdg, "git", "config"))
+		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+			configs = append(configs, filepath.Join(home, ".config", "git", "config"))
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			configs = append(configs, filepath.Join(home, ".gitconfig"))
+		}
+	}
+	configs = append(configs, filepath.Join(common, "config"))
+	configs = append(configs, filepath.Join(common, "config.worktree"))
+	return configs
+}
+
+func ignoreWatchPaths(repoDir string, rels []string) ([]string, bool) {
 	common := gitstate.CheckoutCommonDir(repoDir)
 	if common == "" {
 		return nil, false
@@ -318,7 +515,6 @@ func ignoreWatchPaths(repoDir string, rels []string) ([]string, bool) {
 	}
 	add(filepath.Join(common, "index"))
 	add(filepath.Join(common, "info", "exclude"))
-	add(filepath.Join(common, "config"))
 	for _, rel := range rels {
 		dir := path.Dir(rel)
 		for {
@@ -339,9 +535,48 @@ func ignoreWatchPaths(repoDir string, rels []string) ([]string, bool) {
 	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
 		add(filepath.Join(home, ".config", "git", "ignore"))
 	}
-	if globalCfg := os.Getenv("GIT_CONFIG_GLOBAL"); globalCfg != "" && globalCfg != "/dev/null" {
-		add(globalCfg)
+
+	seenConfigs := map[string]bool{}
+	queue := seedGitConfigFiles(common)
+	for len(queue) > 0 {
+		if len(seenConfigs) >= maxGitConfigFiles {
+			return nil, false
+		}
+		cfgPath := filepath.Clean(queue[0])
+		queue = queue[1:]
+		if cfgPath == "" || isDevNull(cfgPath) || seenConfigs[cfgPath] {
+			continue
+		}
+		seenConfigs[cfgPath] = true
+		add(cfgPath)
+
+		data, err := os.ReadFile(cfgPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, false
+		}
+		excludesFiles, includes, ok := parseGitConfigIgnoreDeps(data)
+		if !ok {
+			return nil, false
+		}
+		for _, excl := range excludesFiles {
+			resolved, resolvedOK := resolveGitConfigPath(repoDir, excl)
+			if !resolvedOK {
+				return nil, false
+			}
+			add(resolved)
+		}
+		for _, inc := range includes {
+			resolved, resolvedOK := resolveGitConfigPath(filepath.Dir(cfgPath), inc)
+			if !resolvedOK {
+				return nil, false
+			}
+			queue = append(queue, resolved)
+		}
 	}
+
 	slices.Sort(paths)
 	return paths, true
 }
@@ -362,30 +597,45 @@ func storeIgnoreCache(key ignoreCacheKey, watchPaths []string, stamps []fileStam
 // gitIgnoredPaths asks git which of rels the checkout at repoDir ignores.
 // A path git does not ignore — a tracked file, or one no rule covers — is
 // left out, and so is every path when git cannot answer: a tracked file the
-// commit lacks must stay missing. Results are memoized while the index and
-// relevant ignore files keep the same stat stamps so repeated ready reads
-// do not spawn git check-ignore.
+// commit lacks must stay missing. Results are memoized while the index,
+// relevant ignore files, git config files (including include/includeIf), and
+// any configured core.excludesFile keep the same stat stamps so repeated ready
+// reads do not spawn git check-ignore. If any ignore source cannot be
+// determined safely, it falls back to a fresh git check-ignore.
 func gitIgnoredPaths(repoDir string, rels []string) map[string]bool {
 	ignored := map[string]bool{}
 	if repoDir == "" || len(rels) == 0 {
 		return ignored
 	}
-	watchPaths, watchable := ignoreWatchPaths(repoDir, rels)
+	envKey, watchable := ignoreCacheEnvKey()
 	var (
-		key    ignoreCacheKey
-		before []fileStamp
+		key        ignoreCacheKey
+		watchPaths []string
+		before     []fileStamp
 	)
 	if watchable {
 		sorted := slices.Clone(rels)
 		slices.Sort(sorted)
-		key = ignoreCacheKey{repoDir: repoDir, pathsKey: strings.Join(sorted, "\x00")}
-		if stamps, ok := captureFileStamps(watchPaths); ok {
-			before = stamps
-			ignoreCacheMu.RLock()
-			entry, hit := ignoreCache[key]
-			ignoreCacheMu.RUnlock()
-			if hit && slices.Equal(entry.watchPaths, watchPaths) && slices.Equal(entry.stamps, stamps) {
+		key = ignoreCacheKey{
+			repoDir:  repoDir,
+			pathsKey: strings.Join(sorted, "\x00"),
+			envKey:   envKey,
+		}
+		ignoreCacheMu.RLock()
+		entry, hit := ignoreCache[key]
+		ignoreCacheMu.RUnlock()
+		if hit {
+			if stamps, ok := captureFileStamps(entry.watchPaths); ok && slices.Equal(entry.stamps, stamps) {
 				return maps.Clone(entry.ignored)
+			}
+		}
+		wp, ok := ignoreWatchPaths(repoDir, rels)
+		if ok {
+			if stamps, ok := captureFileStamps(wp); ok {
+				watchPaths = wp
+				before = stamps
+			} else {
+				watchable = false
 			}
 		} else {
 			watchable = false
