@@ -939,6 +939,7 @@ type Resolver struct {
 	// mu; retries run synchronously in the next compatible ResolveAll.
 	lspDeferredRetry     map[deferredLSPWorkKey]deferredLSPEdge
 	lspDeferredSpool     *deferredLSPSpool
+	lspContinuation      *LSPContinuation
 	lspSpoolOpen         atomic.Bool // whether there is a spool, for Close without mu
 	singlePass           bool        // see SetSinglePass
 	lspDeferredCursor    deferredLSPWorkKey
@@ -1096,6 +1097,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	// them across a graph swap could reindex an unrelated/stale row.
 	r.lspDeferredRetry = nil
 	r.closeLSPSpoolLocked()
+	r.lspContinuation = nil
 	r.lspDeferredCursor = deferredLSPWorkKey{}
 	r.lspDeferredCursorSet = false
 	r.placeholderSrcIdx = placeholderSourceIndex{}
@@ -2071,9 +2073,20 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	if err := ctx.Err(); err != nil {
 		return &ResolveStats{}, err
 	}
+	continuation := r.lspContinuation
+	if continuation != nil && r.lspHelper != nil {
+		if err := continuation.acquire(ctx); err != nil {
+			return &ResolveStats{}, err
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer r.finishLSPSpoolLocked()
+	if continuation != nil && r.lspHelper != nil {
+		r.lspDeferredSpool = continuation.spool
+		r.lspDeferredCursor, r.lspDeferredCursorSet = continuation.cursor, continuation.cursorSet
+		defer continuation.release(r)
+	}
 	if _, durable := r.graph.(graph.InEdgePageReader); durable {
 		restore := r.incomingBacklog.settle(false, r.scope)
 		defer func() {
@@ -3033,6 +3046,13 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			}
 			hydrateStart := time.Now()
 			edges, stale := lspEdgesFromRecords(r.graph, records, r.scope)
+			if continuation != nil {
+				// A helper may be unavailable on this pass. A skipped check is
+				// not a miss: leave it for a master that can ask that provider.
+				edges = slices.DeleteFunc(edges, func(de deferredLSPEdge) bool {
+					return de.carried && !r.activeLSPHelper().SupportsPath(de.edge.FilePath)
+				})
+			}
 			lspHydrateDur += time.Since(hydrateStart)
 			lspDeferred += len(edges)
 			lspPagesHydrated++
@@ -3111,20 +3131,27 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			}
 
 			completed := append([]deferredLSPWorkKey(nil), stale...)
+			var missed []deferredLSPWorkKey
 			carried := make([]deferredLSPWorkKey, 0, len(pageResult.retry))
 			for i, edge := range edges {
 				key := origKeys[i]
 				if _, retry := pageResult.retry[key]; retry {
-					if edge.edge != nil && graph.IsUnresolvedTarget(edge.edge.To) {
-						// The graph's normal pending set is already the durable
-						// retry queue for an unresolved edge.
+					if continuation == nil && edge.edge != nil && graph.IsUnresolvedTarget(edge.edge.To) {
+						// A reusable resolver will see it in the graph's pending set.
+						// A master keeps the whole unasked suffix together until drained.
 						completed = append(completed, key)
 					} else {
 						carried = append(carried, key)
 					}
+				} else if continuation != nil && graph.IsUnresolvedTarget(edge.edge.To) {
+					missed = append(missed, key)
 				} else {
 					completed = append(completed, key)
 				}
+			}
+			if err := r.lspDeferredSpool.markMissed(missed); err != nil {
+				r.logger.Error("resolver: mark deferred LSP misses", zap.Error(err))
+				break
 			}
 			if err := r.lspDeferredSpool.markCarried(carried); err != nil {
 				r.logger.Error("resolver: mark deferred LSP retries", zap.Error(err))

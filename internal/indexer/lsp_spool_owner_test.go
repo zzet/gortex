@@ -10,8 +10,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -54,8 +56,106 @@ func addCallsForLSP(store graph.Store) {
 	})
 }
 
-// Every full pass over all repositories has a resolver of its own, so nothing
-// reads the questions it leaves (#2863).
+type startupLSPAnswers struct{ asked []string }
+
+func (*startupLSPAnswers) SupportsPath(string) bool { return true }
+func (h *startupLSPAnswers) Definition(path string, line int, name string) (string, int, bool) {
+	h.asked = append(h.asked, name)
+	if name == "Miss" {
+		return "", 0, false
+	}
+	return "repo/target.ts", 50 + line, true
+}
+
+func TestStartupLSPResumesAcrossMasters(t *testing.T) {
+	files := lspSpoolFiles(t)
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	require.NoError(t, err)
+	defer store.Close()
+	mi := NewMultiIndexer(store, nil, nil, nil, zap.NewNop())
+	defer mi.Close(t.Context())
+	h := &startupLSPAnswers{}
+	mi.SetResolverLSPHelper(h)
+	const caller = "repo/caller.ts::run"
+	const wrong = "repo/caller.ts::Wrong"
+	nodes := []*graph.Node{
+		{ID: "repo/caller.ts", Kind: graph.KindFile, Name: "caller.ts", FilePath: "repo/caller.ts", RepoPrefix: "repo", Language: "typescript"},
+		{ID: caller, Kind: graph.KindFunction, Name: "run", FilePath: "repo/caller.ts", StartLine: 1, EndLine: 9, RepoPrefix: "repo", Language: "typescript"},
+		{ID: wrong, Kind: graph.KindFunction, Name: "Bound", FilePath: "repo/caller.ts", StartLine: 20, RepoPrefix: "repo", Language: "typescript"},
+	}
+	var edges []*graph.Edge
+	for i, name := range []string{"Early", "Miss", "Bound", "Late", "Gone"} {
+		nodes = append(nodes, &graph.Node{ID: "repo/target.ts::Real" + name, Kind: graph.KindFunction, Name: "Real" + name, FilePath: "repo/target.ts", StartLine: 52 + i, RepoPrefix: "repo", Language: "typescript"})
+		edges = append(edges, &graph.Edge{From: caller, To: "unresolved::" + name, Kind: graph.EdgeCalls, FilePath: "repo/caller.ts", Line: 2 + i})
+	}
+	store.AddBatch(nodes, edges)
+	at := func(line int) *graph.Edge {
+		for _, e := range store.GetOutEdges(caller) {
+			if e.Line == line && e.Kind == graph.EdgeCalls {
+				return e
+			}
+		}
+		t.Fatalf("missing call at line %d", line)
+		return nil
+	}
+	bounded := func() {
+		master := mi.newMasterResolver(true)
+		// The budget starts at the first attempt, so exactly one call gets in.
+		master.SetLSPResolvePassBudget(time.Nanosecond)
+		stats, err := master.ResolveAllContext(t.Context())
+		require.NoError(t, err)
+		require.True(t, stats.LSPBudgetExhausted)
+	}
+	bounded()
+	require.Equal(t, []string{"Early"}, h.asked)
+	require.Equal(t, wrong, at(4).To)
+	require.True(t, graph.IsUnresolvedTarget(at(5).To))
+	require.NotEmpty(t, files())
+	// The post-enrichment pass has no helper. It must not consume the queue.
+	require.NoError(t, mi.runMasterResolve(nil, false))
+	bounded()
+	require.Equal(t, []string{"Early", "Miss"}, h.asked)
+	// Miss is still unresolved and precedes Bound. A master starting at the
+	// head would ask it again. Bound is no longer in the unresolved scan.
+	bounded()
+	require.Equal(t, []string{"Early", "Miss", "Bound"}, h.asked)
+	gone := at(6)
+	old := gone.To
+	gone.To = wrong
+	gone.Origin = graph.OriginLSPResolved
+	require.Empty(t, graph.ApplyEdgeReindexes(store, []graph.EdgeReindex{{Edge: gone, OldTo: old}}))
+	master := mi.newMasterResolver(true)
+	master.SetLSPResolvePassBudget(0)
+	_, err = master.ResolveAllContext(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"Early", "Miss", "Bound", "Late"}, h.asked)
+	for line, name := range map[int]string{2: "Early", 4: "Bound", 5: "Late"} {
+		edge := at(line)
+		assert.Equal(t, "repo/target.ts::Real"+name, edge.To)
+		assert.Equal(t, graph.OriginLSPResolved, edge.Origin)
+	}
+	assert.Equal(t, wrong, at(6).To)
+	assert.Empty(t, files(), "draining the queue must delete the temporary spool")
+}
+
+func TestMultiIndexerCloseDiscardsPendingLSP(t *testing.T) {
+	files := lspSpoolFiles(t)
+	store := graph.New()
+	mi := NewMultiIndexer(store, nil, nil, nil, zap.NewNop())
+	addCallsForLSP(store)
+	mi.SetResolverLSPHelper(anyDefinitionHelper{})
+	master := mi.newMasterResolver(true)
+	master.SetLSPResolvePassBudget(time.Nanosecond)
+	stats, err := master.ResolveAllContext(t.Context())
+	require.NoError(t, err)
+	require.True(t, stats.LSPBudgetExhausted)
+	require.NotEmpty(t, files())
+	require.NoError(t, mi.Close(t.Context()))
+	assert.Empty(t, files())
+}
+
+// A fresh pass that failed its graph write must not leave a temporary
+// database behind when there was no continuation to begin with.
 func TestMasterResolveLeavesNoLSPSpoolFiles(t *testing.T) {
 	files := lspSpoolFiles(t)
 	mi, store := newTestMultiIndexerWithRefusingStore(t, refuseLSPAnswers)
@@ -76,6 +176,38 @@ func (h waitingHelper) Definition(string, int, string) (string, int, bool) {
 	h.asked <- struct{}{}
 	<-h.answer
 	return "", 0, false
+}
+
+func TestMultiIndexerCloseDuringMasterLSP(t *testing.T) {
+	files := lspSpoolFiles(t)
+	store := graph.New()
+	mi := NewMultiIndexer(store, nil, nil, nil, zap.NewNop())
+	addCallsForLSP(store)
+	h := waitingHelper{asked: make(chan struct{}, 2), answer: make(chan struct{})}
+	mi.SetResolverLSPHelper(h)
+	master := mi.newMasterResolver(true)
+	master.SetLSPResolvePassBudget(time.Nanosecond)
+	resolved := make(chan error, 1)
+	go func() { _, err := master.ResolveAllContext(t.Context()); resolved <- err }()
+	answer := sync.OnceFunc(func() { close(h.answer) })
+	defer answer()
+	select {
+	case <-h.asked:
+	case err := <-resolved:
+		t.Fatalf("pass ended before first lookup: %v", err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- mi.Close(t.Context()) }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown waited for the language server")
+	}
+	require.NotEmpty(t, files(), "the active master still owns its spool")
+	answer()
+	require.NoError(t, <-resolved)
+	assert.Empty(t, files(), "the closed owner must not take back the queue")
 }
 
 // `gortex mcp` indexes in the background, so its client can quit while the

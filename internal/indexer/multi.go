@@ -318,6 +318,7 @@ type MultiIndexer struct {
 	// constructing the LSP router; a multi-repo composite helper
 	// dispatches per-file by repo prefix.
 	resolverLSPHelper resolver.LSPHelper
+	masterLSP         resolver.LSPContinuation
 
 	// onRepoTracked, when non-nil, is invoked after a fresh
 	// TrackRepoCtx call has resolved the repo's prefix and
@@ -2103,6 +2104,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 	// ran and replaying synchronous definition lookups dominates cold startup.
 	if useLSP && mi.resolverLSPHelper != nil {
 		master.SetLSPHelper(mi.resolverLSPHelper)
+		master.SetLSPContinuation(&mi.masterLSP)
 	}
 	master.SetNpmAliasResolver(mi.npmAliasResolver())
 	master.SetNpmDependencyLookup(mi.npmDependencyLookup())
