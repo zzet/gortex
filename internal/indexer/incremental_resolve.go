@@ -206,6 +206,7 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 		}
 	}
 	k := plainReuseKey(e, target)
+	k.from = e.From // until shareAnonymousReuse
 	if !reusableResolvedEdge(e) {
 		poisonReuse(reuse, k) // a bound call shares the key -> never reuse
 	} else if cur, seen := reuse[k]; seen {
@@ -362,7 +363,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	}
 	q := edgeBindingQualifier(e)
 	key := reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: q.reuseKey(), name: name}
-	v, known := reuse[key]
+	v, known := anonymousReuse(reuse, key)
 	if !known && q.pythonImport != "" {
 		// The type check adds the method that `Class.method()` calls as a link
 		// of its own, without the import path. It still holds if the caller
@@ -377,7 +378,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		// The type check also adds the method of a call that the rules for names
 		// have left open, without the receiver type of the call. The method has it.
 		key.recv = ""
-		if added := reuse[key]; added != nil && added.origin == graph.OriginLSPResolved && stringMeta(added.target.Meta, "receiver") == recv {
+		if added, _ := anonymousReuse(reuse, key); added != nil && added.origin == graph.OriginLSPResolved && stringMeta(added.target.Meta, "receiver") == recv {
 			v = added
 		}
 	}
@@ -461,11 +462,126 @@ func applyReuseResolutionTag(e *graph.Edge, res string) {
 	e.Meta["resolution"] = res
 }
 
+// withoutAnonymousLines drops the lines of anonymous Java classes from an ID or
+// a name, such as `TypeAdapter$anon@93.read`. An edit above such a class moves
+// it, and its calls keep their links as those of a named class do.
+func withoutAnonymousLines(id string) string {
+	const mark = "$anon@"
+	at := strings.Index(id, mark)
+	if at < 0 {
+		return id
+	}
+	at += len(mark)
+	return id[:at] + withoutAnonymousLines(strings.TrimLeft(id[at:], "0123456789"))
+}
+
+// shareAnonymousReuse puts the links from anonymous classes under keys without
+// the lines. Classes that differ in nothing but the line share such a key, so
+// only a link that all of them have goes there. If one of them has another link,
+// or the call is open in it (pending), each keeps the key with its line.
+func shareAnonymousReuse(reuse map[reuseKey]*reuseVal, pending []*graph.Edge) {
+	shared := make(map[reuseKey]*reuseVal)
+	own := make(map[reuseKey]reuseKey)
+	for key, val := range reuse {
+		common := key
+		if common.from = withoutAnonymousLines(key.from); common.from == key.from || key.jsScope != jsScopeNone {
+			continue
+		}
+		own[key] = common
+		if other, seen := shared[common]; seen && (val == nil || other == nil || !sameReuseBind(other, val)) {
+			val = nil
+		}
+		shared[common] = val
+	}
+	if len(own) == 0 {
+		return
+	}
+	for _, open := range pending {
+		if open == nil || withoutAnonymousLines(open.From) == open.From || lookupReuseVal(reuse, open) != nil {
+			continue
+		}
+		moved := *open
+		moved.From = withoutAnonymousLines(open.From)
+		if val := lookupReuseVal(shared, &moved); val != nil {
+			for common := range shared {
+				if shared[common] == val {
+					shared[common] = nil
+				}
+			}
+		}
+	}
+	for key, common := range own {
+		if val := shared[common]; val != nil {
+			delete(reuse, key)
+			reuse[common] = val
+		}
+	}
+}
+
+// sameReuseBind reports that two captured links are alike in all that
+// reuseBindDiffers compares and in the resolution.
+func sameReuseBind(a, b *reuseVal) bool {
+	return a.to == b.to && a.confidence == b.confidence && a.confLabel == b.confLabel && a.origin == b.origin &&
+		a.tier == b.tier && a.resolution == b.resolution && maps.Equal(a.semanticMeta, b.semanticMeta)
+}
+
+// dropMovedAnonymousReuse drops the links that shareAnonymousReuse left to one
+// anonymous class if fresh may have another class of the type on its line.
+func dropMovedAnonymousReuse(reuse map[reuseKey]*reuseVal, prior, fresh []*graph.Node) {
+	var before, after map[string][]string
+	for key := range reuse {
+		common := withoutAnonymousLines(key.from)
+		if common == key.from {
+			continue
+		}
+		if before == nil {
+			before, after = anonymousNodesByLine(prior), anonymousNodesByLine(fresh)
+		}
+		was, is := before[common], after[common]
+		if len(was) != len(is) || slices.Index(was, key.from) != slices.Index(is, key.from) {
+			poisonReuse(reuse, key)
+		}
+	}
+}
+
+// anonymousNodesByLine returns the IDs of the nodes in anonymous Java classes
+// from top to bottom, by what withoutAnonymousLines leaves of them.
+func anonymousNodesByLine(nodes []*graph.Node) map[string][]string {
+	line := make(map[string]int)
+	out := make(map[string][]string)
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if common := withoutAnonymousLines(n.ID); common != n.ID && !slices.Contains(out[common], n.ID) {
+			line[n.ID] = n.StartLine
+			out[common] = append(out[common], n.ID)
+		}
+	}
+	for _, ids := range out {
+		slices.SortFunc(ids, func(a, b string) int { return line[a] - line[b] })
+	}
+	return out
+}
+
+// anonymousReuse returns what reuse holds for the source of key, which has the
+// lines of its anonymous classes: the link of all classes of the type, or else
+// its own.
+func anonymousReuse(reuse map[reuseKey]*reuseVal, key reuseKey) (*reuseVal, bool) {
+	common := key
+	common.from = withoutAnonymousLines(key.from)
+	if val, known := reuse[common]; known {
+		return val, true
+	}
+	val, known := reuse[key]
+	return val, known
+}
+
 // plainReuseKey is the source-side shape both recordReuseEdge and
 // recordDeletedReuseKeys claim for a resolved edge.
 func plainReuseKey(e *graph.Edge, target *graph.Node) reuseKey {
 	return reuseKey{
-		from:      e.From,
+		from:      withoutAnonymousLines(e.From),
 		kind:      e.Kind,
 		recv:      edgeReceiverType(e),
 		qualifier: edgeBindingQualifier(e).reuseKey(),
@@ -889,6 +1005,7 @@ func captureIncrementalStateSrc(g graph.Store, graphPath string, src []byte) (re
 			recordReuseEdge(reuse, e, tgt, false)
 		}
 	}
+	shareAnonymousReuse(reuse, priorUnresolved)
 	return reuse, priorUnresolved, vis
 }
 
@@ -1245,8 +1362,11 @@ type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
 	rustChainRoot                                     string
 	storeBinding, refContext, staticReceiver          string
-	swiftImports                                      string
-	rustParentGlob                                    bool
+	// javaReceiver separates `x.close()` from a bare `close()`, which alone can
+	// mean a method of an outer class.
+	javaReceiver   string
+	swiftImports   string
+	rustParentGlob bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
 	// import path so a different module's same-named symbol gets a fresh lookup.
 	pythonImport string
@@ -1271,6 +1391,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		staticReceiver:   staticReceiver(e),
+		javaReceiver:     stringMeta(e.Meta, graph.JavaReceiverMeta),
 		swiftImports:     stringMeta(e.Meta, "swift_imports"),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
 		parentImport:     stringMeta(e.Meta, graph.ParentImportMeta),
@@ -1313,7 +1434,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.javaReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

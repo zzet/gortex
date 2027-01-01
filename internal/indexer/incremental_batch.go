@@ -1281,6 +1281,7 @@ func (idx *Indexer) commitIncrementalStages(
 			reopened = append(reopened, stage.graphPath)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
+		dropMovedAnonymousReuse(stage.reuse, stage.priorNodes, extractionNodes(stage.result))
 		added.dropReuse(stage.reuse)
 		added.dropReuseOfMoreReferences(stage.reuse, extractionEdges(stage.result))
 		added.dropLineReuse(idx.deletionImporterLines[filepath.Clean(stage.absPath)])
@@ -1674,6 +1675,7 @@ func captureIncrementalStateFromView(
 			recordReuseEdge(reuse, edge, target, true)
 		}
 	}
+	shareAnonymousReuse(reuse, priorPending)
 	return reuse, priorPending
 }
 

@@ -1871,7 +1871,7 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 		if e.Kind != graph.EdgeCalls || e.Line != cf.line {
 			continue
 		}
-		if !trailingNameMatches(e.To, cf.method) {
+		if !trailingNameMatches(e.To, cf.method) && !linkedToFirstOverload(e, cf.method) {
 			continue
 		}
 		if !a.claimable(e) {
@@ -2318,6 +2318,21 @@ func isStubTarget(to string) bool {
 		}
 	}
 	return false
+}
+
+// linkedToFirstOverload reports whether the resolver linked e to the first of
+// the overloads of name and the ID of that one ends in its line. That is so if
+// another member, such as a field, has the plain ID.
+func linkedToFirstOverload(e *graph.Edge, name string) bool {
+	if e.Meta["resolution"] != graph.ResolutionFirstOverload {
+		return false
+	}
+	i := strings.LastIndex(e.To, "_L")
+	if i < 0 {
+		return false
+	}
+	_, err := strconv.ParseUint(e.To[i+2:], 10, 32)
+	return err == nil && trailingNameMatches(e.To[:i], name)
 }
 
 // trailingNameMatches reports whether a target id's final name segment

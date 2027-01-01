@@ -233,7 +233,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				}
 				if linesMayShift {
 					dk := reuseKey{
-						from:      edge.From,
+						from:      withoutAnonymousLines(edge.From),
 						kind:      edge.Kind,
 						recv:      recv,
 						qualifier: qualifier.reuseKey(),
