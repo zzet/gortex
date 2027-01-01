@@ -166,6 +166,13 @@ func (l *CheckoutLifecycle) markHeldRefViews(ctx context.Context, catalog *store
 	return nil
 }
 
+func refViewRetentionLimit(pageSize int) int {
+	if pageSize <= 0 || pageSize > defaultRefViewRetentionPageSize {
+		return defaultRefViewRetentionPageSize
+	}
+	return pageSize
+}
+
 func (l *CheckoutLifecycle) collectRefViewInventoryWith(
 	ctx context.Context,
 	pageSize int,
@@ -175,9 +182,7 @@ func (l *CheckoutLifecycle) collectRefViewInventoryWith(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if pageSize <= 0 || pageSize > defaultRefViewRetentionPageSize {
-		pageSize = defaultRefViewRetentionPageSize
-	}
+	pageSize = refViewRetentionLimit(pageSize)
 	inFlightSince := l.clock().Add(-refViewBuildLiveness).Unix()
 	byGraph := map[string][]refViewInventoryEntry{}
 	var before int64
@@ -342,8 +347,12 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 				zap.String("ref_view", candidate.refViewID), zap.Error(err))
 			return false
 		}
-		if outcome.Released && candidate.reason != "" {
-			viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+		if outcome.Released {
+			// The selector left even if another layer still holds its payload.
+			l.requestDedicatedReleaseScan()
+			if candidate.reason != "" {
+				viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+			}
 		}
 		return outcome.Released && outcome.Disposition == store_sqlite.RefViewGenerationDispositionSuperseded
 	}
@@ -355,6 +364,40 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 		return false
 	}
 	return disposition == store_sqlite.RefViewGenerationDispositionSuperseded
+}
+
+// Selectors without a generation still hold demand for the dedicated base.
+// They expire by age alone and never enter payload accounting or retirement.
+func (l *CheckoutLifecycle) expireUnbuiltRefViews(ctx context.Context) {
+	now := l.clock()
+	cutoff := now.Add(-l.refViewRetention.RetainInactive).Unix()
+	activeSince := max(int64(1), now.Add(-refViewBuildLiveness).Unix())
+	limit := refViewRetentionLimit(l.refViewRetentionPageSize)
+	catalog := retainedCostCatalog(l.store, l.catalog, ctx)
+	var after string
+	for ctx.Err() == nil {
+		page, err := catalog.ListInactiveUnbuiltRefViews(ctx, after, cutoff, activeSince, limit)
+		if err != nil {
+			l.logger.Debug("checkout lifecycle: could not scan unbuilt ref views", zap.Error(err))
+			return
+		}
+		for _, view := range page {
+			removed, err := l.catalog.ExpireUnbuiltRefView(ctx, view, now.Unix(), activeSince)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				l.logger.Debug("checkout lifecycle: could not expire unbuilt ref view", zap.String("ref_view", view.RefViewID), zap.Error(err))
+			} else if removed {
+				l.requestDedicatedReleaseScan()
+				viewmetrics.Count(viewmetrics.RefViewEvictedTotal, viewmetrics.EvictedStale)
+			}
+		}
+		if len(page) < limit {
+			return
+		}
+		after = page[len(page)-1].RefViewID
+	}
 }
 
 type refViewRetirementMode uint8
@@ -386,6 +429,7 @@ func (l *CheckoutLifecycle) runRefViewRetention(ctx context.Context, mode refVie
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	l.expireUnbuiltRefViews(ctx)
 	inventories, err := l.collectRefViewInventory(ctx)
 	if err != nil {
 		l.logger.Debug("checkout lifecycle: could not scan ref view generations", zap.Error(err))
