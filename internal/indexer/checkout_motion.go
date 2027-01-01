@@ -596,8 +596,7 @@ func commitTreeMoveAbort(ctx context.Context) {
 
 // settleTreeMoveAborts records an admitted background cycle that ended without
 // an error: the run of aborts for changes git does not see is over. A cycle
-// that failed, or whose two builds were torn, does not call it, so either
-// keeps the backoff.
+// that failed or rescheduled a torn build keeps its backoff.
 func (c *CheckoutCoordinator) settleTreeMoveAborts() {
 	m := &c.motion
 	m.mu.Lock()

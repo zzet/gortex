@@ -437,8 +437,7 @@ type CheckoutCycle struct {
 	// the checkout is already serving the right answer.
 	BasePinned bool
 	// Rescheduled reports that the cycle stopped short and signalled itself:
-	// a lost route flip, or a working tree that moved under two builds in a
-	// row. The route is left exactly as the cycle found it.
+	// for example, a lost route flip or a working tree that moved under a build.
 	Rescheduled bool
 	// YieldedTo names what a background cycle gave the build lane up to
 	// ("interactive_build"), or why it abandoned its build
@@ -452,7 +451,7 @@ type CheckoutCycle struct {
 	Held bool
 	// rescheduledBy names what stopped a Rescheduled cycle that published
 	// nothing, for the publication-stall run (checkout_publication_stall.go):
-	// torn_by_motion (the working tree moved under two builds), route_moved
+	// torn_by_motion (the working tree moved under a build), route_moved
 	// (a lost route flip), base_moved or head_moved. Empty for every other
 	// cycle, including one batch of a large working tree, which is routed.
 	rescheduledBy string
@@ -2065,12 +2064,8 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
 	case priority == ViewBuildBackground:
 		c.resetBackgroundLaneYields()
-		// A failed cycle keeps the motion backoff, or a checkout whose builds
-		// keep failing would retry at the bare quiet window. So does one whose
-		// two builds the prepublish fence tore: the fence confirms a build by
-		// the bytes it parsed, so a torn pair is a working tree moving under
-		// the reads themselves, the very motion the backoff paces. Every other
-		// cycle that ended without an error resets it.
+		// A failed or torn cycle is not evidence the tree settled, even
+		// when the retry gave way to another checkout.
 		if out.Err == nil && out.rescheduledBy != stallReasonTornByMotion {
 			c.settleTreeMoveAborts()
 		}
@@ -2340,7 +2335,7 @@ func (c *CheckoutCoordinator) lifetimeContext() context.Context {
 // A cycle can settle both slots, so it can carry more than one outcome; the
 // counter reads as "how often did a cycle do this", not as a partition of the
 // cycles. The rescheduled case is deliberately silent here — a lost route flip,
-// a working tree that moved under two builds and a checkout that committed
+// a working tree that moved under a build and a checkout that committed
 // under the cycle share the field but are different failures, so each is
 // counted where it is decided.
 func recordCoordinatorCycle(out CheckoutCycle) {
@@ -4618,7 +4613,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 		// stale view of a real state beats a torn view of a state that never was.
 		out.Rescheduled, out.rescheduledBy = true, stallReasonTornByMotion
 		viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
-		c.Signal("the working tree moved under two builds")
+		c.Signal("the working tree moved under the dirty build")
 		return nil
 	}
 	out.DirtyBuilt = true
@@ -4930,19 +4925,23 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 		if errors.As(err, &torn) {
 			c.deferRetire(torn.GenerationID, "torn working-tree build")
 		}
-		// The tree moved under the build (a contract-input correction is not a
-		// move): the checkout's edits defer their enrichment until it settles
-		// (enrichmentDeferredByMotion), so the next attempt is not torn by it.
-		if !errors.Is(err, errContractInputsChanged) {
-			c.noteBuildMotion()
-		}
 		// A pass that read a file saved after the sample (editDeltaReadMoved)
 		// or a contract-input correction abandoned its generation to failed
 		// before the fence; it is owed the same retirement as a torn one.
-		if errors.Is(err, errContractInputsChanged) || errors.Is(err, errFileVersionChanged) {
+		correction := errors.Is(err, errContractInputsChanged)
+		if correction || errors.Is(err, errFileVersionChanged) {
 			c.deferFailedGeneration(ctx, generationID)
 		}
-		if errors.Is(err, errContractInputsChanged) && attempt+1 < 2 {
+		if !correction {
+			c.noteBuildMotion()
+			// Only a loop cycle building the dirty slot can hand its retry to
+			// the next turn. Synchronous mutations and paired stack builds
+			// keep their retry. The cycle lock serializes this checkout, so
+			// a queued interactive build needs the lane for other work.
+			if attempt == 0 && first != nil && !cycleStartFrom(ctx).IsZero() && c.gate.interactiveWaiting() {
+				break
+			}
+		} else if attempt+1 < 2 {
 			// A source correction invalidated construction-time layer masks.
 			// Re-sampling the checkout with the same reader cannot repair that;
 			// rebuild the materialized ancestry for the existing bounded retry.
