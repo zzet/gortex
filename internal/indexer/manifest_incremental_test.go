@@ -665,3 +665,38 @@ func TestManifestCargoWorkspaceSaveAndRestore(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestInertSaveRefreshesAcceptedSourceStamp(t *testing.T) {
+	const name = "package.json"
+	const owner = "fixture/package.json"
+	const initial = `{"name":"app","scripts":{"build":"tsc"},"dependencies":{"lodash":"^4.0.0"}}`
+	const scriptOnly = `{"name":"app","scripts":{"build":"tsc -b"},"dependencies":{"lodash":"^4.0.0"}}`
+	const dependency = `{"name":"app","scripts":{"build":"tsc -b"},"dependencies":{"lodash":"^4.1.0"}}`
+	f := newContractJobFixtureWithRegistry(t, map[string]string{name: initial, "main.ts": "import lodash from 'lodash'\nexport const x = lodash\n"}, manifestTestRegistry())
+	assertSource := func(source string) {
+		t.Helper()
+		nodes := f.store.GetFileNodes(owner)
+		stamp, ok := storedContractDependencyInputs(nodes)
+		require.True(t, ok)
+		require.Equal(t, contractInputHash([]byte(source)), stamp.Source)
+		meta, err := f.store.FileMetasByPaths("fixture", []string{owner})
+		require.NoError(t, err)
+		require.Equal(t, contentHashForSource([]byte(source)), meta[owner].ContentHash)
+		row, found, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", owner)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.True(t, row.Accepted)
+		require.Equal(t, stamp.Source, row.SourceFingerprint)
+		require.True(t, f.mi.indexers["fixture"].rawEdgesPriorCompleted(owner, nodes))
+	}
+	assertSource(initial)
+	links := collectGraphEdges(f.store, graph.EdgeDependsOnModule)
+	require.NotEmpty(t, links)
+	scriptResult := rawEdgeProofSave(t, f, name, scriptOnly)
+	require.Equal(t, 1, scriptResult.DerivedInvalidation.MetadataOnlyFiles, "script-only manifest save should stay on the metadata refresh path")
+	assertSource(scriptOnly)
+	require.Equal(t, links, collectGraphEdges(f.store, graph.EdgeDependsOnModule))
+	rawEdgeProofSave(t, f, name, dependency)
+	assertSource(dependency)
+	require.NotEqual(t, links, collectGraphEdges(f.store, graph.EdgeDependsOnModule))
+}

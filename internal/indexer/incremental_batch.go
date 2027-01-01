@@ -666,6 +666,14 @@ func (idx *Indexer) reindexIncrementalChunk(
 				npm, manifestReuse = idx.inertManifest(filePath, graphPath)
 			}
 			inert = inert && manifestReuse
+			if inert && idx.contractCoreInputs != nil {
+				// Accepting changed manifest bytes also advances the contract
+				// receipt. The file node must carry the matching source stamp.
+				// Use the existing manifest metadata refresh rather than
+				// keeping graph rows stamped for the prior source.
+				old, _ := storedContractDependencyInputs(priorNodes)
+				inert = old.Source == probe.contractInputs.Source
+			}
 		}
 		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil &&
 			!idx.forceReparseDropsResolutions(filePath) && !idx.isDeletionImporter(filePath) &&
