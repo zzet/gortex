@@ -196,7 +196,8 @@ import (
 // Rust Self receivers retain their named implementation types.
 // Lua module calls follow require aliases and resolve again when a saved
 // file restores the member registration.
-const ResolutionSemanticsVersion = 55
+// Saved worktree declarations rederive the importers that use them.
+const ResolutionSemanticsVersion = 56
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

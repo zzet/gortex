@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"maps"
 	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -13,11 +14,12 @@ import (
 //
 //   - the files whose references park on a placeholder of a name the change
 //     defines (the sparse closure walk's introduced-name arm);
-//   - the importers of a changed file that introduces an importable name — a
-//     caller written against a function the edit adds, bound until now to the
-//     package's external placeholder (the walk's reverse arm, restricted to
-//     the present changed files' own file nodes; a deleted file's importers
-//     the engine re-derives itself, deletion_importers.go).
+//   - the importers of a changed file that introduces an importable name, as
+//     far as they spell it (editDeltaImporters) — a caller written against a
+//     function the edit adds, bound until now to the package's external
+//     placeholder (the walk's reverse arm, restricted to the present changed
+//     files' own file nodes; a deleted file's importers the engine re-derives
+//     itself, deletion_importers.go).
 //
 // The resolver's incoming leg re-binds such a reference without re-deriving
 // its file, but a whole index derives the file's type-resolved facts against
@@ -39,18 +41,19 @@ import (
 // asked for exactly those names and the importer arm for the files among
 // them that introduce an importable one (introducesNothingImportable). A
 // deletion runs the closure walk as before (walked reports it).
-func (b *SparseGenerationBuilder) editDeltaDependents(ctx context.Context, req BuildRequest, plan buildPlan, current graph.Reader) (dependents []string, walked bool, err error) {
+func (b *SparseGenerationBuilder) editDeltaDependents(ctx context.Context, req BuildRequest, plan buildPlan, current graph.Store, goPackage func(dir string) []string) (out editDeltaDependentsPlan, err error) {
 	if current == nil || len(plan.deleted) > 0 {
-		out, err := b.editDeltaDependentsWalk(ctx, req, plan)
-		return out, true, err
+		out.walked = true
+		out.files, err = b.editDeltaDependentsWalk(ctx, req, plan, current, goPackage, &out)
+		return out, err
 	}
 	names, importable := editDeltaIntroducedNames(req, plan, current)
 	if len(names) == 0 {
 		if editDeltaDependentsCheck != nil {
-			walked, err := b.editDeltaDependentsWalk(ctx, req, plan)
+			walked, err := b.editDeltaDependentsWalk(ctx, req, plan, current, goPackage, &editDeltaDependentsPlan{})
 			editDeltaDependentsCheck(nil, walked, err)
 		}
-		return nil, false, nil
+		return out, nil
 	}
 	limit, _ := b.builderClosureCap(req)
 	walk := &closureWalk{
@@ -68,23 +71,53 @@ func (b *SparseGenerationBuilder) editDeltaDependents(ctx context.Context, req B
 	found := make(map[string]struct{})
 	walk.collectPlaceholderReferrers(names, found)
 	if walk.err != nil {
-		return nil, false, walk.err
+		return out, walk.err
 	}
-	if err := b.collectDependents(ctx, req, importable, found); err != nil {
-		return nil, false, err
+	named := editDeltaImporters{b: b, req: req, current: current, goPackage: goPackage}
+	if err := named.collect(ctx, importable); err != nil {
+		return out, err
 	}
-	var out []string
-	for _, graphPath := range walk.admitAll(found, closureDependent) {
-		if rel, owned := builderRelPath(req.RepoPrefix, graphPath); owned {
-			out = append(out, rel)
+	out.admit(walk, found, &named)
+	if editDeltaDependentsCheck != nil {
+		walked, err := b.editDeltaDependentsWalk(ctx, req, plan, current, goPackage, &editDeltaDependentsPlan{})
+		editDeltaDependentsCheck(out.files, walked, err)
+	}
+	return out, nil
+}
+
+// editDeltaDependentsPlan is what editDeltaDependents decided.
+type editDeltaDependentsPlan struct {
+	files []string
+	// walked reports that the closure walk planned them.
+	walked bool
+	// importersRead is how many times a file was read to see whether it
+	// spells a name the change moved, the changed files among them.
+	importersRead int
+	// truncated reports that the cap left dependents out, incomplete that some
+	// of them are known to use what the change moved. The others are importers
+	// taken because nothing tells whether they do.
+	truncated, incomplete bool
+}
+
+// admit takes the files waiting for a new name and the importers under the
+// walk's cap: those known to use what moved first, the direct ones of them
+// before those that get it through another file.
+func (p *editDeltaDependentsPlan) admit(walk *closureWalk, waiting map[string]struct{}, named *editDeltaImporters) {
+	p.importersRead = named.read
+	maps.Copy(waiting, named.direct)
+	take := func(files map[string]struct{}) {
+		for _, graphPath := range walk.admitAll(files, closureDependent) {
+			if rel, owned := builderRelPath(walk.req.RepoPrefix, graphPath); owned {
+				p.files = append(p.files, rel)
+			}
 		}
 	}
-	sort.Strings(out)
-	if editDeltaDependentsCheck != nil {
-		walked, err := b.editDeltaDependentsWalk(ctx, req, plan)
-		editDeltaDependentsCheck(out, walked, err)
-	}
-	return out, false, nil
+	take(waiting)
+	take(named.through)
+	p.incomplete = walk.dependentsTruncated
+	take(named.unsure)
+	p.truncated = walk.dependentsTruncated
+	sort.Strings(p.files)
 }
 
 // editDeltaDependentsCheck, when set (tests), is handed every plan read from
@@ -130,7 +163,7 @@ func editDeltaIntroducedNames(req BuildRequest, plan buildPlan, current graph.Re
 
 // editDeltaDependentsWalk is the closure walk behind editDeltaDependents: it
 // extracts the changed files again and places both arms.
-func (b *SparseGenerationBuilder) editDeltaDependentsWalk(ctx context.Context, req BuildRequest, plan buildPlan) ([]string, error) {
+func (b *SparseGenerationBuilder) editDeltaDependentsWalk(ctx context.Context, req BuildRequest, plan buildPlan, current graph.Store, goPackage func(dir string) []string, report *editDeltaDependentsPlan) ([]string, error) {
 	present := make(map[string]struct{}, len(plan.indexed))
 	for _, rel := range plan.indexed {
 		present[rel] = struct{}{}
@@ -187,15 +220,26 @@ func (b *SparseGenerationBuilder) editDeltaDependentsWalk(ctx context.Context, r
 			fileSeeds = append(fileSeeds, id)
 		}
 	}
-	if err := b.collectDependents(ctx, req, fileSeeds, dependents); err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, graphPath := range walk.admitAll(dependents, closureDependent) {
-		if rel, owned := builderRelPath(req.RepoPrefix, graphPath); owned {
-			out = append(out, rel)
+	// An added file has no node below to be a reverse seed, but the importers
+	// of its Go package can wait for what it introduces.
+	for rel, file := range target.files {
+		id := builderGraphPath(req.RepoPrefix, rel)
+		if file.complete && !introducesNothingImportable(rel, nil, file.shapes) && len(req.Base.GetFileNodes(id)) == 0 {
+			fileSeeds = append(fileSeeds, id)
 		}
 	}
-	sort.Strings(out)
-	return out, nil
+	sort.Strings(fileSeeds)
+	named := editDeltaImporters{b: b, req: req, current: current, goPackage: goPackage}
+	if current == nil {
+		named.unsure = make(map[string]struct{})
+		if err := b.collectDependents(ctx, req, fileSeeds, named.unsure); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := named.collect(ctx, fileSeeds); err != nil {
+			return nil, err
+		}
+	}
+	report.admit(walk, dependents, &named)
+	return report.files, nil
 }
