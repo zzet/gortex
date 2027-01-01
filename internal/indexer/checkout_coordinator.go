@@ -23,6 +23,8 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search/trigram"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -598,8 +600,9 @@ type CheckoutCoordinator struct {
 	quiet           time.Duration
 	poll            time.Duration
 	retain          int
-	configHash      string
-	extractors      string
+	configHash        string
+	configFingerprint string
+	extractors        string
 	resolverVersion string
 
 	// config is the FROZEN index configuration this coordinator's generations
@@ -1104,6 +1107,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		config:                    frozen,
 		configSections:            slices.Clone(cfg.ConfigSections),
 		configHash:                checkoutConfigHash(configFingerprint, cfg.ConfigSections),
+		configFingerprint:         configFingerprint,
 		extractors:                cfg.Builder.extractorVersionsFingerprint(),
 		resolverVersion:           resolverVersionFingerprint(),
 
@@ -3843,6 +3847,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		}
 	}
 	identity := c.commitIdentity(base, targetTree)
+	identity.ConfigHash = c.configHashForTree(ctx, targetTree)
 	requireComplete := base.pinAnchor > 0
 	// A repair looks for a layer that has what the routed one lacks.
 	onlyWhole := requireComplete || repair != nil
@@ -6028,6 +6033,36 @@ func (c *CheckoutCoordinator) commitIdentity(base primaryBase, targetTree string
 	}
 }
 
+// configHashForTree widens the checkout's configuration digest with the
+// gitignored generated configs a committed build of targetTree reads from the
+// main checkout. A tree that names none keeps c.configHash exactly, so a
+// project whose configs are all committed is not rebuilt by an upgrade. The
+// same digest is what the dedicated base of this checkout carries, so a base
+// and the layers over it agree on when the generated files changed.
+func (c *CheckoutCoordinator) configHashForTree(ctx context.Context, targetTree string) string {
+	generated := generatedConfigIdentity(ctx, c.root, targetTree)
+	if generated == "" {
+		return c.configHash
+	}
+	return checkoutConfigHashWithGenerated(c.configFingerprint, c.configSections, generated)
+}
+
+// generatedConfigIdentity is the path-and-content identity of the gitignored
+// generated configs a committed build of treeOID reads from repoDir's main
+// checkout. Empty when the tree names no such file or the tree cannot be
+// opened, which leaves the caller's configuration digest untouched.
+func generatedConfigIdentity(ctx context.Context, repoDir, treeOID string) string {
+	if repoDir == "" || !validGitOID(treeOID) {
+		return ""
+	}
+	src, err := source.NewGitTreeSource(ctx, repoDir, treeOID)
+	if err != nil {
+		return ""
+	}
+	defer src.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
+	return tsalias.ReadGeneratedInputs(repoDir, sourceManifestTree{rootPath: repoDir, src: src}).Identity()
+}
+
 // dirtyIdentity is the catalog identity of the working-tree layer. The three
 // fields that identify WHICH working-tree state it describes — the tree, the
 // commit and the content fingerprint — are stamped by BuildDirtyLayer from its
@@ -6489,6 +6524,18 @@ func indexConfigHash(cfg config.IndexConfig) string {
 // The unencodable-configuration fail-safe is preserved by the caller: it hands
 // a unique fingerprint in, and a unique fingerprint makes a unique digest.
 func checkoutConfigHash(fingerprint string, sections []DependencyRevisionConfigSection) string {
+	return checkoutConfigHashWithGenerated(fingerprint, sections, "")
+}
+
+// checkoutConfigHashWithGenerated is checkoutConfigHash plus the identity of
+// the gitignored generated configs a committed build of this checkout reads
+// from the main worktree. generated is empty when the tree names no such
+// file, and the digest is then exactly checkoutConfigHash, so an upgrade does
+// not rebuild a project whose configs are all committed. A generated file
+// that changes, appears or disappears changes the digest, and the next build
+// of the base and of every layer over it takes a new identity instead of
+// reusing edges resolved against the old bytes.
+func checkoutConfigHashWithGenerated(fingerprint string, sections []DependencyRevisionConfigSection, generated string) string {
 	ordered := slices.Clone(sections)
 	slices.SortFunc(ordered, func(a, b DependencyRevisionConfigSection) int {
 		if a.Name != b.Name {
@@ -6508,6 +6555,12 @@ func checkoutConfigHash(fingerprint string, sections []DependencyRevisionConfigS
 	field("domain", checkoutConfigDigestDomain)
 	field("index", fingerprint)
 	field("sections", strconv.Itoa(len(ordered)))
+	if generated != "" {
+		// The path-and-content identity of the gitignored generated configs a
+		// committed build reads from the main checkout. Empty is omitted, so
+		// a project whose configs are all committed keeps its identity.
+		field("generated-configs", generated)
+	}
 	for _, section := range ordered {
 		field("section.name", section.Name)
 		field("section.digest", section.Digest)

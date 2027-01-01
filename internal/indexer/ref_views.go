@@ -19,7 +19,6 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
-	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -1362,6 +1361,16 @@ func (m *RefViewManager) identity(
 	ctx context.Context, req RefViewRequest, viewID string, base primaryBase, targetTree string,
 ) GenerationIdentity {
 	keys := m.identityKeysFor(ctx, req)
+	// The memoized digest covers the configuration. The generated configs a
+	// committed tree names are a property of THAT tree, so they widen the
+	// digest here, per tree, the way a checkout's commit layer does. A tree
+	// that names none keeps the memoized digest and is not rebuilt.
+	if generated := generatedConfigIdentity(ctx, req.RepoDir, targetTree); generated != "" {
+		_, fingerprint, err := snapshotDedicatedBaseConfig(m.config, req.RepoPrefix, req.WorkspaceID, req.ProjectID)
+		if err == nil {
+			keys.configHash = checkoutConfigHashWithGenerated(fingerprint, m.sectionsFor(req.RepoPrefix), generated)
+		}
+	}
 	return GenerationIdentity{
 		OwnerKind:            refViewOwnerKind,
 		GraphID:              base.graphID,

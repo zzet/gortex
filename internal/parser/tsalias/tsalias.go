@@ -33,8 +33,17 @@
 // tsconfig JSONC features the TypeScript tooling itself accepts — `//` and
 // `/* */` comments and trailing commas — are stripped before parsing, so a
 // commented config does not silently drop every alias for the repo. Relative
-// `extends` chains (including arrays) are followed with TypeScript option
-// precedence; package specifiers and project references are not traversed.
+// `extends` chains (including arrays) and relative project `references` are
+// followed with TypeScript option precedence; package specifiers are not
+// traversed. A committed tree that names a gitignored generated config
+// (SvelteKit's `.svelte-kit/tsconfig.json`, Nuxt's `.nuxt/tsconfig*.json`)
+// reads that one file from the main checkout, once, and hashes its path and
+// content — absence included — into the identity of the base and of the
+// layers over it. A tracked file the commit lacks stays missing, so
+// uncommitted work cannot leak into a committed view. The generated file
+// describes the main checkout as it is now, not the commit being built: an
+// old commit may therefore receive an alias it never had. The edge still
+// needs a target file in that commit.
 package tsalias
 
 import (
@@ -791,10 +800,17 @@ type configOptions struct {
 
 type configDocument struct {
 	Extends         json.RawMessage `json:"extends"`
+	References      json.RawMessage `json:"references"`
 	CompilerOptions struct {
 		BaseURL *string             `json:"baseUrl"`
 		Paths   map[string][]string `json:"paths"`
 	} `json:"compilerOptions"`
+}
+
+// projectReference is the slice of a tsconfig `references` entry this reader
+// follows: a relative path. Other fields (prepend, circular) do not name a file.
+type projectReference struct {
+	Path string `json:"path"`
 }
 
 type configReader struct {
@@ -843,33 +859,93 @@ func (r *configReader) inherit(rel string, depth int, visited map[string]int, ef
 		effective.paths = raw.CompilerOptions.Paths
 		effective.pathsDir = path.Dir(rel)
 	}
-	if effective.baseURL != "" && effective.paths != nil || len(raw.Extends) == 0 || depth == 31 {
+	if effective.baseURL != "" && effective.paths != nil || depth == 31 {
 		return
 	}
-	var parents []string
-	var parent string
-	if json.Unmarshal(raw.Extends, &parent) == nil {
-		parents = []string{parent}
-	} else {
-		_ = json.Unmarshal(raw.Extends, &parents)
+	for _, parent := range r.namedParents(rel, raw) {
+		r.inherit(parent, depth+1, visited, effective)
 	}
-	for i := len(parents) - 1; i >= 0; i-- {
-		parent := parents[i]
-		// TS package config resolution is intentionally outside this reader.
-		if !strings.HasPrefix(parent, "./") && !strings.HasPrefix(parent, "../") &&
-			!strings.HasPrefix(parent, `.\`) && !strings.HasPrefix(parent, `..\`) {
-			continue
-		}
-		parent = strings.ReplaceAll(parent, `\`, "/")
-		parent = path.Join(path.Dir(rel), parent)
-		if !filepath.IsLocal(filepath.FromSlash(parent)) {
-			continue
-		}
+}
+
+// namedParents lists the relative configs rel extends and the relative
+// projects it references, in the order inherit visits them: extends right to
+// left, then references right to left. A package specifier, an absolute path
+// and a path that leaves the repository are not followed. A reference names a
+// directory or a file; a directory stands for its tsconfig.json.
+func (r *configReader) namedParents(rel string, raw *configDocument) []string {
+	parents := relativeConfigPaths(raw.Extends, path.Dir(rel))
+	refs := referencePaths(raw.References, path.Dir(rel))
+	parents = append(parents, refs...)
+	resolved := make([]string, 0, len(parents))
+	for _, parent := range parents {
 		if !strings.HasSuffix(parent, ".json") && r.read(parent) == nil {
 			parent += ".json"
 		}
-		r.inherit(parent, depth+1, visited, effective)
+		resolved = append(resolved, parent)
 	}
+	return resolved
+}
+
+// relativeConfigPaths parses an extends value (one string or an array) into
+// the repo-relative parents it names, right to left.
+func relativeConfigPaths(raw json.RawMessage, dir string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var parents []string
+	var parent string
+	if json.Unmarshal(raw, &parent) == nil {
+		parents = []string{parent}
+	} else if json.Unmarshal(raw, &parents) != nil {
+		return nil
+	}
+	var out []string
+	for i := len(parents) - 1; i >= 0; i-- {
+		if rel, ok := relativeInsideRoot(parents[i], dir); ok {
+			out = append(out, rel)
+		}
+	}
+	return out
+}
+
+// referencePaths parses a references array into the repo-relative configs it
+// names, right to left. A path that is a directory names that directory's
+// tsconfig.json.
+func referencePaths(raw json.RawMessage, dir string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var refs []projectReference
+	if json.Unmarshal(raw, &refs) != nil {
+		return nil
+	}
+	var out []string
+	for i := len(refs) - 1; i >= 0; i-- {
+		rel, ok := relativeInsideRoot(refs[i].Path, dir)
+		if !ok {
+			continue
+		}
+		if !strings.HasSuffix(rel, ".json") {
+			rel = path.Join(rel, "tsconfig.json")
+		}
+		out = append(out, rel)
+	}
+	return out
+}
+
+// relativeInsideRoot resolves a tsconfig path against dir when it is relative
+// and stays inside the repository. Package specifiers and paths that escape
+// the root are refused.
+func relativeInsideRoot(parent, dir string) (string, bool) {
+	if !strings.HasPrefix(parent, "./") && !strings.HasPrefix(parent, "../") &&
+		!strings.HasPrefix(parent, `.\`) && !strings.HasPrefix(parent, `..\`) {
+		return "", false
+	}
+	parent = path.Join(dir, strings.ReplaceAll(parent, `\`, "/"))
+	if !filepath.IsLocal(filepath.FromSlash(parent)) {
+		return "", false
+	}
+	return parent, true
 }
 
 // splitAlias splits one `paths` entry (pattern → ordered targets) into an

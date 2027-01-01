@@ -3666,7 +3666,15 @@ func builderMaskKey(id string) string {
 //
 // The compile database, the include-root heuristic, the npm / workspace
 // manifests and the tsconfig / jsconfig path-alias scopes are read through the
-// installed content source and are deliberately absent from this list. They
+// installed content source and are deliberately absent from this list. A
+// gitignored generated config that a committed config names by a relative path
+// (SvelteKit's `.svelte-kit/tsconfig.json`, Nuxt's `.nuxt/tsconfig*.json` and
+// its `.nuxt/imports.d.ts`) is the one exception: it is read once from the
+// main checkout, and only when git ignores it. It describes that checkout as
+// it is now, not the commit being built, so an old commit may receive an
+// alias it never had; the edge still needs a target file in that commit. Its
+// path and content, absence included, are part of the base and layer
+// identity, so a change rebuilds rather than reusing stale edges. They
 // belong on a different axis anyway: each of them decides where an import or
 // an include BINDS, so a reader off the wrong tree lands a present, wrong edge
 // — a resolution defect, not a configuration absence — and naming that risk

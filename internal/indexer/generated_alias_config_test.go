@@ -1,0 +1,308 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
+package indexer
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/parser/tsalias"
+)
+
+// gitTreeOf opens the committed tree a checkout names.
+func gitTreeOf(t *testing.T, dir, tree string) source.ContentSource {
+	t.Helper()
+	src, err := source.NewGitTreeSource(context.Background(), dir, tree)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = src.Close() })
+	return src
+}
+
+// headTree is the checkout's current committed tree.
+func headTree(t *testing.T, dir string) string {
+	t.Helper()
+	return builderGit(t, dir, "rev-parse", "HEAD^{tree}")
+}
+
+// TestCommittedAliasAgreesWithTheLiveIndex is the SvelteKit case: a base
+// parsed from git and the live index of the same checkout resolve $lib the
+// same way, and a commit layer that re-derives the importing file keeps the
+// edge.
+func TestCommittedAliasAgreesWithTheLiveIndex(t *testing.T) {
+	const (
+		generated = ".svelte-kit/tsconfig.json"
+		alias     = `{"compilerOptions":{"paths":{"$lib/*":["../src/lib/*"]}}}` + "\n"
+		config    = `{"extends":"./.svelte-kit/tsconfig.json"}` + "\n"
+	)
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	first := map[string]string{
+		".gitignore":      ".svelte-kit/\n",
+		"tsconfig.json":   config,
+		"src/lib/util.ts": "export function Render() { return 1; }\n",
+		"src/app.ts":      "import { Render } from '$lib/util';\nexport const view = Render();\n",
+	}
+	builderWriteTree(t, dir, first)
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "base")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".svelte-kit"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, generated), []byte(alias), 0o644))
+	treeA := headTree(t, dir)
+	t.Cleanup(forgetGeneratedAliasReads)
+
+	store := builderOpenStore(t, "base")
+	builderIndex(t, store, dir)
+	live := importTarget(t, store.AtGeneration(0), builderRepoPrefix+"/src/app.ts", "src/lib/util")
+
+	parsed := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, treeA)})
+	require.NotNil(t, parsed.generated)
+	require.Empty(t, parsed.missingParents, "the generated config was found, so nothing is missing")
+	require.Equal(t, "src/lib/util", resolveTSPathAlias(parsed.aliases, "", "src/app.ts", "$lib/util"),
+		"a base parsed from git resolves the alias the live index resolves")
+	require.NotEmpty(t, parsed.generated.Identity())
+	require.Equal(t, live, builderRepoPrefix+"/"+resolveTSPathAlias(parsed.aliases, "", "src/app.ts", "$lib/util")+".ts")
+
+	second := map[string]string{
+		".gitignore":      ".svelte-kit/\n",
+		"tsconfig.json":   config,
+		"src/lib/util.ts": "export function Render() { return 2; }\n",
+		"src/app.ts":      "import { Render } from '$lib/util';\nexport const view = Render() + 1;\n",
+	}
+	builderWriteTree(t, dir, second)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".svelte-kit"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, generated), []byte(alias), 0o644))
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "edit the caller")
+	treeB := headTree(t, dir)
+
+	generationID, report, err := builderNewBuilder(store).BuildCommitLayer(context.Background(), CommitLayerRequest{
+		Identity: GenerationIdentity{OwnerKind: "dedicated_graph", GraphID: "graph-fixture",
+			LayerID: "layer-" + treeB, CheckoutID: "checkout-fixture"},
+		Base: store, RepoDir: dir, BaseTreeOID: treeA, TargetTreeOID: treeB,
+		RootPath: dir, RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, report.MissingExtendedConfigs, "a view that found the file carries no incomplete mark")
+	got := importTarget(t, builderComposed(t, store, generationID), builderRepoPrefix+"/src/app.ts", "src/lib/util")
+	require.Equal(t, live, got, "the commit layer keeps the alias edge the live index has")
+}
+
+// importTarget returns the imports edge out of from whose target contains stem.
+func importTarget(t *testing.T, r graph.Reader, from, stem string) string {
+	t.Helper()
+	for _, e := range r.AllEdges() {
+		if e != nil && e.From == from && e.Kind == graph.EdgeImports && strings.Contains(e.To, stem) {
+			return e.To
+		}
+	}
+	t.Fatalf("no import of %s out of %s", stem, from)
+	return ""
+}
+
+// TestNuxtAliasesAndAutoImports resolves a Nuxt path alias declared through
+// project references and an auto-imported name from the generated list.
+func TestNuxtAliasesAndAutoImports(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	builderWriteTree(t, dir, map[string]string{
+		".gitignore":             ".nuxt/\n",
+		"tsconfig.json":          `{"references":[{"path":"./.nuxt/tsconfig.json"}]}` + "\n",
+		"nuxt.config.ts":         "export default {}\n",
+		"app/composables/foo.ts": "export function useFoo() { return 1; }\n",
+		"app/page.ts":            "export const page = useFoo();\n",
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "nuxt")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".nuxt"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".nuxt", "tsconfig.json"),
+		[]byte(`{"compilerOptions":{"paths":{"~/*":["../app/*"]}}}`+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".nuxt", "imports.d.ts"),
+		[]byte("export { useFoo } from '../app/composables/foo';\n"), 0o644))
+	t.Cleanup(forgetGeneratedAliasReads)
+
+	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, headTree(t, dir))})
+	require.Equal(t, "app/composables/foo",
+		resolveTSPathAlias(inputs.aliases, "", "app/page.ts", "~/composables/foo"),
+		"a Nuxt alias declared through references resolves")
+	require.NotNil(t, inputs.nuxt)
+	require.Equal(t, "app/composables/foo.ts", inputs.nuxt.Resolve("app/page.ts", "useFoo").File,
+		"an auto-imported name resolves through the generated list")
+	require.Contains(t, inputs.generated.Files, ".nuxt/tsconfig.json")
+	require.Contains(t, inputs.generated.Files, ".nuxt/imports.d.ts")
+}
+
+// TestTrackedConfigMissingFromTheCommitIsNotRead plants a tracked config the
+// commit does not hold and checks the build never reads it from disk.
+func TestTrackedConfigMissingFromTheCommitIsNotRead(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	builderWriteTree(t, dir, map[string]string{
+		"tsconfig.json": `{"extends":"./shared.json"}` + "\n",
+		"src/app.ts":    "export const a = 1;\n",
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "no shared config")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "shared.json"),
+		[]byte(`{"compilerOptions":{"paths":{"~/*":["src/*"]}}}`), 0o644))
+	t.Cleanup(forgetGeneratedAliasReads)
+
+	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, headTree(t, dir))})
+	require.Equal(t, []tsalias.MissingParent{{Config: "tsconfig.json", Parent: "shared.json"}}, inputs.missingParents,
+		"a tracked config the commit lacks stays missing")
+	require.NotNil(t, inputs.generated)
+	require.Empty(t, inputs.generated.Files, "nothing was read from disk")
+}
+
+// TestAbsentGeneratedConfigStaysIncomplete marks the view when the generated
+// file git ignores is not on disk either.
+func TestAbsentGeneratedConfigStaysIncomplete(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	base := map[string]string{
+		".gitignore":      ".svelte-kit/\n",
+		"tsconfig.json":   `{"extends":"./.svelte-kit/tsconfig.json"}` + "\n",
+		"src/lib/util.ts": "export const util = 1;\n",
+		"src/app.ts":      "import { util } from '$lib/util';\nexport const view = util;\n",
+	}
+	builderWriteTree(t, dir, base)
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "base")
+	treeA := headTree(t, dir)
+	t.Cleanup(forgetGeneratedAliasReads)
+
+	store := builderOpenStore(t, "base")
+	builderIndex(t, store, dir)
+	builderWriteTree(t, dir, map[string]string{
+		".gitignore":      ".svelte-kit/\n",
+		"tsconfig.json":   `{"extends":"./.svelte-kit/tsconfig.json"}` + "\n",
+		"src/lib/util.ts": "export const util = 2;\n",
+		"src/app.ts":      "import { util } from '$lib/util';\nexport const view = util + 1;\n",
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "still no generated file")
+	treeB := headTree(t, dir)
+
+	generationID, report, err := builderNewBuilder(store).BuildCommitLayer(context.Background(), CommitLayerRequest{
+		Identity: GenerationIdentity{OwnerKind: "dedicated_graph", GraphID: "graph-fixture",
+			LayerID: "layer-missing", CheckoutID: "checkout-fixture"},
+		Base: store, RepoDir: dir, BaseTreeOID: treeA, TargetTreeOID: treeB,
+		RootPath: dir, RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []tsalias.MissingParent{{Config: "tsconfig.json", Parent: ".svelte-kit/tsconfig.json"}},
+		report.MissingExtendedConfigs, "a view that did not find the file stays incomplete")
+	rows, err := store.AtGeneration(generationID).ProducerStates()
+	require.NoError(t, err)
+	marked := 0
+	for _, row := range rows {
+		switch row.Producer {
+		case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):
+			marked++
+			assert.Equal(t, store_sqlite.ProducerStateIncomplete, row.State, row.Producer)
+			assert.Equal(t, graphview.ReasonExtendedConfigMissing, row.Reason, row.Producer)
+		}
+	}
+	assert.Equal(t, 2, marked)
+}
+
+// TestCommittedConfigsReadNothingAndKeepTheirIdentity pins the upgrade rule:
+// a repository whose configs are all committed reads nothing from disk, so
+// its configuration digest is not widened.
+func TestCommittedConfigsReadNothingAndKeepTheirIdentity(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	builderWriteTree(t, dir, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"baseUrl":".","paths":{"@x":["src/a.ts"]}}}` + "\n",
+		"src/a.ts":      "export const a = 1;\n",
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "all committed")
+	tree := headTree(t, dir)
+	t.Cleanup(forgetGeneratedAliasReads)
+
+	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, tree)})
+	require.NotNil(t, inputs.generated)
+	require.Empty(t, inputs.generated.Files)
+	require.Empty(t, inputs.generated.Identity())
+	require.Empty(t, generatedConfigIdentity(context.Background(), dir, tree),
+		"the configuration digest is not widened, so an upgrade does not rebuild")
+	require.Equal(t, "src/a", resolveTSPathAlias(inputs.aliases, "", "src/app.ts", "@x"))
+}
+
+// TestGeneratedIdentityTracksTheFile pins that the digest moves when the
+// generated file changes, appears or disappears, and not otherwise.
+func TestGeneratedIdentityTracksTheFile(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	builderWriteTree(t, dir, map[string]string{
+		".gitignore":    ".svelte-kit/\n",
+		"tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}` + "\n",
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "names a generated config")
+	tree := headTree(t, dir)
+	t.Cleanup(forgetGeneratedAliasReads)
+
+	absent := generatedConfigIdentity(context.Background(), dir, tree)
+	require.NotEmpty(t, absent, "the absence is part of the identity")
+	require.Equal(t, absent, generatedConfigIdentity(context.Background(), dir, tree),
+		"an unchanged file keeps the identity")
+
+	body := `{"compilerOptions":{"paths":{"$lib/*":["../src/lib/*"]}}}` + "\n"
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".svelte-kit"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".svelte-kit", "tsconfig.json"), []byte(body), 0o644))
+	appeared := generatedConfigIdentity(context.Background(), dir, tree)
+	require.NotEqual(t, absent, appeared, "adding the generated file changes the identity")
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".svelte-kit", "tsconfig.json"),
+		[]byte(`{"compilerOptions":{"paths":{"$lib/*":["../src/other/*"]}}}`+"\n"), 0o644))
+	require.NotEqual(t, appeared, generatedConfigIdentity(context.Background(), dir, tree),
+		"changing the generated file changes the identity")
+}
+
+// TestLinkedWorktreeReadsTheMainCheckout prepares the generated file in the
+// main checkout only and reads it through a linked worktree that has none.
+func TestLinkedWorktreeReadsTheMainCheckout(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	builderIsolateGit(t)
+	main := builderTempDir(t, "main")
+	builderGit(t, main, "init", "--initial-branch=main")
+	builderWriteTree(t, main, map[string]string{
+		".gitignore":      ".svelte-kit/\n",
+		"tsconfig.json":   `{"extends":"./.svelte-kit/tsconfig.json"}` + "\n",
+		"src/lib/util.ts": "export const util = 1;\n",
+	})
+	builderGit(t, main, "add", "-A")
+	builderGit(t, main, "commit", "-m", "base")
+	require.NoError(t, os.MkdirAll(filepath.Join(main, ".svelte-kit"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(main, ".svelte-kit", "tsconfig.json"),
+		[]byte(`{"compilerOptions":{"paths":{"$lib/*":["../src/lib/*"]}}}`+"\n"), 0o644))
+
+	linked := builderTempDir(t, "linked")
+	builderGit(t, main, "worktree", "add", "--detach", linked, "HEAD")
+	require.NoFileExists(t, filepath.Join(linked, ".svelte-kit", "tsconfig.json"))
+	t.Cleanup(forgetGeneratedAliasReads)
+
+	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: linked, src: gitTreeOf(t, linked, headTree(t, linked))})
+	require.Equal(t, "src/lib/util", resolveTSPathAlias(inputs.aliases, "", "src/app.ts", "$lib/util"),
+		"a linked worktree resolves through the main checkout's generated file")
+}
