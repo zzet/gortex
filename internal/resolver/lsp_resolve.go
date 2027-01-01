@@ -109,7 +109,7 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 	// them but leaving the EdgeReads kind, which the query allowlist
 	// drops. Writes stay as EdgeWrites: assigning a func value to a
 	// method-typed field slot is still a write semantically.
-	if e.Kind == graph.EdgeReads && (node.Kind == graph.KindMethod || node.Kind == graph.KindFunction) {
+	if e.Kind == graph.EdgeReads && (node.Kind == graph.KindMethod || node.Kind == graph.KindFunction) && !keepsSemanticReadKind(e) {
 		e.Kind = graph.EdgeReferences
 	}
 	// The label names the confidence tier of the bind that set it; the

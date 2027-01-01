@@ -2689,9 +2689,14 @@ func projectGoUsesAndReleaseCompilerStateWithPaths(
 		}
 		stats.packagesScanned++
 		stats.identsScanned += uses
+		sites := collectGoIdentSites(pkg)
 		packageUses := make([]resolvedGoUse, 0, uses)
 		for ident, obj := range pkg.TypesInfo.Uses {
-			use, ok := resolveGoUseWithPaths(ident, obj, fset, paths, funcIndex, objToNode, externals)
+			var site goIdentSite
+			if len(sites) > 0 {
+				site = sites[ident]
+			}
+			use, ok := resolveGoUseWithSite(ident, obj, fset, paths, funcIndex, objToNode, externals, site)
 			if ok {
 				packageUses = append(packageUses, use)
 			}
@@ -2984,6 +2989,100 @@ func resolveGoUse(
 	return resolveGoUseWithPaths(ident, obj, fset, newGraphPaths(absRoot, repoPrefix), funcIndex, objToNode, externals)
 }
 
+// goIdentSite captures syntax-level ownership and call-vs-value context for an
+// identifier in pkg.TypesInfo.Uses.
+type goIdentSite struct {
+	// fileOwned is true when the identifier appears inside a package-level var
+	// initializer. In that position, ownership belongs to the file node rather
+	// than any neighboring function sharing the same line.
+	fileOwned bool
+	// isCall is true when the identifier is the callee of a *ast.CallExpr
+	// (directly, parenthesized, selector, or generic index expression).
+	isCall bool
+}
+
+// collectGoIdentSites walks only package-level var initializer expressions in
+// pkg.Syntax to record which identifiers are file-owned and which of those are
+// call callees. Function bodies and non-var declarations are skipped, and the
+// map is allocated lazily so packages without var initializer identifiers pay
+// no allocation or map-lookup overhead.
+func collectGoIdentSites(pkg *packages.Package) map[*ast.Ident]goIdentSite {
+	if pkg == nil || len(pkg.Syntax) == 0 {
+		return nil
+	}
+	var sites map[*ast.Ident]goIdentSite
+	markFileOwned := func(ident *ast.Ident) {
+		if sites == nil {
+			sites = make(map[*ast.Ident]goIdentSite)
+		}
+		site := sites[ident]
+		site.fileOwned = true
+		sites[ident] = site
+	}
+	markCall := func(ident *ast.Ident) {
+		if sites == nil {
+			sites = make(map[*ast.Ident]goIdentSite)
+		}
+		site := sites[ident]
+		site.isCall = true
+		sites[ident] = site
+	}
+	for _, file := range pkg.Syntax {
+		if file == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for _, val := range vs.Values {
+					ast.Inspect(val, func(n ast.Node) bool {
+						switch x := n.(type) {
+						case *ast.BasicLit:
+							return false
+						case *ast.CallExpr:
+							if callee := callCalleeIdent(x.Fun); callee != nil {
+								markCall(callee)
+							}
+						case *ast.Ident:
+							markFileOwned(x)
+						}
+						return true
+					})
+				}
+			}
+		}
+	}
+	return sites
+}
+
+// callCalleeIdent returns the identifier naming the callee of a CallExpr.Fun,
+// unwrapping parentheses, selector expressions, and generic instantiations.
+func callCalleeIdent(fun ast.Expr) *ast.Ident {
+	for {
+		switch e := fun.(type) {
+		case *ast.ParenExpr:
+			fun = e.X
+		case *ast.IndexExpr:
+			fun = e.X
+		case *ast.IndexListExpr:
+			fun = e.X
+		case *ast.SelectorExpr:
+			return e.Sel
+		case *ast.Ident:
+			return e
+		default:
+			return nil
+		}
+	}
+}
+
 // resolveGoUseWithPaths is resolveGoUse with the pass's file-name to graph
 // path memo.
 func resolveGoUseWithPaths(
@@ -2995,6 +3094,19 @@ func resolveGoUseWithPaths(
 	objToNode map[types.Object]string,
 	externals *externalsAttribution,
 ) (resolvedGoUse, bool) {
+	return resolveGoUseWithSite(ident, obj, fset, paths, funcIndex, objToNode, externals, goIdentSite{})
+}
+
+func resolveGoUseWithSite(
+	ident *ast.Ident,
+	obj types.Object,
+	fset *token.FileSet,
+	paths *graphPaths,
+	funcIndex map[string]*fileFuncIndex,
+	objToNode map[types.Object]string,
+	externals *externalsAttribution,
+	site goIdentSite,
+) (resolvedGoUse, bool) {
 	if ident == nil || obj == nil || ident.Pos() == token.NoPos {
 		return resolvedGoUse{}, false
 	}
@@ -3002,9 +3114,15 @@ func resolveGoUseWithPaths(
 	if graphPath == "" {
 		return resolvedGoUse{}, false
 	}
-	caller := funcIndex[graphPath].containing(pos.Line)
-	if caller == nil {
-		return resolvedGoUse{}, false
+	var callerID string
+	if site.fileOwned {
+		callerID = graphPath
+	} else {
+		caller := funcIndex[graphPath].containing(pos.Line)
+		if caller == nil {
+			return resolvedGoUse{}, false
+		}
+		callerID = caller.ID
 	}
 
 	targetNodeID, ok := objToNode[obj]
@@ -3016,20 +3134,29 @@ func resolveGoUseWithPaths(
 		}
 		external = true
 	}
-	if caller.ID == targetNodeID {
+	if callerID == targetNodeID {
 		return resolvedGoUse{}, false
 	}
+	kind := inferEdgeKindFromObj(obj)
+	if site.fileOwned && kind == graph.EdgeCalls && !site.isCall {
+		kind = graph.EdgeReads
+	}
 	use := resolvedGoUse{
-		callerID:     caller.ID,
+		callerID:     callerID,
 		targetNodeID: targetNodeID,
 		graphPath:    graphPath,
 		line:         pos.Line,
-		kind:         inferEdgeKindFromObj(obj),
+		kind:         kind,
 	}
 	if external {
 		use.external = externals.projectedUse(obj, targetNodeID)
 		if use.external == nil {
 			return resolvedGoUse{}, false
+		}
+		if use.external.kind != kind {
+			ext := *use.external
+			ext.kind = kind
+			use.external = &ext
 		}
 	}
 	return use, true
