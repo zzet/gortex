@@ -5,12 +5,14 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer/source"
 )
@@ -391,6 +393,83 @@ func TestAPackageJSONChangeReadsOnlyItsOwnRepository(t *testing.T) {
 			}
 			if len(spy.foreign) != 0 {
 				t.Errorf("rows of another repository were read: %v", spy.foreign)
+			}
+		})
+	}
+}
+
+// importLinkReads counts the reads of stored links a build asks its base for.
+type importLinkReads struct {
+	*store_sqlite.Store
+	n *int
+}
+
+func (s importLinkReads) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	*s.n++
+	return s.Store.GetOutEdgesByNodeIDs(ids)
+}
+
+// TestOnlyAManifestEditThatCanMoveALinkReadsTheImports pins that an edit which
+// leaves the packages alone costs no read of the repository's imports, and
+// that one whose old content is not known is not taken for such an edit.
+func TestOnlyAManifestEditThatCanMoveALinkReadsTheImports(t *testing.T) {
+	const lock = "# yarn lockfile v1\n\n\nlodash@^4.0.0:\n  version \"4.0.9\"\n"
+	store := builderOpenStore(t, "base")
+	file := builderRepoPrefix + "/src/whole.ts"
+	if err := store.AddBatchChecked([]*graph.Node{{
+		ID: file + "::import::lodash", Name: "lodash", Kind: graph.KindImport, FilePath: file, RepoPrefix: builderRepoPrefix,
+		Meta: map[string]any{"path": "lodash"},
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	edited := func(old, new string) map[string]string {
+		return withManifestEdit(t, map[string]string{"package.json": npmFixtureManifest}, "package.json", old, new)
+	}
+	same := edited(`"tsc"`, `"tsc -b"`)
+	for _, tc := range []struct {
+		name          string
+		before, after map[string]string
+		reads         bool
+	}{
+		{name: "a script", after: same},
+		{name: "an entry on another line", after: edited(`"name": "app",`, "\n\"name\": \"app\",")},
+		{name: "a version", after: edited("^4.0.0", "^4.1.0"), reads: true},
+		{name: "the name of the repository", after: edited(`"app"`, `"lodash"`), reads: true},
+		{name: "a script, and a version in the lockfile", reads: true,
+			before: map[string]string{"package.json": npmFixtureManifest, "yarn.lock": lock},
+			after:  map[string]string{"package.json": same["package.json"], "yarn.lock": strings.Replace(lock, "4.0.9", "4.0.10", 1)}},
+		{name: "a script, the old content unknown", before: map[string]string{}, after: same, reads: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := tc.before
+			if before == nil {
+				before = map[string]string{"package.json": npmFixtureManifest}
+			}
+			dir := builderTempDir(t, "repo")
+			builderWriteTree(t, dir, tc.after)
+			target, err := source.NewFilesystemSource(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = target.Close() })
+			var n int
+			req := BuildRequest{
+				Base: importLinkReads{Store: store, n: &n}, Target: target, RepoPrefix: builderRepoPrefix,
+				readBaseFile: func(_ context.Context, rel string) ([]byte, error) {
+					if content, ok := before[rel]; ok {
+						return []byte(content), nil
+					}
+					return nil, fs.ErrNotExist
+				},
+			}
+			for _, rel := range slices.Sorted(maps.Keys(tc.after)) {
+				req.Changes = append(req.Changes, LayerPathChange{Path: rel, Kind: LayerPathModified})
+			}
+			if err := builderNewBuilder(store).collectRelinkedImporters(context.Background(), req, map[string]struct{}{}); err != nil {
+				t.Fatal(err)
+			}
+			if (n > 0) != tc.reads {
+				t.Errorf("read the stored links %d times, want any: %v", n, tc.reads)
 			}
 		})
 	}

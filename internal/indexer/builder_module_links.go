@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -25,31 +26,47 @@ type manifestRequirements struct {
 	own   string
 }
 
-// targetModuleLinks reads the root manifests of the state being built with the
-// parsers an index reads them with. One that is absent, unreadable or does not
+func newManifestRequirements(m rootManifest, data []byte) manifestRequirements {
+	requirements := manifestRequirements{specs: modules.SpecsByPath(m.parse(data))}
+	if m.ownPathFromSrc != nil {
+		requirements.own = m.ownPathFromSrc(data)
+	}
+	return requirements
+}
+
+// linksLike reports whether every import path is linked to the same module by
+// both. Where an entry stands and which block holds it say nothing about that.
+func (r manifestRequirements) linksLike(other manifestRequirements) bool {
+	return r.own == other.own && maps.EqualFunc(r.specs, other.specs, func(a, b modules.Spec) bool {
+		return a.Ecosystem == b.Ecosystem && a.Path == b.Path && a.Version == b.Version
+	})
+}
+
+// readTargetManifest reads a root manifest of the state being built with the
+// parser an index reads it with. One that is absent, unreadable or does not
 // parse requires nothing here, as it does there.
+func readTargetManifest(req BuildRequest, m rootManifest) manifestRequirements {
+	if _, err := req.Target.Stat(m.path); err != nil {
+		return manifestRequirements{}
+	}
+	data, _, err := readSourceFile(req.Target, m.path)
+	if proof := req.contentProof; proof.active() {
+		proof.recordRead(proof.abs(m.path), data, err)
+	}
+	if err != nil {
+		return manifestRequirements{}
+	}
+	return newManifestRequirements(m, data)
+}
+
+// targetModuleLinks is what the root manifests of the state being built link
+// imports to.
 func targetModuleLinks(req BuildRequest) *moduleLinks {
 	links := &moduleLinks{repoPrefix: req.RepoPrefix, byPath: make(map[string][]string)}
 	for _, m := range rootManifests() {
-		if _, err := req.Target.Stat(m.path); err != nil {
-			continue
+		if requirements := readTargetManifest(req, m); len(requirements.specs) > 0 {
+			links.manifests = append(links.manifests, requirements)
 		}
-		data, _, err := readSourceFile(req.Target, m.path)
-		if proof := req.contentProof; proof.active() {
-			proof.recordRead(proof.abs(m.path), data, err)
-		}
-		if err != nil {
-			continue
-		}
-		specs := m.parse(data)
-		if len(specs) == 0 {
-			continue
-		}
-		requirements := manifestRequirements{specs: modules.SpecsByPath(specs)}
-		if m.ownPathFromSrc != nil {
-			requirements.own = m.ownPathFromSrc(data)
-		}
-		links.manifests = append(links.manifests, requirements)
 	}
 	return links
 }
@@ -88,14 +105,29 @@ func (l *moduleLinks) moved(node *graph.Node, stored []*graph.Edge) bool {
 	return !slices.Equal(slices.Compact(have), l.of(importPath))
 }
 
-// editsModuleLinks reports a change set that holds a root manifest whose edit
-// only collectRelinkedImporters follows. go.mod has a rule of its own
-// (goModDelta): its requirements also have contract nodes that imports bind to.
-func editsModuleLinks(changes []LayerPathChange) bool {
-	return slices.ContainsFunc(rootManifests(), func(m rootManifest) bool {
-		return m.path != goModPath &&
-			slices.ContainsFunc(changes, func(c LayerPathChange) bool { return c.Path == m.path })
-	})
+// editsModuleLinks reports a change set that can move a link only
+// collectRelinkedImporters follows: one with a root manifest whose two
+// contents link imports differently, or whose old content is not at hand.
+// go.mod has a rule of its own (goModDelta): its requirements also have
+// contract nodes that imports bind to.
+func editsModuleLinks(ctx context.Context, req BuildRequest) (bool, error) {
+	for _, m := range rootManifests() {
+		at := slices.IndexFunc(req.Changes, func(c LayerPathChange) bool { return c.Path == m.path })
+		if at < 0 || m.path == goModPath {
+			continue
+		}
+		if req.Changes[at].Kind != LayerPathModified || req.readBaseFile == nil {
+			return true, nil
+		}
+		before, err := req.readBaseFile(ctx, m.path)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		if err != nil || !newManifestRequirements(m, before).linksLike(readTargetManifest(req, m)) {
+			return true, nil //nolint:nilerr // the old content is unknown then, not failed
+		}
+	}
+	return false, nil
 }
 
 // collectRelinkedImporters adds the files with an import that the target's
@@ -108,14 +140,19 @@ func editsModuleLinks(changes []LayerPathChange) bool {
 //
 // The stored links are compared, not the manifest's two contents. A layer's
 // answer is right when its links are the target's, and what the base holds is
-// at hand whether or not its manifest is, or parses.
+// at hand whether or not its manifest is, or parses. That reads every import
+// of the repository, so an edit whose two contents are known to link imports
+// alike, such as one of a script or a description, is left out before.
 func (b *SparseGenerationBuilder) collectRelinkedImporters(
 	ctx context.Context,
 	req BuildRequest,
 	out map[string]struct{},
 ) error {
-	if !b.Config.Coverage.IsEnabled("modules") || !editsModuleLinks(req.Changes) {
+	if !b.Config.Coverage.IsEnabled("modules") {
 		return nil
+	}
+	if edits, err := editsModuleLinks(ctx, req); err != nil || !edits {
+		return err
 	}
 	links := targetModuleLinks(req)
 	// The scoped read collectGoModDependents makes, for the same reason: every
