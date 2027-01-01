@@ -229,4 +229,41 @@ func TestReadGeneratedInputsTracksCoreExcludesFileAndIncludedConfig(t *testing.T
 		require.NoError(t, os.WriteFile(excludes, nil, 0o644))
 		require.Empty(t, ReadGeneratedInputs(root, committed).Files)
 	})
+
+	// Case 3: switching branches on the same tree activates includeIf.onbranch.
+	t.Run("includeIf.onbranch", func(t *testing.T) {
+		root := generatedGitRepo(t,
+			map[string]string{
+				"tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}`,
+			},
+			map[string]string{
+				".svelte-kit/tsconfig.json": generated,
+			})
+		extDir := t.TempDir()
+		branchCfg := filepath.Join(extDir, "branch.gitconfig")
+		excludes := filepath.Join(extDir, "excludes")
+		require.NoError(t, os.WriteFile(excludes, []byte(".svelte-kit/\n"), 0o644))
+		require.NoError(t, os.WriteFile(branchCfg, []byte("[core]\n\texcludesFile = "+filepath.ToSlash(excludes)+"\n"), 0o644))
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "git %s: %s", args, out)
+		}
+		runGit("config", "includeIf.onbranch:ignored-branch.path", filepath.ToSlash(branchCfg))
+		runGit("branch", "ignored-branch")
+
+		// On main, the branch-conditional rule is inactive.
+		require.Empty(t, ReadGeneratedInputs(root, committed).Files)
+
+		// Switching to ignored-branch at the same tree activates the rule.
+		runGit("switch", "ignored-branch")
+		got := ReadGeneratedInputs(root, committed)
+		require.Equal(t, gitstate.BlobSHA256([]byte(generated)), got.Files[".svelte-kit/tsconfig.json"])
+
+		// Switching back to main deactivates the rule again.
+		runGit("switch", "main")
+		require.Empty(t, ReadGeneratedInputs(root, committed).Files)
+	})
 }

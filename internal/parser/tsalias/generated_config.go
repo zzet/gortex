@@ -418,6 +418,14 @@ func parseGitConfigValue(raw string) (string, bool) {
 	return strings.TrimSpace(b.String()), true
 }
 
+func isGitDirIncludeIf(subsection string) bool {
+	if len(subsection) < 2 || subsection[0] != '"' || subsection[len(subsection)-1] != '"' {
+		return false
+	}
+	cond := subsection[1 : len(subsection)-1]
+	return strings.HasPrefix(cond, "gitdir:") || strings.HasPrefix(cond, "gitdir/i:")
+}
+
 func parseGitConfigIgnoreDeps(data []byte) (excludesFiles []string, includes []string, ok bool) {
 	section := ""
 	scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -433,11 +441,19 @@ func parseGitConfigIgnoreDeps(data []byte) (excludesFiles []string, includes []s
 				return nil, nil, false
 			}
 			header := strings.TrimSpace(line[1:end])
-			// Strip optional subsection name so "[includeIf \"...\"]" maps to "includeif".
+			name := header
+			subsection := ""
+			// Strip optional subsection name so `[includeIf "..."]` maps to "includeif".
 			if idx := strings.IndexAny(header, " \t\""); idx >= 0 {
-				header = header[:idx]
+				name = header[:idx]
+				subsection = strings.TrimSpace(header[idx:])
 			}
-			section = strings.ToLower(strings.TrimSpace(header))
+			section = strings.ToLower(strings.TrimSpace(name))
+			// Dynamic includeIf conditions (such as onbranch:) depend on state
+			// outside file stamps; fall back to a fresh git check-ignore.
+			if section == "includeif" && !isGitDirIncludeIf(subsection) {
+				return nil, nil, false
+			}
 			continue
 		}
 		key, raw, hasEq := strings.Cut(line, "=")
@@ -598,10 +614,11 @@ func storeIgnoreCache(key ignoreCacheKey, watchPaths []string, stamps []fileStam
 // A path git does not ignore — a tracked file, or one no rule covers — is
 // left out, and so is every path when git cannot answer: a tracked file the
 // commit lacks must stay missing. Results are memoized while the index,
-// relevant ignore files, git config files (including include/includeIf), and
-// any configured core.excludesFile keep the same stat stamps so repeated ready
-// reads do not spawn git check-ignore. If any ignore source cannot be
-// determined safely, it falls back to a fresh git check-ignore.
+// relevant ignore files, git config files (including static include/includeIf
+// gitdir rules), and any configured core.excludesFile keep the same stat stamps
+// so repeated ready reads do not spawn git check-ignore. Dynamic includeIf rules
+// (such as onbranch:) or any ignore source that cannot be determined safely
+// fall back to a fresh git check-ignore.
 func gitIgnoredPaths(repoDir string, rels []string) map[string]bool {
 	ignored := map[string]bool{}
 	if repoDir == "" || len(rels) == 0 {
