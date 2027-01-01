@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer/source"
 )
 
@@ -187,11 +188,103 @@ func TestAPackageJSONEditLeavesTheImportersOfAnotherManifestAlone(t *testing.T) 
 }
 
 // TestADirtyPackageJSONReDerivesTheImportersItRelinks is the same rule for an
-// uncommitted edit.
+// uncommitted edit, removal or restoration.
 func TestADirtyPackageJSONReDerivesTheImportersItRelinks(t *testing.T) {
-	tree := npmFixture()
-	assertRelinked(t, buildDirtyClosureCase(t, tree, withManifestEdit(t, tree, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`)),
-		[]string{"src/sub.ts", "src/whole.ts"})
+	with := npmFixture()
+	broken := withManifestEdit(t, with, "package.json", `"name": "app",`, `"name": "app"`)
+	without := npmFixture()
+	delete(without, "package.json")
+	for _, tc := range []struct {
+		name           string
+		head, worktree map[string]string
+		want           []string
+	}{
+		{name: "version changed", head: with, worktree: withManifestEdit(t, with, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`), want: []string{"src/sub.ts", "src/whole.ts"}},
+		{name: "nothing about packages", head: with, worktree: withManifestEdit(t, with, "package.json", `"tsc"`, `"tsc -b"`)},
+		{name: "removed", head: with, worktree: without, want: npmLinkedImporters},
+		{name: "restored", head: without, worktree: with, want: npmLinkedImporters},
+		{name: "no longer parses", head: with, worktree: broken, want: npmLinkedImporters},
+		{name: "parses again", head: broken, worktree: with, want: npmLinkedImporters},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertRelinked(t, buildDirtyClosureCase(t, tc.head, tc.worktree), tc.want)
+		})
+	}
+}
+
+// TestAPackageJSONRemovedAndRestoredAcrossLayers pins builds whose base is a
+// view of layers, as a linked worktree's are: the links to compare with are
+// then the ones a layer below wrote, or the ones it took away.
+func TestAPackageJSONRemovedAndRestoredAcrossLayers(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	with := npmFixture()
+	without := npmFixture()
+	delete(without, "package.json")
+	bumped := withManifestEdit(t, with, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`)
+
+	commit := func(tree map[string]string) string {
+		t.Helper()
+		builderWriteTree(t, dir, tree)
+		builderGit(t, dir, "add", "-A")
+		builderGit(t, dir, "commit", "-q", "-m", "c")
+		return builderGit(t, dir, "rev-parse", "HEAD^{tree}")
+	}
+	headTree := commit(with)
+	store := builderOpenStore(t, "base")
+	builderIndex(t, store, dir)
+	var committed graph.Reader = store.AtGeneration(0)
+
+	check := func(name string, generation int64, report BuildReport, want []string) graph.Reader {
+		t.Helper()
+		if got := report.ClosureDependentPaths; !slices.Equal(got, want) {
+			t.Errorf("%s: dependents = %v, want %v", name, got, want)
+		}
+		layer, err := graphview.NewGenerationLayer(store.AtGeneration(generation))
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := graph.NewOverlaidViewWithLayer(committed, layer)
+		flat := builderOpenStore(t, "flat")
+		builderIndex(t, flat, dir)
+		builderSameStrings(t, name+": module links", goModLinks(view), goModLinks(flat))
+		builderSameStrings(t, name+": edges", builderRenderEdges(view.AllEdges()), builderRenderEdges(flat.AllEdges()))
+		return view
+	}
+	advance := func(name string, tree map[string]string, want []string) {
+		t.Helper()
+		target := commit(tree)
+		identity := builderDirtyIdentity()
+		identity.LayerID = "layer-" + target
+		generation, report, err := builderNewBuilder(store).BuildCommitLayer(context.Background(), CommitLayerRequest{
+			Identity: identity, Base: commitLayerBase{Reader: committed},
+			RepoDir: dir, BaseTreeOID: headTree, TargetTreeOID: target,
+			RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		committed, headTree = check(name, generation, report, want), target
+	}
+	edit := func(name string, tree map[string]string, want []string) {
+		t.Helper()
+		builderWriteTree(t, dir, tree)
+		generation, report, err := builderNewBuilder(store).BuildDirtyLayer(context.Background(), DirtyLayerRequest{
+			Identity: builderDirtyIdentity(), Base: commitLayerBase{Reader: committed}, CheckoutRoot: dir,
+			RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(name, generation, report, want)
+	}
+
+	advance("removed in a commit", without, npmLinkedImporters)
+	edit("restored in the working tree", with, npmLinkedImporters)
+	advance("restored in a commit, with another version", bumped, npmLinkedImporters)
+	edit("version changed back in the working tree", with, []string{"src/sub.ts", "src/whole.ts"})
+	edit("removed in the working tree", without, npmLinkedImporters)
 }
 
 // TestAPackageJSONWhoseOldContentIsNotAtHandReDerivesTheSameImporters pins a
@@ -264,7 +357,7 @@ func TestAPackageJSONChangeReadsOnlyItsOwnRepository(t *testing.T) {
 			ID: id, Name: "lodash", Kind: graph.KindImport, FilePath: file, RepoPrefix: repo,
 			Meta: map[string]any{"path": "lodash"},
 		})
-		edges = append(edges, &graph.Edge{From: id, To: oldModule, Kind: graph.EdgeDependsOnModule, FilePath: file})
+		edges = append(edges, &graph.Edge{From: id, To: repo + "/" + oldModule, Kind: graph.EdgeDependsOnModule, FilePath: file})
 	}
 	if err := store.AddBatchChecked(nodes, edges); err != nil {
 		t.Fatal(err)
