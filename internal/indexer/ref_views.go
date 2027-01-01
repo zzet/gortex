@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -486,7 +487,7 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 	// the next selection rebuilds over the published base.
 	m.demandCommittedBase(owedBase)
 
-	identity := m.identity(ctx, req, viewID, base, resolved.TreeOID)
+	identity, generatedConfigs := m.identityWithGenerated(ctx, req, viewID, base, resolved.TreeOID)
 	fingerprint := refViewBuildFingerprint(identity, req.EnrichmentProfile)
 	current, err := m.activeIsCurrent(ctx, view, fingerprint)
 	if err != nil {
@@ -509,7 +510,7 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 	if current {
 		return m.adoptMetadata(ctx, view, resolved)
 	}
-	return m.startBuild(ctx, req, view, base, resolved, identity, fingerprint)
+	return m.startBuild(ctx, req, view, base, resolved, identity, generatedConfigs, fingerprint)
 }
 
 // row finds the view's catalog row, reading before it writes.
@@ -814,6 +815,7 @@ func (m *RefViewManager) startBuild(
 	base primaryBase,
 	resolved gitstate.ResolvedSelector,
 	identity GenerationIdentity,
+	generatedConfigs *tsalias.GeneratedInputs,
 	fingerprint string,
 ) (RefViewResult, error) {
 	now := time.Now().Unix()
@@ -850,7 +852,7 @@ func (m *RefViewManager) startBuild(
 		}
 		return RefViewResult{}, err
 	}
-	return m.runDetached(ctx, req, view, claimed, base, resolved, identity)
+	return m.runDetached(ctx, req, view, claimed, base, resolved, identity, generatedConfigs)
 }
 
 // runDetached runs a claimed build on a context the request cannot cancel, and
@@ -876,6 +878,7 @@ func (m *RefViewManager) runDetached(
 	base primaryBase,
 	resolved gitstate.ResolvedSelector,
 	identity GenerationIdentity,
+	generatedConfigs *tsalias.GeneratedInputs,
 ) (RefViewResult, error) {
 	type outcome struct {
 		result RefViewResult
@@ -929,7 +932,7 @@ func (m *RefViewManager) runDetached(
 		defer m.heartbeat(buildCtx, build)()
 		m.logBuildStarted(build, claimed)
 		started := time.Now()
-		result, err := m.runBuild(buildCtx, req, view, build, base, resolved, identity)
+		result, err := m.runBuild(buildCtx, req, view, build, base, resolved, identity, generatedConfigs)
 		m.logBuildEnded(build, started, result, err)
 		attemptFrom(buildCtx).finishRef(result, err)
 		done <- outcome{result: result, err: err}
@@ -1072,6 +1075,7 @@ func (m *RefViewManager) runBuild(
 	base primaryBase,
 	resolved gitstate.ResolvedSelector,
 	identity GenerationIdentity,
+	generatedConfigs *tsalias.GeneratedInputs,
 ) (RefViewResult, error) {
 	var generationID int64
 	var report BuildReport
@@ -1095,15 +1099,16 @@ func (m *RefViewManager) runBuild(
 	}
 	if buildErr == nil {
 		generationID, report, buildErr = m.builder.BuildCommitLayer(WithIndexOrigin(ctx, "ref_view"), CommitLayerRequest{
-			Identity:      identity,
-			Base:          baseReader,
-			RepoDir:       req.RepoDir,
-			BaseTreeOID:   base.treeOID,
-			TargetTreeOID: resolved.TreeOID,
-			RootPath:      req.RepoDir,
-			RepoPrefix:    req.RepoPrefix,
-			WorkspaceID:   req.WorkspaceID,
-			ProjectID:     req.ProjectID,
+			Identity:         identity,
+			generatedConfigs: generatedConfigs,
+			Base:             baseReader,
+			RepoDir:          req.RepoDir,
+			BaseTreeOID:      base.treeOID,
+			TargetTreeOID:    resolved.TreeOID,
+			RootPath:         req.RepoDir,
+			RepoPrefix:       req.RepoPrefix,
+			WorkspaceID:      req.WorkspaceID,
+			ProjectID:        req.ProjectID,
 		})
 	}
 	if m.buildBarrier != nil {
@@ -1361,7 +1366,27 @@ func closingContext(ctx context.Context) context.Context {
 func (m *RefViewManager) identity(
 	ctx context.Context, req RefViewRequest, viewID string, base primaryBase, targetTree string,
 ) GenerationIdentity {
+	identity, _ := m.identityWithGenerated(ctx, req, viewID, base, targetTree)
+	return identity
+}
+
+func (m *RefViewManager) identityWithGenerated(
+	ctx context.Context, req RefViewRequest, viewID string, base primaryBase, targetTree string,
+) (GenerationIdentity, *tsalias.GeneratedInputs) {
 	keys := m.identityKeysFor(ctx, req)
+	// The memoized digest covers the configuration. The generated configs a
+	// committed tree names are a property of THAT tree, so they widen the
+	// digest here, per tree, the way a checkout's commit layer does. A tree
+	// that names none keeps the memoized digest and is not rebuilt.
+	generated := readGeneratedConfigInputs(ctx, req.RepoDir, targetTree)
+	if generated != nil {
+		if digest := generated.Identity(); digest != "" {
+			_, fingerprint, err := snapshotDedicatedBaseConfig(m.config, req.RepoPrefix, req.WorkspaceID, req.ProjectID)
+			if err == nil {
+				keys.configHash = checkoutConfigHashWithGenerated(fingerprint, m.sectionsFor(req.RepoPrefix), digest)
+			}
+		}
+	}
 	return GenerationIdentity{
 		OwnerKind:            refViewOwnerKind,
 		GraphID:              base.graphID,
@@ -1374,7 +1399,7 @@ func (m *RefViewManager) identity(
 		ExtractorVersions:    m.extractors,
 		ResolverVersion:      m.resolverVersion,
 		DependencyRevision:   keys.dependencyRevision,
-	}
+	}, generated
 }
 
 // InvalidateDependencyCohort drops the manager's cached identity keys so the

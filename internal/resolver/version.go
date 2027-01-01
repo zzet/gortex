@@ -190,7 +190,16 @@ import (
 // own repository.
 // A C++ call through a namespace alias, or on a temporary such as `T(1).c()`, binds inside the
 // namespace or class that it names.
-const ResolutionSemanticsVersion = 51
+// A function passed as a value binds to the function that its name means on that
+// line when the file has several of the name, not to the first of them. In Python the
+// line also tells which of several definitions in one function has run.
+// Rust Self receivers retain their named implementation types.
+// Lua module calls follow require aliases and resolve again when a saved
+// file restores the member registration.
+// Saved worktree declarations rederive the importers that use them.
+// Introduced-name rebinding bounds the total incident call rows it reads.
+// Rebind Go arguments to resolved methods and admit supported generated TypeScript configs.
+const ResolutionSemanticsVersion = 58
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

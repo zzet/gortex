@@ -69,7 +69,7 @@ func TestEditDeltaDependentsPlanParsesNothingWithoutAnIntroducedName(t *testing.
 	compared.requireCompared(t)
 }
 
-// A new export has the files that import it read again, in a round of its own. They
+// A new export has the importers that spell it read again, in a round of its own. They
 // have not changed, so the round binds no call of another file again. A save that puts
 // two declarations of one name in another order does. Neither derives anything anew,
 // and the layer still equals a clean index.
@@ -79,7 +79,7 @@ func TestEditDeltaDerivesNothingForFilesReadOrBoundAgain(t *testing.T) {
 	const (
 		square = "export class Square {\n  side = 1\n  area(size: number): number { return size * this.side }\n}\n"
 		dot    = "export class Dot extends Square {\n  area(): number { return 0 }\n}\n"
-		size   = "import { width } from './size'\n"
+		size   = "import { width } from './size' // and no height\n"
 		rest   = "export function area(): number { return width() }\nexport function watch(f: () => number) { return f }\nexport function ping(): number { return 1 }\nexport function start() { watch(ping) }\n"
 	)
 	tree := map[string]string{

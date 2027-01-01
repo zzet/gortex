@@ -5768,65 +5768,87 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 		incoming = append(incoming, inByStub[key]...)
 	}
 	r.prefetchImportEdges(incoming, nil)
+	attempt := func(key string, edge *graph.Edge, calls *calleeIndex) {
+		oldKind := edge.Kind
+		attempted++
+		stashed, prevTo := restubStash(edge)
+		former := len(graph.FormerTargets(edge)) > 0
+		oldTo, changed := r.resolveEdge(edge, stats)
+		if calls != nil {
+			open := bindDataflowCalleeEdge(edge, calls)
+			if open == "" && stashed {
+				open = rebindSharedLineArgument(edge, prevTo, calls)
+			}
+			if open != "" {
+				oldTo, changed = open, true
+				stats.Unresolved--
+				stats.Resolved++
+			}
+		}
+		followed := linkedByMemory(edge, stashed, former)
+		// Restore the provenance the restub stashed when the stub rebound
+		// to the same target it had before the re-parse.
+		restored := graph.RestoreRestubProvenance(edge)
+		if stashed && edge.To != prevTo && stats.changedKeys != nil {
+			stats.changedKeys[key] = struct{}{}
+		}
+		switch {
+		case changed:
+			stats.noteBound(edge)
+			roundTrip := stashed && prevTo != "" && prevTo == edge.To
+			// A binding to the module's file, or to a name outside the
+			// graph, says nothing about the declaration it waits for.
+			declaration := !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) && strings.Contains(edge.To, "::")
+			if !roundTrip && declaration && edge.FilePath != "" {
+				if stats.ReboundFiles == nil {
+					stats.ReboundFiles = make(map[string]struct{})
+				}
+				stats.ReboundFiles[edge.FilePath] = struct{}{}
+			}
+			reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
+			jobs = append(jobs, reindexJob{
+				edge:       edge,
+				oldTo:      oldTo,
+				oldKind:    oldKind,
+				newTo:      edge.To,
+				kind:       edge.Kind,
+				confidence: edge.Confidence,
+				origin:     edge.Origin,
+				// The re-parse parked this reference and it bound back to
+				// the very target it held: the binding, its caller's file
+				// and the target's file are the ones the whole index
+				// already judged, so the guard must not judge it again
+				// on the restub's bare-name placeholder — a whole index
+				// never sees that placeholder (it resolves the
+				// extractor's own, often import-pinned, target).
+				restubRoundTrip: roundTrip || followed,
+				parentRebind:    !roundTrip && concreteParentBinding(edge),
+			})
+		case restored:
+			// Persist an in-place provenance restore even when To is unchanged.
+			reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
+		case stashed:
+			// The reference stays unresolved. RestoreRestubProvenance
+			// dropped the transient stash keys in place; persist that, or
+			// the row keeps restub bookkeeping a whole index never writes.
+			// Only the stash keys are persisted: an unresolved edge keeps
+			// the provenance the restub cleared.
+			reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
+		}
+	}
+	type argument struct {
+		key  string
+		edge *graph.Edge
+	}
+	var arguments []argument
 	for _, key := range stubKeys {
 		for _, edge := range inByStub[key] {
-			if edge == nil || !graph.IsUnresolvedTarget(edge.To) {
-				continue
-			}
-			oldKind := edge.Kind
-			attempted++
-			stashed, prevTo := restubStash(edge)
-			former := len(graph.FormerTargets(edge)) > 0
-			oldTo, changed := r.resolveEdge(edge, stats)
-			followed := linkedByMemory(edge, stashed, former)
-			// Restore the provenance the restub stashed when the stub rebound
-			// to the same target it had before the re-parse.
-			restored := graph.RestoreRestubProvenance(edge)
-			if stashed && edge.To != prevTo && stats.changedKeys != nil {
-				stats.changedKeys[key] = struct{}{}
-			}
 			switch {
-			case changed:
-				stats.noteBound(edge)
-				roundTrip := stashed && prevTo != "" && prevTo == edge.To
-				// A binding to the module's file, or to a name outside the
-				// graph, says nothing about the declaration it waits for.
-				declaration := !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) && strings.Contains(edge.To, "::")
-				if !roundTrip && declaration && edge.FilePath != "" {
-					if stats.ReboundFiles == nil {
-						stats.ReboundFiles = make(map[string]struct{})
-					}
-					stats.ReboundFiles[edge.FilePath] = struct{}{}
-				}
-				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
-				jobs = append(jobs, reindexJob{
-					edge:       edge,
-					oldTo:      oldTo,
-					oldKind:    oldKind,
-					newTo:      edge.To,
-					kind:       edge.Kind,
-					confidence: edge.Confidence,
-					origin:     edge.Origin,
-					// The re-parse parked this reference and it bound back to
-					// the very target it held: the binding, its caller's file
-					// and the target's file are the ones the whole index
-					// already judged, so the guard must not judge it again
-					// on the restub's bare-name placeholder — a whole index
-					// never sees that placeholder (it resolves the
-					// extractor's own, often import-pinned, target).
-					restubRoundTrip: roundTrip || followed,
-					parentRebind:    !roundTrip && concreteParentBinding(edge),
-				})
-			case restored:
-				// Persist an in-place provenance restore even when To is unchanged.
-				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
-			case stashed:
-				// The reference stays unresolved. RestoreRestubProvenance
-				// dropped the transient stash keys in place; persist that, or
-				// the row keeps restub bookkeeping a whole index never writes.
-				// Only the stash keys are persisted: an unresolved edge keeps
-				// the provenance the restub cleared.
-				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
+			case edge == nil || !graph.IsUnresolvedTarget(edge.To):
+			case isMethodArgument(edge):
+				arguments = append(arguments, argument{key, edge})
+			default:
+				attempt(key, edge, nil)
 			}
 		}
 	}
@@ -5834,6 +5856,21 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 	reindexBatch = r.linkOpenRustPathCalls(incoming, reindexBatch, stats)
 	legs.lap("rust_path_calls")
 	r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
+	if len(arguments) > 0 && !stats.WriteRefused {
+		// They wait under the name of their call, and go where it goes once
+		// the guard has judged it.
+		calls := newCalleeIndex()
+		for _, edge := range incoming {
+			if edge != nil && (edge.Kind == graph.EdgeCalls || edge.Kind == graph.EdgeReferences) {
+				calls.indexCallSite(edge)
+			}
+		}
+		bound := len(reindexBatch)
+		for _, arg := range arguments {
+			attempt(arg.key, arg.edge, calls)
+		}
+		r.applyIncrementalReindexesLocked(reindexBatch[bound:], nil, stats)
+	}
 	// The outgoing leg leaves a reference that was unresolved before the save
 	// to this one. Move the copies that start at its placeholder here too.
 	if !stats.WriteRefused {
@@ -6126,6 +6163,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		stats.Unresolved++
 	case strings.HasPrefix(target, "rust_assert_arc/"):
 		// Only the Rust scope pass can prove the standard Arc receiver.
+		stats.Unresolved++
+	case isMethodArgument(e):
+		// The edge starts at the argument, so what follows would take the
+		// argument for the caller. bindDataflowCalleeRefs sends it where the
+		// call at its site goes.
 		stats.Unresolved++
 	case strings.HasPrefix(target, "*."):
 		// Method call or method-value reference (e.g. h.handleHealth)
@@ -6977,9 +7019,6 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		r.resolveCppQualifiedCall(e, candidates, stats)
 		return
 	}
-	if r.resolveCppTemporaryCall(e, candidates, stats) {
-		return
-	}
 
 	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
@@ -7813,6 +7852,9 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
+	if r.resolveLuaModuleCall(e, methodName, stats) {
+		return
+	}
 	if pythonBuiltinReceiverCall(e) {
 		if !r.applyBuiltinIfKnown(e, methodName, stats) {
 			stats.Unresolved++

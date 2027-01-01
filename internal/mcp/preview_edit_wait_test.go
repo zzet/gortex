@@ -107,3 +107,50 @@ func TestPreviewEditClaimsNoFreshnessWithoutProof(t *testing.T) {
 		require.Contains(t, payload, "touched_files", "an expired wait must still give the preview")
 	})
 }
+
+// An expired wait on a pending publication reports the real tier, reason
+// and consumer wait duration in the nested freshness proof and in _meta,
+// not the selection-time reason and duration.
+func TestPreviewEditPendingProofReportsRealTier(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	s, pend, _, args := previewWaitFixture(t)
+	pend()
+	res := callPreviewWait(t, s, args(250*time.Millisecond))
+	require.False(t, res.IsError, resultText(res))
+	payload := resultJSON(t, res)
+	require.Equal(t, "pending", payload["graph_freshness"], resultText(res))
+	require.Equal(t, false, payload["complete"])
+	nested, _ := payload["freshness"].(map[string]any)
+	require.Equal(t, false, nested["fresh"], "%v", nested)
+	require.Equal(t, "pending", nested["graph_freshness"], "%v", nested)
+	require.Equal(t, "graph_pending", nested["fresh_reason"], "%v", nested)
+	require.GreaterOrEqual(t, nested["waited_ms"], float64(freshnessPollMS), "%v", nested)
+	meta := contractFreshness(t, res)
+	require.Equal(t, false, meta["fresh"], "%v", meta)
+	require.Equal(t, "pending", meta["graph_freshness"], "%v", meta)
+	require.Equal(t, "graph_pending", meta["fresh_reason"], "%v", meta)
+	require.GreaterOrEqual(t, meta["waited_ms"], int64(freshnessPollMS), "%v", meta)
+}
+
+// A failed publication reports the real failed tier, reason and duration
+// in the nested proof and _meta.
+func TestPreviewEditFailedProofReportsRealTier(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	s, _, _, args := previewWaitFixture(t)
+	setPendingFile(s, "repo/target.go", true)
+	res := callPreviewWait(t, s, args(250*time.Millisecond))
+	require.False(t, res.IsError, resultText(res))
+	payload := resultJSON(t, res)
+	require.Equal(t, "failed", payload["graph_freshness"], resultText(res))
+	require.Equal(t, false, payload["complete"])
+	nested, _ := payload["freshness"].(map[string]any)
+	require.Equal(t, false, nested["fresh"], "%v", nested)
+	require.Equal(t, "failed", nested["graph_freshness"], "%v", nested)
+	require.Equal(t, "graph_failed", nested["fresh_reason"], "%v", nested)
+	require.Contains(t, nested, "waited_ms", "%v", nested)
+	meta := contractFreshness(t, res)
+	require.Equal(t, false, meta["fresh"], "%v", meta)
+	require.Equal(t, "failed", meta["graph_freshness"], "%v", meta)
+	require.Equal(t, "graph_failed", meta["fresh_reason"], "%v", meta)
+	require.Contains(t, meta, "waited_ms", "%v", meta)
+}

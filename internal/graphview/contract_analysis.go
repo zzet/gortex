@@ -281,6 +281,7 @@ type contractRegistryReader struct {
 	graph.Reader
 	layer   *GenerationLayer
 	sources map[string]graph.Reader
+	capture *ContractRegistrySources
 }
 
 var _ graph.ContractRepoProjectionReader = (*contractRegistryReader)(nil)
@@ -312,32 +313,11 @@ func (r *contractRegistryReader) LayerContractIDProjectionContext(ctx context.Co
 		if p.SourceNodes == nil {
 			p.SourceNodes = make(map[string]*graph.Node)
 		}
-		if r.sources == nil {
-			core, err := graph.ContractSourceNodesContext(ctx, r.Reader, missing)
-			if err != nil {
-				return graph.ContractFileProjection{}, err
-			}
-			for id, node := range core {
-				if node.Kind != graph.KindContract && node.Kind != graph.KindContractBridge {
-					p.SourceNodes[id] = node
-				}
-			}
-		} else {
-			reads := contractRegistrySourceReadScope{ids: missing}
-			for repo, reader := range r.sources {
-				core, err := reads.read(ctx, reader)
-				if err != nil {
-					return graph.ContractFileProjection{}, err
-				}
-				for id, node := range core {
-					if node.RepoPrefix == repo && node.Kind != graph.KindContract && node.Kind != graph.KindContractBridge {
-						if old := p.SourceNodes[id]; old != nil && !reflect.DeepEqual(old, node) {
-							return graph.ContractFileProjection{}, graph.ErrContractProjectionIncomplete
-						}
-						p.SourceNodes[id] = node
-					}
-				}
-			}
+		if err := r.readRegistrySources(ctx, missing, p.SourceNodes); err != nil {
+			return graph.ContractFileProjection{}, err
+		}
+		if r.capture != nil {
+			r.capture.record(missing, p.SourceNodes)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -345,6 +325,40 @@ func (r *contractRegistryReader) LayerContractIDProjectionContext(ctx context.Co
 	}
 	return p, nil
 }
+
+// Keep the checked source reads identical for registry construction and
+// revalidation, including companion selection and ambiguous owner refusal.
+func (r *contractRegistryReader) readRegistrySources(ctx context.Context, missing []string, nodes map[string]*graph.Node) error {
+	if r.sources == nil {
+		core, err := graph.ContractSourceNodesContext(ctx, r.Reader, missing)
+		if err != nil {
+			return err
+		}
+		for id, node := range core {
+			if node.Kind != graph.KindContract && node.Kind != graph.KindContractBridge {
+				nodes[id] = node
+			}
+		}
+	} else {
+		reads := contractRegistrySourceReadScope{ids: missing}
+		for repo, reader := range r.sources {
+			core, err := reads.read(ctx, reader)
+			if err != nil {
+				return err
+			}
+			for id, node := range core {
+				if node.RepoPrefix == repo && node.Kind != graph.KindContract && node.Kind != graph.KindContractBridge {
+					if old := nodes[id]; old != nil && !reflect.DeepEqual(old, node) {
+						return graph.ErrContractProjectionIncomplete
+					}
+					nodes[id] = node
+				}
+			}
+		}
+	}
+	return ctx.Err()
+}
+
 func (r *contractRegistryReader) LoadContractRepoProjectionContext(ctx context.Context, repo string) (graph.ContractFileProjection, error) {
 	return graph.CompleteContractRepoProjection(ctx, r, repo)
 }

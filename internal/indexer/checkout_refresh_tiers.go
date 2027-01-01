@@ -86,17 +86,17 @@ var checkoutDerivedProducers = []graphview.CapabilityID{graphview.CapSemantic}
 // the graph paths owed a producer the primary counts, and whether the
 // published generation's affected closure was truncated. A truncated closure
 // leaves dependents past the cap on a stale resolution whatever paths a
-// ticket names, as an incomplete bounded fan-out does on the primary.
+// ticket names, as an incomplete bounded fan-out does on the primary. So does
+// any delta of the chain that cut its dependents (graphview.ReasonDependentsCut).
 func checkoutDerivedGaps(layers []derivedDebtLayer) (owed map[string]struct{}, truncated bool) {
 	if len(layers) == 0 {
 		// The chain always lists its top; without it nothing vouches for
 		// the closure.
 		return nil, true
 	}
-	for _, row := range layers[len(layers)-1].rows {
-		if truncatedClosureRow(row) {
-			truncated = true
-			break
+	for i, layer := range layers {
+		for _, row := range layer.rows {
+			truncated = truncated || row.Reason == graphview.ReasonDependentsCut || i == len(layers)-1 && truncatedClosureRow(row)
 		}
 	}
 	debt := derivedDebt(layers)

@@ -2,6 +2,8 @@ package indexer
 
 import (
 	"context"
+	"os"
+	"slices"
 	"time"
 
 	"github.com/zzet/gortex/internal/gitcmd"
@@ -66,8 +68,9 @@ func cycleGitSampleContext(ctx context.Context) context.Context {
 // commit) and every signal the loop consumed to run it. When tickets wait,
 // any sample begun after the latest of those will do — an edit ticket's own
 // capture sample, taken after its disk commit, typically — so the edit's
-// cycle decides without a sample of its own. With no ticket waiting, the
-// bound is the cycle's start, as before. Reuse weakens nothing the sample
+// cycle decides without a sample of its own. While the sample a freshness proof
+// lent a ticket still holds, the cycle plans with that one (planningSample).
+// With no ticket waiting, the bound is the cycle's start, as before. Reuse weakens nothing the sample
 // decides: a build still re-samples after its payload is complete
 // (confirmDirtySnapshotWith), and that is what decides whether it publishes.
 func (c *CheckoutCoordinator) cycleSample(ctx context.Context) (gitstate.DirtySnapshot, error) {
@@ -82,6 +85,9 @@ func (c *CheckoutCoordinator) cycleSample(ctx context.Context) (gitstate.DirtySn
 		return c.sampler.Sample(ctx)
 	}
 	if owed := c.latestTicketFreshAfter(); !owed.IsZero() {
+		if sample, ok := c.planningSample(ctx); ok {
+			return sample, nil
+		}
 		since := owed
 		if signaled := c.lastSignal(); signaled.After(since) {
 			since = signaled
@@ -89,6 +95,69 @@ func (c *CheckoutCoordinator) cycleSample(ctx context.Context) (gitstate.DirtySn
 		return c.sampler.SampleSince(gitcmd.WithClass(ctx, gitcmd.Interactive), since)
 	}
 	return c.sampler.SampleSince(ctx, started)
+}
+
+// planningSample is the working-copy sample a refused freshness proof already
+// took, when the cycle may plan with it instead of taking another. The proof's
+// sample began before its ticket was admitted, so it completes nothing: a build
+// is fenced by a sample taken after admission (refreshWantsNewSample), and a
+// cycle that builds nothing completes its tickets against one
+// (completeCheckoutRefreshTickets). Planning with it needs all of this:
+//
+//   - every waiting ticket accepts it: its own proof lent a sample begun no
+//     later than this one, or the ticket was admitted before this one began;
+//   - nothing claimed since it began that the checkout moved (lastSignal);
+//   - the checkout is still the directory the tickets were admitted for;
+//   - HEAD is where the sample found it, and every path the watcher reported
+//     since holds the sampled content. The event of the very save a request
+//     asks about usually arrives after the proof's sample has begun, so an
+//     event alone does not make the sample old.
+//
+// A change no event has reported yet is left to the build's fence, as a change
+// made while the build runs is.
+func (c *CheckoutCoordinator) planningSample(ctx context.Context) (gitstate.DirtySnapshot, bool) {
+	var none gitstate.DirtySnapshot
+	var since time.Time
+	var roots []os.FileInfo
+	c.refreshMu.Lock()
+	for _, request := range c.refreshWaiters {
+		bound := request.freshAfter
+		if !request.planAfter.IsZero() {
+			bound = request.planAfter
+			roots = append(roots, request.rootInfo)
+		}
+		if bound.After(since) {
+			since = bound
+		}
+	}
+	c.refreshMu.Unlock()
+	if len(roots) == 0 {
+		return none, false
+	}
+	sample, started, ok := c.sampler.LatestSampleSince(since)
+	if !ok || !c.lastSignal().Before(started) {
+		return none, false
+	}
+	root, err := checkoutRootFileInfo(c.root)
+	if err != nil {
+		return none, false
+	}
+	for _, admitted := range roots {
+		if !os.SameFile(admitted, root) {
+			return none, false
+		}
+	}
+	reported, known := c.motionReportedSince(started)
+	if !known || !c.sampler.SampleHolds(ctx, sample, reported) {
+		return none, false
+	}
+	return sample, true
+}
+
+// plannedOnLentSample reports whether a cycle may have planned for one of
+// requests with the sample a freshness proof lent it.
+func plannedOnLentSample(requests []*checkoutRefreshRequest) bool {
+	return slices.ContainsFunc(requests, func(r *checkoutRefreshRequest) bool { return !r.planAfter.IsZero() })
 }
 
 // latestTicketFreshAfter is the latest freshAfter among the refresh tickets

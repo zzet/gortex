@@ -723,12 +723,20 @@ func payloadWireSize(payload any, asTOON bool) (int, error) {
 	return len(encoded), nil
 }
 
-func offsetCursorListKey(ctx context.Context, req mcp.CallToolRequest) string {
+// offsetCursorListKey names the list that an offset cursor pages in this reply,
+// or "" when the tool has no such paging.
+func offsetCursorListKey(ctx context.Context, req mcp.CallToolRequest, payload any) string {
 	switch req.Params.Name {
 	case "winnow_symbols":
 		return "results"
 	case "prefetch_context":
 		return "candidates"
+	case "analyze":
+		// Only the routes kind pages, and only it answers with this list.
+		if fields, ok := payload.(map[string]any); ok && fields["routes"] != nil {
+			return "routes"
+		}
+		return ""
 	case "search_symbols":
 		if symbolBudgetRetainer(ctx, req) == nil {
 			if _, isV2 := parseSymbolCursor(req.GetString("cursor", "")); !isV2 {
@@ -902,6 +910,28 @@ func fitOffsetPaginatedPayload(ctx context.Context, payload any, req mcp.CallToo
 	}
 
 	return generic, true
+}
+
+// emptiedRoutesPage reports that the byte budget left a page of routes without
+// a row, and about how many bytes the page needs to hold its first one. Its
+// cursor would lead back to the same empty page.
+func emptiedRoutesPage(whole, fitted any, asTOON bool) (needed int, empty bool) {
+	page, _ := fitted.(map[string]any)
+	if page["_max_returned_routes"] != 0 {
+		return 0, false
+	}
+	var rows struct {
+		Routes []any `json:"routes"`
+	}
+	raw, err := json.Marshal(whole)
+	if err != nil || json.Unmarshal(raw, &rows) != nil || len(rows.Routes) == 0 {
+		return 0, false
+	}
+	page = maps.Clone(page)
+	page["routes"] = rows.Routes[:1]
+	needed, err = payloadWireSize(page, asTOON)
+	// The cursor of the second row may be longer than that of the first.
+	return needed + 4, err == nil
 }
 
 // applyOffsetLimit slices a generic []any according to offset/limit

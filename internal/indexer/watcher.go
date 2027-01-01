@@ -274,10 +274,10 @@ type Watcher struct {
 	degradedLogged bool
 	degradedCb     func(reason string)
 
-	// probeWaiters maps a probe-file path (created during Start to confirm
-	// the inotify watch is active) to a chan that handleEvent closes when
-	// the probe's event arrives. Empty after Start returns.
+	// The event loop acknowledges startup and relation-read barriers here.
 	probeWaiters sync.Map
+	relations    relationJournal
+	relationWake chan struct{} // guarded by mu; lazy, shared by waiting strict reads
 	// initialReplayProbeWritten is a test seam fired after the Darwin startup
 	// barrier creates a marker inside a watched root. nil in production.
 	initialReplayProbeWritten func(string)
@@ -463,6 +463,8 @@ type RepoWatchStatus struct {
 	RetryCount     int       `json:"retry_count,omitempty"`
 	NextRetryAt    time.Time `json:"next_retry_at,omitempty"`
 	Retrying       bool      `json:"retrying,omitempty"`
+	// A full check for strict relation reads does not degrade ordinary reads.
+	StrictRelationFallbackReason string `json:"strict_relation_fallback_reason,omitempty"`
 }
 
 // A stable random tag distinguishes this process's delayed cleanup events
@@ -2472,9 +2474,28 @@ func (w *Watcher) publishWatchStatus() {
 	w.degradedMu.RUnlock()
 
 	snap := buildWatchStatus(pollerOnly, permanent, fallbackReason, degraded, since, retryCount, nextRetry, retrying)
+	if prev := w.statusSnap.Load(); prev != nil {
+		snap.StrictRelationFallbackReason = prev.StrictRelationFallbackReason
+	}
 	w.statusSnap.Store(&snap)
 	w.statusMu.Unlock()
+	w.notifyWatchStatusChange()
+}
 
+func (w *Watcher) relationDirectoryChanged(reason string) {
+	if !w.relations.directoryChanged() {
+		return
+	}
+	// Publish once per watcher. Existing snapshots may still be held by readers.
+	w.statusMu.Lock()
+	snap := w.WatchStatus()
+	snap.StrictRelationFallbackReason = reason
+	w.statusSnap.Store(&snap)
+	w.statusMu.Unlock()
+	w.notifyWatchStatusChange()
+}
+
+func (w *Watcher) notifyWatchStatusChange() {
 	if cb := w.statusChangeCb.Load(); cb != nil && *cb != nil {
 		(*cb)()
 	}
@@ -2607,6 +2628,8 @@ func (w *Watcher) beginReconcileWork() bool {
 // first keep a pause (see reconcilePace). Best-effort and logged — the event
 // loop is never blocked.
 func (w *Watcher) triggerOverflowReconcile(reason string) {
+	// A missed event can also have been the creation of a directory.
+	w.relationDirectoryChanged("inotify coverage unverified after queue overflow or dropped events")
 	w.triggerFullTreeReconcile(reason, false)
 }
 
@@ -2725,6 +2748,9 @@ const dirScanEscalateCap = 64
 // so a directory enqueued while a scan is in flight is still picked up;
 // nothing is lost and there is no debounce-timing race.
 func (w *Watcher) enqueueDirScan(dir string) {
+	// fswatcher cannot attest to a dynamically added inotify watch. A
+	// directory scan proves its contents once, not coverage of future saves.
+	w.relationDirectoryChanged("inotify coverage unverified after directory registration")
 	if !w.beginReconcileWork() {
 		return
 	}
@@ -3682,6 +3708,7 @@ func (w *Watcher) completeMutationWaitersObserved(
 	// A clean ticket may also cover an identity no-op. Require a completed
 	// point change by the exact selected attempt.
 	ownedPublication := accepted != nil && !publication.independent && publication.publishedChange && cleanGen == appliedGeneration
+	w.wakeRelationReadersLocked()
 	w.mu.Unlock()
 	if accepted != nil {
 		accepted.Absorb(publication.stamps)
@@ -3719,6 +3746,7 @@ func (w *Watcher) failMutationWaiters(err error) {
 	w.mutationWaiters = nil
 	w.heldNative = nil
 	w.observedMutationGeneration = nil
+	w.wakeRelationReadersLocked()
 	w.mu.Unlock()
 	for _, byGeneration := range waiters {
 		for generation, waiter := range byGeneration {
@@ -4179,6 +4207,7 @@ func (w *Watcher) completeStormMutationWaiters(
 			delete(w.observedMutationGeneration, path)
 		}
 	}
+	w.wakeRelationReadersLocked()
 	w.mu.Unlock()
 
 	for _, completion := range completions {
@@ -4691,6 +4720,12 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	}
 	if publication != nil {
 		publication.publishedChange = result.pointPublicationCommitted
+	}
+	if observe != nil && w.relations.active.Load() && !result.FullRetrack && !result.ResolutionWriteRefused &&
+		result.resolutionErr == nil && len(result.Errors) == 0 && result.QuarantinedFiles == 0 {
+		content := outputSourceContentFor(idx.rootPath, []string{before.callbackPath}, result, nil)
+		content.relationJournal = &w.relations
+		observe(content)
 	}
 	return nil
 }

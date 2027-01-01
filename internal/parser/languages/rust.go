@@ -2178,7 +2178,7 @@ func rustFuncParamTypes(fn *sitter.Node, ownerType string, src []byte) map[strin
 			if pat == nil || ty == nil {
 				continue
 			}
-			if t := rustReceiverType(ty.Content(src)); t != "" {
+			if t := rustReceiverTypeInFunction(ty, fn, src); t != "" {
 				out[pat.Content(src)] = t
 			}
 		}

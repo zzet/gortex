@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -158,4 +159,86 @@ func TestChangeContractReadsAgainOnlyAfterASuccessfulWait(t *testing.T) {
 		require.Equal(t, "pending", call(t, s, args)["graph_freshness"])
 		require.Equal(t, 1, *reads)
 	})
+}
+
+// A range in a file whose declaration is not published yet has no hit on
+// the first read. The requested path must stay in the wait/label scope:
+// the answer is pending (never a positive proof over the stale read),
+// and the nested proof reports the real tier, reason and wait behind it.
+func TestChangeContractRangesRetainUnpublishedFile(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	s, _, _ := contractWaitFixture(t)
+	require.NoError(t, os.WriteFile(s.multiIndexer.ResolveFilePath("repo/new.go"), []byte("package repo\n\nfunc NewDecl() {}\n"), 0o644))
+	setPendingFile(s, "repo/new.go", false)
+	source := map[string]any{"source": "ranges", "ranges": []any{
+		map[string]any{"file": "repo/target.go", "start_line": 1, "end_line": 1},
+		map[string]any{"file": "repo/new.go", "start_line": 3, "end_line": 3},
+	}}
+	res := callFacadeThroughMiddleware(t, s, t.Context(), "change", contractWaitArgs(source, 250*time.Millisecond))
+	require.False(t, res.IsError, resultText(res))
+	payload := resultJSON(t, res)
+	require.Equal(t, "pending", payload["graph_freshness"], resultText(res))
+	require.Equal(t, false, payload["complete"])
+	nested, _ := payload["freshness"].(map[string]any)
+	require.Equal(t, false, nested["fresh"], "%v", nested)
+	require.Equal(t, "pending", nested["graph_freshness"], "%v", nested)
+	require.Equal(t, "graph_pending", nested["fresh_reason"], "%v", nested)
+	require.GreaterOrEqual(t, nested["waited_ms"], float64(freshnessPollMS), "%v", nested)
+	meta := contractFreshness(t, res)
+	require.Equal(t, false, meta["fresh"], "%v", meta)
+	require.Equal(t, "pending", meta["graph_freshness"], "%v", meta)
+	require.Equal(t, "graph_pending", meta["fresh_reason"], "%v", meta)
+	require.GreaterOrEqual(t, meta["waited_ms"], int64(freshnessPollMS), "%v", meta)
+}
+
+// When the unpublished range file publishes during the wait, the change
+// is read again and the new declaration is part of the answer.
+func TestChangeContractRangesRereadPublishedFile(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	s, _, _ := contractWaitFixture(t)
+	require.NoError(t, os.WriteFile(s.multiIndexer.ResolveFilePath("repo/new.go"), []byte("package repo\n\nfunc NewDecl() {}\n"), 0o644))
+	settle := setPendingFile(s, "repo/new.go", false)
+	onFreshnessWait(s, func() {
+		settle()
+		s.graph.AddNode(viewRepoNode("repo/new.go::NewDecl", "NewDecl", graph.KindFunction, "repo/new.go", 3))
+	})
+	source := map[string]any{"source": "ranges", "ranges": []any{
+		map[string]any{"file": "repo/target.go", "start_line": 1, "end_line": 1},
+		map[string]any{"file": "repo/new.go", "start_line": 3, "end_line": 3},
+	}}
+	res := callFacadeThroughMiddleware(t, s, t.Context(), "change", contractWaitArgs(source, 20*time.Second))
+	require.False(t, res.IsError, resultText(res))
+	payload := resultJSON(t, res)
+	var ids []string
+	for _, sym := range payload["changed_symbols"].([]any) {
+		ids = append(ids, sym.(map[string]any)["id"].(string))
+	}
+	require.Contains(t, ids, "repo/new.go::NewDecl", "%v", ids)
+	require.Contains(t, ids, "repo/target.go::Target", "%v", ids)
+	meta := requireContractFresh(t, res)
+	require.GreaterOrEqual(t, meta["waited_ms"], int64(freshnessPollMS))
+}
+
+// A failed publication reports the real failed tier, reason and duration
+// in the nested proof and _meta.
+func TestChangeContractFailedProofReportsRealTier(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	s, _, _ := contractWaitFixture(t)
+	setPendingFile(s, "repo/target.go", true)
+	source := map[string]any{"source": "symbols", "symbols": contractWaitTarget}
+	res := callFacadeThroughMiddleware(t, s, t.Context(), "change", contractWaitArgs(source, 250*time.Millisecond))
+	require.False(t, res.IsError, resultText(res))
+	payload := resultJSON(t, res)
+	require.Equal(t, "failed", payload["graph_freshness"], resultText(res))
+	require.Equal(t, false, payload["complete"])
+	nested, _ := payload["freshness"].(map[string]any)
+	require.Equal(t, false, nested["fresh"], "%v", nested)
+	require.Equal(t, "failed", nested["graph_freshness"], "%v", nested)
+	require.Equal(t, "graph_failed", nested["fresh_reason"], "%v", nested)
+	require.Contains(t, nested, "waited_ms", "%v", nested)
+	meta := contractFreshness(t, res)
+	require.Equal(t, false, meta["fresh"], "%v", meta)
+	require.Equal(t, "failed", meta["graph_freshness"], "%v", meta)
+	require.Equal(t, "graph_failed", meta["fresh_reason"], "%v", meta)
+	require.Contains(t, meta, "waited_ms", "%v", meta)
 }

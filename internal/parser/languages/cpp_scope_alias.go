@@ -2,8 +2,11 @@ package languages
 
 import (
 	"bytes"
+	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/zzet/gortex/internal/graph"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
@@ -15,6 +18,7 @@ type cppScopeAliases struct {
 	names  map[string][]cppScopeAlias
 	types  map[string][]cppScopeAlias // classes, which hide an alias further out
 	blocks map[string][]cppScopeBlock // by namespace
+	seen   map[string]bool            // what declares found
 }
 
 // cppScopeAlias is one declaration, with the byte range it applies in. One in a
@@ -33,6 +37,7 @@ func newCppScopeAliases() cppScopeAliases {
 		names:  map[string][]cppScopeAlias{},
 		types:  map[string][]cppScopeAlias{},
 		blocks: map[string][]cppScopeBlock{},
+		seen:   map[string]bool{},
 	}
 }
 
@@ -205,6 +210,51 @@ func cppAliasTarget(node *sitter.Node, src []byte) []string {
 	return nil
 }
 
+// meansNoFunction reports whether a name stands behind std or a scope that this file
+// doesn't declare, as in `std::chrono::duration_cast`: that can't mean a function of
+// the file, whose name may be the same.
+func (a cppScopeAliases) meansNoFunction(n *sitter.Node, src []byte, nodes []*graph.Node) bool {
+	scope := ""
+	for up := n.Parent(); up != nil; n, up = up, up.Parent() {
+		if up.Type() == "template_function" {
+			continue
+		}
+		name, outer := up.ChildByFieldName("name"), up.ChildByFieldName("scope")
+		if up.Type() != "qualified_identifier" || name == nil || !name.Equal(n) {
+			break
+		}
+		if outer == nil {
+			continue // the front of ::std::get
+		}
+		// A file opens std only to add to what others declare there.
+		if outer.Content(src) == "std" {
+			return true
+		}
+		if scope == "" {
+			scope = cppScopeSegment(outer, src)
+		}
+	}
+	return scope != "" && !a.declares(scope, src, nodes)
+}
+
+// declares reports whether the file has a namespace or a type of that name, another
+// name for one, or a function defined as a member of it. It also looks at the text,
+// as macros can keep the parser from seeing a namespace.
+func (a cppScopeAliases) declares(scope string, src []byte, nodes []*graph.Node) bool {
+	if len(a.names[scope]) > 0 || len(a.types[scope]) > 0 {
+		return true
+	}
+	declared, known := a.seen[scope]
+	if !known {
+		declared = slices.ContainsFunc(nodes, func(n *graph.Node) bool {
+			owner, _ := n.Meta["receiver"].(string)
+			return owner == scope
+		}) || regexp.MustCompile(`\b(namespace|class|struct|union)\b[^;{}()]*\b`+regexp.QuoteMeta(scope)+`\b`).Match(src)
+		a.seen[scope] = declared
+	}
+	return declared
+}
+
 // expand replaces an alias at the front of the scopes of a call at byte pos.
 func (a cppScopeAliases) expand(scopes []string, pos uint32) []string {
 	seen := map[string]bool{"": true} // ::b names no alias
@@ -220,7 +270,8 @@ func (a cppScopeAliases) expand(scopes []string, pos uint32) []string {
 }
 
 // lookup returns the target of the innermost alias around pos, unless a class
-// further in has the same name. A method defined outside its class is not in the
+// further in has the same name. That goes for code in front of the class too,
+// where C++ still finds the alias. A method defined outside its class is not in the
 // block of the class's aliases, so one that is declared once applies there too.
 func (a cppScopeAliases) lookup(name string, pos uint32) []string {
 	named := a.names[name]
