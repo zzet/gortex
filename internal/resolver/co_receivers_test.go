@@ -184,3 +184,34 @@ func TestEdgeShapeSeparatesCoReceiverSplit(t *testing.T) {
 	alone := &graph.Edge{From: split.From, To: split.To, Kind: split.Kind, FilePath: split.FilePath}
 	assert.NotEqual(t, r.edgeShape(split), r.edgeShape(alone))
 }
+
+// A marked Go call inside a method (`sc.creds.String()` split off beside
+// `sc.CallCredsConfigs().String()` in ServerConfig.String) may take another
+// method of the caller's type but not the calling method itself, which an
+// unmarked call still takes (#3591).
+func TestCoReceiverSplitTakesNotTheCallingMethod(t *testing.T) {
+	for name, tc := range map[string]struct {
+		name  string
+		split bool
+		want  string
+	}{
+		"split off, the caller's own name": {name: "String", split: true, want: "unresolved::*.String"},
+		"alone, the caller's own name":     {name: "String", want: "p/c.go::Config.String"},
+		"split off, another method":        {name: "Bytes", split: true, want: "p/c.go::Config.Bytes"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: "p/c.go", Kind: graph.KindFile, Name: "c.go", FilePath: "p/c.go", Language: "go"})
+			g.AddNode(&graph.Node{ID: "p/c.go::Config.String", Kind: graph.KindMethod, Name: "String", FilePath: "p/c.go", StartLine: 3, EndLine: 6, Language: "go", Meta: map[string]any{"receiver": "Config"}})
+			g.AddNode(&graph.Node{ID: "p/c.go::Config.Bytes", Kind: graph.KindMethod, Name: "Bytes", FilePath: "p/c.go", StartLine: 8, EndLine: 8, Language: "go", Meta: map[string]any{"receiver": "Config"}})
+			e := &graph.Edge{From: "p/c.go::Config.String", To: "unresolved::*." + tc.name, Kind: graph.EdgeCalls, FilePath: "p/c.go", Line: 4,
+				Meta: map[string]any{"recv_field": "creds"}}
+			if tc.split {
+				graph.MarkCoReceiverSplit(e)
+			}
+			g.AddEdge(e)
+			New(g).ResolveAll()
+			assert.Equal(t, []string{tc.want}, coReceiverCalls(t, g, "p/c.go::Config.String"))
+		})
+	}
+}

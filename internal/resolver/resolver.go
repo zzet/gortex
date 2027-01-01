@@ -8119,14 +8119,20 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	// calling method ITSELF (the PHP shield above exists for the identical
 	// failure). Leave the site for the extension/locality tiers and
 	// semantic enrichment.
+	//
+	// A Go call split off beside a same-line call of its name
+	// (graph.CoReceiverSplitMeta) may take a method of the caller's type, but
+	// not the calling method itself: the call's receiver is another value on
+	// the line (#3591).
 	memberCall, _ := e.Meta["member_call"].(bool)
+	notSelf := func(c *graph.Node) bool { return c.ID != e.From || !graph.CoReceiverSplit(e) }
 	callerNode := r.cachedGetNode(e.From)
 	if callerNode != nil && callerNode.Kind == graph.KindMethod && !memberCall {
 		callerRecv := nodeReceiverType(callerNode)
 		if callerRecv != "" {
 			// Same receiver type + same directory = very high confidence.
 			for _, c := range candidates {
-				if c.Kind == graph.KindMethod &&
+				if c.Kind == graph.KindMethod && notSelf(c) &&
 					r.dirFor(c.FilePath) == callerDir &&
 					nodeReceiverType(c) == callerRecv {
 					e.To = c.ID
@@ -8137,7 +8143,7 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 			}
 			// Same receiver type, any directory.
 			for _, c := range candidates {
-				if c.Kind == graph.KindMethod && nodeReceiverType(c) == callerRecv {
+				if c.Kind == graph.KindMethod && notSelf(c) && nodeReceiverType(c) == callerRecv {
 					e.To = c.ID
 					e.Confidence = 0.8
 					stats.Resolved++
@@ -8190,8 +8196,9 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		// A member call never locality-binds to the calling method itself:
 		// `x.Foo()` inside Foo is the facade shape wrapping a same-named
 		// member on x, not recursion — self-recursion through `this`
-		// carries receiver_type and resolves in the typed passes above.
-		if memberCall && c.ID == e.From {
+		// carries receiver_type and resolves in the typed passes above. Nor
+		// does a Go call split off beside a call of its name (see above).
+		if memberCall && c.ID == e.From || !notSelf(c) {
 			continue
 		}
 		switch c.Kind {
