@@ -1268,6 +1268,7 @@ type bindingQualifier struct {
 	// The class name and source line can stay identical while its import moves.
 	// Compare the module for both same-line carry and resolved-edge reuse.
 	parentImport string
+	goBareParent bool
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
 	// binds the first to the caller's own file and may leave the second
@@ -1289,6 +1290,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
 		luaModule:        stringMeta(e.Meta, graph.LuaModuleMeta),
 		parentImport:     stringMeta(e.Meta, graph.ParentImportMeta),
+		goBareParent:     e.Meta[graph.GoBareParentMeta] == true,
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
@@ -1331,6 +1333,9 @@ func (q bindingQualifier) reuseKey() string {
 	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport, q.luaModule} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
+	}
+	if q.goBareParent {
+		key = append(key, 'b')
 	}
 	if q.rustParentGlob {
 		key = append(key, 'g')
