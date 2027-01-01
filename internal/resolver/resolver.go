@@ -569,7 +569,7 @@ type Resolver struct {
 	depContractSource func(repoPrefixes []string) iter.Seq[graph.RepoNodeIdentity]
 	// reachableDirsByFile maps caller-file ID → set of directories
 	// reachable from that file (own dir ∪ directories of files reached
-	// via EdgeImports). Populated once at the start of ResolveAll/
+	// via EdgeImports ∪ tagged exact file paths). Populated once at the start of ResolveAll/
 	// ResolveFile; consulted by resolveMethodCall to drop candidates
 	// that live in packages the caller doesn't import. Without this,
 	// the name-only fallback picks an arbitrary alphabetically-first
@@ -7836,6 +7836,11 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		}
 		return
 	}
+	if target := r.rubyRequiredReceiver(e, methodName); target != nil {
+		e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTInferred, 0.8
+		stats.Resolved++
+		return
+	}
 	// Same-repo gate first: the per-repo Resolver never resolves a
 	// method call across a repo boundary by name. A cross-repo method
 	// call is left unresolved for CrossRepoResolver, which carries the
@@ -8485,9 +8490,17 @@ func (r *Resolver) buildReachabilityIndex() {
 		placements = graph.NodePlacementsByIDs(r.graph, idList)
 	}
 
-	fileLinks := r.fileLinkOnlyTargets(rubyFiles)
+	fileLinks, ordinaryFiles := r.fileLinkOnlyTargets(rubyFiles)
+	for file, hints := range ordinaryFiles {
+		for _, hint := range hints {
+			addDir(file, hint)
+		}
+	}
 	for _, e := range imports {
-		if fileLinks[e.FilePath][e.To] {
+		if exact := fileLinks[e.FilePath][e.To]; exact != "" {
+			if exact != exactFileReachabilityPrefix {
+				addDir(e.From, exact)
+			}
 			continue
 		}
 		var importedDir string
@@ -8689,7 +8702,7 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 	targetSet := make(map[string]struct{})
 	for _, filePath := range missingFiles {
 		for _, targetID := range importsByFile[filePath] {
-			if !graph.IsUnresolvedTarget(targetID) &&
+			if !strings.HasPrefix(targetID, exactFileReachabilityPrefix) && !graph.IsUnresolvedTarget(targetID) &&
 				!strings.HasPrefix(targetID, "external::") &&
 				!graph.IsStdlibStub(targetID) &&
 				!strings.HasPrefix(targetID, "dep::") {
@@ -8712,6 +8725,8 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 		for _, targetID := range importsByFile[filePath] {
 			var importedDir string
 			switch {
+			case strings.HasPrefix(targetID, exactFileReachabilityPrefix):
+				importedDir = targetID
 			case graph.IsUnresolvedTarget(targetID) && strings.HasPrefix(graph.UnresolvedName(targetID), "import::"):
 				stable = false
 				if !r.ensurePendingDirIndex() {
@@ -8770,11 +8785,26 @@ func (r *Resolver) legacyImportTargetsByFile(filePaths []string) map[string][]st
 	byNode := r.graph.GetOutEdgesByNodeIDs(allNodeIDs)
 	out := make(map[string][]string, len(filePaths))
 	for _, filePath := range filePaths {
+		exactTargets := map[string]string{}
+		ordinary := map[string]bool{}
 		for _, id := range idsByFile[filePath] {
 			for _, edge := range byNode[id] {
-				if edge != nil && edge.Kind == graph.EdgeImports && !isExactFileLink(edge) {
-					out[filePath] = append(out[filePath], edge.To)
+				if edge != nil && edge.Kind == graph.EdgeImports {
+					if exact := r.exactFileReachability(edge, filePath); exact != "" {
+						exactTargets[edge.To] = exact
+					} else {
+						ordinary[edge.To] = true
+						out[filePath] = append(out[filePath], edge.To)
+						if hint := r.ordinaryRubyFileReachability(edge, filePath); hint != "" {
+							out[filePath] = append(out[filePath], hint)
+						}
+					}
 				}
+			}
+		}
+		for target, exact := range exactTargets {
+			if !ordinary[target] && exact != exactFileReachabilityPrefix {
+				out[filePath] = append(out[filePath], exact)
 			}
 		}
 	}
@@ -8964,7 +8994,7 @@ func (r *Resolver) filterByReachability(callerFileID string, candidates []*graph
 	}
 	out := candidates[:0:0]
 	for _, c := range candidates {
-		if _, ok := reachable[r.dirFor(c.FilePath)]; ok {
+		if _, ok := reachable[r.dirFor(c.FilePath)]; ok || exactFileReachable(reachable, c.FilePath) {
 			out = append(out, c)
 		}
 	}

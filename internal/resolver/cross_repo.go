@@ -2460,7 +2460,7 @@ func methodSeenFrom(caller *graph.Node, file string, methods []*graph.Node, dirs
 		if importsJavaType(imports, m) {
 			named = append(named, m)
 		}
-		if imported || dir == filePathDir(file) || sameScopePackage(caller, m) {
+		if imported || exactFileReachable(dirs, m.FilePath) || dir == filePathDir(file) || sameScopePackage(caller, m) {
 			visible = append(visible, m)
 		}
 	}

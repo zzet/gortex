@@ -362,7 +362,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
 		for _, path := range []string{"model.rb", "task.rake", "project.gemspec"} {
-			if got, want := merkleSaltFor(path), policySalt+"|ruby@5"; got != want {
+			if got, want := merkleSaltFor(path), policySalt+"|ruby@6"; got != want {
 				t.Errorf("Ruby extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}

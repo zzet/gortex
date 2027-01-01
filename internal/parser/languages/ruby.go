@@ -94,7 +94,8 @@ type rubyDeferredCall struct {
 	// (`UserService`, `User`), or "" when the receiver is a variable / self /
 	// literal. Stamped as Meta["recv_const"] so the Rails resolver can bind
 	// the call to the directory-located service / model / helper definition.
-	receiver string
+	receiver          string
+	qualifiedReceiver bool
 	// returnUsage is how the call site consumes the return value
 	// (graph.ReturnUsage* label), classified at capture time and
 	// stamped as edge Meta on the EdgeCalls emitted for this site.
@@ -163,18 +164,21 @@ func (e *RubyExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			}
 			hasRecv := false
 			receiver := ""
+			qualifiedReceiver := false
 			if expr.Node != nil {
 				if recv := expr.Node.ChildByFieldName("receiver"); recv != nil {
 					hasRecv = true
 					receiver = rubyReceiverConst(recv, src)
+					qualifiedReceiver = recv.Type() == "scope_resolution"
 				}
 			}
 			calls = append(calls, rubyDeferredCall{
-				name:        name,
-				line:        expr.StartLine + 1,
-				hasRecv:     hasRecv,
-				receiver:    receiver,
-				returnUsage: classifyReturnUsage(expr.Node, src, rubyReturnUsageSpec),
+				name:              name,
+				line:              expr.StartLine + 1,
+				hasRecv:           hasRecv,
+				receiver:          receiver,
+				qualifiedReceiver: qualifiedReceiver,
+				returnUsage:       classifyReturnUsage(expr.Node, src, rubyReturnUsageSpec),
 			})
 
 		case m.Captures["bare.stmt"] != nil:
@@ -215,6 +219,9 @@ func (e *RubyExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				edge.Meta = map[string]any{}
 			}
 			edge.Meta["recv_const"] = c.receiver
+			if c.qualifiedReceiver {
+				edge.Meta["recv_const_qualified"] = true
+			}
 		}
 		result.Edges = append(result.Edges, edge)
 	}
@@ -381,6 +388,7 @@ func (e *RubyExtractor) emitClass(m parser.QueryResult, filePath, fileID string,
 		meta["doc"] = doc
 	}
 	meta["type_flavor"] = "class"
+	markRubyNestedConstant(def.Node, meta)
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
@@ -407,6 +415,7 @@ func (e *RubyExtractor) emitModule(m parser.QueryResult, filePath, fileID string
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangHash); doc != "" {
 		meta["doc"] = doc
 	}
+	markRubyNestedConstant(def.Node, meta)
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindPackage, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
@@ -416,6 +425,16 @@ func (e *RubyExtractor) emitModule(m parser.QueryResult, filePath, fileID string
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
 	})
+}
+
+// A nested constant is not evidence for an unqualified receiver elsewhere.
+func markRubyNestedConstant(node *sitter.Node, meta map[string]any) {
+	for p := node.Parent(); p != nil; p = p.Parent() {
+		if p.Type() == "class" || p.Type() == "module" || p.Type() == "singleton_class" {
+			meta["ruby_nested_constant"] = true
+			return
+		}
+	}
 }
 
 // emitMethod classifies a `def name` definition: direct child of a
@@ -518,7 +537,7 @@ func (e *RubyExtractor) emitRequire(m parser.QueryResult, filePath, fileID strin
 	}
 	// Only a literal, unqualified require_relative names a file beside the
 	// caller. Ordinary require uses Ruby's load path, not this directory.
-	if method == "require_relative" && path.Text != "" &&
+	if path.Text != "" &&
 		path.Node.Parent().NamedChildCount() == 1 &&
 		m.Captures["req.def"].Node.ChildByFieldName("receiver") == nil {
 		target := path.Text
@@ -529,7 +548,13 @@ func (e *RubyExtractor) emitRequire(m parser.QueryResult, filePath, fileID strin
 		default:
 			target += ".rb"
 		}
-		edge.Meta = map[string]any{graph.RelativeFileLinkMeta: target}
+		if method == "require_relative" {
+			edge.Meta = map[string]any{graph.RelativeFileLinkMeta: target}
+		} else if strings.Contains(path.Text, "/") {
+			// Preserve a literal load-path spec for Ruby receiver resolution
+			// even after the ordinary import target has been rewritten.
+			edge.Meta = map[string]any{graph.RubyRequirePathMeta: target}
+		}
 	}
 	result.Edges = append(result.Edges, edge)
 }

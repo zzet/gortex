@@ -220,3 +220,71 @@ func TestRubyRelativeClosureUsesPersistedExternalTargetDictionary(t *testing.T) 
 	base := commitLayerBase{Reader: rubyLinkNoScanReader{store}, facts: ancestryRefFacts{handles: []*store_sqlite.Store{store}}}
 	assert.Contains(t, graph.ExternalImportTargets(base), "external::helper.rb")
 }
+
+func TestRubyRequirePreservesCallerBindings(t *testing.T) {
+	for _, spec := range []string{"require_relative '../models/post'", "require 'models/post'"} {
+		t.Run(spec, func(t *testing.T) {
+			testRubyRequirePreservesCallerBindings(t, spec)
+		})
+	}
+}
+
+func testRubyRequirePreservesCallerBindings(t *testing.T, spec string) {
+	const caller = "test/cases/relation_test.rb"
+	const model = "test/models/post.rb"
+	const decoy = "test/cases/decoy_test.rb"
+	g, idx, dir := indexMarkdownFiles(t, "repo", map[string]string{
+		caller: spec + "\n\ndef test_query\n  FirstPost.all\n  Post.all\n  FirstPost.inherited\nend\n",
+		model:  "class FirstPost < ActiveRecord::Base\nend\nclass Post < ActiveRecord::Base\n  def self.all; end\nend\n",
+		decoy:  "module Namespaced\n  class Post\n    def self.all; end\n  end\nend\n",
+	})
+	check := func(label string) {
+		t.Helper()
+		got := map[int]string{}
+		for e := range g.EdgesByKind(graph.EdgeCalls) {
+			if e.FilePath == idx.prefixPath(caller) {
+				got[e.Line] = e.To
+			}
+		}
+		assert.Equal(t, idx.prefixPath(model)+"::FirstPost", got[4], label)
+		assert.Equal(t, idx.prefixPath(model)+"::Post.all", got[5], label)
+		assert.Equal(t, idx.prefixPath(model)+"::FirstPost", got[6], label)
+		tested := map[string]bool{}
+		for e := range g.EdgesByKind(graph.EdgeTests) {
+			if e.From == idx.prefixPath(caller)+"::test_query" {
+				tested[e.To] = true
+			}
+		}
+		// Ruby classes outside the caller file have test coverage links; methods
+		// inside the test tree are indexed as test symbols.
+		assert.Equal(t, map[string]bool{
+			idx.prefixPath(model) + "::FirstPost": true,
+		}, tested, label+" test coverage links")
+	}
+	check("fresh")
+	callerPath := filepath.Join(dir, caller)
+	body, err := os.ReadFile(callerPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(callerPath, append(body, "\n# saved\n"...), 0o644))
+	require.NoError(t, idx.IndexFile(callerPath))
+	check("save")
+	modelPath := filepath.Join(dir, model)
+	body, err = os.ReadFile(modelPath)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(modelPath))
+	_, err = idx.IncrementalReindexPaths(dir, []string{modelPath})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(modelPath, body, 0o644))
+	_, err = idx.IncrementalReindexPaths(dir, []string{modelPath})
+	require.NoError(t, err)
+	check("restore")
+	store := g.(*store_sqlite.Store)
+	path, err := store.MainDatabasePath(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+	reopened, err := store_sqlite.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	g = reopened
+	check("restart")
+}
