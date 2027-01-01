@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"reflect"
 	"slices"
@@ -1725,9 +1726,19 @@ type contextSeparationPlan struct {
 	retainedPaths     []string
 	withheldContracts []string
 	declaredWithheld  bool
-	carryReplaced     []*graph.Edge
-	carryAddNodes     []*graph.Node
-	carryAddEdges     []*graph.Edge
+	// declaredDropped are the edges the pass derived for retained declared
+	// paths. They leave before the unanchored identities are pruned, so what
+	// they alone reached goes too; the layer below's are in carryAddEdges.
+	declaredDropped []*graph.Edge
+	carryReplaced   []*graph.Edge
+	carryAddNodes   []*graph.Node
+	carryAddEdges   []*graph.Edge
+}
+
+// prunesPathless reports whether declared context left identities behind that
+// only its re-derivation reached.
+func (sp *contextSeparationPlan) prunesPathless() bool {
+	return sp.declaredWithheld || len(sp.declaredDropped) > 0
 }
 
 func (b *SparseGenerationBuilder) planContextSeparation(
@@ -1848,6 +1859,7 @@ func (b *SparseGenerationBuilder) planContextSeparation(
 	var withheldPaths []string
 	var retainedPaths []string
 	var withheldContracts []string
+	var declaredRetained []string
 	declaredWithheld := false
 	bindingMatches, err := b.matchingContextBindings(req, plan, corpus)
 	if err != nil {
@@ -1883,6 +1895,10 @@ func (b *SparseGenerationBuilder) planContextSeparation(
 			withheldContracts = append(withheldContracts, contractIDsAt[graphPath]...)
 			declaredWithheld = true
 			continue
+		} else if isDeclared {
+			retainedPaths = append(retainedPaths, graphPath)
+			declaredRetained = append(declaredRetained, graphPath)
+			continue
 		}
 		if equal, compared := bindingMatches[graphPath]; compared && !equal {
 			retainedPaths = append(retainedPaths, graphPath)
@@ -1904,6 +1920,12 @@ func (b *SparseGenerationBuilder) planContextSeparation(
 	carryReplaced, carryAddNodes, carryAddEdges := computeSemanticCarryOver(
 		carried, retainedPaths, baseNodes, baseEdges, baseInEdges, changedPaths,
 	)
+	declaredDropped, declaredNodes, declaredEdges := carried.declaredRowsBelow(req.Base, declaredRetained)
+	if err := ctx.Err(); err != nil {
+		return contextSeparationPlan{}, err
+	}
+	carryAddNodes = append(carryAddNodes, declaredNodes...)
+	carryAddEdges = append(carryAddEdges, declaredEdges...)
 	return contextSeparationPlan{
 		carriedNodes:      carriedNodes,
 		carried:           carried,
@@ -1913,6 +1935,7 @@ func (b *SparseGenerationBuilder) planContextSeparation(
 		retainedPaths:     retainedPaths,
 		withheldContracts: withheldContracts,
 		declaredWithheld:  declaredWithheld,
+		declaredDropped:   declaredDropped,
 		carryReplaced:     carryReplaced,
 		carryAddNodes:     carryAddNodes,
 		carryAddEdges:     carryAddEdges,
@@ -1939,7 +1962,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	carry := func() error {
 		return applySemanticCarryOver(ctx, corpus, sp.carryReplaced, sp.carryAddNodes, sp.carryAddEdges)
 	}
-	if len(sp.withheldPaths) == 0 {
+	if len(sp.withheldPaths) == 0 && len(sp.declaredDropped) == 0 {
 		if err := carry(); err != nil {
 			return contextSeparation{}, err
 		}
@@ -1953,6 +1976,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		if err != nil {
 			return contextSeparation{}, err
 		}
+		remove = append(remove, sp.declaredDropped...)
 		w := store_sqlite.PayloadWithdrawal{RepoPrefix: req.RepoPrefix, Files: sp.withheldPaths, NodeIDs: ids, Edges: remove}
 		if err := handle.WithdrawPayload(ctx, &w); err != nil {
 			return contextSeparation{}, err
@@ -1989,9 +2013,13 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 			kept = len(restore)
 			edges -= kept
 		}
+		if len(sp.declaredDropped) > 0 {
+			remover := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int }) // required
+			edges += remover.RemoveEdgesExact(sp.declaredDropped)
+		}
 	}
 	var phantomIDs []string
-	if sp.declaredWithheld {
+	if sp.prunesPathless() {
 		prunedNodes, prunedEdges, ids, err := pruneUnanchoredPathless(ctx, req.RepoPrefix, corpus, sp.withheld)
 		if err != nil {
 			return contextSeparation{}, err
@@ -2038,6 +2066,80 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	return out, nil
 }
 
+// declaredRowsBelow is what the declared paths the generation keeps take over
+// from the layer below: everything but their contracts.
+//
+// Such a path is kept for a contract the layer below does not serve at it. The
+// rest of its payload is no more evidence than a withheld path's is: the pass
+// read the file without the files it resolves into, so its imports of them
+// came out external or unresolved. Its bytes are unchanged, so the edges the
+// layer below records at it replace the pass's. A path the layer below does
+// not hold keeps the pass's.
+func (p *builderPathPayload) declaredRowsBelow(
+	base LayerBase, retained []string,
+) (dropped []*graph.Edge, nodes []*graph.Node, edges []*graph.Edge) {
+	if len(retained) == 0 {
+		return nil, nil, nil
+	}
+	baseNodes := base.GetFileNodesByPaths(retained)
+	ids := p.sourceIDs(retained, baseNodes)
+	baseOutEdges, baseInEdges := base.GetOutEdgesByNodeIDs(ids), base.GetInEdgesByNodeIDs(ids)
+	for _, graphPath := range retained {
+		if len(baseNodes[graphPath]) == 0 {
+			continue
+		}
+		for _, edge := range p.edgesByPath[graphPath] {
+			// baseEdgesAt sees only edges that touch the path's own symbols.
+			local := p.nodeIDs[edge.From] == graphPath || p.nodeIDs[edge.To] == graphPath
+			if local && !builderContractOwnerEdge(edge) {
+				dropped = append(dropped, edge)
+			}
+		}
+		for _, below := range p.baseEdgesAt(graphPath, baseNodes[graphPath], baseOutEdges, baseInEdges) {
+			if !builderContractOwnerEdge(below) {
+				row := *below
+				edges = append(edges, &row)
+			}
+		}
+		below := make(map[string]*graph.Node, len(baseNodes[graphPath]))
+		for _, node := range baseNodes[graphPath] {
+			if node != nil && node.Kind != graph.KindContract {
+				below[node.ID] = node
+			}
+		}
+		nodes = append(nodes, p.withMetaBelow(graphPath, below)...)
+	}
+	return dropped, nodes, edges
+}
+
+// builderContractOwnerEdge reports an edge that ties a symbol to a contract.
+func builderContractOwnerEdge(edge *graph.Edge) bool {
+	switch edge.Kind {
+	case graph.EdgeProvides, graph.EdgeConsumes, graph.EdgeHandlesRoute:
+		return true
+	}
+	return false
+}
+
+// withMetaBelow is the path's carried rows that below has too, with the
+// metadata there laid over theirs. What only the carried row has stays, the
+// clone transport keys the layer below's store strips included.
+func (p *builderPathPayload) withMetaBelow(graphPath string, below map[string]*graph.Node) []*graph.Node {
+	var rows []*graph.Node
+	for _, node := range p.nodesByPath[graphPath] {
+		from := below[node.ID]
+		if from == nil {
+			continue
+		}
+		row := *node
+		row.Meta = make(map[string]any, len(node.Meta)+len(from.Meta))
+		maps.Copy(row.Meta, node.Meta)
+		maps.Copy(row.Meta, from.Meta)
+		rows = append(rows, &row)
+	}
+	return rows
+}
+
 // computeSemanticCarryOver computes provider carry-over replacements,
 // annotated nodes, and restored edges for every retained context path.
 func computeSemanticCarryOver(
@@ -2069,24 +2171,7 @@ func computeSemanticCarryOver(
 		byID[below.ID] = below
 	}
 	for _, graphPath := range retained {
-		for _, node := range carried.nodesByPath[graphPath] {
-			below := byID[node.ID]
-			if below == nil {
-				continue
-			}
-			// The carried row's own metadata stays, the clone transport keys
-			// the layer below's store strips included, and the provider's
-			// annotations are laid over it.
-			row := *node
-			row.Meta = make(map[string]any, len(node.Meta)+len(below.Meta))
-			for key, value := range node.Meta {
-				row.Meta[key] = value
-			}
-			for key, value := range below.Meta {
-				row.Meta[key] = value
-			}
-			nodes = append(nodes, &row)
-		}
+		nodes = append(nodes, carried.withMetaBelow(graphPath, byID)...)
 	}
 	edges = make([]*graph.Edge, 0, len(added))
 	for _, below := range added {

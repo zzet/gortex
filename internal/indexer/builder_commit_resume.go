@@ -46,7 +46,7 @@ type onDiskSeparationState struct {
 	phase                        onDiskSepPhase
 	withheld                     map[string]struct{}
 	withheldPaths, retainedPaths []string
-	declaredWithheld             bool
+	prunesPathless               bool
 	nodes, edges, kept           int
 	contextWork, unanchoredWork  *store_sqlite.PayloadWithdrawal
 	carryWork, redundantWork     *store_sqlite.PayloadWithdrawal
@@ -260,11 +260,11 @@ func (b *SparseGenerationBuilder) initOnDiskSeparation(
 		return nil, err
 	}
 	sep := &onDiskSeparationState{
-		session:          session,
-		withheld:         sp.withheld,
-		withheldPaths:    sp.withheldPaths,
-		retainedPaths:    sp.retainedPaths,
-		declaredWithheld: sp.declaredWithheld,
+		session:        session,
+		withheld:       sp.withheld,
+		withheldPaths:  sp.withheldPaths,
+		retainedPaths:  sp.retainedPaths,
+		prunesPathless: sp.prunesPathless(),
 	}
 	if sp.empty {
 		sep.phase = sepPhaseRedundant
@@ -277,7 +277,7 @@ func (b *SparseGenerationBuilder) initOnDiskSeparation(
 			AddEdges: sp.carryAddEdges,
 		}
 	}
-	if len(sp.withheldPaths) == 0 {
+	if len(sp.withheldPaths) == 0 && len(sp.declaredDropped) == 0 {
 		if sep.carryWork != nil {
 			sep.phase = sepPhaseCarry
 		} else {
@@ -289,6 +289,7 @@ func (b *SparseGenerationBuilder) initOnDiskSeparation(
 	if err != nil {
 		return nil, err
 	}
+	remove = append(remove, sp.declaredDropped...)
 	sep.contextWork = &store_sqlite.PayloadWithdrawal{
 		RepoPrefix: req.RepoPrefix,
 		Files:      sp.withheldPaths,
@@ -317,7 +318,7 @@ func (b *SparseGenerationBuilder) advanceOnDiskSeparation(
 				}
 				sep.contextWork = nil
 			}
-			if sep.declaredWithheld {
+			if sep.prunesPathless {
 				sep.phase = sepPhaseUnanchored
 			} else {
 				sep.phase = sepPhaseCarry
