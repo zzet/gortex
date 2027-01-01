@@ -6051,9 +6051,10 @@ func (c *CheckoutCoordinator) configHashForTree(ctx context.Context, targetTree 
 
 // readGeneratedConfigInputs reads the gitignored generated configs a committed
 // build of treeOID reads from repoDir's main checkout. The tree's static list
-// of input paths is cached per immutable treeOID so repeated reads only recheck
-// the supplying checkout's live bytes when the tree names any. Nil when the
-// tree cannot be opened or the arguments are invalid.
+// of candidate paths is cached per immutable treeOID so trees with no
+// candidates return immediately, while candidate paths still recheck current
+// git ignore status and live bytes in the supplying checkout. Nil when the tree
+// cannot be opened or the arguments are invalid.
 func readGeneratedConfigInputs(ctx context.Context, repoDir, treeOID string) *tsalias.GeneratedInputs {
 	spec, ok := generatedInputSpec(ctx, repoDir, treeOID)
 	if !ok {

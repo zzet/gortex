@@ -20,10 +20,10 @@ var (
 	generatedSpecCache   = make(map[generatedSpecKey]tsalias.GeneratedInputSpec)
 )
 
-// generatedInputSpec returns the static list of gitignored generated config
-// inputs named by the immutable treeOID for repoDir, caching only the spec
-// (never live file bytes). The second return value is false when the tree
-// could not be opened or the arguments are invalid.
+// generatedInputSpec returns the static list of candidate generated config
+// paths named by the immutable treeOID for repoDir, caching only the candidate
+// paths (never git ignore status or live file bytes). The second return value
+// is false when the tree could not be opened or the arguments are invalid.
 func generatedInputSpec(ctx context.Context, repoDir, treeOID string) (tsalias.GeneratedInputSpec, bool) {
 	if repoDir == "" || !validGitOID(treeOID) {
 		return tsalias.GeneratedInputSpec{}, false

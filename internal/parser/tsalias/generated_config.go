@@ -77,26 +77,39 @@ func (g GeneratedInputs) Identity() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// GeneratedInputSpec is the static list of gitignored generated config paths a
+// GeneratedInputSpec is the static list of candidate generated config paths a
 // committed tree names and does not hold, together with the supplying checkout.
-// Caching this spec per immutable tree lets repeated identity checks recheck
-// only the live input bytes without reopening the git tree or rerunning git.
+// Caching this spec per immutable tree lets repeated identity checks skip
+// reopening the git tree when a tree names no candidates, while still checking
+// current git ignore status and live bytes when it does.
 type GeneratedInputSpec struct {
 	Main  string
 	Paths []string
 }
 
-// Read reads the live bytes for each path in s from s.Main, recording
-// gitstate.ReadAbsent when a file is not present.
+// Read checks which candidate paths in s are currently ignored by git in s.Main
+// and reads the live bytes for each ignored path, recording gitstate.ReadAbsent
+// when a file is not present. A tracked file or one no ignore rule covers is
+// omitted so uncommitted work cannot leak into a committed view.
 func (s GeneratedInputSpec) Read() GeneratedInputs {
 	if s.Main == "" || len(s.Paths) == 0 {
 		return GeneratedInputs{}
 	}
-	inputs := GeneratedInputs{
-		Files: make(map[string]string, len(s.Paths)),
-		Reads: make(map[string][]byte, len(s.Paths)),
-	}
+	ignored := gitIgnoredPaths(s.Main, s.Paths)
+	var active []string
 	for _, rel := range s.Paths {
+		if ignored[rel] {
+			active = append(active, rel)
+		}
+	}
+	if len(active) == 0 {
+		return GeneratedInputs{}
+	}
+	inputs := GeneratedInputs{
+		Files: make(map[string]string, len(active)),
+		Reads: make(map[string][]byte, len(active)),
+	}
+	for _, rel := range active {
 		data, found := readCheckoutFile(s.Main, rel)
 		if found {
 			inputs.Files[rel] = gitstate.BlobSHA256(data)
@@ -108,12 +121,12 @@ func (s GeneratedInputSpec) Read() GeneratedInputs {
 	return inputs
 }
 
-// ReadGeneratedInputSpec inspects committed once and returns the gitignored
+// ReadGeneratedInputSpec inspects committed once and returns the candidate
 // generated config paths it names but does not hold, bound to repoDir's main
-// checkout. Only a file git ignores, whose path stays inside the repository,
-// is included, and a linked worktree resolves against its main checkout. A
-// tracked file this commit lacks stays missing, so uncommitted work cannot
-// leak into a committed view.
+// checkout. Only paths that stay inside the repository are included, and a
+// linked worktree resolves against its main checkout. It does not consult git
+// check-ignore because ignore status can change while the tree stays the same;
+// Read checks current git status before reading bytes.
 func ReadGeneratedInputSpec(repoDir string, committed Tree) GeneratedInputSpec {
 	if repoDir == "" || committed == nil {
 		return GeneratedInputSpec{}
@@ -126,17 +139,7 @@ func ReadGeneratedInputSpec(repoDir string, committed Tree) GeneratedInputSpec {
 	if len(needed) == 0 {
 		return GeneratedInputSpec{}
 	}
-	ignored := gitIgnoredPaths(main, needed)
-	var paths []string
-	for _, rel := range needed {
-		if ignored[rel] {
-			paths = append(paths, rel)
-		}
-	}
-	if len(paths) == 0 {
-		return GeneratedInputSpec{}
-	}
-	return GeneratedInputSpec{Main: main, Paths: paths}
+	return GeneratedInputSpec{Main: main, Paths: needed}
 }
 
 // ReadGeneratedInputs is checkoutGeneratedFiles for a caller outside the

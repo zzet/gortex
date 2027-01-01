@@ -433,3 +433,59 @@ func TestSameCommitRebuiltWhenGeneratedConfigAppearsChangesOrDisappears(t *testi
 	_, ok = hasAliasEdge(builderComposed(t, store, removedID))
 	require.False(t, ok, "removed generated config must clear the alias edge")
 }
+
+// TestGeneratedConfigStatusTransitionsWithSameTree verifies that caching the
+// candidate paths per immutable tree does not cache git check-ignore results
+// across status changes on the same committed tree: staging the file, dropping
+// its ignore rule, and adding an ignore rule all take effect immediately.
+func TestGeneratedConfigStatusTransitionsWithSameTree(t *testing.T) {
+	const (
+		generated = ".svelte-kit/tsconfig.json"
+		body      = `{"compilerOptions":{"paths":{"$lib/*":["../src/lib/*"]}}}` + "\n"
+		config    = `{"extends":"./.svelte-kit/tsconfig.json"}` + "\n"
+	)
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	builderWriteTree(t, dir, map[string]string{
+		".gitignore":    ".svelte-kit/\n",
+		"tsconfig.json": config,
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "base")
+	tree := headTree(t, dir)
+
+	ctx := context.Background()
+	genPath := filepath.Join(dir, generated)
+	ignorePath := filepath.Join(dir, ".gitignore")
+	require.NoError(t, os.MkdirAll(filepath.Dir(genPath), 0o755))
+	require.NoError(t, os.WriteFile(genPath, []byte(body), 0o644))
+
+	// Ignored initially: read from disk and populate the spec cache for tree.
+	ignored := readGeneratedConfigInputs(ctx, dir, tree)
+	require.NotNil(t, ignored)
+	require.Equal(t, []byte(body), ignored.Reads[generated])
+	require.NotEmpty(t, ignored.Identity())
+
+	// Transition 1: staged in the index on the same tree.
+	builderGit(t, dir, "add", "-f", generated)
+	staged := readGeneratedConfigInputs(ctx, dir, tree)
+	require.NotNil(t, staged)
+	require.Empty(t, staged.Files, "staging must stop treating the file as generated")
+	require.Empty(t, staged.Identity())
+
+	// Transition 2: unstaged and no longer ignored on the same tree.
+	builderGit(t, dir, "rm", "--cached", generated)
+	require.NoError(t, os.WriteFile(ignorePath, []byte(""), 0o644))
+	unignored := readGeneratedConfigInputs(ctx, dir, tree)
+	require.NotNil(t, unignored)
+	require.Empty(t, unignored.Files, "dropping the ignore rule must stop treating the file as generated")
+	require.Empty(t, unignored.Identity())
+
+	// Transition 3: new ignore rule starts admitting the file on the same tree.
+	require.NoError(t, os.WriteFile(ignorePath, []byte(".svelte-kit/\n"), 0o644))
+	reignored := readGeneratedConfigInputs(ctx, dir, tree)
+	require.NotNil(t, reignored)
+	require.Equal(t, []byte(body), reignored.Reads[generated], "adding an ignore rule must admit the file again")
+	require.Equal(t, ignored.Identity(), reignored.Identity())
+}
