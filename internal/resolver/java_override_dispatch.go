@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -23,10 +24,9 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 	if g == nil {
 		return 0
 	}
-	ancestors := javaTypeAncestors(g)
-	if len(ancestors) == 0 {
-		return 0
-	}
+	// A file-scoped save must not scan every Java type in the graph.
+	// Only follow the candidate receivers' superclass names when needed.
+	ancestorsFor := javaDispatchAncestors(g, candidates.direct != nil)
 
 	type fanout struct {
 		edge   *graph.Edge
@@ -60,9 +60,12 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 		if len(cands) < 2 || len(cands) > javaOverrideDispatchCap {
 			continue
 		}
-		if !javaOverridesRelated(cands, ancestors) {
+		if !javaOverridesRelated(cands, ancestorsFor(cands)) {
 			continue
 		}
+		// The first row inherits the original call metadata. Full and scoped
+		// name lookups can return different orders, so keep that row stable.
+		sort.Slice(cands, func(i, j int) bool { return cands[i].ID < cands[j].ID })
 		jobs = append(jobs, fanout{edge: e, base: cands[0], others: cands[1:]})
 	}
 
@@ -94,6 +97,99 @@ func (r *Resolver) resolveJavaOverrideDispatchCandidates(candidates overrideDisp
 		}
 	}
 	return n
+}
+
+// resolveJavaOverrideDispatchForFiles runs after the incremental guard and
+// attribution writes. Re-read only Java callers in the changed frontier;
+// the initial cached edges can precede those writes.
+func (r *Resolver) resolveJavaOverrideDispatchForFiles(frontier incrementalFileFrontier) {
+	javaFiles := map[string]struct{}{}
+	for _, path := range frontier.paths {
+		if strings.HasSuffix(path, ".java") {
+			javaFiles[path] = struct{}{}
+		}
+	}
+	if len(javaFiles) == 0 {
+		return
+	}
+	var ids []string
+	for path := range javaFiles {
+		for _, node := range frontier.nodesByFile[path] {
+			if node != nil && node.ID != "" {
+				ids = append(ids, node.ID)
+			}
+		}
+	}
+	var direct []*graph.Edge
+	for _, edges := range graph.OutEdgesForNodes(r.graph, ids) {
+		for _, e := range edges {
+			if e == nil || e.Kind != graph.EdgeCalls || e.IsSpeculative() || javaUnresolvedMemberName(e.To) == "" {
+				continue
+			}
+			if _, ok := javaFiles[e.FilePath]; ok {
+				direct = append(direct, e)
+			}
+		}
+	}
+	if len(direct) > 0 {
+		r.resolveJavaOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: direct})
+	}
+}
+
+// javaDispatchAncestors keeps the full pass's simple-name hierarchy
+// semantics. The file-scoped path only reads the type names in the
+// candidate families and their ancestors, memoised for this pass.
+func javaDispatchAncestors(g graph.Store, scoped bool) func([]*graph.Node) map[string]map[string]bool {
+	var full map[string]map[string]bool
+	fullRead := false
+	parents := map[string]map[string]bool{}
+	closure := map[string]map[string]bool{}
+	direct := func(name string) map[string]bool {
+		if got, ok := parents[name]; ok {
+			return got
+		}
+		got := map[string]bool{}
+		for _, node := range g.FindNodesByName(name) {
+			if node == nil || node.Language != "java" || (node.Kind != graph.KindType && node.Kind != graph.KindInterface) {
+				continue
+			}
+			parent, _ := node.Meta[MetaScopeParentClass].(string)
+			if p := javaBaseTypeName(parent); p != "" && p != name {
+				got[p] = true
+			}
+		}
+		parents[name] = got
+		return got
+	}
+	return func(candidates []*graph.Node) map[string]map[string]bool {
+		if !scoped {
+			if !fullRead {
+				full, fullRead = javaTypeAncestors(g), true
+			}
+			return full
+		}
+		for _, candidate := range candidates {
+			root := nodeReceiverType(candidate)
+			if _, ok := closure[root]; ok {
+				continue
+			}
+			acc := map[string]bool{}
+			seen := map[string]bool{root: true}
+			var visit func(string)
+			visit = func(name string) {
+				for p := range direct(name) {
+					if seen[p] {
+						continue
+					}
+					seen[p], acc[p] = true, true
+					visit(p)
+				}
+			}
+			visit(root)
+			closure[root] = acc
+		}
+		return closure
+	}
 }
 
 // javaUnresolvedMemberName returns the method name of an `unresolved::*.<name>`

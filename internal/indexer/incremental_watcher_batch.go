@@ -431,7 +431,11 @@ func (idx *Indexer) persistRefFactsAndCertify(factFiles []string, batch *reparse
 
 func (idx *Indexer) runIncrementalWatcherSemantic(graphPaths []string) []string {
 	if idx == nil || idx.semanticMgr == nil || !idx.semanticMgr.Enabled() ||
-		!idx.semanticMgr.HasProviders() || !idx.semanticMgr.EnrichesOnWatch() {
+		!idx.semanticMgr.HasProviders() {
+		return nil
+	}
+	if !idx.semanticMgr.EnrichesOnWatch() {
+		idx.semanticMgr.ConfirmJavaOverrideCalls(idx.graph, idx.rootPath, graphPaths)
 		return nil
 	}
 	pendingFiles, _, _ := idx.deferredEnrichScope()
@@ -459,7 +463,11 @@ func (idx *Indexer) runIncrementalWatcherSemantic(graphPaths []string) []string 
 // in-process type providers can confirm the new edges before IndexFile returns.
 func (idx *Indexer) runIncrementalPointSemantic(graphPaths []string) []string {
 	if idx == nil || idx.semanticMgr == nil || !idx.semanticMgr.Enabled() ||
-		!idx.semanticMgr.HasProviders() || !idx.semanticMgr.EnrichesOnWatch() {
+		!idx.semanticMgr.HasProviders() {
+		return nil
+	}
+	if !idx.semanticMgr.EnrichesOnWatch() {
+		idx.semanticMgr.ConfirmJavaOverrideCalls(idx.graph, idx.rootPath, graphPaths)
 		return nil
 	}
 	paths := appendUniqueSorted(nil, graphPaths...)

@@ -131,6 +131,11 @@ func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFi
 		return
 	}
 
+	r.resolveJavaOverrideDispatchForFiles(frontier)
+	legs.lap("java_override_dispatch")
+	if r.writeRefused() {
+		return
+	}
 	if !r.graphHasLanguage("go") {
 		return
 	}
