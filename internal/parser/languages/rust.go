@@ -545,6 +545,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	selectors := make(map[selectorSite]int)
 	moduleConsts := make(map[uint32]map[string]string)
 	blockConsts := make(map[rustVariantByteRange]map[string]*sitter.Node)
+	blockImports := make(map[rustVariantByteRange]map[string]string)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -573,7 +574,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				edge.To = graph.UnresolvedMarker + "rust_assert_arc/" + arc + "/" + c.name
 				edge.Meta = map[string]any{"via": "rust_assert_arc", "rust_arc_owner": arc, "rust_arc_method": c.name}
 			} else {
-				bindings := rustReceiverBindings{paramsByFunc[callerID], fallibleLocals[callerID], locals, src, moduleConsts, blockConsts}
+				bindings := rustReceiverBindings{paramsByFunc[callerID], fallibleLocals[callerID], locals, src, moduleConsts, blockConsts, blockImports}
 				edge.Meta = bindings.selector(c)
 				// A graph edge is keyed by caller, target, kind, file and line.
 				// Keep each receiver until we know if the targets really coincide.

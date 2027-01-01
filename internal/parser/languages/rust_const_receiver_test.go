@@ -68,3 +68,52 @@ fn conditional() { CONDITIONAL.hidden(); }
 		assert.Positive(t, found, tc.method)
 	}
 }
+
+func TestRsExtractor_ModuleConstReceiverBlockImports(t *testing.T) {
+	src := []byte(`
+struct Original;
+struct Imported;
+impl Original { fn right(&self) {} }
+impl Imported { fn right(&self) {} }
+const RECT: Original = Original;
+mod other {
+    pub const DIFFERENT: super::Imported = super::Imported;
+    pub const RECT: super::Imported = super::Imported;
+}
+fn alias() { use self::other::DIFFERENT as RECT; RECT.right(); }
+fn later() { RECT.right(); use self::other::DIFFERENT as RECT; }
+fn grouped() { use self::other::{DIFFERENT as RECT}; RECT.right(); }
+fn direct() { use self::other::RECT; RECT.right(); }
+fn glob() { use self::other::*; RECT.right(); }
+fn unrelated() { use self::other::DIFFERENT; RECT.right(); }
+fn normal() { RECT.right(); }
+fn nested_scope() {
+    { use self::other::RECT; RECT.right(); }
+    RECT.right();
+}
+fn inactive() {
+    #[cfg(any())]
+    use self::other::RECT;
+    RECT.right();
+}
+`)
+	result, err := NewRustExtractor().Extract("main.rs", src)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		caller string
+		want   string
+	}{{"alias", ""}, {"later", ""}, {"grouped", ""}, {"direct", ""}, {"glob", ""},
+		{"unrelated", "Original"}, {"normal", "Original"}, {"inactive", "Original"}} {
+		got, found := recvTypeForMethod(result.Edges, "main.rs::"+tc.caller, "right")
+		require.True(t, found, tc.caller)
+		assert.Equal(t, tc.want, got, tc.caller)
+	}
+	var nested []string
+	for _, edge := range result.Edges {
+		if edge.From == "main.rs::nested_scope" && edge.To == "unresolved::*.right" {
+			typ, _ := edge.Meta["receiver_type"].(string)
+			nested = append(nested, typ)
+		}
+	}
+	assert.Equal(t, []string{"", "Original"}, nested)
+}

@@ -193,6 +193,7 @@ type rustReceiverBindings struct {
 	src          []byte
 	moduleConsts map[uint32]map[string]string
 	blockConsts  map[rustVariantByteRange]map[string]*sitter.Node
+	blockImports map[rustVariantByteRange]map[string]string
 }
 
 // A pattern shadows an outer binding only in the successful branch or
@@ -329,10 +330,44 @@ func (b rustReceiverBindings) moduleConstType(site *sitter.Node, name string) st
 	}
 	typ := decls[name]
 	if typ == "" || rustCallHasLocalBinding(site, name, b.src) ||
-		rustBlockLocalConstDecl(site, name, b.src, b.blockConsts) != nil {
+		rustBlockLocalConstDecl(site, name, b.src, b.blockConsts) != nil || b.blockImportShadows(site, name) {
 		return ""
 	}
 	return typ
+}
+
+// Imports are items scoped to the entire block, including sites before the
+// use statement and nested functions. A glob might supply this name too;
+// without a proven binding, leave the receiver open instead of borrowing the
+// module constant's type. Index each block once across all receiver sites.
+func (b rustReceiverBindings) blockImportShadows(site *sitter.Node, name string) bool {
+	for block := site.Parent(); block != nil; block = block.Parent() {
+		if block.Type() == "mod_item" {
+			break
+		}
+		if block.Type() != "block" {
+			continue
+		}
+		key := rustVariantByteRange{start: block.StartByte(), end: block.EndByte()}
+		imports, ok := b.blockImports[key]
+		if !ok {
+			m := rustStdModule{src: b.src, imports: make(map[string]string)}
+			for item := range block.NamedChildren() {
+				if item.Type() == "use_declaration" && !rustInactiveValueUse(item, b.src) {
+					m.addUse(item.ChildByFieldName("argument"), "")
+				}
+			}
+			imports = m.imports
+			b.blockImports[key] = imports
+		}
+		if _, imported := imports[name]; imported {
+			return true
+		}
+		if _, glob := imports[""]; glob {
+			return true
+		}
+	}
+	return false
 }
 
 func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {

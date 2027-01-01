@@ -33,3 +33,27 @@ fn by_static() -> u16 { STATIC_RECT.right() }
 		}
 	}
 }
+
+func TestRustScope_BlockImportShadowsModuleConstantReceiver(t *testing.T) {
+	const file = "app/src/lib.rs"
+	g := buildRustGraph(t, map[string]string{file: `
+struct Original;
+struct Imported;
+impl Original { fn right(&self) {} }
+impl Imported { fn right(&self) {} }
+const RECT: Original = Original;
+mod other {
+    pub const DIFFERENT: super::Imported = super::Imported;
+}
+fn shadowed() {
+    use self::other::DIFFERENT as RECT;
+    RECT.right();
+}
+fn unshadowed() { RECT.right(); }
+`})
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	require.Equal(t, []string{"unresolved::*.right"}, callTargetsFromRust(g, file+"::shadowed"))
+	require.Equal(t, []string{file + "::Original.right"}, callTargetsFromRust(g, file+"::unshadowed"))
+}
