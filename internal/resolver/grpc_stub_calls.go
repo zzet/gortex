@@ -54,41 +54,36 @@ func ResolveGRPCStubCalls(g graph.Store) int {
 	return resolveGRPCStubCalls(g, nil)
 }
 
-// resolveGRPCStubCalls is the census-multiplexed form: cands, when non-nil,
-// carries the pass's pre-matched EdgeCalls candidates (stubs AND
-// registration carriers) from the shared full-census walk, replacing both
-// of this pass's own whole-stream decodes.
+// resolveGRPCStubCalls uses the shared census candidates when available.
+// Both the census and the direct scan include registrations as well as stubs.
 func resolveGRPCStubCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	if g == nil {
 		return 0
 	}
 
 	callsStream := g.EdgesByKind(graph.EdgeCalls)
-	var sharedCalls []*graph.Edge
 	if cands != nil {
-		sharedCalls = cands.calls
-		callsStream = frameworkEdgeSeq(sharedCalls)
+		callsStream = frameworkEdgeSeq(cands.calls)
 	}
 
 	resolved := 0
 	var reindexBatch []graph.EdgeReindex
-	// First pass: collect every grpc.stub edge plus the From IDs we'll
-	// need to read RepoPrefix off, so the per-edge GetNode below
-	// collapses to a single GetNodesByIDs batch on disk backends.
-	// Collected BEFORE the handler index is built: a workspace with no
-	// grpc.stub edges (the common case) pays only this scan — the
-	// whole-graph handler index (measured 58s on a 28-repo workspace,
-	// yielding zero) is skipped, and with zero stubs the resolve loop
-	// below is vacuously identical.
+	// A registration can precede its client in the stream. Collect both
+	// signals in one sweep and defer all handler reads until we have stubs.
 	type stubEdge struct {
 		edge            *graph.Edge
 		service, method string
 	}
 	var stubs []stubEdge
+	var registrations []*graph.Edge
+	services := make(map[string]bool)
 	fromIDs := make(map[string]struct{})
 	for e := range callsStream {
 		if e == nil || e.Meta == nil {
 			continue
+		}
+		if svc, _ := e.Meta["grpc_register_service"].(string); svc != "" {
+			registrations = append(registrations, e)
 		}
 		if v, _ := e.Meta["via"].(string); v != "grpc.stub" {
 			continue
@@ -98,6 +93,7 @@ func resolveGRPCStubCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		if service == "" || method == "" {
 			continue
 		}
+		services[service] = true
 		stubs = append(stubs, stubEdge{edge: e, service: service, method: method})
 		if e.From != "" {
 			fromIDs[e.From] = struct{}{}
@@ -111,7 +107,7 @@ func resolveGRPCStubCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		fromList = append(fromList, id)
 	}
 	callerNodes := g.GetNodesByIDs(fromList)
-	idx := buildGRPCHandlerIndex(g, cands != nil, sharedCalls)
+	idx := buildGRPCHandlerIndex(g, services, registrations)
 
 	for _, s := range stubs {
 		e := s.edge
@@ -186,171 +182,166 @@ func (idx *grpcHandlerIndex) lookup(service, method, callerRepo string) (id, ori
 	return "", "", 0
 }
 
-// buildGRPCHandlerIndex walks the graph once and indexes server-side
-// gRPC handler methods by service, via both discovery signals. When shared
-// is set, sharedCalls carries the registration-carrier candidates from the
-// census dispatcher and the index's own EdgeCalls decode is skipped.
-func buildGRPCHandlerIndex(g graph.Store, shared bool, sharedCalls []*graph.Edge) *grpcHandlerIndex {
-	typesByName := map[string][]*graph.Node{}
-	ifacesByName := map[string][]*graph.Node{}
-	typeAndIfaceNodes := nodesByKindsOrAll(g, graph.KindType, graph.KindInterface)
-	for _, n := range typeAndIfaceNodes {
-		switch n.Kind {
-		case graph.KindType:
-			typesByName[n.Name] = append(typesByName[n.Name], n)
-		case graph.KindInterface:
-			ifacesByName[n.Name] = append(ifacesByName[n.Name], n)
+// buildGRPCHandlerIndex follows only the registered types and server
+// interfaces of services requested by a stub. Keep both signals: a registered
+// type need not implement every method a client calls.
+func buildGRPCHandlerIndex(g graph.Store, services map[string]bool, registrations []*graph.Edge) *grpcHandlerIndex {
+	// No additions are staged by this pass. Keep the underlying store's
+	// kind-filtered adjacency reads, including the scoped view on edits.
+	if batch, ok := g.(*frameworkEdgeBatchStore); ok && len(batch.staged) == 0 {
+		g = batch.Store
+	}
+	names := make([]string, 0, len(services)+len(registrations))
+	for service := range services {
+		names = append(names, service+"Server")
+	}
+	var regFromIDs []string
+	relevant := registrations[:0]
+	for _, e := range registrations {
+		service, _ := e.Meta["grpc_register_service"].(string)
+		impl, _ := e.Meta["grpc_register_impl"].(string)
+		if services[service] && impl != "" {
+			relevant = append(relevant, e)
+			names = append(names, impl)
+			regFromIDs = append(regFromIDs, e.From)
 		}
 	}
 
-	// methodsByType: type node ID → its method nodes (via EdgeMemberOf).
-	// Use the MemberMethodsByType capability — projects only the four
-	// columns we read (id/name/file/line) per row, no per-edge GetNode.
-	rawMembers := memberMethodInfosByType(g)
-	methodsByType := map[string][]*graph.Node{}
-	for typeID, infos := range rawMembers {
-		nodes := make([]*graph.Node, 0, len(infos))
-		for _, m := range infos {
-			nodes = append(nodes, &graph.Node{
-				ID:         m.MethodID,
-				Kind:       graph.KindMethod,
-				Name:       m.Name,
-				FilePath:   m.FilePath,
-				StartLine:  m.StartLine,
-				RepoPrefix: m.RepoPrefix,
-			})
+	// Name lookups on a partial run can see declarations outside its seed.
+	// Keep the scoped projections there, including their original order.
+	var declarations map[string][]*graph.Node
+	if _, scoped := g.(*frameworkScopedStore); scoped {
+		declarations = make(map[string][]*graph.Node)
+		for _, n := range nodesByKindsOrAll(g, graph.KindType, graph.KindInterface) {
+			declarations[n.Name] = append(declarations[n.Name], n)
 		}
-		methodsByType[typeID] = nodes
-	}
-
-	// implementorsByIface: interface node ID → implementing type node
-	// IDs. Pull only EdgeImplements; the From IDs are kept as-is for the
-	// later impl filter (Unimplemented*).
-	implementorsByIface := map[string][]string{}
-	var registrations []*graph.Edge
-	for e := range graph.EdgesLightSeq(g, graph.EdgeImplements) {
-		if e == nil {
-			continue
-		}
-		implementorsByIface[e.To] = append(implementorsByIface[e.To], e.From)
-	}
-	registrationStream := g.EdgesByKind(graph.EdgeCalls)
-	if shared {
-		registrationStream = frameworkEdgeSeq(sharedCalls)
-	}
-	for e := range registrationStream {
-		if e == nil || e.Meta == nil {
-			continue
-		}
-		if svc, _ := e.Meta["grpc_register_service"].(string); svc != "" {
-			registrations = append(registrations, e)
-		}
+	} else {
+		declarations = g.FindNodesByNames(names)
 	}
 
 	idx := &grpcHandlerIndex{
 		registration: map[string][]*graph.Node{},
 		iface:        map[string][]*graph.Node{},
 	}
-
-	// Prefetch the From nodes for every registration call so the
-	// per-registration repo / dir lookup collapses to a single batch
-	// GetNodesByIDs on disk backends.
-	regFromIDs := make([]string, 0, len(registrations))
-	for _, e := range registrations {
-		if e.From != "" {
-			regFromIDs = append(regFromIDs, e.From)
-		}
+	type binding struct {
+		service, typeID string
+		handlers        map[string][]*graph.Node
 	}
-	regFromNodes := g.GetNodesByIDs(regFromIDs)
-
-	// Signal 1: registration calls. Resolve the impl type named by the
-	// registration's second argument, then index its methods.
-	for _, e := range registrations {
+	var bindings []binding
+	regFrom := g.GetNodesByIDs(regFromIDs)
+	for _, e := range relevant {
 		service, _ := e.Meta["grpc_register_service"].(string)
-		implType, _ := e.Meta["grpc_register_impl"].(string)
-		if service == "" || implType == "" {
-			continue
+		impl, _ := e.Meta["grpc_register_impl"].(string)
+		var repo, dir string
+		if from := regFrom[e.From]; from != nil {
+			repo, dir = from.RepoPrefix, grpcParentDir(from.FilePath)
 		}
-		regRepo, regDir := "", ""
-		if from := regFromNodes[e.From]; from != nil {
-			regRepo = from.RepoPrefix
-			regDir = grpcParentDir(from.FilePath)
+		if n := pickGRPCType(declarations[impl], repo, dir); n != nil {
+			bindings = append(bindings, binding{service, n.ID, idx.registration})
 		}
-		typeNode := pickGRPCType(typesByName[implType], regRepo, regDir)
-		if typeNode == nil {
-			continue
-		}
-		idx.registration[service] = append(idx.registration[service], methodsByType[typeNode.ID]...)
 	}
 
-	// Prefetch every implementor type referenced by a `<Service>Server`
-	// interface so the per-implementor GetNode in Signal 2 collapses to
-	// a batch.
-	implTypeIDs := make(map[string]struct{})
-	for name, ifaceNodes := range ifacesByName {
-		const sfx = "Server"
-		if len(name) <= len(sfx) || !strings.HasSuffix(name, sfx) {
-			continue
-		}
-		for _, ifn := range ifaceNodes {
-			for _, typeID := range implementorsByIface[ifn.ID] {
-				if typeID != "" {
-					implTypeIDs[typeID] = struct{}{}
-				}
+	var ifaceIDs []string
+	ifaceService := make(map[string]string)
+	for service := range services {
+		for _, n := range declarations[service+"Server"] {
+			if n.Kind == graph.KindInterface {
+				ifaceIDs = append(ifaceIDs, n.ID)
+				ifaceService[n.ID] = service
 			}
 		}
 	}
-	implTypeList := make([]string, 0, len(implTypeIDs))
-	for id := range implTypeIDs {
-		implTypeList = append(implTypeList, id)
-	}
-	implTypeNodes := g.GetNodesByIDs(implTypeList)
-
-	// Signal 2: the `<Service>Server` interface and the concrete types
-	// that implement it. The generated `Unimplemented<Service>Server`
-	// stub also implements the interface — skip it so the fallback
-	// lands on a real handler, not a "not implemented" stub.
-	for name, ifaceNodes := range ifacesByName {
-		const sfx = "Server"
-		if len(name) <= len(sfx) || !strings.HasSuffix(name, sfx) {
-			continue
-		}
-		service := name[:len(name)-len(sfx)]
-		for _, ifn := range ifaceNodes {
-			for _, typeID := range implementorsByIface[ifn.ID] {
-				tn := implTypeNodes[typeID]
-				if tn == nil || strings.HasPrefix(tn.Name, "Unimplemented") {
-					continue
-				}
-				idx.iface[service] = append(idx.iface[service], methodsByType[typeID]...)
+	for id, impls := range grpcSourceNodes(g, ifaceIDs, graph.EdgeImplements) {
+		for _, impl := range impls {
+			if !strings.HasPrefix(impl.Name, "Unimplemented") {
+				bindings = append(bindings, binding{ifaceService[id], impl.ID, idx.iface})
 			}
 		}
 	}
 
+	typeIDs := make([]string, 0, len(bindings))
+	for _, b := range bindings {
+		typeIDs = append(typeIDs, b.typeID)
+	}
+	members := grpcSourceNodes(g, typeIDs, graph.EdgeMemberOf)
+	for _, b := range bindings {
+		for _, m := range members[b.typeID] {
+			if m.Kind == graph.KindMethod {
+				b.handlers[b.service] = append(b.handlers[b.service], m)
+			}
+		}
+	}
 	return idx
+}
+
+// grpcSourceNodes joins incoming edges of one kind to their declarations.
+func grpcSourceNodes(g graph.Store, targets []string, kind graph.EdgeKind) map[string][]*graph.Node {
+	if len(targets) == 0 {
+		return nil
+	}
+	var incoming map[string][]*graph.Edge
+	if _, scoped := g.(*frameworkScopedStore); scoped {
+		// As with declarations, a scoped scan is limited to the frontier;
+		// a direct adjacency lookup would also admit unrelated rows.
+		incoming = make(map[string][]*graph.Edge, len(targets))
+		for _, id := range targets {
+			incoming[id] = nil
+		}
+		for e := range graph.EdgesLightSeq(g, kind) {
+			if _, ok := incoming[e.To]; ok {
+				incoming[e.To] = append(incoming[e.To], e)
+			}
+		}
+	} else {
+		incoming = graph.InEdgesByNodeIDsOfKinds(g, targets, []graph.EdgeKind{kind})
+	}
+	var ids []string
+	for _, edges := range incoming {
+		for _, e := range edges {
+			ids = append(ids, e.From)
+		}
+	}
+	nodes := g.GetNodesByIDs(ids)
+	out := make(map[string][]*graph.Node, len(incoming))
+	for id, edges := range incoming {
+		for _, e := range edges {
+			if n := nodes[e.From]; n != nil {
+				out[id] = append(out[id], n)
+			}
+		}
+	}
+	return out
 }
 
 // pickGRPCType selects the impl type node for a registration call from
 // same-name candidates: an exact same-directory match wins outright,
 // then a unique same-repo match. Returns nil when ambiguous.
 func pickGRPCType(candidates []*graph.Node, repo, dir string) *graph.Node {
-	switch len(candidates) {
-	case 0:
-		return nil
-	case 1:
-		return candidates[0]
-	}
-	var sameRepo []*graph.Node
+	var only, local, sameDir *graph.Node
+	total, sameRepo := 0, 0
 	for _, n := range candidates {
-		if dir != "" && grpcParentDir(n.FilePath) == dir {
-			return n
+		if n.Kind != graph.KindType {
+			continue
+		}
+		only = n
+		total++
+		if dir != "" && grpcParentDir(n.FilePath) == dir && (sameDir == nil || n.ID < sameDir.ID) {
+			// SQLite's former combined-kind scan visited nodes in ID order.
+			sameDir = n
 		}
 		if repo != "" && n.RepoPrefix == repo {
-			sameRepo = append(sameRepo, n)
+			local = n
+			sameRepo++
 		}
 	}
-	if len(sameRepo) == 1 {
-		return sameRepo[0]
+	if total == 1 {
+		return only
+	}
+	if sameDir != nil {
+		return sameDir
+	}
+	if sameRepo == 1 {
+		return local
 	}
 	return nil
 }

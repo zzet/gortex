@@ -339,7 +339,7 @@ func (s *Store) NodesByKindsSeq(kinds ...graph.NodeKind) iter.Seq[*graph.Node] {
 }
 
 // NodeIDNamesByKindsSeq keeps symbol-name indexing disk-resident and projects
-// only the two consumed columns. Empty repoPrefix is the global view used by
+// only the consumed columns. Empty repoPrefix is the global view used by
 // cross-repository content linking; a non-empty prefix is pushed into SQL.
 func (s *Store) NodeIDNamesByKindsSeq(repoPrefix string, kinds ...graph.NodeKind) iter.Seq[graph.NodeIDName] {
 	_, kindArgs := aggDedupeNodeKinds(kinds)
@@ -347,7 +347,7 @@ func (s *Store) NodeIDNamesByKindsSeq(repoPrefix string, kinds ...graph.NodeKind
 		if len(kindArgs) == 0 {
 			return
 		}
-		query := `SELECT id, name FROM nodes WHERE kind IN (` + inPlaceholders(len(kindArgs)) + `)`
+		query := `SELECT id, name, qual_name, file_path FROM nodes WHERE kind IN (` + inPlaceholders(len(kindArgs)) + `)`
 		args := append([]any(nil), kindArgs...)
 		if repoPrefix != "" {
 			query += ` AND repo_prefix = ?`
@@ -363,7 +363,7 @@ func (s *Store) NodeIDNamesByKindsSeq(repoPrefix string, kinds ...graph.NodeKind
 		defer rows.Close()
 		for rows.Next() {
 			var row graph.NodeIDName
-			if err := rows.Scan(&row.ID, &row.Name); err != nil {
+			if err := rows.Scan(&row.ID, &row.Name, &row.QualName, &row.FilePath); err != nil {
 				panicOnFatal(err)
 				return
 			}

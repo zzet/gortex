@@ -1319,6 +1319,11 @@ func edgeReceiverType(e *graph.Edge) string {
 		around, _ := e.Meta["scope_lookup"].(string)
 		return "cpp::" + q + "|" + around
 	}
+	// So are the methods in `Reader(1).size()` and `Writer(1).size()`.
+	if made, _ := e.Meta["scope_temporary"].(string); made != "" {
+		around, _ := e.Meta["scope_lookup"].(string)
+		return "cpp:temporary:" + made + "|" + around
+	}
 	return ""
 }
 
@@ -1334,6 +1339,8 @@ type bindingQualifier struct {
 	// import path so a different module's same-named symbol gets a fresh lookup.
 	pythonImport string
 	pythonAttr   bool
+	// The same for the module that a Lua receiver requires.
+	luaModule string
 	// The class name and source line can stay identical while its import moves.
 	// Compare the module for both same-line carry and resolved-edge reuse.
 	parentImport string
@@ -1356,6 +1363,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		staticReceiver:   staticReceiver(e),
 		swiftImports:     stringMeta(e.Meta, "swift_imports"),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
+		luaModule:        stringMeta(e.Meta, graph.LuaModuleMeta),
 		parentImport:     stringMeta(e.Meta, graph.ParentImportMeta),
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
@@ -1396,7 +1404,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport, q.luaModule} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

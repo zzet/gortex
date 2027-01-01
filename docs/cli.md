@@ -655,7 +655,7 @@ agent's user-managed instructions rather than editing generated profile files.
 
 ### `gortex analyze` — unified analysis dispatcher
 
-`gortex analyze --kind <k>` runs the daemon's `analyze` dispatcher. `gortex analyze kinds` lists the valid kinds (no daemon needed). Universal typed flags (`--limit`, `--compact`, `--path-prefix`, `--format json|gcx|toon|text`) cover the common parameters; kind-specific parameters ride on `--arg key=value` (same coercion as `call`, and a `--arg` pair overrides the matching typed flag).
+`gortex analyze --kind <k>` runs the daemon's `analyze` dispatcher. `gortex analyze kinds` lists the valid kinds (no daemon needed). Typed flags (`--limit`, `--compact`, `--path-prefix`, `--format json|gcx|toon|text`) are shortcuts for common parameters. `--limit` and `--path-prefix` apply only to the kinds that read them: `hotspots`, `dead_code` and `pagerank` take a limit, for example, while `todos` and `cycles` ignore it. Other parameters ride on `--arg key=value` (same coercion as `call`, and a `--arg` pair overrides the matching typed flag).
 
 ```bash
 gortex analyze kinds

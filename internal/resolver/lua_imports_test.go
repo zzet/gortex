@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"path"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,7 +10,7 @@ import (
 )
 
 func luaRequire(g graph.Store, from, target string, roblox string) *graph.Edge {
-	e := &graph.Edge{From: from, To: "unresolved::import::" + target, Kind: graph.EdgeImports}
+	e := &graph.Edge{From: from, To: "unresolved::import::" + target, Kind: graph.EdgeImports, FilePath: from}
 	if roblox != "" {
 		e.Meta = map[string]any{"roblox_path": roblox}
 	}
@@ -24,8 +26,7 @@ func TestResolveLuaRequires_StringModule(t *testing.T) {
 	seedFile(g, "mod/a/b/c.lua", "lua")
 	e := luaRequire(g, "main.lua", "mod.a.b.c", "")
 
-	r := New(g)
-	r.resolveLuaRequires()
+	New(g).ResolveAll()
 
 	assert.Equal(t, "mod/a/b/c.lua", e.To)
 	assert.Equal(t, graph.OriginASTResolved, e.Origin)
@@ -39,8 +40,7 @@ func TestResolveLuaRequires_InitModule(t *testing.T) {
 	seedFile(g, "mod/a/b/init.lua", "lua")
 	e := luaRequire(g, "main.lua", "mod.a.b", "")
 
-	r := New(g)
-	r.resolveLuaRequires()
+	New(g).ResolveAll()
 
 	assert.Equal(t, "mod/a/b/init.lua", e.To, "dir module resolves to init.lua")
 }
@@ -52,8 +52,7 @@ func TestResolveLuaRequires_LuauExtension(t *testing.T) {
 	seedFile(g, "shared/util.luau", "luau")
 	e := luaRequire(g, "main.luau", "shared.util", "")
 
-	r := New(g)
-	r.resolveLuaRequires()
+	New(g).ResolveAll()
 
 	assert.Equal(t, "shared/util.luau", e.To)
 }
@@ -66,8 +65,7 @@ func TestResolveLuaRequires_PackageRootSuffix(t *testing.T) {
 	seedFile(g, "src/a/b/c.lua", "lua") // under a package root, not at a/b/c.lua
 	e := luaRequire(g, "main.lua", "a.b.c", "")
 
-	r := New(g)
-	r.resolveLuaRequires()
+	New(g).ResolveAll()
 
 	assert.Equal(t, "src/a/b/c.lua", e.To, "dotted require resolves under a package root")
 }
@@ -80,8 +78,7 @@ func TestResolveLuaRequires_RobloxUnique(t *testing.T) {
 	seedFile(g, "src/components/Foo.luau", "luau")
 	e := luaRequire(g, "main.luau", "Foo", "script.Parent.Foo")
 
-	r := New(g)
-	r.resolveLuaRequires()
+	New(g).ResolveAll()
 
 	assert.Equal(t, "src/components/Foo.luau", e.To)
 }
@@ -95,8 +92,7 @@ func TestResolveLuaRequires_RobloxAmbiguousStaysExternal(t *testing.T) {
 	seedFile(g, "b/Foo.luau", "luau")
 	e := luaRequire(g, "main.luau", "Foo", "script.Parent.Foo")
 
-	r := New(g)
-	r.resolveLuaRequires()
+	New(g).ResolveAll()
 
 	assert.Equal(t, "unresolved::import::Foo", e.To, "ambiguous Roblox module stays external")
 }
@@ -108,8 +104,7 @@ func TestResolveLuaRequires_UnindexedStaysExternal(t *testing.T) {
 	seedFile(g, "main.lua", "lua")
 	e := luaRequire(g, "main.lua", "nonexistent.module", "")
 
-	r := New(g)
-	r.resolveLuaRequires()
+	New(g).ResolveAll()
 
 	assert.Equal(t, "unresolved::import::nonexistent.module", e.To)
 }
@@ -153,7 +148,7 @@ func TestResolveLuaRequires_LuauPaths(t *testing.T) {
 			luauTree(g)
 			e := luaRequire(g, tc.from, tc.spec, "")
 
-			New(g).resolveLuaRequires()
+			New(g).ResolveAll()
 
 			want := tc.want
 			if want == "" {
@@ -164,19 +159,70 @@ func TestResolveLuaRequires_LuauPaths(t *testing.T) {
 	}
 }
 
-// TestResolveAll_LuauRequiresReachLuaPass catches the generic import resolver
-// claiming Lua requires before the Lua pass runs.
-func TestResolveAll_LuauRequiresReachLuaPass(t *testing.T) {
+// TestResolveLuaRequires_OwnRepositoryOnly pins that a file of another tracked
+// repository neither takes a require nor makes it ambiguous.
+func TestResolveLuaRequires_OwnRepositoryOnly(t *testing.T) {
 	g := graph.New()
-	luauTree(g)
-	from := "src/shared/MatchState.luau"
-	sibling := &graph.Edge{From: from, To: "unresolved::import::./Economy", Kind: graph.EdgeImports, FilePath: from, Line: 2}
-	dirModule := &graph.Edge{From: from, To: "unresolved::import::./Pkg", Kind: graph.EdgeImports, FilePath: from, Line: 3}
-	g.AddEdge(sibling)
-	g.AddEdge(dirModule)
+	for _, f := range [][2]string{
+		{"app", "app/main.lua"}, {"app", "app/lib/util.lua"}, {"app", "app/lib/Foo.luau"}, {"app", "app/lib/use.luau"},
+		{"other", "other/util.lua"}, {"other", "other/Foo.luau"}, {"other", "other/only.lua"},
+	} {
+		lang := strings.TrimPrefix(path.Ext(f[1]), ".")
+		g.AddNode(&graph.Node{ID: f[1], Kind: graph.KindFile, Name: f[1], FilePath: f[1], Language: lang, RepoPrefix: f[0]})
+	}
+	util := luaRequire(g, "app/main.lua", "util", "")
+	direct := luaRequire(g, "app/main.lua", "lib.util", "")
+	roblox := luaRequire(g, "app/lib/use.luau", "Foo", "script.Parent.Foo")
+	relative := luaRequire(g, "app/lib/use.luau", "./Foo", "")
+	outside := luaRequire(g, "app/lib/use.luau", "../../other/Foo", "")
+	foreign := luaRequire(g, "app/main.lua", "only", "")
 
 	New(g).ResolveAll()
 
-	assert.Equal(t, "src/shared/Economy.luau", sibling.To)
-	assert.Equal(t, "src/shared/Pkg/init.luau", dirModule.To)
+	assert.Equal(t, "app/lib/util.lua", util.To)
+	assert.Equal(t, "app/lib/util.lua", direct.To)
+	assert.Equal(t, "app/lib/Foo.luau", roblox.To)
+	assert.Equal(t, "app/lib/Foo.luau", relative.To)
+	assert.Equal(t, "unresolved::import::../../other/Foo", outside.To)
+	assert.Equal(t, "unresolved::import::only", foreign.To)
+}
+
+// TestResolveLuaRequire_FileListedTwice pins that a second entry of the same file,
+// which a forced refresh in a scoped pass can add, doesn't make it ambiguous.
+func TestResolveLuaRequire_FileListedTwice(t *testing.T) {
+	r := New(graph.New())
+	for range 2 {
+		for _, f := range []string{"src/lib/util.lua", "ui/Foo.luau"} {
+			lang := strings.TrimPrefix(path.Ext(f), ".")
+			r.indexLuaModule(graph.FileNodeIdentity{ID: f, FilePath: f, Language: lang})
+		}
+	}
+	edge := &graph.Edge{From: "main.lua", FilePath: "main.lua", Kind: graph.EdgeImports}
+	assert.Equal(t, "src/lib/util.lua", r.resolveLuaRequire(edge, "", "lib.util"))
+	edge.Meta = map[string]any{"roblox_path": "script.Parent.Foo"}
+	assert.Equal(t, "ui/Foo.luau", r.resolveLuaRequire(edge, "", "Foo"))
+}
+
+// A module without a file is a library's unless a file of the repository fits its
+// whole path. Several that fit, and a Luau alias, leave the call to the name.
+func TestResolveLuaModuleCall_LibraryOrUnknown(t *testing.T) {
+	for module, want := range map[string]string{
+		"pl.path": "", "lib.dup": "own.lua::M.run", "@pkg/Tool": "own.lua::M.run", "@pkg/React": "", "Tool.React": "",
+		"pl.dup": "", "@pkg/pl/dup": "", "./dup": "", "../lib/dup": "", "./both": "own.lua::M.run",
+	} {
+		g := graph.New()
+		for _, file := range []string{"main.lua", "own.lua", "a/lib/dup.lua", "b/lib/dup.lua", "ui/Tool/init.luau", "lib/init.lua", "both.luau", "both/init.luau"} {
+			seedFile(g, file, "lua")
+		}
+		g.AddNode(&graph.Node{ID: "main.lua::f", Kind: graph.KindFunction, Name: "f", FilePath: "main.lua", Language: "lua"})
+		g.AddNode(&graph.Node{ID: "own.lua::M.run", Kind: graph.KindMethod, Name: "run", FilePath: "own.lua", Language: "lua", Meta: map[string]any{"receiver": "M"}})
+		e := &graph.Edge{From: "main.lua::f", To: "unresolved::*.run", Kind: graph.EdgeCalls, FilePath: "main.lua", Line: 1, Meta: map[string]any{graph.LuaModuleMeta: module}}
+		g.AddEdge(e)
+		New(g).ResolveAll()
+		if want == "" {
+			assert.True(t, graph.IsUnresolvedTarget(e.To), "%s: %s", module, e.To)
+		} else {
+			assert.Equal(t, want, e.To, module)
+		}
+	}
 }

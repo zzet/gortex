@@ -287,6 +287,44 @@ func TestOutEdgePathsFromAppliesTheStructuralReadFilter(t *testing.T) {
 	}
 }
 
+func TestVisibleEdgeSourcesRespectGenerationAndDroppedRows(t *testing.T) {
+	s, _ := openTempStore(t)
+	writeEndpointFixture(t, s)
+	writeTextEdges(t, s.writerDB)
+	for i, target := range []string{"good.go::Type", "bad.go::F#local:local", "bad.go::F#param:param"} {
+		_, err := s.writerDB.Exec(`INSERT INTO edges_text(view_gen,from_id,to_id,kind,file_path,line) VALUES(3,?,?,?,?,?)`, fmt.Sprintf("orphan%d", i), target, string(graph.EdgeImplements), "", 900+i)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Unmapped sources, targets and file keys are all hidden by AllEdges.
+	_, err := s.writerDB.Exec(`INSERT INTO edges(view_gen,from_key,to_key,file_key,kind,line)
+ SELECT 3,90000000,to_key,file_key,kind,1001 FROM edges WHERE view_gen=0 AND line=1
+ UNION ALL SELECT 3,from_key,90000000,file_key,kind,1002 FROM edges WHERE view_gen=0 AND line=2
+ UNION ALL SELECT 3,from_key,to_key,90000000,kind,1003 FROM edges WHERE view_gen=0 AND line=3`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gen := range endpointFixtureGenerations {
+		h := s.AtGeneration(gen)
+		rows := h.AllEdges()
+		want, got := map[string]int{}, map[string]int{}
+		for _, e := range rows {
+			want[e.From] = 1
+		}
+		n, err := h.VisitVisibleEdgeSources(func(id string) { got[id]++ })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != len(rows) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("generation %d: %d edges from %v, want %d from %v", gen, n, got, len(rows), want)
+		}
+		if (gen == 3) != (got["orphan0"] == 1) || got["orphan1"] != 0 || got["orphan2"] != 0 {
+			t.Fatalf("generation %d: wrong orphan sources: %v", gen, got)
+		}
+	}
+}
+
 // TestEdgeEndpointProjectionPlanLock locks every endpoint projection to its
 // index seek on a derived generation handle and on the base, under no
 // statistics (a freshly published generation), the production statistics of
@@ -333,6 +371,13 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 		namesArgs := append(append([]any(nil), ids...), generation)
 		pathsArgs := append([]any{generation}, ids...)
 		return []lockedQuery{
+			{
+				name:   "visible_sources",
+				query:  visibleEdgeSourcesSQL,
+				args:   []any{generation},
+				want:   "edges_by_from_line_kind (view_gen=?)",
+				forbid: []string{"USE TEMP B-TREE"},
+			},
 			{
 				name:   "recorded_at",
 				query:  edgeEndpointsRecordedAtPrefix + inPlaceholders(len(paths)) + recordedAtSuffix,

@@ -520,7 +520,7 @@ type Resolver struct {
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
-	neluaByBase          map[string][]graph.FileNodeIdentity
+	luaByBase            map[string][]graph.FileNodeIdentity
 	buildPendingDirIndex func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
@@ -3364,17 +3364,9 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 		return resolveError(err)
 	}
 
-	// Lua / Luau `require(...)` binding. Same settle window as the relative
-	// imports above; resolveRelativeImports never touches Lua, so this lands
-	// the Lua module/instance requires onto their indexed file nodes.
-	r.resolveLuaRequires()
-	if tailWriteRefused {
-		total.WriteRefused = true
-		return resolveError(fmt.Errorf("%w: lua requires", ErrReindexWriteRefused))
-	}
 	// Godot `res://` binding — scene `[ext_resource]` references and
-	// GDScript `preload(...)`. Same settle window and the same path-suffix
-	// net as the Lua requires above.
+	// GDScript `preload(...)`. Same settle window as the relative imports
+	// above, and the same kind of path-suffix net as Lua requires have.
 	r.resolveGodotResPaths()
 	ld2 := time.Now()
 	if tailWriteRefused {
@@ -3666,13 +3658,13 @@ func (r *Resolver) scopedFiles() []string {
 //   - lastDirIndex keys on the last path component of that directory
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
-	r.neluaByBase = nil
+	r.luaByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.pythonInitMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
-		r.indexNeluaModule(file)
+		r.indexLuaModule(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -3692,7 +3684,7 @@ func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
 	r.pythonInitMemo = nil
-	r.neluaByBase = nil
+	r.luaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
 }
@@ -6528,21 +6520,23 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Unresolved++
 		return
 	}
-	if isNeluaRequire(e) {
-		// Resolve before the call guard builds its import closure, including
-		// on incremental saves where no whole-graph Lua pass runs.
+	if nelua := isNeluaRequire(e); nelua || isLuaRequireEdge(e) {
+		// Resolve before the call guard builds its import closure, on a save
+		// and on a whole index alike.
 		r.ensurePendingDirIndex()
-		if target := r.resolveNeluaRequire(e.From, r.callerRepoPrefix(e), importPath); target != "" {
+		repo := r.callerRepoPrefix(e)
+		var target string
+		if nelua {
+			target = r.resolveNeluaRequire(e.From, repo, importPath)
+		} else {
+			target = r.resolveLuaRequire(e, repo, importPath)
+		}
+		if target != "" {
 			e.To, e.Origin = target, graph.OriginASTResolved
 			stats.Resolved++
 		} else {
 			stats.Unresolved++
 		}
-		return
-	}
-	if isLuaRequireEdge(e) {
-		// resolveLuaRequires owns this one; see the note on the helper.
-		stats.Unresolved++
 		return
 	}
 	callerRepo := r.callerRepoPrefix(e)
@@ -7889,6 +7883,9 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
+	if r.resolveLuaModuleCall(e, methodName, stats) {
+		return
+	}
 	if pythonBuiltinReceiverCall(e) {
 		if !r.applyBuiltinIfKnown(e, methodName, stats) {
 			stats.Unresolved++
@@ -7956,6 +7953,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		return
 	}
 	if r.resolveKotlinImport(e, rawCandidates, stats) {
+		return
+	}
+
+	if r.resolveCppTemporaryCall(e, rawCandidates, stats) {
 		return
 	}
 

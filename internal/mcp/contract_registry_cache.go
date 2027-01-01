@@ -20,12 +20,13 @@ type contractRegistryCacheEntry struct {
 	key      contractRegistryCacheKey
 	identity graphview.ContractRegistryIdentity
 	registry *contracts.Registry
+	sources  graphview.ContractRegistrySources
 }
 
 // contractRegistryCache reuses a repository registry loaded through a bound
-// contract analysis across requests, only while every projection input keeps
-// the identity it had around the load. A view without such an identity always
-// loads. Cached registries are read-only: loadRegistry copies their records
+// contract analysis across requests, only for the same payload. A core write
+// requires checking its owner sources again. Unidentified views always load.
+// Cached registries are read-only: loadRegistry copies their records
 // into the request's own registry, but each copy shares its record's Meta map
 // with the cached registry and with every other request served from it, so
 // consumers must never write record Meta (only the indexer mutates contract
@@ -54,48 +55,67 @@ func (c *contractRegistryCache) loadRepo(ctx context.Context, view *graphview.Co
 	key := contractRegistryCacheKey{repo: repo, checkout: view.Attachment.CheckoutID}
 	before, known := view.RegistryIdentity(ctx)
 	if known {
-		if registry, hit := c.lookup(key, before); hit {
-			return registry, nil
+		if prior, hit := c.lookup(key); hit {
+			if prior.identity.Equal(before) {
+				return prior.registry, nil
+			}
+			current, err := prior.sources.Recheck(ctx, view, prior.identity, before)
+			if err != nil {
+				return nil, err
+			}
+			if current {
+				prior.identity = before
+				c.store(prior)
+				return prior.registry, nil
+			}
 		}
 	}
-	registry, err := load(ctx, view.RegistryReader, opts)
+	// Only the full loader needs an escaping record of the source reads.
+	entry := contractRegistryCacheEntry{key: key, identity: before}
+	reader := view.RegistryReader
+	if known {
+		reader = view.RecordRegistrySources(&entry.sources)
+	}
+	registry, err := load(ctx, reader, opts)
 	if err != nil || !known {
 		return registry, err
 	}
 	// A write committed during the load moves a clock; that result stays
 	// request-local.
 	if after, ok := view.RegistryIdentity(ctx); ok && after.Equal(before) {
-		c.store(key, before, registry)
+		entry.registry = registry
+		c.store(entry)
 	}
 	return registry, nil
 }
 
-func (c *contractRegistryCache) lookup(key contractRegistryCacheKey, identity graphview.ContractRegistryIdentity) (*contracts.Registry, bool) {
+func (c *contractRegistryCache) lookup(key contractRegistryCacheKey) (contractRegistryCacheEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, entry := range c.entries {
 		if entry.key != key {
 			continue
 		}
-		if !entry.identity.Equal(identity) {
-			return nil, false
-		}
 		copy(c.entries[1:i+1], c.entries[:i])
 		c.entries[0] = entry
-		return entry.registry, true
+		return entry, true
 	}
-	return nil, false
+	return contractRegistryCacheEntry{}, false
 }
 
-func (c *contractRegistryCache) store(key contractRegistryCacheKey, identity graphview.ContractRegistryIdentity, registry *contracts.Registry) {
+func (c *contractRegistryCache) store(entry contractRegistryCacheEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entries := make([]contractRegistryCacheEntry, 0, min(len(c.entries)+1, contractRegistryCacheSlots))
-	entries = append(entries, contractRegistryCacheEntry{key: key, identity: identity, registry: registry})
-	for _, entry := range c.entries {
-		if entry.key != key && len(entries) < contractRegistryCacheSlots {
-			entries = append(entries, entry)
+	for i := range c.entries {
+		if c.entries[i].key == entry.key {
+			copy(c.entries[1:i+1], c.entries[:i])
+			c.entries[0] = entry
+			return
 		}
 	}
-	c.entries = entries
+	if len(c.entries) < contractRegistryCacheSlots {
+		c.entries = append(c.entries, contractRegistryCacheEntry{})
+	}
+	copy(c.entries[1:], c.entries)
+	c.entries[0] = entry
 }

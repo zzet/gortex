@@ -1864,6 +1864,13 @@ func demotableNow(
 
 // --- reload -------------------------------------------------------------
 
+// ReloadError describes one repository-scoped failure from ApplyReload.
+type ReloadError struct {
+	Repo    string `json:"repo,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Message string `json:"message"`
+}
+
 // ReloadResult counts what one configuration reload did.
 type ReloadResult struct {
 	Added int
@@ -1879,6 +1886,10 @@ type ReloadResult struct {
 	// Errors lists registration, owner-transfer, catalog-read and retirement
 	// failures that did not abort the reload.
 	Errors []string
+	// ErrorDetails carries structured repository identifiers alongside newly
+	// returned reload errors so callers do not have to parse names out of
+	// message text.
+	ErrorDetails []ReloadError
 }
 
 // ApplyReload brings the tracked set in line with the configuration file.
@@ -1922,8 +1933,17 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		return out, migrationErr
 	}
 	var reloadErrs []error
+	var reloadDetails []ReloadError
+	addReloadErr := func(repo, path string, err error) {
+		reloadErrs = append(reloadErrs, err)
+		reloadDetails = append(reloadDetails, ReloadError{
+			Repo:    repo,
+			Path:    path,
+			Message: err.Error(),
+		})
+	}
 	if migrationErr != nil {
-		reloadErrs = append(reloadErrs, migrationErr)
+		addReloadErr("", "", migrationErr)
 	}
 	pending := make(map[string]bool, len(wanted))
 	for prefix := range wanted {
@@ -1965,7 +1985,11 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			wanted[res.Prefix] = true
 		}
 		if err = errors.Join(err, res.CatalogErr); err != nil {
-			reloadErrs = append(reloadErrs, err)
+			repoID := res.Prefix
+			if repoID == "" {
+				repoID = config.ResolvePrefix(entry)
+			}
+			addReloadErr(repoID, abs, err)
 			l.logger.Warn("reload: track failed",
 				zap.String("path", entry.Path), zap.Error(err))
 			continue
@@ -1994,7 +2018,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		// after reload is not a removal request, so do not mint a retirement.
 		checkout, err := l.checkoutForPrefix(ctx, prefix)
 		if err != nil {
-			reloadErrs = append(reloadErrs, fmt.Errorf("read checkout of %s: %w", prefix, err))
+			addReloadErr(prefix, "", fmt.Errorf("read checkout of %s: %w", prefix, err))
 			l.logger.Warn("reload: read checkout failed",
 				zap.String("prefix", prefix), zap.Error(err))
 			continue
@@ -2002,7 +2026,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		if checkout != nil {
 			intents, err := l.catalog.ListTrackingIntents(ctx, checkout.CheckoutID)
 			if err != nil {
-				reloadErrs = append(reloadErrs, fmt.Errorf("read tracking intents of %s: %w", prefix, err))
+				addReloadErr(prefix, "", fmt.Errorf("read tracking intents of %s: %w", prefix, err))
 				l.logger.Warn("reload: read tracking intents failed",
 					zap.String("prefix", prefix), zap.Error(err))
 				continue
@@ -2022,7 +2046,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			continue
 		}
 		if err != nil {
-			reloadErrs = append(reloadErrs, fmt.Errorf("retire %s: %w", prefix, err))
+			addReloadErr(prefix, "", fmt.Errorf("retire %s: %w", prefix, err))
 			l.logger.Warn("reload: retire failed",
 				zap.String("prefix", prefix), zap.Error(err))
 			continue
@@ -2042,6 +2066,9 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 	}
 	for _, err := range reloadErrs {
 		out.Errors = append(out.Errors, err.Error())
+	}
+	if len(reloadDetails) > 0 {
+		out.ErrorDetails = reloadDetails
 	}
 	return out, nil
 }

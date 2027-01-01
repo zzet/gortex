@@ -253,7 +253,8 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 					continue
 				}
 				target := nodesByID[edge.To]
-				namedDeleted := edgeNamesDeletedType(edge, target, deletedTypes, fieldTypes)
+				// A deleted Lua module can have passed on the function of a file that stays.
+				namedDeleted := edgeNamesDeletedType(edge, target, deletedTypes, fieldTypes) || edge.Meta[graph.LuaModuleMeta] != nil
 				if namedDeleted {
 					recordDeletedReuseKeys(poisoned[abs], edge, target)
 				}

@@ -122,6 +122,7 @@ type CrossRepoResolver struct {
 	declaredTypes     sync.Map // repository + "\x00" + name -> bool, see declaresType
 	dirIndex          map[string][]graph.FileNodeIdentity
 	lastDirIndex      map[string][]graph.FileNodeIdentity
+	luaByBase         map[string][]graph.FileNodeIdentity
 	// reachableReposByFile maps a caller file's ID to the set of repo
 	// prefixes that file imports (derived from resolved EdgeImports
 	// edges). It is the import-reachability evidence gate: a name-only
@@ -1552,7 +1553,9 @@ func (cr *CrossRepoResolver) buildDirIndexes() {
 	}
 	cr.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	cr.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
+	cr.luaByBase = nil
 	for file := range graph.FileNodeIdentitiesSeq(cr.graph, nil) {
+		addLuaModule(&cr.luaByBase, file)
 		dir := filePathDir(file.FilePath)
 		cr.dirIndex[dir] = append(cr.dirIndex[dir], file)
 		last := lastPathComponent(dir)
@@ -1615,6 +1618,7 @@ func (cr *CrossRepoResolver) lookupDepModule(callerRepo, importPath string) stri
 func (cr *CrossRepoResolver) clearDirIndexes() {
 	cr.dirIndex = nil
 	cr.lastDirIndex = nil
+	cr.luaByBase = nil
 }
 
 // buildReachableReposIndex walks every resolved EdgeImports edge and
@@ -2652,7 +2656,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	callerRepo := cr.callerRepoPrefix(e)
 	if qualifier := scopeMetaString(e.Meta, MetaScopeQualifier); qualifier != "" {
 		// The per-repo pass compared the candidates of the caller's repo already.
-		scope := cppScopeOfCall(e)
+		scope := cppScopeOfCall(e, MetaScopeQualifier)
 		candidates = selectNodes(candidates, func(c *graph.Node) bool { return c.RepoPrefix != callerRepo && !scope.dependent })
 		if fits, _ := scope.namespaceMembers(candidates); len(fits) > 0 {
 			candidates = fits
@@ -3088,7 +3092,30 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	// invisible namespace, a shape-conflicted overload) with no
 	// confidence and no origin. The exact-receiver tiers above remain
 	// available to C#.
+	//
+	// A Lua call through a required module stays in its repository, as a require
+	// does. If the module is a library, resolveLuaModuleCall left the call open.
+	// One of the repository can pass on the function of another file, so there the
+	// one declaration of the name is bound: a method or, if the repository has none
+	// of the name, a function. Methods that compete leave the call open.
 	if cr.csharpVerdictCaller(e) {
+		stats.Unresolved++
+		return
+	}
+	if spec, _ := e.Meta[graph.LuaModuleMeta].(string); spec != "" {
+		if cr.luaModuleMayBeOwn(e, spec) {
+			kind, repo := graph.KindFunction, cr.callerRepoPrefix(e)
+			if slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+				return c.Kind == graph.KindMethod && c.RepoPrefix == repo
+			}) {
+				kind = graph.KindMethod
+			}
+			if only := cr.onlyOwnDeclaration(e, candidates, true, kind); only != "" {
+				e.To = only
+				stats.Resolved++
+				return
+			}
+		}
 		stats.Unresolved++
 		return
 	}

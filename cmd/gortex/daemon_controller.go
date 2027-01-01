@@ -812,6 +812,9 @@ func (c *realController) Reload(ctx context.Context) (json.RawMessage, error) {
 	if len(result.Errors) > 0 {
 		out["errors"] = result.Errors
 	}
+	if len(result.ErrorDetails) > 0 {
+		out["error_details"] = result.ErrorDetails
+	}
 	return json.Marshal(out)
 }
 

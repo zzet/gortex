@@ -11,17 +11,23 @@ func isNeluaRequire(e *graph.Edge) bool {
 	return strings.HasSuffix(e.FilePath, ".nelua") || e.Meta["nelua_require"] == true
 }
 
-// Collect just the Nelua files during the existing directory scan. The
-// buckets are read-only while ResolveAll workers are running.
-func (r *Resolver) indexNeluaModule(file graph.FileNodeIdentity) {
-	if file.Language != "nelua" {
+// Collect just the Lua, Luau and Nelua files during the existing directory scan.
+// The buckets are read-only while ResolveAll workers are running.
+func (r *Resolver) indexLuaModule(file graph.FileNodeIdentity) {
+	addLuaModule(&r.luaByBase, file)
+}
+
+func addLuaModule(byBase *map[string][]graph.FileNodeIdentity, file graph.FileNodeIdentity) {
+	switch file.Language {
+	case "lua", "luau", "nelua":
+	default:
 		return
 	}
-	if r.neluaByBase == nil {
-		r.neluaByBase = make(map[string][]graph.FileNodeIdentity)
+	if *byBase == nil {
+		*byBase = make(map[string][]graph.FileNodeIdentity)
 	}
 	base := path.Base(file.FilePath)
-	r.neluaByBase[base] = append(r.neluaByBase[base], file)
+	(*byBase)[base] = append((*byBase)[base], file)
 }
 
 // Resolve ?.nelua and ?/init.nelua within the importing repository. A
@@ -59,7 +65,7 @@ func (r *Resolver) resolveNeluaRequire(from, repo, spec string) string {
 	}
 	candidates := []string{mod + ".nelua", mod + "/init.nelua"}
 	for _, candidate := range candidates {
-		for _, file := range r.neluaByBase[path.Base(candidate)] {
+		for _, file := range r.luaByBase[path.Base(candidate)] {
 			if file.RepoPrefix == repo && file.FilePath == prefix+candidate {
 				return file.ID
 			}
@@ -73,7 +79,7 @@ func (r *Resolver) resolveNeluaRequire(from, repo, spec string) string {
 	var root, match string
 	for _, candidate := range candidates {
 		suffix := "/" + candidate
-		for _, file := range r.neluaByBase[path.Base(candidate)] {
+		for _, file := range r.luaByBase[path.Base(candidate)] {
 			if file.RepoPrefix != repo {
 				continue
 			}

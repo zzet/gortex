@@ -43,6 +43,11 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 			if e.Meta[graph.JSPendingBindingMeta] != nil || e.Meta[graph.JSBindingModuleMeta] != nil || jsCallHasScopeEvidence(e) {
 				continue
 			}
+			// The shape of a require has no module name, so an open one would
+			// hold back every other require of the file.
+			if e.Kind == graph.EdgeImports && (isNeluaRequire(e) || isLuaRequireEdge(e)) {
+				continue
+			}
 			skip[r.edgeShape(e)] = struct{}{}
 			if !terminalOverflow && edgeTerminalFlag(e) && e.FilePath != "" && e.Line > 0 {
 				if r.incrementalTerminals == nil {
@@ -108,6 +113,9 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 		if attr, _ := e.Meta["py_import_attr"].(bool); attr {
 			recv += "\x1fattr"
 		}
+	}
+	if module, _ := e.Meta[graph.LuaModuleMeta].(string); module != "" {
+		recv += "\x1flua:" + module
 	}
 	return e.From + "\x1f" + string(e.Kind) + "\x1f" + recv + "\x1f" + name
 }

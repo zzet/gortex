@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -316,6 +317,71 @@ func TestWatcher_SymbolChangeCallback_Delete(t *testing.T) {
 	// Old symbols should have entries, new should be nil (deleted).
 	assert.NotEmpty(t, call.oldSymbols, "callback=%+v", call)
 	assert.Nil(t, call.newSymbols)
+}
+
+func TestWatcher_RenameOnlyEvictsMissingFile(t *testing.T) {
+	for _, phase := range []string{"live", "startup"} {
+		t.Run(phase, func(t *testing.T) {
+			root := canonicalTempRoot(t)
+			path := filepath.Join(root, "old.go")
+			writeTestFile(t, path, "package example\nfunc BeforeRename() {}\n")
+			w := newBarrierTestWatcher(t, root, config.WatchConfig{DebounceMs: 1})
+			w.degradedNoFsnotify = true
+			t.Cleanup(func() { require.NoError(t, w.Stop()); w.indexer.Close() })
+			require.NotEmpty(t, w.indexer.graph.FindNodesByName("BeforeRename"))
+
+			require.NoError(t, os.Remove(path))
+			event := fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{fswatcher.EventRename}}
+			if phase == "startup" {
+				require.NoError(t, w.reconcileInitialReplayEvents(map[string]fswatcher.WatchEvent{path: event}))
+			} else {
+				w.handleEvent(event)
+				w.asyncWork.Wait()
+			}
+			require.Empty(t, w.indexer.graph.FindNodesByName("BeforeRename"))
+		})
+	}
+}
+
+func TestWatcher_DirScanRegistrationGap(t *testing.T) {
+	for _, phase := range []string{"live", "startup"} {
+		for _, tc := range []struct {
+			name                 string
+			types                []fswatcher.EventType
+			failedWalk, discover bool
+		}{
+			{"moved-in", []fswatcher.EventType{fswatcher.EventRename, fswatcher.EventCreate}, false, true},
+			{"rename-only", []fswatcher.EventType{fswatcher.EventRename}, false, true},
+			{"access-restored", []fswatcher.EventType{fswatcher.EventChmod}, true, runtime.GOOS == "linux"},
+			{"metadata-only", []fswatcher.EventType{fswatcher.EventChmod}, false, false},
+			{"mtime-only", []fswatcher.EventType{fswatcher.EventMod}, false, false},
+		} {
+			t.Run(phase+"/"+tc.name, func(t *testing.T) {
+				root := canonicalTempRoot(t)
+				w := newBarrierTestWatcher(t, root, config.WatchConfig{})
+				w.degradedNoFsnotify = true
+				t.Cleanup(func() { require.NoError(t, w.Stop()); w.indexer.Close() })
+				child := filepath.Join(root, "child")
+				require.NoError(t, os.Mkdir(child, 0755))
+				if tc.failedWalk {
+					w.indexer.noteIndexFailure(child, os.ErrPermission, true)
+				}
+				// No event was delivered for the file inside the directory.
+				writeTestFile(t, filepath.Join(child, "added.go"), "package child\nfunc Added() {}\n")
+				event := fswatcher.WatchEvent{Path: child, Types: tc.types}
+				if phase == "startup" {
+					require.NoError(t, w.reconcileInitialReplayEvents(map[string]fswatcher.WatchEvent{child: event}))
+				} else {
+					w.handleEvent(event)
+					w.asyncWork.Wait()
+				}
+				require.Equal(t, tc.discover, len(w.indexer.graph.FindNodesByName("Added")) > 0)
+				if tc.failedWalk && tc.discover {
+					require.False(t, w.indexer.hasFileIndexFailure(child), "a recovered directory should not be rescanned at every chmod")
+				}
+			})
+		}
+	}
 }
 
 func TestWatcher_DirScanDeleteOverlapPublishesPrimaryOnce(t *testing.T) {

@@ -333,6 +333,7 @@ type reparsePendingEnrichmentBatch struct {
 	// which reads no file again: the Python re-export park, whose files only
 	// a pass reads again, is left out of it (python_reexport_dependents.go).
 	readsNoFiles bool
+	manifests    map[string]*manifestSave
 	// overtaken and bodyOvertaken serve a point attempt whose file changed
 	// again before its version check (incrementalPathMode.overtaken).
 	overtaken     func() bool
@@ -350,6 +351,7 @@ type reparsePendingEnrichmentBatch struct {
 
 	pointPublicationTarget    string
 	pointPublicationCommitted bool
+	reconcilePublication      *reconcilePublication
 
 	pointPreparation   *watcherPointPreparation
 	publication        *PublicationStamps // optional local canonical attempt; never a live record

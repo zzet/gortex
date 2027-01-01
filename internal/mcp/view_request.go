@@ -111,6 +111,8 @@ type requestView struct {
 	// same as it did when the base corpus was read unnarrowed. routed() alone
 	// cannot tell the two apart, because it is reader-presence.
 	baseNarrowed bool
+	// Non-nil only while proving a strict read of the live dedicated corpus.
+	dedicatedRead *dedicatedRelationRead
 	// kind is the shape of view for the routing counters, stated by the
 	// producer rather than inferred from which fields happen to be set.
 	// Reader-presence used to stand in for "a checkout answered", and the
@@ -439,7 +441,7 @@ func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
 	base := "Dedicated graph identifier. Reads its indexed graph."
 	if freshness != nil {
 		description += " Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness."
-		base += " Omit require_fresh and wait_deadline to accept the indexed graph. Strict working-copy freshness is unavailable for committed bases."
+		base += " Omit require_fresh and wait_deadline to accept the indexed graph. On a watched dedicated checkout, impact and symbol relation reads can require both freshness and exactness."
 	}
 	return map[string]any{
 		"type":        "object",
@@ -581,6 +583,7 @@ func liftViewFreshnessArgs(req *mcp.CallToolRequest, view any) error {
 // use, so a spelling alias cannot accidentally widen grace access.
 type requestViewPolicy struct {
 	allowGraceBaseFallback bool
+	strictRelations        bool
 	// freshness is what the caller asked about the freshness of the answer:
 	// require_exact, require_fresh and wait_deadline. It is parsed by the
 	// middleware before parameter reconciliation runs and handed in here, so
@@ -862,6 +865,9 @@ func (s *Server) settleRequestFreshness(
 		outcome.reason = notWaitable
 		if selectErr != nil {
 			return view, selectErr
+		}
+		if policy.strictRelations && notWaitable == freshReasonCommittedBaseAdvance {
+			return s.settleDedicatedRelations(ctx, selector, view, started, deadline)
 		}
 		if policy.freshness.requireExact {
 			view.close()
@@ -2948,13 +2954,12 @@ func viewRiderFields(view *requestView) map[string]any {
 	if view.baseCorpusChanged() {
 		fields["base_changed"] = true
 	}
-	// What a require_fresh wait actually did. Emitted only for a request that
-	// asked, and never as a claim: fresh is true exactly when the checkout
-	// coordinator reported a route that describes the working copy it sampled,
-	// and false carries the reason — including
-	// committed_base_advance_unimplemented for a view that reads a committed
-	// base, whose on-demand advancement is not built yet.
+	// A dedicated read has no route epoch: its evidence is the accepted
+	// relation tier of the canonical reader, validated after the walk.
 	if outcome := view.freshnessOutcome(); outcome != nil {
+		if view.dedicatedRead != nil && outcome.fresh {
+			relationFreshness{scope: "relations", state: "fresh"}.apply(fields)
+		}
 		fields["fresh"] = outcome.fresh
 		fields["waited_ms"] = outcome.waited.Milliseconds()
 		if !outcome.deadline.IsZero() {

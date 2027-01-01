@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -139,12 +140,30 @@ func TestRustAsyncChainDirectAndBound(t *testing.T) {
 	for _, caller := range []string{
 		"negative_pure_sync", "negative_wrong_order", "negative_missing_unwrap",
 		"negative_try_on_bare", "negative_async_intermediate",
-		"negative_shadowed_bound", "negative_unknown_base",
+		"negative_unknown_base",
 	} {
 		require.False(t, rustAsyncHasCall(g, file+"::"+caller, load), caller+" must not bind to Store.load")
 		require.False(t, rustAsyncHasCall(g, file+"::"+caller, file+"::Other.load"), caller+" must not bind to the decoy Other.load")
 		require.False(t, rustAsyncHasCall(g, file+"::"+caller, bookLoad), caller+" must not bind to Book.load")
 	}
+	// The typed closure parameter proves only the inner call's owner. The
+	// later call on the shadowed async binding must not inherit that type.
+	shadowed := file + "::negative_shadowed_bound"
+	closureLine := strings.Count(strings.SplitN(rustAsyncStoreFixture, "let f = |s: Other| s.load();", 2)[0], "\n") + 1
+	var closureCalls int
+	for _, edge := range g.GetOutEdges(shadowed) {
+		if edge.Kind != graph.EdgeCalls {
+			continue
+		}
+		if edge.To == file+"::Other.load" {
+			require.Equal(t, closureLine, edge.Line)
+			require.Equal(t, graph.OriginASTResolved, edge.Origin)
+			closureCalls++
+		}
+	}
+	require.Equal(t, 1, closureCalls)
+	require.False(t, rustAsyncHasCall(g, shadowed, load))
+	require.False(t, rustAsyncHasCall(g, shadowed, bookLoad))
 	require.False(t, rustAsyncHasCall(g, file+"::FactoryTrait.run_it", load),
 		"an awaited trait Self return cannot prove a concrete owner")
 }
