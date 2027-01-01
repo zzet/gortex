@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -77,6 +78,107 @@ func TestImportedParentWithDuplicateName(t *testing.T) {
 			check(t, view.Reader, first(tc.path))
 			check(t, kindParityClean(t, "imported-parent", f.worktree, builderIndex), first(tc.path))
 			check(t, f.store, tc.path)
+		})
+	}
+}
+
+// Bare Go hierarchy references must prefer the caller's package, even
+// when an ordinary package and an external test package share a directory.
+func TestGoExternalTestPackageEmbeddedHierarchy(t *testing.T) {
+	const app = "package gopkg\ntype Base struct{}\nfunc (Base) Run() {}\ntype BaseIface interface { Run() }\n"
+	const definitions = "type Base struct{}\nfunc (Base) Run() {}\ntype BaseIface interface { Run() }\n"
+	const child = "type Top struct { Base }\nfunc (Top) Run() {}\ntype Local Base\ntype LocalIface interface { BaseIface }\ntype Qualified gopkg.Base\ntype QualifiedEmbed struct { gopkg.Base }\n"
+	for _, sameFile := range []bool{true, false} {
+		name := "cross_file"
+		parentFile := "gopkg/base_test.go"
+		tree := map[string]string{
+			"go.mod":            "module example.org/m\n\ngo 1.23\n",
+			"gopkg/app.go":      app,
+			"gopkg/top_test.go": "package gopkg_test\nimport \"example.org/m/gopkg\"\n",
+		}
+		if sameFile {
+			name = "same_file"
+			parentFile = "gopkg/top_test.go"
+			tree["gopkg/top_test.go"] += definitions
+		} else {
+			tree[parentFile] = "package gopkg_test\n" + definitions
+		}
+		tree["gopkg/top_test.go"] += child
+		t.Run(name, func(t *testing.T) {
+			r := newLinkRepo(t, tree)
+			parent := "repo/" + parentFile + "::Base"
+			appParent := "repo/gopkg/app.go::Base"
+			const topFile = "repo/gopkg/top_test.go::"
+			check := func(topParent, localParent, interfaceParent string) {
+				t.Helper()
+				for _, pair := range []struct {
+					kind     graph.EdgeKind
+					from, to string
+				}{
+					{graph.EdgeComposes, topFile + "Top", topParent},
+					{graph.EdgeOverrides, topFile + "Top.Run", topParent + ".Run"},
+					{graph.EdgeExtends, topFile + "Local", localParent},
+					{graph.EdgeComposes, topFile + "LocalIface", interfaceParent},
+					{graph.EdgeExtends, topFile + "Qualified", appParent},
+					{graph.EdgeComposes, topFile + "QualifiedEmbed", appParent},
+				} {
+					var targets []string
+					for _, e := range r.store.GetOutEdgesByNodeIDs([]string{pair.from})[pair.from] {
+						if e.Kind == pair.kind {
+							targets = append(targets, e.To)
+						}
+					}
+					require.Equalf(t, []string{pair.to}, targets, "%s %s", pair.from, pair.kind)
+				}
+			}
+			interfaceParent := "repo/" + parentFile + "::BaseIface"
+			check(parent, parent, interfaceParent)
+			qualified := strings.NewReplacer(
+				"type Top struct { Base }", "type Top struct { gopkg.Base }",
+				"type Local Base", "type Local gopkg.Base",
+				"type LocalIface interface { BaseIface }", "type LocalIface interface { gopkg.BaseIface }",
+			).Replace(tree["gopkg/top_test.go"])
+			r.save(map[string]string{"gopkg/top_test.go": qualified})
+			check(appParent, appParent, "repo/gopkg/app.go::BaseIface")
+			r.save(map[string]string{"gopkg/top_test.go": tree["gopkg/top_test.go"]})
+			check(parent, parent, interfaceParent)
+			if sameFile {
+				return
+			}
+			targets := func(from string, kind graph.EdgeKind) []string {
+				t.Helper()
+				var got []string
+				for _, e := range r.store.GetOutEdgesByNodeIDs([]string{from})[from] {
+					if e.Kind == kind {
+						got = append(got, e.To)
+					}
+				}
+				return got
+			}
+			r.save(map[string]string{parentFile: ""})
+			for _, pair := range []struct {
+				from string
+				kind graph.EdgeKind
+				to   []string
+			}{
+				{topFile + "Top", graph.EdgeComposes, []string{"unresolved::Base"}},
+				{topFile + "Top.Run", graph.EdgeOverrides, nil},
+				{topFile + "Local", graph.EdgeExtends, []string{"unresolved::Base"}},
+				{topFile + "LocalIface", graph.EdgeComposes, []string{"unresolved::BaseIface"}},
+				{topFile + "Qualified", graph.EdgeExtends, []string{appParent}},
+				{topFile + "QualifiedEmbed", graph.EdgeComposes, []string{appParent}},
+			} {
+				require.Equalf(t, pair.to, targets(pair.from, pair.kind), "absent parent: %s %s", pair.from, pair.kind)
+			}
+			r.save(map[string]string{parentFile: tree[parentFile]})
+			check(parent, parent, interfaceParent)
+			storePath := r.store.Path()
+			require.NoError(t, r.store.Close())
+			reopened, err := store_sqlite.Open(storePath)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			r.store = reopened
+			check(parent, parent, interfaceParent)
 		})
 	}
 }
