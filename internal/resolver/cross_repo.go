@@ -2914,7 +2914,7 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	}
 	if goImport != nil {
 		// See Resolver.resolveImport: the module path decides before the name.
-		if file, ok := goImport.file(cr.dirIndex, callerWS, cr.crossWorkspaceLookup); ok {
+		if file, ok := goImport.file(func(dir string) []graph.FileNodeIdentity { return cr.dirIndex[dir] }, callerWS, cr.crossWorkspaceLookup); ok {
 			crossRepoAll = []graph.FileNodeIdentity{file}
 		}
 	}

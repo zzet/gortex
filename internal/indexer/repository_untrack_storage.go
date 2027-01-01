@@ -10,7 +10,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/zzet/gortex/internal/resolver"
 )
 
 // repositoryPayloadSQLite keeps the checked projections and atomic writes on
@@ -151,12 +150,27 @@ func (r *repositoryUntrackRestubs) ReindexEdges(batch []graph.EdgeReindex) {
 		r.batches = append(r.batches, batch)
 		return
 	}
-	if store, ok := r.target.(interface {
+	mover, moves := r.target.(interface {
 		ReindexEdgesApplied([]graph.EdgeReindex) bool
-	}); !ok {
-		r.target.ReindexEdges(batch)
-	} else if !store.ReindexEdgesApplied(batch) {
-		r.err = resolver.ErrReindexWriteRefused
+	})
+	writer, writes := r.target.(interface {
+		AddBatchChecked([]*graph.Node, []*graph.Edge) error
+	})
+	if !moves || !writes {
+		r.err = fmt.Errorf("store %T can't report whether links were parked", r.target)
+		return
+	}
+	if mover.ReindexEdgesApplied(batch) {
+		return
+	}
+	// Another writer held the store for too long. This write waits for it, and the
+	// eviction that follows deletes the rows that still name the target.
+	edges := make([]*graph.Edge, 0, len(batch))
+	for _, moved := range batch {
+		edges = append(edges, moved.Edge)
+	}
+	if err := writer.AddBatchChecked(nil, edges); err != nil {
+		r.err = fmt.Errorf("park references: %w", err)
 	}
 }
 

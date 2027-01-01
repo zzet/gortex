@@ -703,7 +703,7 @@ func (i *goForeignImport) admits(file graph.FileNodeIdentity) bool {
 // a call into the package binds to (goModuleCandidate): the longest module path
 // that has the folder, a primary checkout before a dedicated worktree, and none
 // when two of them are equal.
-func (i *goForeignImport) file(dirs map[string][]graph.FileNodeIdentity, workspace string, lookup CrossWorkspaceDepLookup) (graph.FileNodeIdentity, bool) {
+func (i *goForeignImport) file(filesIn func(dir string) []graph.FileNodeIdentity, workspace string, lookup CrossWorkspaceDepLookup) (graph.FileNodeIdentity, bool) {
 	var none graph.FileNodeIdentity
 	if i.replaced {
 		return none, false
@@ -717,7 +717,7 @@ func (i *goForeignImport) file(dirs map[string][]graph.FileNodeIdentity, workspa
 				continue // the caller's repository has that nested module itself
 			}
 			dir := folder + strings.TrimPrefix(i.importPath, module)
-			files := dirs[dir]
+			files := filesIn(dir)
 			first := slices.IndexFunc(files, func(file graph.FileNodeIdentity) bool {
 				in, _ := goModuleOf(i.modules, file.RepoPrefix, dir)
 				return in == folder && goImportableFile(file.FilePath)
@@ -740,6 +740,21 @@ func (i *goForeignImport) file(dirs map[string][]graph.FileNodeIdentity, workspa
 		}
 	}
 	return none, false
+}
+
+// folders lists the folders file looks into.
+func (i *goForeignImport) folders() []string {
+	if i.replaced {
+		return nil
+	}
+	var folders []string
+	own := i.modules[i.callerRepo]
+	for module := i.paths.longest(i.importPath); module != "" && module != own; module = i.paths.longest(path.Dir(module)) {
+		for _, folder := range i.paths[module] {
+			folders = append(folders, folder+strings.TrimPrefix(i.importPath, module))
+		}
+	}
+	return folders
 }
 
 func goImportableFile(filePath string) bool {
