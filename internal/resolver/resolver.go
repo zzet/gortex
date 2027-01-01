@@ -286,6 +286,11 @@ type ResolveStats struct {
 	// bound to a declaration other than the one they held before the edit.
 	// Their files are not in the edit's own frontier.
 	ReboundFiles map[string]struct{} `json:"-"`
+	// RestoredFiles names the sources of waiting references the incoming leg
+	// bound back to the declaration they previously held (a restub round trip).
+	// ReboundFiles and BoundFiles omit them by contract; semantic Go Use
+	// refresh includes them after a target file is deleted and restored.
+	RestoredFiles map[string]struct{} `json:"-"`
 	// ReboundParentTypes names child types whose declared parent targets
 	// changed: incoming rebinds excluding restub round trips, and changes
 	// compared with a re-parsed file's pre-eviction parent surface.
@@ -5784,11 +5789,18 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			// A binding to the module's file, or to a name outside the
 			// graph, says nothing about the declaration it waits for.
 			declaration := !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) && strings.Contains(edge.To, "::")
-			if !roundTrip && declaration && edge.FilePath != "" {
-				if stats.ReboundFiles == nil {
-					stats.ReboundFiles = make(map[string]struct{})
+			if declaration && edge.FilePath != "" {
+				if roundTrip {
+					if stats.RestoredFiles == nil {
+						stats.RestoredFiles = make(map[string]struct{})
+					}
+					stats.RestoredFiles[edge.FilePath] = struct{}{}
+				} else {
+					if stats.ReboundFiles == nil {
+						stats.ReboundFiles = make(map[string]struct{})
+					}
+					stats.ReboundFiles[edge.FilePath] = struct{}{}
 				}
-				stats.ReboundFiles[edge.FilePath] = struct{}{}
 			}
 			reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
 			jobs = append(jobs, reindexJob{

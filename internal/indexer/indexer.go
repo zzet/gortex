@@ -6612,7 +6612,8 @@ func (idx *Indexer) indexFile(
 			// signature delta so a body-only edit fans out to nothing.
 			affectedStarted := time.Now()
 			markerBatch.recordDropped(idx.reresolveAffectedBy(graphPath, abSnap, result.Nodes))
-			markerBatch.recordResolveStats(idx.rebindIntroducedNamesNow(addedKeys, []string{graphPath}, markerBatch))
+			introducedStats := idx.rebindIntroducedNamesNow(addedKeys, []string{graphPath}, markerBatch)
+			markerBatch.recordResolveStats(introducedStats)
 			affectedDuration = time.Since(affectedStarted)
 
 			// Incremental semantic enrichment for this single file. Mirrors the
@@ -6635,7 +6636,10 @@ func (idx *Indexer) indexFile(
 					reEnriched = true
 				}
 				var reboundPaths []string
-				for _, reboundPath := range reboundGoFiles(idx.reboundFactFiles(resolveStats)) {
+				for _, reboundPath := range appendUniqueSorted(
+					idx.semanticReboundGoFiles(resolveStats),
+					idx.semanticReboundGoFiles(introducedStats)...,
+				) {
 					if reboundPath == graphPath {
 						continue
 					}

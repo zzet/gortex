@@ -139,6 +139,24 @@ func (idx *Indexer) reboundFactFiles(stats *resolver.ResolveStats) []string {
 	return filterSameRepoPaths(idx.repoPrefix, slices.Collect(maps.Keys(stats.ReboundFiles)))
 }
 
+// restoredFactFiles is this repository's files whose waiting references a pass
+// bound back to the declaration they previously held (a restub round trip).
+// ReboundFiles omits them by contract, but semantic Go Use refresh still needs
+// them after a target file is deleted and restored.
+func (idx *Indexer) restoredFactFiles(stats *resolver.ResolveStats) []string {
+	if stats == nil || len(stats.RestoredFiles) == 0 {
+		return nil
+	}
+	return filterSameRepoPaths(idx.repoPrefix, slices.Collect(maps.Keys(stats.RestoredFiles)))
+}
+
+func (idx *Indexer) semanticReboundGoFiles(stats *resolver.ResolveStats) []string {
+	if stats == nil || (len(stats.ReboundFiles) == 0 && len(stats.RestoredFiles) == 0) {
+		return nil
+	}
+	return reboundGoFiles(appendUniqueSorted(idx.reboundFactFiles(stats), idx.restoredFactFiles(stats)...))
+}
+
 // reboundGoFiles returns the Go files among files whose waiting references
 // just rebound to a restored or newly declared target. Those files were not
 // modified themselves, so semantic enrichment would otherwise skip them and

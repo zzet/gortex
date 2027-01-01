@@ -229,6 +229,11 @@ type resolutionCatchupOutcome struct {
 	// refusal before it adds them to factFiles, because the retry sees the
 	// references as bound and must be told whose facts are still to write.
 	rebound []string
+	// restored are the files whose waiting references bound back to the same
+	// declaration they previously held (a restub round trip). They are kept
+	// separate from rebound so dataflow/ref-facts/retry behavior is unchanged,
+	// while semantic Go Use refresh still runs on them.
+	restored []string
 }
 
 // openBookkeepingLap returns the end of the batch's bookkeeping lap, opening
@@ -277,6 +282,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 			stats := resolveFiles(files)
 			batch.retainUncertainParentBindings(files, stats)
 			out.rebound = idx.reboundFactFiles(stats)
+			out.restored = idx.restoredFactFiles(stats)
 			batch.recordResolveStats(stats)
 			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
 				out.refused = true
@@ -292,6 +298,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 				nameStats := idx.resolver.ResolveIncomingForNames(partialNames, []string{idx.repoPrefix})
 				batch.recordResolveStats(nameStats)
 				out.rebound = appendUniqueSorted(out.rebound, idx.reboundFactFiles(nameStats)...)
+				out.restored = appendUniqueSorted(out.restored, idx.restoredFactFiles(nameStats)...)
 				if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 					out.refused = true
 				}
@@ -363,6 +370,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 			out.factFiles = appendUniqueSorted(out.factFiles, rebound...)
 			out.rebound = appendUniqueSorted(out.rebound, rebound...)
 			out.rebound = appendUniqueSorted(out.rebound, idx.reboundFactFiles(stats)...)
+			out.restored = appendUniqueSorted(out.restored, idx.restoredFactFiles(stats)...)
 			record(stats)
 		})
 	}
@@ -1194,7 +1202,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 				if result != nil {
 					semanticTargets = result.DerivedInvalidation.Files
 				}
-				extraRebound := reboundGoFiles(caught.rebound)
+				extraRebound := reboundGoFiles(appendUniqueSorted(appendUniqueSorted(nil, caught.rebound...), caught.restored...))
 				ordinaryTargets := excludeGraphPaths(semanticTargets, extraRebound)
 				if mode.exactPointSemantic {
 					idx.runIncrementalPointSemantic(ordinaryTargets)
@@ -1671,7 +1679,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		}
 		batch.recordResolveStats(stats)
 		if idx != nil {
-			reboundSemanticFiles = appendUniqueSorted(reboundSemanticFiles, reboundGoFiles(idx.reboundFactFiles(stats))...)
+			reboundSemanticFiles = appendUniqueSorted(reboundSemanticFiles, idx.semanticReboundGoFiles(stats)...)
 		}
 		if (stats.WriteRefused || len(stats.DroppedFiles) > 0) && result != nil && result.resolutionErr == nil {
 			result.resolutionErr = resolver.ErrReindexWriteRefused
@@ -1758,7 +1766,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			if len(caught.factFiles) > 0 {
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, caught.factFiles...)
 			}
-			if extra := reboundGoFiles(caught.rebound); len(extra) > 0 {
+			if extra := reboundGoFiles(appendUniqueSorted(appendUniqueSorted(nil, caught.rebound...), caught.restored...)); len(extra) > 0 {
 				reboundSemanticFiles = appendUniqueSorted(reboundSemanticFiles, extra...)
 			}
 		}
