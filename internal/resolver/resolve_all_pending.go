@@ -407,6 +407,9 @@ func (p *resolveAllPassIndexes) ensureDir(prefixes []string) {
 		p.resolver.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 		p.resolver.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	}
+	if p.resolver.foreignFolders == nil {
+		p.resolver.foreignFolders = &foreignFolders{files: make(map[string][]graph.FileNodeIdentity)}
+	}
 	touchedDirs := make(map[string]struct{})
 	touchedLast := make(map[string]struct{})
 	for file := range graph.FileNodeIdentitiesSeq(p.resolver.graph, missing) {

@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"iter"
+	"path"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -449,6 +451,35 @@ func (s *Store) FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[graph.File
 	}
 }
 
+// folderFilesSQL reads one folder from the covering file index: the walk stays
+// in the folder's repository, and '0' is the character after '/'.
+const folderFilesSQL = fileLocationSelect +
+	` AND n.repo_prefix = ?1 AND n.view_gen = ?2 AND n.file_path > ?3 || '/' AND n.file_path < ?3 || '0'` +
+	` AND instr(substr(n.file_path, length(?3) + 2), '/') = 0 LIMIT ?4`
+
+// FileNodeIdentitiesInFolders implements graph.FolderFileIdentitySequencer.
+func (s *Store) FileNodeIdentitiesInFolders(folders []string) iter.Seq[graph.FileNodeIdentity] {
+	return func(yield func(graph.FileNodeIdentity) bool) {
+		for _, folder := range folders {
+			repo, _, _ := strings.Cut(folder, "/")
+			nodes, ok := s.queryFileLocations(folderFilesSQL, repo, s.viewGen, folder)
+			if !ok {
+				for file := range s.FileNodeIdentitiesSeq([]string{repo}) {
+					if path.Dir(file.FilePath) == folder && !yield(file) {
+						return
+					}
+				}
+				continue
+			}
+			for _, n := range nodes {
+				if !yield(graph.FileNodeIdentity{ID: n.ID, FilePath: n.FilePath, RepoPrefix: n.RepoPrefix, WorkspaceID: n.WorkspaceID, Language: n.Language}) {
+					return
+				}
+			}
+		}
+	}
+}
+
 // GetInEdgeIdentitiesByNodeIDs resolves an explicit incoming-adjacency batch
 // without transferring or decoding edge payload, provenance, or metadata.
 func (s *Store) GetInEdgeIdentitiesByNodeIDs(ids []string) map[string][]graph.EdgeIdentity {
@@ -545,6 +576,7 @@ var (
 	_ graph.NamedLanguageNodeSequencer     = (*Store)(nil)
 	_ graph.QualifiedNodeIdentitySequencer = (*Store)(nil)
 	_ graph.FileNodeIdentitySequencer      = (*Store)(nil)
+	_ graph.FolderFileIdentitySequencer    = (*Store)(nil)
 	_ graph.NodePlacementBatchReader       = (*Store)(nil)
 	_ graph.InEdgeIdentityBatchReader      = (*Store)(nil)
 )

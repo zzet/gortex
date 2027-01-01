@@ -43,6 +43,7 @@ func ambiguousCallIndexer(t *testing.T, repos ...config.RepoEntry) (*MultiIndexe
 	reg.Register(languages.NewRazorExtractor())
 	reg.Register(languages.NewKotlinExtractor())
 	reg.Register(languages.NewJavaExtractor())
+	reg.Register(languages.NewTypeScriptExtractor())
 	reg.Register(languages.NewScalaExtractor())
 	reg.Register(languages.NewPythonExtractor())
 	mi := NewMultiIndexer(store, reg, search.NewNull(), manager, zap.NewNop())
@@ -163,9 +164,7 @@ func TestSaveKeepsCrossRepositoryCalls(t *testing.T) {
 		writeFile(t, appFile, appText+"\nfunc Added() {}\n")
 		_, err := mi.IncrementalReindexRepo("app", []string{appFile})
 		require.NoError(t, err)
-		// The import itself loses its link into the other repository here: a
-		// save looks for the imported folder only in the file's own repository.
-		checkCalls(t)
+		check(t)
 	})
 }
 

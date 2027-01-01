@@ -2644,11 +2644,11 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 		stats.Unresolved++
 		return
 	}
-	// A C# simple name the caller's own declaration space binds (local
-	// function, delegate parameter, local) has no in-graph callee; the
+	// A C# or Go simple name the caller's own declaration space binds (local
+	// function, parameter, local) has no in-graph callee; the
 	// per-repo pass left it unresolved on purpose and the name-only tier
 	// below must not overturn that.
-	if csharpLocalShadowed(e) {
+	if localShadowed(e) {
 		stats.Unresolved++
 		return
 	}
@@ -2914,7 +2914,7 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	}
 	if goImport != nil {
 		// See Resolver.resolveImport: the module path decides before the name.
-		if file, ok := goImport.file(cr.dirIndex, callerWS, cr.crossWorkspaceLookup); ok {
+		if file, ok := goImport.file(func(dir string) []graph.FileNodeIdentity { return cr.dirIndex[dir] }, callerWS, cr.crossWorkspaceLookup); ok {
 			crossRepoAll = []graph.FileNodeIdentity{file}
 		}
 	}
@@ -2999,7 +2999,7 @@ func (cr *CrossRepoResolver) typeNear(name string, from *graph.Node) *graph.Node
 }
 
 func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string, stats *CrossRepoStats) {
-	if pythonBuiltinReceiverCall(e) {
+	if pythonBuiltinReceiverCall(e) || goStdlibReceiver(e) {
 		stats.Unresolved++
 		return
 	}

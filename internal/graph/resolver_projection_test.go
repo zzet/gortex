@@ -95,3 +95,16 @@ func TestResolverProjectionFallbacks(t *testing.T) {
 		t.Fatalf("nil incoming ID batch returned %d rows", len(got))
 	}
 }
+
+func TestFileNodeIdentitiesInFoldersFallback(t *testing.T) {
+	memory := New()
+	memory.AddBatch([]*Node{
+		{ID: "a/x.go", Kind: KindFile, FilePath: "a/x.go", RepoPrefix: "a"},
+		{ID: "b/y.go", Kind: KindFile, FilePath: "b/y.go", RepoPrefix: "b"},
+		{ID: "b/sub/z.go", Kind: KindFile, FilePath: "b/sub/z.go", RepoPrefix: "b"},
+	}, nil)
+	files := collectResolverProjectionRows(FileNodeIdentitiesInFolders(resolverProjectionStoreOnly{Store: memory}, []string{"b"}))
+	if want := []FileNodeIdentity{{ID: "b/y.go", FilePath: "b/y.go", RepoPrefix: "b"}}; !reflect.DeepEqual(files, want) {
+		t.Fatalf("files in b = %#v, want %#v", files, want)
+	}
+}
