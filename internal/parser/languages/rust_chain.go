@@ -187,10 +187,13 @@ type rustReceiverKey struct {
 }
 
 type rustReceiverBindings struct {
-	params   map[string]string
-	fallible map[string]string
-	locals   map[rustReceiverKey][]*rustDeferredLet
-	src      []byte
+	params       map[string]string
+	fallible     map[string]string
+	locals       map[rustReceiverKey][]*rustDeferredLet
+	src          []byte
+	moduleConsts rustModuleConstIndex
+	blockConsts  map[rustVariantByteRange]map[string]*sitter.Node
+	blockImports map[rustVariantByteRange]map[string]string
 }
 
 // A pattern shadows an outer binding only in the successful branch or
@@ -281,10 +284,94 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 				return "", "", site
 			}
 		case "function_item":
-			return b.params[name], "", site
+			if typ, ok := b.params[name]; ok {
+				return typ, "", site
+			}
+			return b.moduleConstType(site, name), "", site
 		}
 	}
 	return "", "", site
+}
+
+// rustModuleConstIndex is keyed by name first: ordinary unresolved
+// receivers need only a map miss, not an ancestor walk or a module scan.
+// Populate it with the extractor's existing const/static declaration query.
+type rustModuleConstIndex map[string]map[uint32]string
+
+func (idx rustModuleConstIndex) add(item *sitter.Node, name string, src []byte) {
+	module := item.Parent()
+	if module == nil || (module.Type() != "source_file" &&
+		(module.Type() != "declaration_list" || module.Parent() == nil || module.Parent().Type() != "mod_item")) {
+		return
+	}
+	decls := idx[name]
+	if decls == nil {
+		decls = make(map[uint32]string)
+		idx[name] = decls
+	}
+	key := module.StartByte()
+	if _, duplicate := decls[key]; duplicate {
+		decls[key] = ""
+		return
+	}
+	decls[key] = ""
+	if ty := item.ChildByFieldName("type"); ty != nil {
+		decls[key] = rustReceiverType(ty.Content(src))
+	}
+}
+
+// moduleConstType supplies receiver evidence only for a written const/static
+// declaration in the callee's own module. Local bindings and local items
+// take precedence; imported and conditional duplicate declarations stay open.
+func (b rustReceiverBindings) moduleConstType(site *sitter.Node, name string) string {
+	decls := b.moduleConsts[name]
+	if len(decls) == 0 {
+		return ""
+	}
+	module := rustModuleBody(site)
+	if module == nil {
+		return ""
+	}
+	typ := decls[module.StartByte()]
+	if typ == "" || rustCallHasLocalBinding(site, name, b.src) ||
+		rustBlockLocalConstDecl(site, name, b.src, b.blockConsts) != nil || b.blockImportShadows(site, name) {
+		return ""
+	}
+	return typ
+}
+
+// Imports are items scoped to the entire block, including sites before the
+// use statement and nested functions. A glob might supply this name too;
+// without a proven binding, leave the receiver open instead of borrowing the
+// module constant's type. Index each block once across all receiver sites.
+func (b rustReceiverBindings) blockImportShadows(site *sitter.Node, name string) bool {
+	for block := site.Parent(); block != nil; block = block.Parent() {
+		if block.Type() == "mod_item" {
+			break
+		}
+		if block.Type() != "block" {
+			continue
+		}
+		key := rustVariantByteRange{start: block.StartByte(), end: block.EndByte()}
+		imports, ok := b.blockImports[key]
+		if !ok {
+			m := rustStdModule{src: b.src, imports: make(map[string]string)}
+			for item := range block.NamedChildren() {
+				if item.Type() == "use_declaration" && !rustInactiveValueUse(item, b.src) {
+					m.addUse(item.ChildByFieldName("argument"), "")
+				}
+			}
+			imports = m.imports
+			b.blockImports[key] = imports
+		}
+		if _, imported := imports[name]; imported {
+			return true
+		}
+		if _, glob := imports[""]; glob {
+			return true
+		}
+	}
+	return false
 }
 
 func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
