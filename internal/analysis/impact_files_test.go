@@ -94,7 +94,7 @@ func (r *impactGroupReads) ReadImpactEdges(ctx context.Context, ids []string, q 
 
 func (r *impactGroupReads) GetNodesByIDsContext(_ context.Context, ids []string) (map[string]*graph.Node, error) {
 	r.metadata++
-	return r.Graph.GetNodesByIDs(ids), nil
+	return r.GetNodesByIDs(ids), nil
 }
 
 func (r *impactGroupReads) GetNodeKindsByIDsContext(ctx context.Context, ids []string) (map[string]graph.NodeKindRow, error) {
