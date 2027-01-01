@@ -60,6 +60,7 @@ type dedicatedRelationRead struct {
 	watcher  watcherHistory
 	owners   []dedicatedRelationOwner
 	ids      []string // canonical targets of the normalized leaf, never the outer facade
+	files    []string // impact paths, including those without indexed declarations
 	guidance bool     // a guarded lookup miss, not a relation answer
 }
 
@@ -273,6 +274,9 @@ func (s *Server) bindDedicatedRelations(ctx context.Context, read *dedicatedRela
 	if req.Params.Name == "explain_change_impact" {
 		field = "ids"
 		ids = splitSymbolIDField(args["ids"])
+		if batch := impactFilesFromContext(ctx); batch != nil {
+			read.files = batch.paths
+		}
 	} else {
 		var id string
 		switch field {
@@ -287,7 +291,7 @@ func (s *Server) bindDedicatedRelations(ctx context.Context, read *dedicatedRela
 			ids = []string{id}
 		}
 	}
-	if len(ids) == 0 {
+	if len(ids) == 0 && len(read.files) == 0 {
 		return mcp.NewToolResultError("require_fresh: dedicated relations require an indexed symbol"), nil
 	}
 	reader := s.readerFor(ctx)
@@ -320,7 +324,7 @@ func (s *Server) bindDedicatedRelations(ctx context.Context, read *dedicatedRela
 
 func (s *Server) validateDedicatedRelations(ctx context.Context, view *requestView, req mcp.CallToolRequest) error {
 	read := view.dedicatedRead
-	if len(read.ids) == 0 && !read.guidance || !view.rider.Exact || read.watcher != s.currentWatcher() {
+	if len(read.ids) == 0 && len(read.files) == 0 && !read.guidance || !view.rider.Exact || read.watcher != s.currentWatcher() {
 		return exactnessWithdrawnRefusal(baseChangedFallbackReason)
 	}
 	witness, _ := ctx.Value(explicitFreshnessPinKey{}).(*explicitFreshnessWitness)
@@ -343,7 +347,7 @@ func (s *Server) validateDedicatedRelations(ctx context.Context, view *requestVi
 	}
 	snapshot, _ := ctx.Value(toolFreshnessSnapshotKey{}).(toolFreshnessSnapshot)
 	label := s.freshnessFor(ctx, "relations", nil, nil, snapshot.receipts)
-	label = s.explicitFreshness(ctx, req, label, read.ids, nil)
+	label = s.explicitFreshness(ctx, req, label, read.ids, read.files)
 	if label.state != "fresh" {
 		return graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf("require_fresh: relations: %s; no fallback was served", label.state))
 	}

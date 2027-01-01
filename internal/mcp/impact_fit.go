@@ -25,10 +25,10 @@ var impactSideLists = []string{"test_files", "affected_processes", "affected_com
 // by_depth_returned equal to the rows sent, so offset+returned continues
 // without a gap. Rows go first because the caller can page them; the unpaged
 // lists are shortened only when one row still does not fit.
-func (s *Server) fitImpactResult(ctx context.Context, req mcp.CallToolRequest, result map[string]any, label relationFreshness, offset int) {
+func (s *Server) fitImpactResult(ctx context.Context, req mcp.CallToolRequest, result map[string]any, label relationFreshness, offset int) *mcp.CallToolResult {
 	budget, _ := gcxPayloadBudget(req)
 	if budget <= 0 {
-		return
+		return nil
 	}
 	asGCX := s.isGCX(ctx, req)
 	asTOON := !asGCX && s.isTOON(ctx, req)
@@ -37,22 +37,25 @@ func (s *Server) fitImpactResult(ctx context.Context, req mcp.CallToolRequest, r
 		budget -= impactLabelReserve(label, asGCX, asTOON)
 	}
 	budget = max(1, budget)
-	fits := func() bool {
+	wireSize := func() (int, error) {
 		if asGCX {
 			encoded, err := encodeChangeImpact(result)
-			return err != nil || len(encoded) <= budget
+			return len(encoded), err
 		}
-		size, err := payloadWireSize(result, asTOON)
+		return payloadWireSize(result, asTOON)
+	}
+	fits := func() bool {
+		size, err := wireSize()
 		return err != nil || size <= budget
 	}
 	if fits() {
-		return
+		return nil
 	}
 	if !asGCX {
 		// pending_file_count still says how many files are waiting.
 		delete(result, "pending_files")
 		if fits() {
-			return
+			return nil
 		}
 	}
 	result[budgetTruncatedKey] = true
@@ -90,14 +93,29 @@ func (s *Server) fitImpactResult(ctx context.Context, req mcp.CallToolRequest, r
 		return n > 0
 	}
 	if largestPage() {
-		return
+		return nil
 	}
 	for _, limit := range []int{impactSideListCap, 0} {
 		capImpactSideLists(result, limit)
 		if largestPage() || fits() {
-			return
+			return nil
 		}
 	}
+	// File verdicts are neither optional side lists nor pageable. Never
+	// let a generic encoder trim the file table or send oversized TOON.
+	if _, batch := result["files"].([]impactFileRow); batch {
+		size, err := wireSize()
+		if err == nil && size > budget {
+			cap := effectiveBudget(req)
+			needed := size + (cap - budget) // view and encoding overhead
+			if reserved, ok := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget); ok {
+				cap = reserved.cap
+				needed += reserved.retryReserve
+			}
+			return responseBudgetError(needed, cap)
+		}
+	}
+	return nil
 }
 
 // impactLabelReserve is the room a freshness label takes when it appeared

@@ -263,12 +263,19 @@ func (r *contractCoreEdges) visibleImpactEdges(ctx context.Context, rows []*grap
 	return kept, ctx.Err()
 }
 
+// ImpactReachStore supplies coordination only. The masked reader, not the
+// store, must answer all node and edge reads, including grouped walks.
+func (r *contractCoreEdges) ImpactReachStore() graph.Store {
+	store, _ := r.Reader.(graph.Store)
+	return store
+}
+
 // ImpactReachContext uses store topology fences, but all edge and kind
 // evidence comes through the selected reader. Never reuse a base record.
 // A non-store selection (including overlays) walks the same masks live.
 func (r *contractCoreEdges) ImpactReachContext(ctx context.Context, seedIDs []string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
-	store, ok := r.Reader.(graph.Store)
-	if !ok {
+	store := r.ImpactReachStore()
+	if store == nil {
 		return nil, nil, nil, false, reach.Status{}
 	}
 	return reach.LookupSelectedContext(ctx, store, seedIDs, r)

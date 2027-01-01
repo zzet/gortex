@@ -74,6 +74,9 @@ type ImpactResult struct {
 	// ReachMode describes the index or live traversal used for the depth tiers.
 	// It is empty if neither path started.
 	ReachMode string `json:"-"`
+	// Keep the first known structural repository even for a walk with no
+	// callers. Merging two local walks can establish a crossing.
+	structuralRepo string
 }
 
 // A failed read takes precedence even if an earlier tier hit the display cap.
@@ -127,6 +130,24 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	if !fillImpactFromReach(ctx, g, result, symbolIDs) {
 		fillImpactLive(ctx, g, result, symbolIDs)
 	}
+	seedNodes, seedNodeErr := getImpactNodesContext(ctx, g, symbolIDs)
+	if seedNodeErr != nil {
+		result.markReadCut()
+	}
+
+	// Epistemic lower bound: blast radius is a count of *callers*, so a seed
+	// that implements/overrides an interface may be reached through dynamic
+	// dispatch the resolver could not attribute — the count is then a floor.
+	boundaries, boundaryTruncated := graph.ImpactCallerBoundariesContext(ctx, g, symbolIDs, seedNodes)
+	result.Boundaries = boundaries
+	if boundaryTruncated {
+		result.markReadCut()
+	}
+	finishImpact(ctx, g, symbolIDs, communities, processes, result, seedNodes)
+	return result
+}
+
+func finishImpact(ctx context.Context, g graph.Reader, symbolIDs []string, communities *CommunityResult, processes *ProcessResult, result *ImpactResult, seedNodes map[string]*graph.Node) {
 	if result.SaveRunning {
 		result.markReadCut()
 	}
@@ -198,11 +219,6 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 		sort.Strings(result.AffectedCommunities)
 	}
 
-	seedNodes, seedNodeErr := getImpactNodesContext(ctx, g, symbolIDs)
-	if seedNodeErr != nil {
-		result.markReadCut()
-	}
-
 	var vueComponentIDs []string
 	for _, id := range symbolIDs {
 		if n := seedNodes[id]; n != nil && n.Language == "vue" && n.Meta["component"] == true {
@@ -239,14 +255,6 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 		}
 	}
 
-	// Epistemic lower bound: blast radius is a count of *callers*, so a seed
-	// that implements/overrides an interface may be reached through dynamic
-	// dispatch the resolver could not attribute — the count is then a floor.
-	boundaries, boundaryTruncated := graph.ImpactCallerBoundariesContext(ctx, g, symbolIDs, seedNodes)
-	result.Boundaries = boundaries
-	if boundaryTruncated {
-		result.markReadCut()
-	}
 	result.LowerBound = result.Truncated || result.Pending || graph.LowerBoundCaveat(result.Boundaries)
 	// A partial traversal is never a LOW-risk verdict. MEDIUM is the minimum
 	// conservative posture; observed direct/transitive fan-out can still raise
@@ -257,27 +265,36 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 
 	result.RefreshSummary()
 
-	// Only structural evidence establishes a crossing. Once established,
-	// group every displayed row, including labeled terminal signatures.
-	repoSet := make(map[string]bool)
 	for _, id := range symbolIDs {
-		if n := seedNodes[id]; n != nil && n.RepoPrefix != "" {
-			repoSet[n.RepoPrefix] = true
+		if n := seedNodes[id]; n != nil {
+			result.observeRepo(n.RepoPrefix)
 		}
 	}
-	for depth := 1; depth <= 3 && len(repoSet) < 2; depth++ {
-		for _, entry := range result.ScoredAtDepth(depth) {
-			if entry.RepoPrefix != "" {
-				repoSet[entry.RepoPrefix] = true
-			}
-		}
+	result.groupByRepo()
+}
+
+func (result *ImpactResult) observeRepo(prefix string) {
+	if prefix == "" {
+		return
 	}
-	if len(repoSet) > 1 {
+	if result.structuralRepo == "" {
+		result.structuralRepo = prefix
+	} else if prefix != result.structuralRepo {
 		result.CrossRepoImpact = true
+	}
+}
+
+// Only structural evidence establishes a crossing. Once established, group
+// every displayed row, including labeled terminal signatures.
+func (result *ImpactResult) groupByRepo() {
+	for depth := 1; depth <= 3 && !result.CrossRepoImpact; depth++ {
+		for _, entry := range result.ScoredAtDepth(depth) {
+			result.observeRepo(entry.RepoPrefix)
+		}
+	}
+	if result.CrossRepoImpact {
 		result.ByRepo = ImpactByRepo(result.ByDepth)
 	}
-
-	return result
 }
 
 // ImpactByRepo groups exactly the supplied rows, including a partial page.
@@ -493,6 +510,28 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 // Bound each tier before fetching any bodies. The same selected reader
 // supplies the node and test metadata for live and precomputed entries.
 func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResult, tiers [3][]reach.Entry, status reach.Status) {
+	tiers, status, total := boundImpactTiers(result, tiers, status)
+	if total == 0 {
+		return
+	}
+	ids := make([]string, 0, total)
+	for i, tier := range tiers {
+		for _, entry := range tier {
+			ids = append(ids, entry.ID)
+		}
+		ids = append(ids, status.Inferred[i]...)
+	}
+	nodes, err := getImpactNodesContext(ctx, r, ids)
+	if err != nil {
+		result.markReadCut()
+		return
+	}
+	appendImpactTiers(ctx, r, result, tiers, status, nodes)
+}
+
+// Apply the same structural-first display limits before either a single
+// metadata read or the union of several files' metadata reads.
+func boundImpactTiers(result *ImpactResult, tiers [3][]reach.Entry, status reach.Status) ([3][]reach.Entry, reach.Status, int) {
 	if status.Truncated {
 		result.markReadCut()
 	}
@@ -523,21 +562,11 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 		result.Truncated = true
 		result.ResultLimitOnly = true
 	}
-	if total == 0 {
-		return
-	}
-	ids := make([]string, 0, total)
-	for i, tier := range tiers {
-		for _, entry := range tier {
-			ids = append(ids, entry.ID)
-		}
-		ids = append(ids, status.Inferred[i]...)
-	}
-	nodes, err := getImpactNodesContext(ctx, r, ids)
-	if err != nil {
-		result.markReadCut()
-		return
-	}
+	return tiers, status, total
+}
+
+// Entries have already been bounded before fetching their shared metadata.
+func appendImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResult, tiers [3][]reach.Entry, status reach.Status, nodes map[string]*graph.Node) {
 	for i, tier := range tiers {
 		count := len(tier) + len(status.Inferred[i])
 		if count == 0 {

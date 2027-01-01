@@ -998,21 +998,38 @@ func (s *Server) projectUntrackedDetectFiles(
 func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToolRequest) (out *mcp.CallToolResult, outErr error) {
 	ctx, waits := withImpactCoordinationWaits(ctx)
 	defer func() { out = attachImpactCoordinationWaits(out, waits) }()
+	batch := impactFilesFromContext(ctx)
 	idsStr, err := req.RequireString("ids")
-	if err != nil {
+	if err != nil && batch == nil {
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids, ambiguous := s.resolveImpactTargets(ctx, splitSymbolIDField(idsStr))
-	if ambiguous != nil {
-		return s.symbolDisambiguationResult(ctx, req, "explain_change_impact", ambiguous.name, ambiguous.candidates)
+	var ids []string
+	if batch != nil {
+		// These are canonical IDs just read from the selected graph, not
+		// user-supplied names. Avoid several point lookups per declaration.
+		ids = batch.ids
+	} else {
+		var ambiguous *ambiguousSymbolTarget
+		ids, ambiguous = s.resolveImpactTargets(ctx, splitSymbolIDField(idsStr))
+		if ambiguous != nil {
+			return s.symbolDisambiguationResult(ctx, req, "explain_change_impact", ambiguous.name, ambiguous.candidates)
+		}
 	}
 
 	// Wait briefly for the edits these symbols' relations depend on, then
 	// answer; whatever is still lagging is labelled, not refused.
-	freshness := takeRequestFreshness(&req)
+	var freshness requestFreshness
+	var label relationFreshness
 	started := time.Now()
-	label := s.awaitImpactRelationFreshness(ctx, ids, freshness)
+	if batch != nil {
+		// A valid deadline can have expired in the facade barrier. Re-parsing
+		// it now would discard the caller's bound and restart the clock.
+		freshness, label = batch.freshness, batch.label
+	} else {
+		freshness = takeRequestFreshness(&req)
+		label = s.awaitImpactRelationFreshness(ctx, ids, freshness)
+	}
 	if freshness.requireFresh && label.state != "" {
 		return label.requireFreshError(), nil
 	}
@@ -1025,16 +1042,28 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	defer cancelImpact()
 	communities, processes := s.tryImpactAnalysisSnapshots()
 	walkCtx := impactWalkContext(impactCtx, freshness)
+	if batch != nil {
+		walkCtx = reach.WithCoordinationDeadline(walkCtx, batch.deadline)
+	}
 	impactReader := s.readerFor(walkCtx)
-	known, unknown := splitUnresolvedImpactIDs(impactReader, ids)
+	splitTargets := func() ([]string, []string) {
+		if batch == nil {
+			return splitUnresolvedImpactIDs(impactReader, ids)
+		}
+		return splitImpactFileIDs(walkCtx, impactReader, ids)
+	}
+	known, unknown := splitTargets()
 	// A save can take a symbol away and bring it back, so an id that is missing
 	// is looked up again once no save is running.
 	if len(unknown) > 0 && reach.AwaitMutations(walkCtx) {
-		if ids, ambiguous = s.resolveImpactTargets(ctx, ids); ambiguous != nil {
-			return s.symbolDisambiguationResult(ctx, req, "explain_change_impact", ambiguous.name, ambiguous.candidates)
+		if batch == nil {
+			var ambiguous *ambiguousSymbolTarget
+			if ids, ambiguous = s.resolveImpactTargets(ctx, ids); ambiguous != nil {
+				return s.symbolDisambiguationResult(ctx, req, "explain_change_impact", ambiguous.name, ambiguous.candidates)
+			}
 		}
 		impactReader = s.readerFor(walkCtx)
-		known, unknown = splitUnresolvedImpactIDs(impactReader, ids)
+		known, unknown = splitTargets()
 	}
 	// An id still waiting on a pending edit is labelled by the barrier, not
 	// reported as unknown. Neither is one that a running save or the limit kept
@@ -1043,7 +1072,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	if label.state == "" && !waits.cutShort() && impactCtx.Err() == nil {
 		ids, unresolved = known, unknown
 	}
-	if !freshness.requireFresh && !freshness.hasDeadline {
+	if batch == nil && !freshness.requireFresh && !freshness.hasDeadline {
 		// A save holds the gate for seconds. Beyond the usual wait, read what is
 		// there and say that a save was running. The last part of the deadline
 		// is spent only on a walk that found no callers.
@@ -1054,14 +1083,22 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		walkCtx = reach.WithCoordinationDeadline(walkCtx, deadline)
 	}
 	target := impactTargetFileFromContext(ctx)
-	if target.File == "" {
+	if target.File == "" && batch == nil {
 		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {
 			return refusal, nil
 		}
 	}
-	impact := analysis.AnalyzeImpactContext(walkCtx, impactReader, ids, communities, processes)
-	if targetFile := target.File; targetFile != "" && strings.HasSuffix(strings.ToLower(targetFile), ".vue") {
-		analysis.IncludeFileImporterTestsContext(walkCtx, impactReader, impact, targetFile)
+	var impact *analysis.ImpactResult
+	var rows []impactFileRow
+	if batch != nil {
+		impact, rows = batch.analyze(walkCtx, impactReader, unresolved, communities, processes)
+		// A second publication during re-expansion or the walk invalidates
+		// the inventory even if every old ID still resolves.
+		if batch.changed(s.unboundReaderFor(ctx)) {
+			label = label.relationsPending()
+		}
+	} else {
+		impact = analyzeImpactTarget(walkCtx, impactReader, ids, target.File, communities, processes)
 	}
 	if waits.cutShort() && ctx.Err() == nil {
 		label = label.publicationPending()
@@ -1157,6 +1194,9 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	if target.Partial {
 		markPartialVerusImpact(result, []string{target.File})
 	}
+	if batch != nil {
+		batch.apply(result, impact, rows, ci, label.state != "" || impactCtx.Err() != nil)
+	}
 
 	// Only diagnose an exact zero, after any contract upgrade. Optional
 	// evidence can strengthen the warning but cannot change completeness.
@@ -1174,7 +1214,9 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 	}
 
-	s.fitImpactResult(ctx, req, result, label, max(0, req.GetInt("offset", 0)))
+	if refusal := s.fitImpactResult(ctx, req, result, label, max(0, req.GetInt("offset", 0))); refusal != nil {
+		return refusal, nil
+	}
 	// The producer knows completeness (lower-bound walk, unresolved ids)
 	// without parsing the encoded body: record it in _meta for every
 	// format so the final rider cannot claim fresh:true over a
@@ -1282,11 +1324,12 @@ func impactComplete(impact *analysis.ImpactResult) bool {
 // current validation issues for that subset so change-review sees
 // breaking drift in the same payload as community / risk info.
 type contractImpact struct {
-	Affected     []contractImpactEntry     `json:"affected"`
-	Breaking     int                       `json:"breaking"`
-	Warning      int                       `json:"warning"`
-	Info         int                       `json:"info"`
-	SampleIssues []contracts.ContractIssue `json:"sample_issues,omitempty"`
+	Affected          []contractImpactEntry     `json:"affected"`
+	Breaking          int                       `json:"breaking"`
+	Warning           int                       `json:"warning"`
+	Info              int                       `json:"info"`
+	SampleIssues      []contracts.ContractIssue `json:"sample_issues,omitempty"`
+	breakingContracts map[string]bool           // before sample truncation, for per-file risk
 }
 
 type contractImpactEntry struct {
@@ -1416,6 +1459,10 @@ func (s *Server) computeContractImpactContext(ctx context.Context, changedIDs []
 		switch is.Severity {
 		case contracts.SeverityBreaking:
 			out.Breaking++
+			if out.breakingContracts == nil {
+				out.breakingContracts = make(map[string]bool)
+			}
+			out.breakingContracts[is.ContractID] = true
 		case contracts.SeverityWarning:
 			out.Warning++
 		case contracts.SeverityInfo:

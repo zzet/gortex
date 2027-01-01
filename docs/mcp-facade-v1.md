@@ -439,6 +439,40 @@ pass `detect`'s nonempty `impact_seed_ids` as `target.symbols`.
 For a `Cargo.lock` without symbols, the error suggests a sibling `Cargo.toml`
 when it has indexed definitions. Manifest impact does not cover locked versions.
 
+For a pre-edit pass over several files, use `target.files` on `impact`:
+
+```json
+{
+  "operation": "impact",
+  "target": {"files": ["src/inbox.js", "migrations/0051.sql", "tests/inbox.js", "docs/inbox.md"]},
+  "require_fresh": true,
+  "freshness_scope": "relations"
+}
+```
+
+Pass 1 to 32 paths instead of any other selector. The request uses one view
+and one relations wait for all paths, including those without indexed
+symbols. `files` lists each distinct resolved path once in request order,
+with `file`, `file_state`, `risk`, `total_affected`, and `complete`. An
+`indexed` file is scored independently. A missing path (`absent`) is
+marked `possible_new_file: true` because it could also be a typo.
+It and other unassessed files (`deleted`,
+`not_indexed`, `no_symbols`, or `unknown` when the state cannot be
+established) have `UNKNOWN` risk and `complete: false`. Their zero count
+is not proof of safety. They make the batch incomplete without hiding
+results for the other paths. Invalid paths reject the request.
+
+`by_depth` lists each dependent once, even when it is in another target
+file. The nearest structural dependency wins. An inferred parameter-type
+match is used only if no structural path reaches that dependent.
+`test_files` is also deduplicated. Use
+`output.offset` and `output.limit` to page the dependents or
+`output.summary_only: true` to omit them; neither changes the per-file
+scores. Counts across files can overlap, so use the batch `total_affected`
+rather than adding the rows. If the analysis deadline expires, files whose
+walk never started retain `UNKNOWN` risk. If the per-file verdicts cannot
+fit in `output.max_bytes`, retry with the larger budget in the error.
+
 `detect` returns the distinct IDs used for impact analysis, in inventory
 order. `changed_symbols` keeps the full inventory, including locals,
 parameters and untracked symbols that do not seed impact. An empty

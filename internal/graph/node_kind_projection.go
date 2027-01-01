@@ -30,6 +30,11 @@ func GetNodeKindsByIDsContext(ctx context.Context, reader Reader, ids []string) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// The native memory reader handles its own deduplication. Avoid a
+	// second map and slice for every batched impact frontier.
+	if g, ok := reader.(*Graph); ok {
+		return g.GetNodeKindsByIDsContext(ctx, ids)
+	}
 	ids = uniqueNonEmpty(ids)
 	if reader == nil {
 		return nil, nil
@@ -77,8 +82,9 @@ func (g *Graph) GetNodeKindsByIDsContext(ctx context.Context, ids []string) (map
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := make(map[string]NodeKindRow)
-	for _, id := range uniqueNonEmpty(ids) {
+	ids = uniqueNonEmpty(ids)
+	out := make(map[string]NodeKindRow, len(ids))
+	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

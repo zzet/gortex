@@ -2257,6 +2257,19 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 		return nil, err
 	}
 
+	if files, ok := result["files"].([]impactFileRow); ok {
+		// A path starting with '#' in column one would be a GCX comment.
+		enc := newGCX(&buf, "explain_change_impact.files", []string{"file_state", "file", "risk", "total_affected", "complete", "possible_new_file"})
+		for _, file := range files {
+			if err := enc.WriteRow(file.State, file.File, string(file.Risk), file.Total, boolString(file.Complete), boolString(file.PossibleNewFile)); err != nil {
+				return nil, err
+			}
+		}
+		if err := enc.Close(); err != nil {
+			return nil, err
+		}
+	}
+
 	// Flatten by_depth (and by_repo when cross-repo) into a single
 	// rows section. We carry depth + repo so consumers can regroup.
 	entryFields := []string{"depth", "repo", "id", "name", "kind", "path", "line", "edge_confidence", "confidence_label", "inferred_parameter_type"}
