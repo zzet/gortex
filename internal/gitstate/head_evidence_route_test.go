@@ -100,7 +100,7 @@ func TestConfirmsPinnedHeadRejectsReplacementOverrides(t *testing.T) {
 	if !marker.ConfirmsPinnedHead("", commit) {
 		t.Fatal("plain detached HEAD did not confirm")
 	}
-	for _, key := range []string{"GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_CONFIG_COUNT"} {
+	for _, key := range []string{"GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_CONFIG_PARAMETERS"} {
 		t.Run(key, func(t *testing.T) {
 			t.Setenv(key, "1")
 			if marker.ConfirmsPinnedHead("", commit) {

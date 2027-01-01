@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -372,11 +374,16 @@ func replacePhysicalBatchMarker(t *testing.T, path string) {
 }
 
 func TestCheckoutPhysicalBatchRejectsDriftBeforePrepareAndOnRestart(t *testing.T) {
-	for _, kind := range []string{"sibling-at-identical-detached-HEAD", "gitfile-identity", "commondir-identity", "commondir-content", "root", "git-dir", "common-dir", "same-commit-branch", "same-tree-commit", "new-tree", "unborn", "missing-HEAD"} {
+	for _, kind := range []string{"sibling-at-identical-detached-HEAD", "gitfile-identity", "commondir-identity", "commondir-content", "root", "git-dir", "common-dir", "by-value-primary-moved", "same-commit-branch", "symbolic-branch-retargeted", "same-tree-commit", "new-tree", "unborn", "missing-HEAD"} {
 		t.Run(kind, func(t *testing.T) {
 			f, c, l := newCheckoutMutationFixture(t)
 			ctx := t.Context()
 			before := f.route()
+			if kind == "symbolic-branch-retargeted" {
+				builderGit(t, f.worktree, "branch", "other", "HEAD")
+				builderGit(t, f.worktree, "symbolic-ref", "refs/heads/alias", "refs/heads/feature")
+				builderGit(t, f.worktree, "symbolic-ref", "HEAD", "refs/heads/alias")
+			}
 			var sibling string
 			if kind == "sibling-at-identical-detached-HEAD" {
 				builderGit(t, f.worktree, "checkout", "--detach")
@@ -411,6 +418,17 @@ func TestCheckoutPhysicalBatchRejectsDriftBeforePrepareAndOnRestart(t *testing.T
 				replacePhysicalBatchDirectory(t, p.GitDir)
 			case "common-dir":
 				replacePhysicalBatchDirectory(t, p.CommonDir)
+			case "by-value-primary-moved":
+				usePhysicalBatchByValue(t, m)
+				moved := f.primary + "-moved"
+				if err := os.Rename(f.primary, moved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(moved, f.primary); err != nil {
+					t.Skipf("directory symlinks unavailable: %v", err)
+				}
+			case "symbolic-branch-retargeted":
+				builderGit(t, f.worktree, "symbolic-ref", "refs/heads/alias", "refs/heads/other")
 			case "same-commit-branch":
 				builderGit(t, f.worktree, "checkout", "-b", "different")
 			case "same-tree-commit":
@@ -826,6 +844,79 @@ func TestCheckoutPhysicalBatchRejectsReplacedHeadTree(t *testing.T) {
 	}
 }
 
+func TestCheckoutPhysicalBatchMaintenanceOverridesKeepFencesGitFree(t *testing.T) {
+	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+	t.Setenv("GIT_CONFIG_COUNT", "2")
+	t.Setenv("GIT_CONFIG_KEY_0", "maintenance.auto")
+	t.Setenv("GIT_CONFIG_VALUE_0", "false")
+	t.Setenv("GIT_CONFIG_KEY_1", "gc.auto")
+	t.Setenv("GIT_CONFIG_VALUE_1", "0")
+	f, _, l := newCheckoutMutationFixture(t)
+	m, _ := beginTestPhysicalBatch(t, f, l)
+	// Initial discovery and HEAD sampling differ by platform. Once pinned,
+	// neither the stamped nor the by-value path should fork Git per rename.
+	var spawns atomic.Int64
+	ctx := gitcmd.WithSpawnCounter(t.Context(), &spawns)
+	if err := m.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		if err := m.ValidatePhysicalBatch(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := spawns.Load(); n != 0 {
+		t.Fatalf("unchanged lease spawned Git %d times", n)
+	}
+	// A later override invalidates the shortcut even with unchanged refs.
+	t.Setenv("GIT_CONFIG_KEY_1", "core.useReplaceRefs")
+	if err := m.ValidatePhysicalBatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if spawns.Load() == 0 {
+		t.Fatal("reused a pinned HEAD after replacement configuration changed")
+	}
+}
+
+func TestCheckoutPhysicalBatchSamplesHeadAfterMarkerResolution(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires HEAD change stamps and a POSIX shell")
+	}
+	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+	f, _, l := newCheckoutMutationFixture(t)
+	builderGit(t, f.worktree, "branch", "after-marker", "HEAD")
+	// An include forces marker discovery through Git even on a stamped filesystem.
+	builderGit(t, f.worktree, "config", "include.path", filepath.Join(t.TempDir(), "extra.gitconfig"))
+
+	// Move HEAD after Git has printed the marker but before the caller can
+	// collect file stamps. The commit and tree stay the same.
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	const shim = `#!/bin/sh
+set -e
+"$TEST_REAL_GIT" "$@"
+for arg in "$@"; do
+	if [ "$arg" = --show-toplevel ]; then
+		"$TEST_REAL_GIT" -C "$TEST_WORKTREE" symbolic-ref HEAD refs/heads/after-marker
+		break
+	fi
+done
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_REAL_GIT", realGit)
+	t.Setenv("TEST_WORKTREE", f.worktree)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, proof := beginTestPhysicalBatch(t, f, l)
+	if proof.HeadRef != "refs/heads/after-marker" {
+		t.Fatalf("captured %q instead of the branch current at the HEAD stamp", proof.HeadRef)
+	}
+}
+
 func TestCheckoutPhysicalBatchRefreshesHeadEvidence(t *testing.T) {
 	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
 	f, _, l := newCheckoutMutationFixture(t)
@@ -856,6 +947,54 @@ func TestCheckoutPhysicalBatchRefreshesHeadEvidence(t *testing.T) {
 	}
 	if got, ok := m.PhysicalBatchAuthority(); !ok || got != p {
 		t.Fatalf("repack changed durable proof: %+v", got)
+	}
+}
+
+// A request that ends while its lease is checked says nothing about HEAD. A
+// conflict there would leave the batch to manual recovery for no reason.
+func TestCheckoutPhysicalBatchCancellationIsNotAConflict(t *testing.T) {
+	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+	f, _, l := newCheckoutMutationFixture(t)
+	// Without change stamps, as on Windows, every check samples HEAD twice.
+	if err := os.MkdirAll(filepath.Join(f.primary, ".git", "reftable"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := beginTestPhysicalBatch(t, f, l)
+	m.physicalBatch.byValue = false
+	validate := func(cut int64) (int64, error) {
+		m.physicalBatch.byValue = false
+		var spawns atomic.Int64
+		ctx, cancel := context.WithCancel(gitcmd.WithSpawnCounter(t.Context(), &spawns))
+		defer cancel()
+		done, watched := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(watched)
+			for spawns.Load() < cut {
+				select {
+				case <-done:
+					return
+				default:
+					runtime.Gosched()
+				}
+			}
+			cancel()
+		}()
+		err := m.ValidatePhysicalBatch(ctx)
+		close(done)
+		<-watched
+		return spawns.Load(), err
+	}
+	total, err := validate(1 << 30)
+	if err != nil || total < 2 {
+		t.Fatalf("uncancelled check: %d Git calls, %v", total, err)
+	}
+	for cut := int64(1); cut <= total; cut++ {
+		if _, err := validate(cut); err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled at Git call %d of %d: %v", cut, total, err)
+		}
+	}
+	if err := m.ValidatePhysicalBatch(t.Context()); err != nil {
+		t.Fatalf("lease unusable after cancelled checks: %v", err)
 	}
 }
 

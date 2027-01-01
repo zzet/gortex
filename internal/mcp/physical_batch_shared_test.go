@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -11,14 +12,55 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/platform"
 )
 
+// Activation can start a loop before mutation admission can find it. Wait
+// for this checkout, not a coordinator count shared by its whole family.
+func awaitPhysicalBatchCoordinator(t testing.TB, f *realCheckoutMutationFixture) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, registered := f.srv.lifecycle.CheckoutPropagationStats(f.checkoutID)
+		return registered
+	}, 20*time.Second, time.Millisecond, "checkout %s did not register", f.checkoutID)
+}
+
+// Read the outer version, not readBatchManifest's public v1 receipt: that
+// receipt is the same version even for a v2 physical transaction.
+func requireRoutedBatchJournal(t testing.TB, id string) batchTransactionReceipt {
+	t.Helper()
+	data, err := platform.ReadFile(batchManifestPath(id))
+	require.NoError(t, err)
+	var receipt batchTransactionReceipt
+	require.NoError(t, json.Unmarshal(data, &receipt))
+	require.Equal(t, 1, receipt.Version)
+	require.Equal(t, id, receipt.TransactionID)
+	return receipt
+}
+
 // A real coordinator remains available for mutations, but its next graph build
-// cannot silently warm a generation-zero case between the crash and replay.
+// cannot silently warm a generation-zero case before admission or replay.
 func freezePhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, route string) func() {
 	t.Helper()
-	ctx := t.Context()
 	require.NoError(t, f.srv.lifecycle.Close())
+	return startGatedPhysicalBatchRoute(t, f, route)
+}
+
+// Start from the catalog left by the stopped coordinator, without allowing
+// the replacement coordinator to publish before the test releases its gate.
+func startGatedPhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, route string) func() {
+	t.Helper()
+	open := startDormantPhysicalBatchRoute(t, f, route)
+	require.True(t, f.srv.lifecycle.ActivateCheckout(f.checkoutID, "physical batch fixture"))
+	awaitPhysicalBatchCoordinator(t, f)
+	return open
+}
+
+// A restarted daemon knows the checkout but has no coordinator for it: the
+// first request that uses the worktree has to bring one up.
+func startDormantPhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, route string) func() {
+	t.Helper()
+	ctx := t.Context()
 	catalog := f.store.Catalog()
 	active, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
 	require.NoError(t, err)
@@ -27,6 +69,12 @@ func freezePhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, rout
 	switch route {
 	case "cold":
 		require.NoError(t, catalog.DeleteCheckoutRoute(ctx, f.checkoutID))
+	case "pending":
+		// Rebuilding both layers, unlike withdrawal of just the dirty slot.
+		require.NoError(t, catalog.UpsertCheckoutRoute(ctx, store_sqlite.CheckoutRoute{
+			CheckoutID: f.checkoutID, GraphID: active.GraphID,
+			RouteEpoch: active.RouteEpoch + 1, State: store_sqlite.RoutePending,
+		}))
 	case "withdrawn":
 		require.NoError(t, catalog.FlipCheckoutRouteSlot(ctx, store_sqlite.FlipCheckoutRouteSlotRequest{
 			CheckoutID: f.checkoutID, ExpectedRouteEpoch: active.RouteEpoch,
@@ -51,17 +99,36 @@ func freezePhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, rout
 	t.Cleanup(f.srv.DrainBackground)
 	f.srv.lifecycle = fresh
 	require.NoError(t, fresh.RegisterRepositoryOwner(ctx, active.GraphID))
-	require.True(t, fresh.ActivateCheckout(f.checkoutID, "physical batch fixture"))
-	// LiveCoordinators counts started loops before mutation admission can find them.
-	require.Eventually(t, func() bool {
-		_, registered := fresh.CheckoutPropagationStats(f.checkoutID)
-		return registered
-	}, 10*time.Second, time.Millisecond)
+	_, registered := fresh.CheckoutPropagationStats(f.checkoutID)
+	require.False(t, registered, "the restarted checkout is not dormant")
 	current, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
 	require.NoError(t, err)
 	require.Equal(t, route != "cold", found)
 	require.Equal(t, route == "active", current.DirtyGenerationID > 0)
+	switch route {
+	case "active":
+		require.True(t, graphview.RouteReady(current))
+	case "pending", "withdrawn":
+		require.Equal(t, store_sqlite.RoutePending, current.State)
+		require.Equal(t, route == "withdrawn", current.CommitGenerationID > 0)
+	}
 	return open
+}
+
+func requireNoBatchTickets(t testing.TB, f *realCheckoutMutationFixture) {
+	t.Helper()
+	f.srv.mutationReceipts.Range(func(key, _ any) bool {
+		t.Errorf("unexpected publication ticket %v", key)
+		return false
+	})
+}
+
+func requireWorktreeBatchOriginals(t testing.TB, f *realCheckoutMutationFixture) {
+	t.Helper()
+	for root, name := range map[string]string{f.primary: "Old", f.worktree: "New"} {
+		requireWorktreeBatchFile(t, root, "edit.go", "package repo\n\nfunc "+name+"() {}\n", 0o600)
+		requireWorktreeBatchFile(t, root, "caller.go", "package repo\n\nfunc Caller"+name+"() { "+name+"() }\n", 0o640)
+	}
 }
 
 func physicalBatchSelection(t testing.TB, f *realCheckoutMutationFixture) (context.Context, *checkoutControlScope) {

@@ -192,13 +192,12 @@ func ServerInstructionsCheckoutLoading(cwd, code string) string {
 		"Do not change tracking configuration to resolve this.", cwd, code, code)
 }
 
-// ServerInstructionsCheckoutBuilding is the guidance for a registered
-// checkout whose own graph is not routed yet: reads still answer, edits wait
-// for the route.
+// ServerInstructionsCheckoutBuilding describes a registered checkout without a ready route.
 func ServerInstructionsCheckoutBuilding(cwd string) string {
 	return fmt.Sprintf("Gortex is BUILDING the graph for checkout %s. "+
-		"Until it is ready, read tools still answer and their freshness metadata names any capability that is not current yet; "+
-		"edit tools return view_building (retryable). The checkout becomes fully served in place, no reconnect is needed. "+
+		"Read tools still answer; check freshness for unavailable capabilities. "+
+		"With a live checkout coordinator, guarded text edits and edit_file-only batches can proceed before the graph is ready. "+
+		"Graph-dependent edits may return view_building (retryable). No reconnect is needed. "+
 		"Do not change tracking configuration to resolve this.", cwd)
 }
 

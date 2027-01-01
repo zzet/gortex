@@ -32,14 +32,15 @@ func preparedWorktreeBatch(t *testing.T) (*realCheckoutMutationFixture, batchTra
 	var crashed any
 	func() {
 		defer func() { crashed = recover() }()
-		f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), "prepared-recovery"))
+		args := worktreeBatchArgs(worktreeBatchChanges("New"), "prepared-recovery")
+		args["require_complete"] = true // Crash the routed v1 writer, not a physical install.
+		f.facade(t, f.worktree, "edit", args)
 	}()
 	require.Equal(t, 2, writes, "simulated daemon exit must follow the complete disk commit")
 	_ = crashed
 	f.srv.batchWriteOverride = nil
-	receipt, found, err := readBatchManifest("prepared-recovery")
-	require.NoError(t, err)
-	require.True(t, found)
+	receipt := requireRoutedBatchJournal(t, "prepared-recovery")
+	require.Positive(t, receipt.CheckoutGeneration)
 	require.Equal(t, "prepared", receipt.Status)
 	require.NotEmpty(t, receipt.HeadCommit)
 	f.srv.batchTransactions = sync.Map{}
@@ -134,6 +135,32 @@ func TestWorktreeBatchPreparedJournalRecoversThroughReplay(t *testing.T) {
 	requireWorktreeBatchGraph(t, f, f.worktree, f.worktree, "repo/edit.go::BatchChanged", "repo/caller.go::BatchCaller")
 }
 
+// Replace the root without changing any guard text, marker or target mode.
+// A checkout coordinator can briefly hold the directory open on Windows;
+// platform.ReplaceFile handles that sharing refusal during the swap.
+func replaceBatchCheckoutRoot(t *testing.T, f *realCheckoutMutationFixture) {
+	t.Helper()
+	saved := f.worktree + "-saved"
+	require.NoError(t, platform.ReplaceFile(f.worktree, saved))
+	t.Cleanup(func() {
+		// Join the coordinator before moving a directory it runs git in.
+		require.NoError(t, f.srv.lifecycle.Close())
+		require.NoError(t, os.RemoveAll(f.worktree))
+		require.NoError(t, os.Rename(saved, f.worktree))
+	})
+	require.NoError(t, os.Mkdir(f.worktree, 0o755))
+	for _, name := range []string{".git", "edit.go", "caller.go"} {
+		original := filepath.Join(saved, name)
+		data, err := os.ReadFile(original)
+		require.NoError(t, err)
+		info, err := os.Stat(original)
+		require.NoError(t, err)
+		path := filepath.Join(f.worktree, name)
+		require.NoError(t, os.WriteFile(path, data, info.Mode().Perm()))
+		require.NoError(t, os.Chmod(path, info.Mode().Perm()))
+	}
+}
+
 func TestWorktreeBatchJournalRejectsIncarnationAndReplacedRoot(t *testing.T) {
 	for _, change := range []string{"incarnation", "root"} {
 		t.Run(change, func(t *testing.T) {
@@ -142,29 +169,7 @@ func TestWorktreeBatchJournalRejectsIncarnationAndReplacedRoot(t *testing.T) {
 				receipt.Incarnation = "different-incarnation"
 				require.NoError(t, f.srv.persistBatchManifest(receipt))
 			} else {
-				saved := f.worktree + "-saved"
-				// The checkout coordinator outlives the simulated exit: the
-				// prepared lease's Close schedules a settle cycle one quiet
-				// window later, and its poll and racy-index heal can run at any
-				// time. They run `git -C <worktree>` and briefly open the
-				// directory, and Windows refuses to rename a directory that a
-				// running process has as its current directory or holds open,
-				// so retry that refusal until they are done.
-				require.NoError(t, platform.ReplaceFile(f.worktree, saved))
-				require.NoError(t, os.Mkdir(f.worktree, 0o755))
-				for _, name := range []string{".git", "edit.go", "caller.go"} {
-					bytes, err := os.ReadFile(filepath.Join(saved, name))
-					require.NoError(t, err)
-					require.NoError(t, os.WriteFile(filepath.Join(f.worktree, name), bytes, 0o600))
-				}
-				t.Cleanup(func() {
-					// This runs before the fixture's own cleanup closes the
-					// lifecycle. Close it first: that joins the coordinator, so
-					// no git of its still runs in either directory.
-					require.NoError(t, f.srv.lifecycle.Close())
-					require.NoError(t, os.RemoveAll(f.worktree))
-					require.NoError(t, os.Rename(saved, f.worktree))
-				})
+				replaceBatchCheckoutRoot(t, f)
 			}
 			before, err := os.ReadFile(filepath.Join(f.worktree, "edit.go"))
 			require.NoError(t, err)
@@ -214,15 +219,22 @@ func replayPreparedWorktreeBatch(t *testing.T, f *realCheckoutMutationFixture, i
 	return lifecycleResultPayload(t, result)
 }
 
-func worktreeBatchSibling(t *testing.T, f *realCheckoutMutationFixture) string {
+func addWorktreeBatchSibling(t *testing.T, f *realCheckoutMutationFixture) string {
 	t.Helper()
 	sibling := filepath.Join(filepath.Dir(f.primary), "concurrent-sibling")
 	checkoutMutationGit(t, f.primary, "worktree", "add", "-b", "batch-sibling", sibling)
 	require.NoError(t, os.WriteFile(filepath.Join(sibling, "edit.go"), []byte(primitiveWorktreeSource), 0o600))
 	require.NoError(t, os.Chmod(filepath.Join(sibling, "edit.go"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(sibling, "caller.go"), []byte("package repo\n\nfunc CallerNew() { New() }\n"), 0o640))
+	require.NoError(t, os.Chmod(filepath.Join(sibling, "caller.go"), 0o640))
 	deadline := time.Now().Add(20 * time.Second)
 	awaitCheckoutAdmission(t, f.srv, WithSessionCWD(t.Context(), sibling), sibling, deadline)
+	return sibling
+}
+
+func worktreeBatchSibling(t *testing.T, f *realCheckoutMutationFixture) string {
+	t.Helper()
+	sibling := addWorktreeBatchSibling(t, f)
 	require.Eventually(t, func() bool {
 		res := f.facade(t, sibling, "read", map[string]any{"operation": "source", "target": map[string]any{"symbol": "repo/edit.go::New"}, "require_exact": true})
 		return !res.IsError && resultFreshness(t, res)["exact"] == true

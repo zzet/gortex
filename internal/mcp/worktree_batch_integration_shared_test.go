@@ -80,7 +80,7 @@ func awaitWorktreeBatch(t *testing.T, f *realCheckoutMutationFixture, cwd, root 
 	return nil
 }
 
-func requireWorktreeBatchFile(t *testing.T, root, name, content string, mode os.FileMode) {
+func requireWorktreeBatchFile(t testing.TB, root, name, content string, mode os.FileMode) {
 	t.Helper()
 	path := filepath.Join(root, name)
 	got, err := os.ReadFile(path)

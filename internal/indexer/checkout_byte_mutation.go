@@ -32,10 +32,10 @@ func physicalCheckoutEligible(checkout store_sqlite.Checkout, root, incarnation 
 func (l *CheckoutLifecycle) BeginCheckoutPhysicalMutation(
 	ctx context.Context, checkoutID, root, incarnation string,
 ) (*CheckoutMutation, error) {
-	return l.beginCheckoutPhysicalMutation(ctx, checkoutID, root, incarnation, false)
+	return l.beginCheckoutPhysicalMutation(ctx, checkoutID, root, incarnation, false, false)
 }
 
-func (l *CheckoutLifecycle) beginCheckoutPhysicalMutation(ctx context.Context, checkoutID, root, incarnation string, batch bool) (*CheckoutMutation, error) {
+func (l *CheckoutLifecycle) beginCheckoutPhysicalMutation(ctx context.Context, checkoutID, root, incarnation string, batch, recovery bool) (*CheckoutMutation, error) {
 	if l == nil || l.catalog == nil || checkoutID == "" || root == "" || incarnation == "" {
 		return nil, fmt.Errorf("%w: exact checkout identity and root are required", ErrCheckoutMutationStale)
 	}
@@ -75,6 +75,13 @@ func (l *CheckoutLifecycle) beginCheckoutPhysicalMutation(ctx context.Context, c
 	var c *CheckoutCoordinator
 	if batch {
 		// A continuation must not wait for a coordinator that is still starting.
+		// A new batch does, like a single-file edit: it can be the first use of
+		// a dormant checkout.
+		if !recovery {
+			if ready, closing := l.awaitMutationCoordinator(ctx, checkoutID); ready == nil && !closing {
+				return nil, fmt.Errorf("%w: checkout coordinator is not available; retry after activation", ErrCheckoutMutationBusy)
+			}
+		}
 		c, err = l.checkoutRefreshCoordinator(checkoutID, root)
 		if err != nil {
 			return nil, err

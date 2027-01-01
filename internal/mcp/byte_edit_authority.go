@@ -15,18 +15,27 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 )
 
+func sourceOnlyEdit(freshness requestFreshness, caps capabilityRequest) bool {
+	if freshness.requireFresh || freshness.hasDeadline || caps.requireComplete {
+		return false
+	}
+	for _, list := range [][]graphview.CapabilityID{caps.required, caps.optional} {
+		for _, capability := range list {
+			if capability != graphview.CapSourceSnapshot {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // byteEditRequest admits single-file byte and symbol edits (edit_file /
 // write_file / edit_symbol, including dry-run previews) that verify their
 // target directly on disk and do not request explicit graph freshness or
 // graph capabilities.
 func (s *Server) byteEditRequest(req *mcp.CallToolRequest, freshness requestFreshness, caps capabilityRequest) (*mcp.CallToolRequest, bool) {
-	if s == nil || s.lifecycle == nil || req == nil || freshness.requireFresh || freshness.hasDeadline || caps.requireComplete {
+	if s == nil || s.lifecycle == nil || req == nil || !sourceOnlyEdit(freshness, caps) {
 		return nil, false
-	}
-	for _, cap := range append(append([]graphview.CapabilityID{}, caps.required...), caps.optional...) {
-		if cap != graphview.CapSourceSnapshot {
-			return nil, false
-		}
 	}
 	lowered := *req
 	if isFacadeToolName(req.Params.Name) {
@@ -159,14 +168,28 @@ func openPhysicalSourceView(
 // prepareByteEditAuthority runs after all tool/session/repository-scope gates,
 // before awaitMutationRoute or graph materialization. Its view is explicitly a
 // physical file-scoped authority, never an anchored graph reader.
-func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallToolRequest, selector graphview.Selector, freshness requestFreshness, caps capabilityRequest) (context.Context, *requestView, func(), *mcp.CallToolResult) {
+func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallToolRequest, selector graphview.Selector, freshness requestFreshness, caps capabilityRequest, batch *batchRequest) (context.Context, *requestView, func(), *mcp.CallToolResult) {
 	noop := func() {}
 	if checkoutMutationFromContext(ctx) != nil {
 		return ctx, nil, noop, nil
 	}
-	lowered, ok := s.byteEditRequest(req, freshness, caps)
-	if !ok || (selector.Kind != graphview.SelectorAuto && selector.Kind != graphview.SelectorWorktree) {
+	if selector.Kind != graphview.SelectorAuto && selector.Kind != graphview.SelectorWorktree {
 		return ctx, nil, noop, nil
+	}
+	lowered := req
+	var dryRun bool
+	if batch != nil {
+		if !batch.textOnly || !sourceOnlyEdit(freshness, caps) {
+			return ctx, nil, noop, nil
+		}
+		dryRun = batch.mode == batchPreview
+	} else {
+		var ok bool
+		lowered, ok = s.byteEditRequest(req, freshness, caps)
+		if !ok {
+			return ctx, nil, noop, nil
+		}
+		dryRun = lowered.GetBool("dry_run", false)
 	}
 	if s.materializer == nil || s.materializer.Catalog == nil {
 		return ctx, nil, noop, nil
@@ -211,7 +234,7 @@ func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallTool
 		return ctx, nil, noop, mcp.NewToolResultError(err.Error())
 	}
 	root := control.Checkout.RootPath
-	if lowered.GetBool("dry_run", false) {
+	if dryRun {
 		if control.Checkout.DesiredMode != store_sqlite.CheckoutModeAutomatic ||
 			control.Checkout.ActiveIntentTransitionID != "" ||
 			control.Checkout.UnavailableSince != 0 ||
@@ -242,7 +265,7 @@ func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallTool
 		if snapshot != nil {
 			ctx = withOverlayRequestSnapshot(ctx, snapshot)
 		}
-		if lowered.Params.Name != "edit_symbol" {
+		if batch == nil && lowered.Params.Name != "edit_symbol" {
 			abs, _, err := s.resolveFilePath(ctx, lowered.GetString("path", ""))
 			if err == nil {
 				err = guardCheckoutMutationRootPath(root, abs)
@@ -252,10 +275,31 @@ func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallTool
 				return ctx, nil, noop, mcp.NewToolResultError(err.Error())
 			}
 		}
-		if graphPending {
+		if batch == nil && graphPending {
 			s.activateSelectedCheckout(control.Checkout.CheckoutID, "source dry-run of an unrouted checkout")
 		}
 		return ctx, view, noop, nil
+	}
+
+	if batch != nil {
+		s.physicalStep("before_admission", batch.id)
+		lease, err := s.lifecycle.BeginCheckoutPhysicalBatch(ctx, control.Checkout.CheckoutID, root, control.Checkout.Incarnation)
+		if err != nil {
+			// Never mint single-file native fallback permission for a batch.
+			return ctx, nil, noop, mcp.NewToolResultError(fmt.Sprintf(
+				"%s: physical batch admission refused; no files were changed: %v", graphview.CodeViewReadOnly, err))
+		}
+		view, err := openPhysicalSourceView(selector, control, true, false)
+		if err != nil {
+			lease.Close()
+			return ctx, nil, noop, mcp.NewToolResultError(err.Error())
+		}
+		ctx = withCheckoutControl(ctx, control)
+		ctx = withCheckoutMutation(ctx, lease, root)
+		if snapshot != nil {
+			ctx = withOverlayRequestSnapshot(ctx, snapshot)
+		}
+		return withRequestView(ctx, view), view, lease.Close, nil
 	}
 
 	var preverified *preverifiedPhysicalSymbol

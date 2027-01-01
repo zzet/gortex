@@ -77,7 +77,7 @@ func guardCheckoutMutationPath(ctx context.Context, path string) error {
 	if state.mutation == nil {
 		return fmt.Errorf("checkout mutation requires an absolute path in its selected working copy")
 	}
-	return guardCheckoutMutationRootPath(state.root, path)
+	return guardCheckoutMutationResolvedRootPath(state.root, path)
 }
 
 func guardCheckoutMutationRootPath(root, path string) error {
@@ -86,6 +86,13 @@ func guardCheckoutMutationRootPath(root, path string) error {
 	}
 	root = resolveNearestExistingAncestor(root)
 	if !filepath.IsAbs(root) {
+		return fmt.Errorf("checkout mutation requires an absolute path in its selected working copy")
+	}
+	return guardCheckoutMutationResolvedRootPath(root, path)
+}
+
+func guardCheckoutMutationResolvedRootPath(root, path string) error {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
 		return fmt.Errorf("checkout mutation requires an absolute path in its selected working copy")
 	}
 	// AtomicWriteFile replaces the named directory entry, not a symlink's

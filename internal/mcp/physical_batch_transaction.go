@@ -108,20 +108,42 @@ func (s *Server) preparePhysicalBatch(ctx context.Context, state *batchTransacti
 }
 
 func (s *Server) verifyPhysicalOriginals(ctx context.Context, p *physicalBatchJournal, files []batchTransactionFile) error {
-	if err := s.requirePhysicalPrefix(ctx, p, files, 0); err != nil {
+	if err := p.validateLease(ctx); err != nil {
 		return err
 	}
+	if err := s.guardPhysicalBatchReadSet(ctx, files); err != nil {
+		return err
+	}
+	var dirs physicalBatchDirCache
+	defer dirs.close()
 	for i, f := range files {
 		e := p.Entries[i]
+		dir, err := dirs.open(f.Path, e.Original.Parent)
+		if err != nil {
+			return physicalConflict(err)
+		}
+		snap, err := dir.snapshot(filepath.Base(f.Path), physicalBatchInspect)
+		if err != nil {
+			return physicalConflict(err)
+		}
+		if err := dir.checkParent(e.Original.Parent); err != nil {
+			return physicalConflict(err)
+		}
+		if snap.id != e.Original.File || snap.hash != f.BeforeSHA256 || snap.info.Mode().Perm() != f.Mode {
+			return physicalConflict(fmt.Errorf("physical batch original changed: %s", f.RelativePath))
+		}
 		stage := e.Forward
 		if p.Phase == physicalPrepared {
 			stage = p.Reservations[i]
 		}
-		if err := checkPhysicalBatchStage(f.Path, e.Original.Parent, stage, f.AfterSHA256, f.Mode); err != nil {
+		if _, err := dir.verify(stage.Name, stage.Identity, f.AfterSHA256, f.Mode); err != nil {
+			return physicalConflict(err)
+		}
+		if err := dir.checkParent(e.Original.Parent); err != nil {
 			return physicalConflict(err)
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (s *Server) refusePhysicalBatch(ctx context.Context, state *batchTransactionState, r batchTransactionReceipt, err error) batchTransactionReceipt {
