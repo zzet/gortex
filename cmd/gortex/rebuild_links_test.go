@@ -144,7 +144,8 @@ func rebuildLinks(t *testing.T, mode string) {
 				require.NoError(t, os.Chtimes(filepath.Join(dir, rel), at, at))
 			}
 		}
-		// A call that changed meanwhile.
+		start(nil)
+		// A call that changed after it.
 		flow := filepath.Join(dir, "app/use/flow.go")
 		body := strings.Replace(rebuildLinkFiles["app/use/flow.go"], "return store.New()", "return store.Keep(nil)", 1)
 		require.NoError(t, os.WriteFile(flow, []byte(body), 0o600))
