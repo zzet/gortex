@@ -430,9 +430,10 @@ func TestComposeWiresTheLeaseManagerIntoTheRESTSurface(t *testing.T) {
 		mcpserver.NewMCPServer("gortex-test", "0.0.0", mcpserver.WithToolCapabilities(false)),
 		graph.New(), "0.0.0", zap.NewNop())
 
-	composed := composeDaemonHTTPHandler(streamH, v1, func() string { return "" }, "")
+	composed := composeDaemonHTTPHandler(streamH, v1, func() string { return "synthetic" }, "")
 
 	req := newLoopbackRequest(http.MethodGet, "/v1/stats", nil)
+	req.Header.Set("Authorization", "Bearer synthetic")
 	req.Header.Set("X-Gortex-Cwd", "/work/checkout")
 	rec := httptest.NewRecorder()
 	composed.ServeHTTP(rec, req)
@@ -463,9 +464,10 @@ func TestComposeWithoutALeaseManagerStillServes(t *testing.T) {
 	v1 := server.NewHandler(
 		mcpserver.NewMCPServer("gortex-test", "0.0.0", mcpserver.WithToolCapabilities(false)),
 		graph.New(), "0.0.0", zap.NewNop())
-	composed := composeDaemonHTTPHandler(http.NewServeMux(), v1, func() string { return "" }, "")
+	composed := composeDaemonHTTPHandler(http.NewServeMux(), v1, func() string { return "synthetic" }, "")
 
 	req := newLoopbackRequest(http.MethodGet, "/v1/stats", nil)
+	req.Header.Set("Authorization", "Bearer synthetic")
 	req.Header.Set("X-Gortex-Cwd", "/work/checkout")
 	rec := httptest.NewRecorder()
 	composed.ServeHTTP(rec, req)
@@ -519,7 +521,7 @@ func TestBaseCorpusLeasesForTakesTheServersOwnManager(t *testing.T) {
 // command manages the servers.toml roster (daemon_servers.go), and
 // server.Handler.SetStreamableTransport, which would mount /mcp on the REST
 // handler, has no production caller. The only production mount is the one
-// buildDaemonStreamableHandler builds for `gortex daemon --http-addr`.
+// buildDaemonStreamableHandler builds for `gortex daemon start --http-addr`.
 func TestGuideDoesNotClaimGortexServerMountsTheStreamableEndpoint(t *testing.T) {
 	text := gortexmcp.GuideText("capabilities")
 	if text == "" {
@@ -528,7 +530,7 @@ func TestGuideDoesNotClaimGortexServerMountsTheStreamableEndpoint(t *testing.T) 
 	if strings.Contains(text, "`gortex server` always mounts") {
 		t.Error("the guide still claims `gortex server` mounts the streamable endpoint")
 	}
-	if !strings.Contains(text, "gortex daemon --http-addr") {
+	if !strings.Contains(text, "gortex daemon start --http-addr") {
 		t.Error("the guide no longer names the one command that mounts /mcp")
 	}
 }

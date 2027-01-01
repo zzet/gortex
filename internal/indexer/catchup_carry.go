@@ -131,6 +131,7 @@ type catchupWork struct {
 	// moved in an earlier hold.
 	parked       bool
 	goModChanged bool
+	wholeRepo    bool // the pass named no paths
 	// callerReads are the reads the resolver waits for, until callersUntil at
 	// most. Neither changes once the work is on the Indexer.
 	callerReads  []<-chan struct{}
@@ -367,16 +368,18 @@ func (idx *Indexer) applyAndRunCatchup(
 				prior.result.DerivedInvalidation.Files = appendUniqueSorted(prior.result.DerivedInvalidation.Files, idx.prefixPath(idx.relKey(path)))
 			}
 			prior.goModChanged = prior.goModChanged || touchesGoModule(paths)
+			prior.wholeRepo = prior.wholeRepo || len(paths) == 0
 			// What the failed apply evicted is unknown: derive it all again.
 			prior.result.DerivedInvalidation.structuralFiles = prior.result.DerivedInvalidation.Files
 			prior.result.DerivedInvalidation.HierarchyUnchanged = nil
+			prior.result.DerivedInvalidation.callerFiles = nil
 			prior.result.capabilityPrior = nil
 		}
 		return result, err
 	}
 	mode.carried, mode.overtaken = nil, nil
 	work := &catchupWork{result: result, receipt: receipt, batch: batch, mode: mode, since: time.Now(), start: start, fanout: fanout,
-		goModChanged: touchesGoModule(paths)}
+		goModChanged: touchesGoModule(paths), wholeRepo: len(paths) == 0}
 	if hold != nil && hold.landing != nil {
 		if since, open := hold.landing.watcher.oldestOpenTicket(hold.landing.path, hold.landing.generation); open {
 			work.since = since // the bound counts from the save
@@ -451,6 +454,7 @@ func (work *catchupWork) absorb(prior *catchupWork) {
 		work.bodies[path] = max(work.bodies[path], generation)
 	}
 	work.goModChanged = work.goModChanged || prior.goModChanged
+	work.wholeRepo = work.wholeRepo || prior.wholeRepo
 	work.fanout = mergeDerivedFanout(prior.fanout, work.fanout)
 	work.receipt = mergeCatchupReceipts(prior.receipt, work.receipt)
 	work.batch.resolutionFenced = work.batch.resolutionFenced || prior.batch.resolutionFenced
@@ -531,12 +535,24 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	}
 	b.deferredPriorDeclarations = from.deferredPriorDeclarations
 	b.deferredPriorPending = from.deferredPriorPending
+	b.deletedNames = from.deletedNames
 	b.deferredResolverFiles = from.deferredResolverFiles
 	b.deferredAffectedFiles = from.deferredAffectedFiles
+	b.deferredAddedDeclarations = from.deferredAddedDeclarations
 	b.npmConsumerFiles = from.npmConsumerFiles
 	b.bindingCallers = from.bindingCallers
+	b.exportsChanged = from.exportsChanged
 	b.renamedRequireCallers = from.renamedRequireCallers
 	b.priorJSForwarders = from.priorJSForwarders
+	b.priorParentBindings = from.priorParentBindings
+	b.priorCSharpPartials = append(b.priorCSharpPartials, from.priorCSharpPartials...)
+	if len(from.rebindPartialNames) != 0 {
+		b.rebindPartialNames = appendUniqueSorted(b.rebindPartialNames, from.rebindPartialNames...)
+	}
+	b.reboundCSharpParent = b.reboundCSharpParent || from.reboundCSharpParent
+	if len(from.reboundParentTypes) != 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, from.reboundParentTypes...)
+	}
 }
 
 // runCatchup runs the parked catch-up until none is left or hold yields. With
@@ -599,6 +615,17 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 	}
 	work.fanout = mergeDerivedFanout(work.fanout, observation.close())
 	err = run.finish()
+	if err == nil && work.receipt != nil {
+		// A save evicted and re-added its files' nodes, taking the
+		// content documents' EdgeMotivates links along, and may have
+		// changed a name's declaration set workspace-wide. Re-judge the
+		// links (and their cross-repo parallels) for the saved files:
+		// re-mint what eviction took and what the new declaration sets
+		// restore, drop what they make ambiguous.
+		if _, touched := idx.relinkContentToFiles(appendUniqueSorted(work.receipt.DefinitionFiles, work.receipt.ChangedFiles...), work.receipt.EvictedNames); len(touched) > 0 {
+			topology.add(true, touched)
+		}
+	}
 	topology.add(run.topologyChanged || work.parked, run.frontier)
 	done = true
 	idx.finishCatchup(work, err)
@@ -676,6 +703,7 @@ func (idx *Indexer) parkCatchup(work *catchupWork) {
 
 // interruptCatchup queues a full retry for a catch-up a panic cut short.
 func (idx *Indexer) interruptCatchup(work *catchupWork) {
+	work.batch.includeParentRebinds(&work.result.DerivedInvalidation)
 	idx.recordPendingResolutionRetry(work.touchedFiles(), true, work.result.DerivedInvalidation)
 	idx.finishCatchup(work, errCatchupInterrupted)
 }
@@ -721,8 +749,14 @@ func (idx *Indexer) finishCatchupResolution(work *catchupWork) error {
 	resolution := &work.batch.resolution
 	resolution.returnRefusal = work.mode.returnResolutionRefusal
 	clean := resolution.success && resolution.catchupErr == nil && len(resolution.dropped) == 0
-	if retry := idx.resolutionRetry; clean && work.parked && work.batch.resolutionFenced && (retry == nil || !retry.parked) {
-		// Another pass settled the certificate while this work was parked.
+	// Another pass that ran while this work was parked wrote a certificate or
+	// left a retry of its own. With neither, this work cleared the certificate
+	// after it was parked and has to write it again.
+	settled := idx.appliedResolution.Load() != nil
+	if retry := idx.resolutionRetry; retry != nil {
+		settled = !retry.parked
+	}
+	if clean && work.parked && work.batch.resolutionFenced && settled {
 		idx.unpinResolution()
 	} else if err := idx.finishResolutionPass(*resolution); err != nil {
 		return err
@@ -780,7 +814,7 @@ func (idx *Indexer) settleCatchupRecord() {
 	idx.catchup.recordMu.Lock()
 	defer idx.catchup.recordMu.Unlock()
 	idx.catchup.owed = false
-	if !idx.catchup.recorded || idx.hasPendingResolutionRetry() || idx.deferResolve.Load() || idx.deferGlobalPasses.Load() {
+	if !idx.catchup.recorded || idx.owesResolution() || idx.deferResolve.Load() || idx.deferGlobalPasses.Load() {
 		return
 	}
 	idx.catchup.recorded = false

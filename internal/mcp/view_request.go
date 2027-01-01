@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -87,6 +88,12 @@ type requestView struct {
 	// core reader falls back to the base corpus.
 	checkoutRouteBuilding bool
 	checkoutRouteBehind   bool
+	// olderThanTextLook is set when a text search was answered from files that
+	// the checkout's first look after a restart or a park found, and this view
+	// was selected before it. selectedAgain marks the view that took its place
+	// (searchAgainAfterFirstLook).
+	olderThanTextLook atomic.Bool
+	selectedAgain     bool
 	// Whole-checkout pending reads must bind the projections that justified
 	// selection before their withdrawn stack can claim exactness.
 	pendingGraphProjectionKeys []string
@@ -104,6 +111,8 @@ type requestView struct {
 	// same as it did when the base corpus was read unnarrowed. routed() alone
 	// cannot tell the two apart, because it is reader-presence.
 	baseNarrowed bool
+	// Non-nil only while proving a strict read of the live dedicated corpus.
+	dedicatedRead *dedicatedRelationRead
 	// kind is the shape of view for the routing counters, stated by the
 	// producer rather than inferred from which fields happen to be set.
 	// Reader-presence used to stand in for "a checkout answered", and the
@@ -386,17 +395,19 @@ var viewSelectorFields = map[string]bool{
 	"kind": true, "graph_id": true, "checkout_id": true, "value": true, "path": true,
 }
 
-// viewSelectorSchema is the single public schema for the request-level view
-// selector. Each branch mirrors ParseSelector's field ownership, so clients
-// can construct a valid selector without guessing which identifiers combine.
-func viewSelectorSchema() map[string]any {
-	kind := func(value string) map[string]any {
-		return map[string]any{"type": "string", "const": value}
-	}
-	text := func(description string) map[string]any {
-		return map[string]any{"type": "string", "minLength": 1, "description": description}
+// viewSelectorSchemaFor lists the accepted fields once by default. Only an
+// explicit full_schema request expands ParseSelector's per-kind constraints.
+func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
+	// Even open subscription schemas have a closed view object. Only
+	// change_session rejects freshness controls inside that object.
+	var freshness map[string]any
+	if spec.Legacy != changeToolName {
+		freshness = requestFreshnessSchemaProperties(false)
 	}
 	object := func(properties map[string]any, required ...string) map[string]any {
+		for name, property := range freshness {
+			properties[name] = property
+		}
 		schema := map[string]any{
 			"type":                 "object",
 			"properties":           properties,
@@ -407,14 +418,39 @@ func viewSelectorSchema() map[string]any {
 		}
 		return schema
 	}
+	if !full {
+		properties := make(map[string]any, len(viewSelectorFields)+len(freshness))
+		for name := range viewSelectorFields {
+			properties[name] = map[string]any{"type": "string"}
+		}
+		properties["kind"].(map[string]any)["enum"] = []graphview.SelectorKind{
+			graphview.SelectorAuto, graphview.SelectorBase, graphview.SelectorWorktree, graphview.SelectorGitRef, graphview.SelectorCommit,
+		}
+		schema := object(properties)
+		schema["description"] = `Default auto. Kind rules: capabilities(domain,operation,detail:"full_schema").`
+		return schema
+	}
+
+	kind := func(value string) map[string]any {
+		return map[string]any{"type": "string", "const": value}
+	}
+	text := func(description string) map[string]any {
+		return map[string]any{"type": "string", "minLength": 1, "description": description}
+	}
+	description := "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace."
+	base := "Dedicated graph identifier. Reads its indexed graph."
+	if freshness != nil {
+		description += " Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness."
+		base += " Omit require_fresh and wait_deadline to accept the indexed graph. On a watched dedicated checkout, impact and symbol relation reads can require both freshness and exactness."
+	}
 	return map[string]any{
 		"type":        "object",
-		"description": "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace. Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness.",
+		"description": description,
 		"oneOf": []any{
 			object(map[string]any{"kind": kind(string(graphview.SelectorAuto))}),
 			object(map[string]any{
 				"kind":     kind(string(graphview.SelectorBase)),
-				"graph_id": text("Dedicated graph identifier. Reads its indexed graph; omit require_fresh and wait_deadline to accept that graph. Strict working-copy freshness is unavailable for committed bases."),
+				"graph_id": text(base),
 			}, "kind", "graph_id"),
 			object(map[string]any{
 				"kind":        kind(string(graphview.SelectorWorktree)),
@@ -438,8 +474,8 @@ func viewSelectorSchema() map[string]any {
 	}
 }
 
-// compactViewSelectorSchema keeps tools/list bounded. The exact conditional
-// selector contract is available per operation through capabilities.
+// compactViewSelectorSchema keeps tools/list bounded. capabilities publishes
+// typed view fields with schema and per-kind constraints with full_schema.
 func compactViewSelectorSchema() map[string]any {
 	return map[string]any{"type": "object"}
 }
@@ -547,6 +583,7 @@ func liftViewFreshnessArgs(req *mcp.CallToolRequest, view any) error {
 // use, so a spelling alias cannot accidentally widen grace access.
 type requestViewPolicy struct {
 	allowGraceBaseFallback bool
+	strictRelations        bool
 	// freshness is what the caller asked about the freshness of the answer:
 	// require_exact, require_fresh and wait_deadline. It is parsed by the
 	// middleware before parameter reconciliation runs and handed in here, so
@@ -828,6 +865,9 @@ func (s *Server) settleRequestFreshness(
 		outcome.reason = notWaitable
 		if selectErr != nil {
 			return view, selectErr
+		}
+		if policy.strictRelations && notWaitable == freshReasonCommittedBaseAdvance {
+			return s.settleDedicatedRelations(ctx, selector, view, started, deadline)
 		}
 		if policy.freshness.requireExact {
 			view.close()
@@ -2445,7 +2485,8 @@ func (s *Server) materializeRequestView(
 	}
 	// A query of a routed worktree is a use: a primary base advance left
 	// pending for this checkout's next use is applied now (a no-op when
-	// nothing is pending).
+	// nothing is pending), and a worktree that nothing has watched since the
+	// daemon started is looked at again. This answer waits for neither.
 	if s.lifecycle != nil {
 		s.lifecycle.NoteCheckoutUse(checkout.CheckoutID, "view requested")
 	}
@@ -2758,7 +2799,20 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	// the whole read is over and the pin is still held.
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
+	applyProvenFreshness(res, fields)
 	res = mergeFreshnessResultMeta(res, fields)
+	if res != nil && res.Meta != nil {
+		if combined, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {
+			if fresh, ok := combined["fresh"].(bool); ok && !fresh {
+				if cur, ok := fields["fresh"].(bool); ok && cur {
+					fields["fresh"] = false
+					if reason, _ := combined["fresh_reason"].(string); reason != "" {
+						fields["fresh_reason"] = reason
+					}
+				}
+			}
+		}
+	}
 	text, ok := singleTextContent(res)
 	if !ok || text == "" {
 		return res
@@ -2783,6 +2837,8 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 		for name, value := range fields {
 			rider[name] = value
 		}
+		reconcileFreshnessConsistency(rider)
+		res = syncReconciledFreshnessMeta(res, rider)
 		asObj["freshness"] = rider
 		body, err := json.Marshal(asObj)
 		if err != nil {
@@ -2871,10 +2927,15 @@ func viewRiderFields(view *requestView) map[string]any {
 		"resolved_commit":  view.rider.ResolvedCommit,
 		"resolved_tree":    view.rider.ResolvedTree,
 		"build_token":      view.rider.BuildToken,
+		"build_phase":      view.rider.BuildPhase,
+		"build_since":      view.rider.BuildSince,
 	} {
 		if value != "" {
 			fields[name] = value
 		}
+	}
+	if view.rider.BuildPlace > 0 {
+		fields["build_place"] = view.rider.BuildPlace
 	}
 	if view.rider.RetryAfter > 0 {
 		fields["retry_after"] = view.rider.RetryAfter
@@ -2893,13 +2954,12 @@ func viewRiderFields(view *requestView) map[string]any {
 	if view.baseCorpusChanged() {
 		fields["base_changed"] = true
 	}
-	// What a require_fresh wait actually did. Emitted only for a request that
-	// asked, and never as a claim: fresh is true exactly when the checkout
-	// coordinator reported a route that describes the working copy it sampled,
-	// and false carries the reason — including
-	// committed_base_advance_unimplemented for a view that reads a committed
-	// base, whose on-demand advancement is not built yet.
+	// A dedicated read has no route epoch: its evidence is the accepted
+	// relation tier of the canonical reader, validated after the walk.
 	if outcome := view.freshnessOutcome(); outcome != nil {
+		if view.dedicatedRead != nil && outcome.fresh {
+			relationFreshness{scope: "relations", state: "fresh"}.apply(fields)
+		}
 		fields["fresh"] = outcome.fresh
 		fields["waited_ms"] = outcome.waited.Milliseconds()
 		if !outcome.deadline.IsZero() {

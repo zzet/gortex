@@ -62,6 +62,7 @@ func checkoutCWDSetup(t *testing.T, loading bool) (d *mcpDispatcher, primaryRoot
 		mi.StartRepoLoad(primaryRoot)
 	} else {
 		require.NoError(t, os.MkdirAll(worktreeRoot, 0o755))
+		linkCheckoutFolder(t, worktreeRoot, filepath.Join(primaryRoot, ".git", "worktrees", "feature"))
 		res, err := mi.TrackRepoCtx(ctx, entry)
 		require.NoError(t, err)
 		prefix = res.RepoPrefix

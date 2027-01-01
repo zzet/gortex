@@ -98,7 +98,7 @@ func (idx *Indexer) admitFileWithRules(root, absPath string, size int64, mode os
 func (idx *Indexer) admitUnexcludedWalkFile(absPath string, size int64) walkAdmission {
 	lang, ok := idx.effectiveLanguage(absPath, nil)
 	if !ok {
-		return walkAdmission{manifest: idx.isIncrementalContractManifest(absPath)}
+		return walkAdmission{manifest: idx.isIncrementalContractManifest(absPath) || idx.isRootModuleManifest(absPath)}
 	}
 	if maxSize := idx.config.MaxFileSize; maxSize > 0 && size > maxSize {
 		return walkAdmission{lang: lang, oversize: true}

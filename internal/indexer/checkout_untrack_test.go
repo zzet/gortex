@@ -371,14 +371,15 @@ func TestPreviewUntrackAndForgetRespectGitBoundaries(t *testing.T) {
 		}
 	}
 
-	// Existing ordinary subdirectories still resolve for untrack (e.g. `gortex untrack .`),
-	// while explicit forget requires naming the checkout root or prefix directly.
-	untrackSub, err := f.lc.PreviewUntrack(ctx, subDir)
-	require.NoError(t, err)
-	assert.Equal(t, tracked.CheckoutID, untrackSub.CheckoutID)
-	_, err = f.lc.PreviewForget(ctx, subDir)
-	require.ErrorIs(t, err, ErrCheckoutTargetNotRoot)
-	assert.False(t, errors.Is(err, ErrCheckoutNotTracked))
+	// An ordinary subdirectory does not stand for the repository around it,
+	// for untrack or forget. The refusal names that repository.
+	for _, preview := range []func(context.Context, string) (UntrackPreview, error){f.lc.PreviewUntrack, f.lc.PreviewForget} {
+		_, err = preview(ctx, subDir)
+		require.ErrorIs(t, err, ErrCheckoutTargetNotRoot)
+		assert.ErrorContains(t, err, "is inside ")
+		assert.ErrorContains(t, err, filepath.Base(main))
+		assert.False(t, errors.Is(err, ErrCheckoutNotTracked))
+	}
 
 	assert.False(t, matchesCheckoutRoot("", ""))
 	assert.False(t, matchesCheckoutRoot(main, ""))

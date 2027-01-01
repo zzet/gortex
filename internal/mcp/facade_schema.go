@@ -13,6 +13,52 @@ type facadePublicPath struct {
 	field     string
 }
 
+// publishRequestFreshnessControls reports whether an operation's public
+// capability schema should advertise the request-level freshness controls.
+// change_session refuses them because it runs its own bounded wait; session
+// subscription schemas stay minimal and open, so they neither reject nor need
+// the properties.
+func publishRequestFreshnessControls(spec facadeOperationSpec) bool {
+	if spec.Legacy == changeToolName {
+		return false
+	}
+	return spec.Facade != "session" || (spec.Operation != "subscribe" && spec.Operation != "unsubscribe")
+}
+
+// publishCapabilityRequestFreshnessSchema adds the request-level freshness
+// controls to an operation's public capability schema in every location the
+// middleware reads them from: the top level and any object options/arguments
+// envelope the schema publishes. The view selector carries them through
+// viewSelectorSchemaFor.
+func publishCapabilityRequestFreshnessSchema(schema map[string]any, spec facadeOperationSpec) {
+	if schema == nil || !publishRequestFreshnessControls(spec) {
+		return
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	if properties == nil {
+		return
+	}
+	for name, property := range requestFreshnessSchemaProperties(true) {
+		properties[name] = property
+	}
+	for _, containerName := range freshnessArgContainers {
+		if containerName == viewArgName {
+			continue
+		}
+		container, _ := properties[containerName].(map[string]any)
+		if container == nil {
+			continue
+		}
+		containerProperties, _ := container["properties"].(map[string]any)
+		if containerProperties == nil {
+			continue
+		}
+		for name, property := range requestFreshnessSchemaProperties(false) {
+			containerProperties[name] = property
+		}
+	}
+}
+
 func (p facadePublicPath) key() string {
 	if p.container == "" {
 		return p.field
@@ -193,6 +239,19 @@ func facadePublicCapabilitySchema(
 		if changeSelectorReaches(spec, "repo", legacyProperties) && !slices.Contains(legacyRequired, "path") {
 			putPath(facadePublicPath{container: "target", field: "repo"}, facadeTargetProperties()["repo"])
 		}
+		if spec.Operation == "contract" {
+			// The target.symbols probe lowers to legacy source=symbols and
+			// would otherwise claim (and hide) this discriminator.
+			if _, declaresSource := legacyProperties["source"]; declaresSource {
+				sourcePath := facadePublicPath{container: "source", field: "source"}
+				putPath(sourcePath, map[string]any{
+					"type":        "string",
+					"enum":        []string{"auto", "edit", "diff", "symbols", "ranges"},
+					"description": "Change source. Non-symbol calls must set it explicitly (ranges/edit/diff); auto/symbols without target symbols is rejected. Example: {\"operation\":\"contract\",\"source\":{\"source\":\"ranges\",\"path\":\"a.go\"},\"options\":{\"start_line\":2,\"end_line\":3}}.",
+				})
+				addLegacyPath("source", sourcePath)
+			}
+		}
 	}
 
 	// Every remaining captured field is still public, but only through a stable
@@ -209,6 +268,12 @@ func facadePublicCapabilitySchema(
 		putPath(path, facadePublicValueSchema(facadeSchemaPlaceholder(field, legacyProperties[field]), legacyProperties[field]))
 		addLegacyPath(field, path)
 	}
+	// Top-level explore path gets the shared anchor guidance; options.path inherits it from the legacy field.
+	if spec.Facade == "explore" && (spec.Operation == "task" || spec.Operation == "localize") {
+		if _, ok := properties["path"]; ok {
+			putPath(facadePublicPath{field: "path"}, map[string]any{"type": "string", "description": explorePathParamDescription})
+		}
+	}
 	if (spec.Facade == "read" && spec.Operation == "file") || (spec.Facade == "search" && spec.Operation == "text") {
 		putPath(facadePublicPath{container: "output", field: "format"}, map[string]any{
 			"type":        "string",
@@ -218,12 +283,34 @@ func facadePublicCapabilitySchema(
 		if spec.Facade == "search" && spec.Operation == "text" {
 			putPath(facadePublicPath{container: "output", field: "max_bytes"}, map[string]any{
 				"type":        "number",
-				"description": "Cap response size in bytes; 0 disables the display byte cap.",
+				"description": maxBytesParamDescription,
 			})
 		}
 		putPath(facadePublicPath{container: "output", field: "max_tokens"}, map[string]any{
 			"type":        "number",
 			"description": tokenBudgetParamDescription,
+		})
+	}
+	// explore.task renders prose by default and a structured envelope only
+	// for explicit JSON, so it advertises text/json rather than the full
+	// format set. Its JSON envelope also honors the shared fields filter.
+	if spec.Facade == "explore" && spec.Operation == "task" {
+		putPath(facadePublicPath{container: "output", field: "format"}, map[string]any{
+			"type":        "string",
+			"enum":        []string{"json", "text"},
+			"description": "Output format: text (default prose) or json (structured envelope).",
+		})
+		putPath(facadePublicPath{container: "output", field: "max_bytes"}, map[string]any{
+			"type":        "number",
+			"description": maxBytesParamDescription,
+		})
+		putPath(facadePublicPath{container: "output", field: "max_tokens"}, map[string]any{
+			"type":        "number",
+			"description": tokenBudgetParamDescription,
+		})
+		putPath(facadePublicPath{container: "output", field: "fields"}, map[string]any{
+			"type":        "string",
+			"description": "Comma-separated envelope fields to keep; applies only with format:json.",
 		})
 	}
 
@@ -279,11 +366,6 @@ func facadePublicCapabilitySchema(
 		}
 	}
 
-	// View selection is universal request context, so it is absent from legacy
-	// handler schemas and operation examples. Publish it explicitly here just
-	// as facadeToolDefinition does for the static tools/list contract.
-	properties[viewArgName] = viewSelectorSchema()
-
 	schema := map[string]any{
 		"type":                 "object",
 		"properties":           properties,
@@ -294,6 +376,9 @@ func facadePublicCapabilitySchema(
 	}
 	if spec.Facade == "session" && spec.Operation == "change" {
 		ensureContainer("arguments")["anyOf"] = changeArgumentSchemas()
+	}
+	if spec.Legacy == "detect_changes" {
+		ensureContainer("options")["not"] = map[string]any{"required": []string{"after_receipt", "after_transaction"}}
 	}
 	if spec.Facade == "edit" && spec.Operation == "batch" {
 		// Execution and preview need changes. Read-only status needs an ID.

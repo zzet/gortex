@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -40,6 +41,10 @@ func ambiguousCallIndexer(t *testing.T, repos ...config.RepoEntry) (*MultiIndexe
 	_, store := newSQLiteIndexer(t)
 	reg := newTestRegistry()
 	reg.Register(languages.NewRazorExtractor())
+	reg.Register(languages.NewKotlinExtractor())
+	reg.Register(languages.NewJavaExtractor())
+	reg.Register(languages.NewScalaExtractor())
+	reg.Register(languages.NewPythonExtractor())
 	mi := NewMultiIndexer(store, reg, search.NewNull(), manager, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	_, err = mi.IndexAll()
@@ -164,38 +169,227 @@ func TestSaveKeepsCrossRepositoryCalls(t *testing.T) {
 	})
 }
 
-// A Razor component calls another one without an import, so the main resolver
-// can't confirm a call into another folder. It has its link after a start and
-// after a save if only one component declares the method.
-func TestSaveKeepsRazorCallsAcrossFolders(t *testing.T) {
-	root := t.TempDir()
-	page := filepath.Join(root, "ui", "Page.razor")
-	text := "@code {\n    private Grid grid;\n    private Chart chart;\n\n    private void Use()\n    {\n        grid.Refresh();\n        chart.Reset();\n    }\n}\n"
-	writeFileMk(t, page, text)
-	writeFileMk(t, filepath.Join(root, "parts", "Grid.razor"), "@code {\n    public void Refresh() {}\n\n    public void Reset() {}\n}\n")
-	writeFileMk(t, filepath.Join(root, "charts", "Chart.razor"), "@code {\n    public void Reset() {}\n}\n")
-	mi, store := ambiguousCallIndexer(t, config.RepoEntry{Name: "repo", Path: root})
-	check := func(t *testing.T) {
-		t.Helper()
-		got := make(map[int]string)
-		for _, e := range store.AllEdges() {
-			if e.Kind == graph.EdgeCalls && e.FilePath == "repo/ui/Page.razor" {
-				got[e.Line] = e.To
+// Calls into other folders that the main resolver leaves open: a Razor
+// component calls another one without an import, and a method with overloads is
+// several to it. Such a call has its link after a start and after a save if one
+// place declares the name. It stays open if two do, and if the receiver has a
+// type from elsewhere.
+func TestSaveKeepsCallsAcrossFolders(t *testing.T) {
+	for name, tc := range map[string]struct {
+		page, text, comment string
+		others              []string // path, text, ...
+		want                map[int]string
+	}{
+		"razor": {
+			"ui/Page.razor", "@code {\n    private Grid grid;\n    private Chart chart;\n\n    private void Use()\n    {\n        grid.Refresh();\n        chart.Reset();\n    }\n}\n", "\n<p>More</p>\n",
+			[]string{
+				"parts/Grid.razor", "@code {\n    public void Refresh() {}\n\n    public void Reset() {}\n}\n",
+				"charts/Chart.razor", "@code {\n    public void Reset() {}\n}\n",
+			},
+			map[int]string{7: "repo/parts/Grid.razor", 8: "unresolved::"},
+		},
+		"kotlin": {
+			"ui/Page.kt", "package ui\n\nfun use() {\n    refresh(1)\n    reset()\n    named(\"a\")\n}\n", "\n// More.\n",
+			[]string{
+				"parts/Grid.kt", "package parts\n\nclass Grid\n\nfun Grid.refresh(a: Int) {}\n\nfun Grid.refresh(a: Int, b: Int) {}\n\nfun Grid.reset() {}\n\nfun named(a: String) {}\n\nfun Grid.named(a: Int) {}\n\nfun Grid.named(a: Int, b: Int) {}\n",
+				"charts/Chart.kt", "package charts\n\nclass Chart {\n    fun reset() {}\n}\n",
+			},
+			map[int]string{4: "repo/parts/Grid.kt::Grid.refresh", 5: "unresolved::", 6: "unresolved::"},
+		},
+		"java": {
+			"ui/Page.java", "package ui;\n\nclass Page {\n    private Logger log;\n\n    void use(Iterable<Object> rows) {\n        rows.forEach(row ->\n            row.refresh(1));\n        log.refresh(1);\n    }\n}\n", "\n// More.\n",
+			[]string{
+				"parts/Grid.java", "package parts;\n\nclass Grid {\n    void refresh(int a) {}\n\n    void refresh(int a, int b) {}\n}\n",
+			},
+			map[int]string{8: "repo/parts/Grid.java::Grid.refresh", 9: "unresolved::"},
+		},
+		"scala": {
+			"ui/Page.scala", "package ui\n\nobject Page {\n  def use(x: Any): Unit = {\n    x.refresh(1)\n    os.read(\"a\")\n  }\n}\n", "\n// More.\n",
+			[]string{
+				"parts/Grid.scala", "package parts\n\nclass Grid {\n  def refresh(a: Int): Unit = {}\n\n  def refresh(a: Int, b: Int): Unit = {}\n\n  def read(a: String): Unit = {}\n\n  def read(a: String, b: Int): Unit = {}\n}\n",
+				"files/read.scala", "package os\n\nobject read {\n  def apply(path: String): String = path\n}\n",
+			},
+			map[int]string{5: "repo/parts/Grid.scala::Grid.refresh", 6: "unresolved::"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			page := filepath.Join(root, filepath.FromSlash(tc.page))
+			writeFileMk(t, page, tc.text)
+			for i := 0; i < len(tc.others); i += 2 {
+				writeFileMk(t, filepath.Join(root, filepath.FromSlash(tc.others[i])), tc.others[i+1])
+			}
+			mi, store := ambiguousCallIndexer(t, config.RepoEntry{Name: "repo", Path: root})
+			check := func(t *testing.T) {
+				t.Helper()
+				got := make(map[int]string)
+				for _, e := range store.AllEdges() {
+					if e.Kind == graph.EdgeCalls && e.FilePath == "repo/"+tc.page {
+						got[e.Line] = e.To
+					}
+				}
+				for line, target := range tc.want {
+					require.Contains(t, got, line)
+					require.True(t, strings.HasPrefix(got[line], target), "line %d is bound to %s", line, got[line])
+					require.NotContains(t, got[line], "_L", "only the first overload has no line in its ID")
+				}
+			}
+			t.Run("start", func(t *testing.T) {
+				require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+				check(t)
+			})
+			t.Run("save", func(t *testing.T) {
+				writeFile(t, page, tc.text+tc.comment)
+				_, err := mi.IncrementalReindexRepo("repo", []string{page})
+				require.NoError(t, err)
+				check(t)
+			})
+		})
+	}
+}
+
+// A bare Go name never means a method, nor a function of another package that is
+// not imported with a dot, whatever carries it: not in a whole index, nor after
+// saves of the caller, of the methods, or of a file that adds or takes away
+// some. `append` stays the builtin, for the call and for the values passed to it.
+func TestSavesKeepBareNamesInTheirPackage(t *testing.T) {
+	const use = "package use\n\nfunc Use(ids []int, id int) []int {\n\tids = append(ids, id)\n\tcount := len(ids)\n\tflush, Show := func(n int) {}, func(n int) {}\n\tflush(count)\n\tShow(count)\n\tshow(count)\n\treturn ids\n}\n\nfunc show(n int) {}\n"
+	methods := func(pkg, typ string) string {
+		text := "package " + pkg + "\n\ntype " + typ + " struct{}\n"
+		for _, method := range []string{"append(ids []int, id int)", "len(ids []int)", "count()", "flush(n int)"} {
+			text += "\nfunc (" + typ + ") " + method + " {}\n"
+		}
+		return text
+	}
+	const own = "\ntype own struct{}\n\nfunc (own) append(ids []int, id int) {}\n\nfunc (own) len(ids []int) {}\n"
+	const functions = "\nfunc append(ids []int, id int) {}\n\nfunc count() {}\n\nfunc flush(n int) {}\n\nfunc Show(n int) {}\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/app\n\ngo 1.24\n", "use/use.go": use,
+		"use/near.go": methods("use", "near"), "store/store.go": methods("store", "Far") + functions,
+		"dot/dot.go": "package dot\n\nimport . \"example.test/app/store\"\n\nfunc Use(count int) {\n\tShow(count)\n}\n",
+	})
+	for _, saved := range []map[string]string{
+		nil,
+		{"use/use.go": use + own},
+		{"use/near.go": methods("use", "near") + "\nfunc (near) more() {}\n"},
+		{"store/store.go": methods("store", "Far") + functions + "\nfunc (Far) more() {}\n"},
+		{"use/more.go": methods("use", "other")},
+		{"use/use.go": use, "use/near.go": ""},
+	} {
+		if saved != nil {
+			r.save(saved)
+		}
+		for _, e := range r.store.AllEdges() {
+			target, _, _ := strings.Cut(e.To, "#param:")
+			if n := r.store.GetNode(target); e.FilePath == "repo/use/use.go" && e.Line <= strings.Count(use, "\n") && n != nil &&
+				(n.Kind == graph.KindMethod || n.FilePath == "repo/store/store.go") {
+				t.Errorf("after saving %v, line %d: %s -%s-> %s", slices.Sorted(maps.Keys(saved)), e.Line, e.From, e.Kind, e.To)
 			}
 		}
-		require.Contains(t, got, 7)
-		require.True(t, strings.HasPrefix(got[7], "repo/parts/Grid.razor"), "bound to %s", got[7])
-		require.Contains(t, got, 8)
-		require.True(t, graph.IsUnresolvedTarget(got[8]), "bound to %s", got[8])
+		r.requireEdge("repo/use/use.go::Use -calls-> repo::builtin::go::append")
+		r.requireEdge("repo/use/use.go::Use#param:id -arg_of-> repo::builtin::go::append")
+		r.requireEdge("repo/use/use.go::Use -calls-> repo/use/use.go::show")
+		r.requireEdge("repo/dot/dot.go::Use -calls-> repo/store/store.go::Show")
+		r.requireEdge("repo/dot/dot.go::Use#param:count -arg_of-> repo/store/store.go::Show#param:n")
+		r.requireFresh()
 	}
-	t.Run("start", func(t *testing.T) {
-		require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
-		check(t)
+}
+
+// The launch of a method, and the write of a member that has its name, follow
+// the method into another file as in a whole index.
+func TestSaveMovesTheLaunchOfAMethod(t *testing.T) {
+	const fill = "package shapes\n\nfunc (b *Box) Fill() {}\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/shapes\n\ngo 1.24\n", "box.go": linkType, "fill.go": fill,
+		"use.go": "package shapes\n\nfunc Use(b *Box, v *Other) {\n\tgo b.Fill()\n\tv.Fill = nil\n}\n",
 	})
-	t.Run("save", func(t *testing.T) {
-		writeFile(t, page, text+"\n<p>More</p>\n")
-		_, err := mi.IncrementalReindexRepo("repo", []string{page})
-		require.NoError(t, err)
-		check(t)
+	r.requireEdge("repo/use.go::Use -spawns-> repo/fill.go::Box.Fill")
+	r.save(map[string]string{"fill.go": linkOther, "moved.go": fill})
+	r.requireEdge("repo/use.go::Use -spawns-> repo/moved.go::Box.Fill")
+	r.requireFresh()
+}
+
+// A method passed as a value follows the method into another file, though a
+// second type has a method of that name.
+func TestSaveMovesTheValueOfAMethod(t *testing.T) {
+	const fill = "package shapes\n\nfunc (b *Box) Fill() {}\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/shapes\n\ngo 1.24\n", "box.go": linkType, "fill.go": fill,
+		"a.go":   "package shapes\n\ntype Pot struct{}\n\nfunc (p *Pot) Fill() {}\n",
+		"use.go": "package shapes\n\ntype task struct{ run func() }\n\nfunc Use(b *Box) {\n\t_ = task{run: b.Fill}\n}\n",
 	})
+	r.requireEdge("repo/use.go::Use -references-> repo/fill.go::Box.Fill")
+	r.save(map[string]string{"fill.go": linkOther, "moved.go": fill})
+	r.requireEdge("repo/use.go::Use -references-> repo/moved.go::Box.Fill")
+	r.requireFresh()
+}
+
+// Two folders have a type of the same name, and the caller's file imports one of them
+// or neither. An index, a start and a save of the caller agree that a type which the
+// file can't see isn't meant, and that a bare Python name is no function of another file.
+func TestSaveAndStartDoNotGuessBetweenTypesOfOneName(t *testing.T) {
+	for _, tc := range []struct {
+		name, caller, file, text, save string
+		files                          map[string]string
+		// The line of each call and its target after a start and after a save, "" if it stays open.
+		want map[int]string
+	}{
+		{
+			name: "go", caller: "repo/run/run.go::Run", file: "run/run.go",
+			text: "package run\n\nimport \"example.org/missing\"\n\nfunc Run() {\n\ts := missing.NewServer()\n\ts.Halt()\n}\n",
+			save: "\nfunc Added() {}\n",
+			files: map[string]string{
+				"go.mod":         "module example.com/app\n\ngo 1.22\n",
+				"fake/server.go": "package fake\n\ntype Server struct{}\n\nfunc (*Server) Halt() {}\n",
+				"real/server.go": "package real\n\ntype Server struct{}\n\nfunc (*Server) Halt() {}\n",
+			},
+			want: map[int]string{7: ""},
+		},
+		{
+			name: "python", caller: "repo/tests/test_run.py::test_run", file: "tests/test_run.py",
+			text: "from pkg.nodes import Node\n\n\ndef test_run(session: Session):\n    n = Node()\n    n.attach(1)\n    session.flush_all()\n    meth(n)\n",
+			save: "\n\ndef added():\n    pass\n",
+			files: map[string]string{
+				"pkg/__init__.py":   "",
+				"pkg/nodes.py":      "class Node:\n    def attach(self, x):\n        return x\n",
+				"other/nodes.py":    "class Node:\n    def attach(self, x):\n        return -x\n",
+				"other/session.py":  "class Session:\n    def flush_all(self):\n        return 1\n",
+				"more/session.py":   "class Session:\n    def flush_all(self):\n        return 2\n",
+				"other/dispatch.py": "def meth(x):\n    return x\n",
+			},
+			want: map[int]string{6: "repo/pkg/nodes.py::Node.attach", 7: "", 8: ""},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for file, text := range tc.files {
+				writeFileMk(t, filepath.Join(root, filepath.FromSlash(file)), text)
+			}
+			path := filepath.Join(root, filepath.FromSlash(tc.file))
+			writeFileMk(t, path, tc.text)
+			mi, store := ambiguousCallIndexer(t, config.RepoEntry{Name: "repo", Path: root})
+			check := func(t *testing.T) {
+				t.Helper()
+				got := callTargets(store, tc.caller)
+				for line, want := range tc.want {
+					require.Contains(t, got, line)
+					if want == "" {
+						require.True(t, graph.IsUnresolvedTarget(got[line]), "line %d bound to %s", line, got[line])
+					} else {
+						require.Equal(t, want, got[line])
+					}
+				}
+			}
+			t.Run("save", func(t *testing.T) {
+				writeFile(t, path, tc.text+tc.save)
+				_, err := mi.IncrementalReindexRepo("repo", []string{path})
+				require.NoError(t, err)
+				check(t)
+			})
+			t.Run("start", func(t *testing.T) {
+				require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+				check(t)
+			})
+		})
+	}
 }

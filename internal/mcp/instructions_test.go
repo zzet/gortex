@@ -158,6 +158,8 @@ func TestStateAwareInstructionsGraceAndTransitionDoNotRecommendTrack(t *testing.
 	for _, state := range []store_sqlite.CheckoutState{store_sqlite.CheckoutStateAvailabilityGrace, store_sqlite.CheckoutStateReconciling} {
 		t.Run(string(state), func(t *testing.T) {
 			v := newViewStack(t)
+			require.NoError(t, os.RemoveAll(v.worktreeRoot))
+			require.NoError(t, os.RemoveAll(filepath.Join(v.repoRoot, ".git")))
 			gitInitWorktreeRepo(t, v.repoRoot)
 			gitInit(t, v.repoRoot, "worktree", "add", "-q", "-b", "feature", v.worktreeRoot)
 			v.setWorktreeState(t, state)

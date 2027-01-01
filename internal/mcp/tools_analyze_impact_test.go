@@ -5,6 +5,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -247,7 +248,7 @@ func TestAnalyzeImpact_CacheAndFanInExcludeBindings(t *testing.T) {
 		"caller": "main", "input": "params", "detail": "vars",
 	}}
 	s.cochangeOnce.Do(func() {})
-	assertSeed := func(args map[string]any, wantReach float64) {
+	assertSeed := func(args map[string]any, wantReach float64, wantDirectOnly any) {
 		t.Helper()
 		installCommunitiesForTest(s, communities)
 		out := callAnalyzeImpact(t, s, args)
@@ -258,20 +259,62 @@ func TestAnalyzeImpact_CacheAndFanInExcludeBindings(t *testing.T) {
 			if row["id"] == "core.go::Seed" {
 				require.Equal(t, float64(1), row["fan_in"])
 				require.Equal(t, wantReach, row["reach_count"])
+				require.Equal(t, wantDirectOnly, row["reach_direct_only"])
 				require.Equal(t, float64(1), row["community_span"])
 				return
 			}
 		}
 		t.Fatal("seed not ranked")
 	}
-	// The cold ranking must stop at direct fan-in, not start a lazy walk.
-	assertSeed(map[string]any{"kinds": "all"}, 1)
+	assertSeed(map[string]any{"kinds": "all"}, 1, true)
+	assertSeed(map[string]any{"id": "core.go::Seed"}, 2, nil)
+	// A published record must not change what the ranking counts.
 	reach.BuildIndex(g)
 	_, _, _, hit, status := reach.LookupCached(g, "core.go::Seed")
 	require.True(t, hit)
 	require.False(t, status.Truncated)
-	assertSeed(map[string]any{"kinds": "all"}, 2)
-	assertSeed(map[string]any{"id": "core.go::Seed"}, 2)
+	assertSeed(map[string]any{"kinds": "all"}, 1, true)
+	assertSeed(map[string]any{"id": "core.go::Seed"}, 2, nil)
+}
+
+// One direct and forty indirect callers: the ranking counts only the direct
+// one and has to say so, while the target's own row has the walked count.
+func TestAnalyzeImpact_ReachCountSaysWhatItCounts(t *testing.T) {
+	g := graph.New()
+	const seed, direct = "core.go::Seed", "core.go::Direct"
+	g.AddNode(&graph.Node{ID: seed, Name: "Seed", Kind: graph.KindFunction, FilePath: "core.go"})
+	g.AddNode(&graph.Node{ID: direct, Name: "Direct", Kind: graph.KindFunction, FilePath: "core.go"})
+	g.AddEdge(&graph.Edge{From: direct, To: seed, Kind: graph.EdgeCalls, Confidence: 1})
+	for i := range 40 {
+		id := fmt.Sprintf("far.go::Far%d", i)
+		g.AddNode(&graph.Node{ID: id, Name: fmt.Sprintf("Far%d", i), Kind: graph.KindFunction, FilePath: "far.go"})
+		g.AddEdge(&graph.Edge{From: id, To: direct, Kind: graph.EdgeCalls, Confidence: 1})
+	}
+	s := reviewFamilyServer(t, g)
+	s.cochangeOnce.Do(func() {})
+	seedRow := func(args map[string]any) map[string]any {
+		t.Helper()
+		return callAnalyzeImpact(t, s, args)["symbols"].([]any)[0].(map[string]any)
+	}
+
+	ranked := seedRow(map[string]any{"ids": seed})
+	require.Equal(t, float64(1), ranked["reach_count"])
+	require.Equal(t, true, ranked["reach_direct_only"])
+	require.NotContains(t, ranked, "reach_lower_bound", "a direct count is not a read that was cut off")
+	require.Equal(t, "LOW", ranked["risk"])
+
+	target := seedRow(map[string]any{"id": seed})
+	require.Equal(t, float64(41), target["reach_count"])
+	require.NotContains(t, target, "reach_direct_only")
+	require.NotContains(t, target, "reach_lower_bound")
+	require.Greater(t, target["score"], ranked["score"])
+
+	// While relations of an edit are pending, callers may be missing.
+	reach.ParkRepoTopology(g, "")
+	defer reach.UnparkRepoTopology(g, "")
+	pending := seedRow(map[string]any{"ids": seed})
+	require.Equal(t, true, pending["reach_lower_bound"])
+	require.Equal(t, "MEDIUM", pending["risk"])
 }
 
 func TestAnalyzeImpact_ContractRankingCannotUseUnfilteredCache(t *testing.T) {

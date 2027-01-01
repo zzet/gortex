@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -102,6 +103,42 @@ func TestCSharpRefForm_CastAndTypeTest(t *testing.T) {
 		if !hasCSharpRefEdge(edges, csharpRefMethodID, tgt, graph.EdgeReferences, "cast") {
 			t.Errorf("expected EdgeReferences (cast) %s → %s", csharpRefMethodID, tgt)
 		}
+	}
+}
+
+// TestCSharpRefForm_IsConstant verifies that comparing with a constant
+// (`x is 5`) is no reference to a type, while a type name in the same position
+// still is, qualified or generic.
+func TestCSharpRefForm_IsConstant(t *testing.T) {
+	src := `public class Svc {
+	public void Handle(object x, int count) {
+		if (count is 5) { }
+		if (count is -1) { }
+		if (x is "ready") { }
+		if (x is 'c') { }
+		if (x is true) { }
+		if (x is null) { }
+		if (x is RestRequest) { }
+		if (x is Http.RestResponse) { }
+		if (x is Result<RestError>) { }
+	}
+}
+`
+	_, edges := runCSharpExtract(t, "x/Svc.cs", src)
+
+	want := map[string]bool{"RestRequest": true, "RestResponse": true, "Result": true}
+	for _, e := range edgesByKind(edges, graph.EdgeReferences) {
+		if e.Meta["ref_context"] != "cast" {
+			continue
+		}
+		name := strings.TrimPrefix(e.To, "unresolved::")
+		if !want[name] {
+			t.Errorf("unexpected type reference to %q", name)
+		}
+		delete(want, name)
+	}
+	for name := range want {
+		t.Errorf("missing type reference to %s", name)
 	}
 }
 

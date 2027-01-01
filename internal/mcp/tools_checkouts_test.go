@@ -578,7 +578,7 @@ func TestSetPrimaryCheckoutPreviewsBeforeItMoves(t *testing.T) {
 	ctx := context.Background()
 	before := f.families(t, map[string]any{}).Families[0]
 
-	worktreePrefix, status := trackRepoPrefix(t, f.srv, map[string]any{"path": f.worktree})
+	worktreePrefix, status := trackRepoPrefix(t, f.srv, map[string]any{"path": f.worktree, "as_worktree": true})
 	require.Equal(t, "tracked", status)
 	require.NotEqual(t, f.prefix, worktreePrefix, "the worktree gets a corpus of its own")
 
@@ -623,7 +623,7 @@ func TestForgetCheckoutPreviewsThenRemovesIt(t *testing.T) {
 	ctx := context.Background()
 	family := f.families(t, map[string]any{}).Families[0]
 
-	worktreePrefix, _ := trackRepoPrefix(t, f.srv, map[string]any{"path": f.worktree})
+	worktreePrefix, _ := trackRepoPrefix(t, f.srv, map[string]any{"path": f.worktree, "as_worktree": true})
 	require.NotNil(t, f.mi.GetMetadata(worktreePrefix))
 
 	var preview struct {
@@ -671,7 +671,7 @@ func TestUntrackDemotesAWorktreeWithoutAConfirm(t *testing.T) {
 	ctx := context.Background()
 	family := f.families(t, map[string]any{}).Families[0]
 
-	worktreePrefix, _ := trackRepoPrefix(t, f.srv, map[string]any{"path": f.worktree})
+	worktreePrefix, _ := trackRepoPrefix(t, f.srv, map[string]any{"path": f.worktree, "as_worktree": true})
 	require.NotNil(t, f.mi.GetMetadata(worktreePrefix))
 
 	var payload struct {

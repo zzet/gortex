@@ -42,7 +42,8 @@ func TestPayloadQuantumFirstPositiveDeleteStopsBeforeNextSource(t *testing.T) {
 	// core edges after proving all preceding empty sources in this transaction.
 	_, err := s.writerDB.ExecContext(t.Context(), `INSERT INTO nodes(view_gen,id,kind,name,file_path) VALUES (?,'walk-a','Function','a','a.go'),(?,'walk-b','Function','b','b.go')`, id, id)
 	require.NoError(t, err)
-	_, err = s.writerDB.ExecContext(t.Context(), `INSERT INTO edges(view_gen,from_id,to_id,kind) VALUES (?,'walk-a','walk-b','Calls')`, id)
+	writeTextEdges(t, s.writerDB)
+	_, err = s.writerDB.ExecContext(t.Context(), `INSERT INTO edges_text(view_gen,from_id,to_id,kind) VALUES (?,'walk-a','walk-b','Calls')`, id)
 	require.NoError(t, err)
 	progress, err := s.RetirePayloadGenerationQuantum(quantumWalkFixedClock(t.Context()), id, nil)
 	require.ErrorIs(t, err, ErrPayloadSweepBudgetExhausted)

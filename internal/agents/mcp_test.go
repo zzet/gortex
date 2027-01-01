@@ -408,3 +408,37 @@ func TestResolveGortexHookBinaryFrom(t *testing.T) {
 		})
 	}
 }
+
+// TestUpsertMCPServerLeavesUnexpectedContainer guards issue #3161: a valid
+// JSON file whose mcpServers value is not an object must not be replaced
+// with a fresh map containing only gortex.
+func TestUpsertMCPServerLeavesUnexpectedContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fn   func(map[string]any) (bool, error)
+	}{
+		{"UpsertMCPServer", func(root map[string]any) (bool, error) {
+			return UpsertMCPServerChecked(root, "gortex", DefaultGortexMCPEntry(), ApplyOpts{})
+		}},
+		{"UpsertMCPServerWithMigration", func(root map[string]any) (bool, error) {
+			return UpsertMCPServerWithMigrationChecked(root, "gortex", DefaultGortexMCPEntry(), ApplyOpts{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := map[string]any{"mcpServers": []any{"existing", "servers"}}
+			changed, err := tc.fn(root)
+			if err == nil {
+				t.Fatal("expected an error for non-object mcpServers")
+			}
+			if changed {
+				t.Fatal("unexpected change on non-object mcpServers")
+			}
+			if _, ok := root["mcpServers"].([]any); !ok {
+				t.Fatalf("mcpServers was replaced: %#v", root["mcpServers"])
+			}
+			if _, ok := root["gortex"]; ok {
+				t.Fatal("unexpected gortex key added")
+			}
+		})
+	}
+}

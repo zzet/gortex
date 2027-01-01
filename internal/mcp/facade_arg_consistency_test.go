@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +51,90 @@ func TestSearchAcceptsTargetQuery(t *testing.T) {
 	require.True(t, symbol.IsError)
 }
 
+// search.text takes its needle as query and its file scope as options.path.
+// A target combining exactly file and query is refused with that shape
+// pointed out (placeholder values only, never the caller's), and a stray
+// file field gets the short options.path hint. The suggested retry must
+// work, scoped to the file it named: "Target" also occurs in caller.go,
+// which a scoped search must not return.
+func TestSearchTextFileQueryTargetPointsAtQueryAndPath(t *testing.T) {
+	s, root := newRelationFixture(t)
+	const session = "search-text-file-query-hint"
+	s.NoteSessionToolPolicy(session, FacadeSurfaceVersion, "hide")
+	ctx := WithSessionCWD(WithSessionID(t.Context(), session), root)
+	call := func(args map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		args["output"] = map[string]any{"format": "json"}
+		res, err := s.mcpServer.GetTool("search").Handler(ctx, makeReq("search", args))
+		require.NoError(t, err)
+		return res
+	}
+	decodeErr := func(res *mcplib.CallToolResult) StructuredError {
+		t.Helper()
+		require.True(t, res.IsError, toolResultText(res))
+		var refused StructuredError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &refused))
+		return refused
+	}
+	const (
+		needle = "secret-needle-value"
+		file   = "secret-dir/secret.go"
+	)
+
+	refused := decodeErr(call(map[string]any{
+		"operation": "text",
+		"target":    map[string]any{"file": file, "query": needle},
+	}))
+	require.Equal(t, ErrCodeInvalidArgument, refused.ErrorCode)
+	require.Contains(t, refused.Message, "target must contain exactly one selector")
+	require.Contains(t, refused.Message, "query")
+	require.Contains(t, refused.Message, "target.file")
+	require.Contains(t, refused.Message, "options.path")
+	require.NotContains(t, refused.Message, needle)
+	require.NotContains(t, refused.Message, file)
+	require.Equal(t, map[string]any{
+		"operation": "text", "query": "needle",
+		"options": map[string]any{"path": "src/a.go"},
+	}, refused.Data["example"])
+
+	for name, args := range map[string]map[string]any{
+		"stray file field": {
+			"operation": "text", "query": needle, "file": file,
+		},
+		"file in options": {
+			"operation": "text", "query": needle,
+			"options": map[string]any{"file": file},
+		},
+	} {
+		stale := decodeErr(call(args))
+		require.Equal(t, ErrCodeInvalidArgument, stale.ErrorCode, name)
+		require.Contains(t, stale.Message, "options.path", name)
+		require.Equal(t, "options.path", stale.Data["suggested_field"], name)
+		require.NotContains(t, stale.Message, needle, name)
+		require.NotContains(t, stale.Message, file, name)
+	}
+
+	// The suggested retry searches the needle in the named file only.
+	paths := searchTextMatchPaths(t, call(map[string]any{
+		"operation": "text", "query": "Target",
+		"options": map[string]any{"path": "target.go"},
+	}))
+	require.NotEmpty(t, paths)
+	for _, path := range paths {
+		require.Equal(t, "target.go", path)
+	}
+
+	// The supported top-level query with a file target is unchanged.
+	paths = searchTextMatchPaths(t, call(map[string]any{
+		"operation": "text", "query": "Target",
+		"target": map[string]any{"file": "target.go"},
+	}))
+	require.NotEmpty(t, paths)
+	for _, path := range paths {
+		require.Equal(t, "target.go", path)
+	}
+}
+
 func TestViewCarriesFreshnessKnobs(t *testing.T) {
 	deadline := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	request := func(args map[string]any) *mcplib.CallToolRequest {
@@ -86,6 +171,62 @@ func TestViewCarriesFreshnessKnobs(t *testing.T) {
 	}
 	_, err = takeViewSelector(request(map[string]any{"view": map[string]any{"kind": "snapshot"}}))
 	require.ErrorContains(t, err, "git_ref, or commit")
+}
+
+// The reported failures came from requests that put the documented
+// freshness controls inside view and were refused by change.verify,
+// change.impact, change.detect, relations.callers, or edit.batch. Drive the
+// real MCP frame path so middleware, facade validation, and legacy dispatch
+// all see the selector.
+func TestFacadeFrameAcceptsFreshnessInsideView(t *testing.T) {
+	t.Setenv(toolArgGuardEnv, "reject")
+	s, root := newRelationFixture(t)
+	const session = "view-freshness-frame"
+	s.NoteSessionToolPolicy(session, FacadeSurfaceVersion, "hide")
+	ctx := WithSessionCWD(WithSessionID(t.Context(), session), root)
+	call := facadeFrameCaller(t, s, ctx)
+	view := func() map[string]any {
+		return map[string]any{
+			"kind":            "auto",
+			"require_exact":   false,
+			"require_fresh":   true,
+			"freshness_scope": "relations",
+			"wait_deadline":   time.Now().Add(time.Minute).UTC().Format(time.RFC3339),
+		}
+	}
+	id := targetID(t, s)
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{
+			name: "change.verify", tool: "change",
+			args: map[string]any{"operation": "verify", "source": map[string]any{"changes": []map[string]any{{"symbol_id": id, "new_signature": "func Target()"}}}, "view": view(), "output": map[string]any{"format": "json"}},
+		},
+		{
+			name: "change.impact", tool: "change",
+			args: map[string]any{"operation": "impact", "target": map[string]any{"symbol": id}, "view": view(), "output": map[string]any{"format": "json"}},
+		},
+		{
+			name: "change.detect", tool: "change",
+			args: map[string]any{"operation": "detect", "view": view(), "output": map[string]any{"format": "json"}},
+		},
+		{
+			name: "relations.callers", tool: "relations",
+			args: map[string]any{"operation": "callers", "target": map[string]any{"symbol": id}, "view": view(), "output": map[string]any{"format": "json"}},
+		},
+		{
+			name: "edit.batch", tool: "edit",
+			args: map[string]any{"operation": "batch", "changes": []any{map[string]any{"op": "edit_file", "path": "target.go", "old_string": "func Target() {}", "new_string": "func Target() {}"}}, "dry_run": true, "view": view(), "output": map[string]any{"format": "json"}},
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := call(i+2, tc.tool, tc.args)
+			require.False(t, result.IsError, "%s refused freshness inside view: %s", tc.name, toolResultText(result))
+		})
+	}
 }
 
 func TestCommitViewAcceptsAbbreviationAndGitCommit(t *testing.T) {

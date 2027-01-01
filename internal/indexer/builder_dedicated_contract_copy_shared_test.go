@@ -47,7 +47,8 @@ func asyncClaimedCopyFixture(t *testing.T) (*SparseGenerationBuilder, dedicatedB
 
 // Certify the primary through the actual installed indexer and raw-owner
 // baseline protocol. No header or receipt is fabricated for the positive.
-func indexAsyncCopyPrimary(t *testing.T, b *SparseGenerationBuilder, req dedicatedBuilderFixtureRequest, certify bool) {
+// Without certify the contract inputs stay pending until accept is called.
+func indexAsyncCopyPrimary(t *testing.T, b *SparseGenerationBuilder, req dedicatedBuilderFixtureRequest, certify bool) (accept func() error) {
 	t.Helper()
 	ctx := context.Background()
 	idx := New(b.Store, b.Registry, b.Config, b.Logger)
@@ -63,9 +64,6 @@ func indexAsyncCopyPrimary(t *testing.T, b *SparseGenerationBuilder, req dedicat
 	require.NoError(t, err)
 	require.True(t, found)
 	require.False(t, pending.Accepted)
-	if !certify {
-		return
-	}
 	mi := NewMultiIndexer(b.Store, b.Registry, search.NewNull(), nil, zap.NewNop())
 	mi.repos[req.RepoPrefix] = &RepoMetadata{RepoPrefix: req.RepoPrefix, RootPath: req.RootPath}
 	mi.indexers[req.RepoPrefix] = idx
@@ -76,9 +74,14 @@ func indexAsyncCopyPrimary(t *testing.T, b *SparseGenerationBuilder, req dedicat
 	require.NoError(t, err)
 	mi.SetOutputGenerationAuthority(NewOutputGenerationAuthority(leases))
 	options := ContractFollowupCaptureOptions{Context: ctx, Store: b.Store, Materializer: &graphview.Materializer{Store: b.Store, Catalog: b.Store.Catalog(), Leases: leases}, MultiIndexer: mi, Registry: b.Registry, Config: b.Config, Logger: b.Logger, Yield: func(ctx context.Context) error { return ctx.Err() }}
-	require.NoError(t, reconcilePrimaryContractBaseline(ctx, options, req.RepoPrefix))
+	accept = func() error { return reconcilePrimaryContractBaseline(ctx, options, req.RepoPrefix) }
+	if !certify {
+		return accept
+	}
+	require.NoError(t, accept())
 	accepted, found, err := b.Store.ContractInputStateContext(ctx, req.RepoPrefix, "")
 	require.NoError(t, err)
 	require.True(t, found)
 	require.True(t, accepted.Accepted)
+	return accept
 }

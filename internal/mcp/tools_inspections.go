@@ -12,6 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/progress"
 )
 
 // registerInspectionsTools wires list_inspections + run_inspections.
@@ -135,8 +136,8 @@ func inspectionRegistry() []inspectionSpec {
 			Run:         runStaleCodeInspection,
 		},
 		{
-			ID: "guards", Category: "guards", Severity: "error",
-			Description: "Project-specific guard rules — co-change and boundary violations evaluated against the scoped node set.",
+			ID: "guards", Category: "guards", Severity: "info",
+			Description: "Symbols covered by a named co-change or boundary guard rule (file under the rule's source, not excepted). A pointer, not a violation: check_guards evaluates the rules.",
 			Run:         runGuardsInspection,
 		},
 		{
@@ -203,18 +204,40 @@ func (s *Server) handleRunInspections(ctx context.Context, req mcp.CallToolReque
 			want[sp.ID] = true
 		}
 	} else {
+		validIDs := make([]string, 0, len(all))
+		known := make(map[string]bool, len(all))
+		for _, sp := range all {
+			validIDs = append(validIDs, sp.ID)
+			known[sp.ID] = true
+		}
+		sort.Strings(validIDs)
+		var unknown []string
 		for _, id := range splitCSV(idsArg) {
+			if !known[id] {
+				unknown = append(unknown, id)
+				continue
+			}
 			want[id] = true
+		}
+		if len(unknown) > 0 {
+			sort.Strings(unknown)
+			return mcp.NewToolResultError(fmt.Sprintf(
+				"run_inspections: unknown inspection(s): %s; valid inspections: %s (or all)",
+				toolArgGuardEcho(unknown), strings.Join(validIDs, ", "))), nil
 		}
 	}
 
 	results := []map[string]any{}
 	byInspection := map[string]int{}
 	totalViolations := 0
+	report := progress.FromContext(ctx)
+	ran := 0
 	for _, sp := range all {
 		if !want[sp.ID] {
 			continue
 		}
+		ran++
+		report.Report("inspection: "+sp.ID, ran, len(want))
 		// Each inspection is a whole-scope pass; stop between them once
 		// the call is cancelled or out of budget.
 		if err := ctx.Err(); err != nil {
@@ -432,8 +455,6 @@ func runStaleCodeInspection(ctx context.Context, s *Server, scope inspectionScop
 }
 
 func runGuardsInspection(ctx context.Context, s *Server, scope inspectionScope) []inspectionViolation {
-	// Evaluate against every node in scope. check_guards' substrate
-	// accepts a slice of IDs; we pass the scoped set.
 	if !s.anyGuardRulesConfigured() {
 		return nil
 	}
@@ -455,19 +476,16 @@ func runGuardsInspection(ctx context.Context, s *Server, scope inspectionScope) 
 			rules = s.guardRulesFor(prefix)
 			rulesByRepo[prefix] = rules
 		}
-		// Cheap proxy: a real implementation would evaluate the rule
-		// expression. We surface the guard rule's name + scope when
-		// the node falls under a rule's pattern so the agent has a
-		// pointer to the relevant rule. This keeps the inspection
-		// useful when the user has guards configured, without
-		// duplicating the full check_guards machinery here.
+		// The rule is not evaluated here, that is what check_guards does.
+		// The row only names the rule the node falls under, so it stays
+		// at info: it says "check this", not "this is violated".
 		for _, rule := range rules {
-			if rule.Name == "" {
+			if rule.Name == "" || !analysis.GuardRuleCovers(rule, n.FilePath) {
 				continue
 			}
 			out = append(out, inspectionViolation{
 				Inspection: "guards",
-				Severity:   "error",
+				Severity:   "info",
 				File:       n.FilePath,
 				Line:       n.StartLine,
 				SymbolID:   n.ID,

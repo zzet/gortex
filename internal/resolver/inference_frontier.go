@@ -93,7 +93,7 @@ func (r *Resolver) InferImplementsForFrontier(frontier map[string]bool) int {
 	}
 	sort.Strings(ownerIDs)
 	types := r.frontierMemberMethodSets(ownerIDs, repoSet, func(owner *graph.Node) bool {
-		return len(ifacesByRepo[owner.RepoPrefix]) > 0 && implementsByMethodSet(owner)
+		return len(ifacesByRepo[owner.RepoPrefix]) > 0 && ImplementsByMethodSet(owner)
 	})
 	if len(types) == 0 {
 		return 0
@@ -267,6 +267,7 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 	}
 	endpoints := r.graph.GetNodesByIDs(endpointIDs)
 	var rows []parentRow
+	var rustParents []rustOverrideParent
 	methodRepos := make(map[string]struct{}, len(repoSet))
 	for repo := range repoSet {
 		methodRepos[repo] = struct{}{}
@@ -284,13 +285,24 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 		if !relevantOverrideParent(row, frontier) {
 			continue
 		}
+		if source.Language == "rust" {
+			if source.Kind == graph.KindType && target.Kind == graph.KindInterface {
+				rustParents = append(rustParents, rustOverrideParent{edge.From, edge.To})
+			}
+			continue
+		}
 		methodRepos[target.RepoPrefix] = struct{}{}
 		rows = append(rows, parentRow{from: edge.From, to: edge.To, origin: edge.Origin})
 		typeIDSet[edge.From] = struct{}{}
 		typeIDSet[edge.To] = struct{}{}
 	}
 	if len(rows) == 0 {
-		return 0
+		if len(rustParents) == 0 {
+			return 0
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.bindRustOverrideParents(rustParents)
 	}
 	typeIDs := make([]string, 0, len(typeIDSet))
 	for id := range typeIDSet {
@@ -321,6 +333,9 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 			if method == nil || method.Kind != graph.KindMethod {
 				continue
 			}
+			if isNonOverridableStaticMethod(method) {
+				continue
+			}
 			if _, ok := methodRepos[method.RepoPrefix]; !ok {
 				continue
 			}
@@ -330,8 +345,8 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 				methodsByType[id] = byName
 			}
 			if prior := byName[method.Name]; prior != nil && prior.ID != method.ID {
-				// Duplicate member names: the scoped pass's winner is the later
-				// member_of row, which only its ordered stream knows.
+				// Duplicate member names: delegate to the scoped pass so overload
+				// matching pairs every overload deterministically (#3576).
 				return r.InferOverridesScoped(frontier)
 			}
 			byName[method.Name] = method
@@ -370,7 +385,7 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 		}
 	}
 	flush()
-	return added
+	return added + r.bindRustOverrideParents(rustParents)
 }
 
 func sortedFrontierIDs(frontier map[string]bool) []string {

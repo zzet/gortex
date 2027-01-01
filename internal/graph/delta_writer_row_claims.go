@@ -254,6 +254,37 @@ func (dw *DeltaWriter) claimNewRows(keys []edgeKey) []string {
 	return edgeKeySources(fallback)
 }
 
+// standingRows returns the unresolved rows of a batch that a file outside the
+// delta records and that the view below holds just as the batch states them.
+// The eviction of their source hid them, and the batch brings the source back.
+// Held before the batch is added, they reach no mutation receipt: that file
+// has no new reference, and listing it would resolve all of its references
+// again. A definition the batch adds binds such a row by name. Callers hold
+// writeMu and have claimed the sources.
+func (dw *DeltaWriter) standingRows(edges []*Edge) []*Edge {
+	var rows []*Edge
+	below := make(map[string]map[edgeHash]*Edge)
+	for _, e := range edges {
+		if e == nil || e.FilePath == "" || !IsUnresolvedTarget(e.To) || dw.layer.hasFile(e.FilePath) {
+			continue
+		}
+		held, read := below[e.From]
+		if !read {
+			held = make(map[edgeHash]*Edge, len(dw.belowOut[e.From]))
+			for _, row := range dw.belowOut[e.From] {
+				if row != nil {
+					held[hashEdgeKey(keyOf(row))] = row
+				}
+			}
+			below[e.From] = held
+		}
+		if row := held[hashEdgeKey(keyOf(e))]; row != nil && deltaEdgeContentEqual(row, e) {
+			rows = append(rows, e)
+		}
+	}
+	return rows
+}
+
 func edgeKeySources(keys []edgeKey) []string {
 	if len(keys) == 0 {
 		return nil

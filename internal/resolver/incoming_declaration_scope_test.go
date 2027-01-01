@@ -76,6 +76,31 @@ func TestDeclarationSurfaceIgnoresPositionsAndBodyMetrics(t *testing.T) {
 	assert.NotContains(t, DeclarationSurfaceOf([]*graph.Node{before}), "unresolved::G")
 }
 
+func TestChangedRustGlobExpandsOnlyItsCrateNames(t *testing.T) {
+	g := graph.New()
+	for _, node := range []*graph.Node{
+		{ID: "repo/app/src/queue.rs::Queue", Kind: graph.KindType, Name: "Queue", FilePath: "repo/app/src/queue.rs", Language: "rust", RepoPrefix: "repo"},
+		{ID: "repo/app/src/ops.rs::Service", Kind: graph.KindInterface, Name: "Service", FilePath: "repo/app/src/ops.rs", Language: "rust", RepoPrefix: "repo"},
+		{ID: "repo/util/src/lib.rs::Unrelated", Kind: graph.KindType, Name: "Unrelated", FilePath: "repo/util/src/lib.rs", Language: "rust", RepoPrefix: "repo"},
+		{ID: "repo/app/src/foreign.swift::Foreign", Kind: graph.KindType, Name: "Foreign", FilePath: "repo/app/src/foreign.swift", Language: "swift", RepoPrefix: "repo"},
+		{ID: "other/app/src/lib.rs::OtherRepo", Kind: graph.KindType, Name: "OtherRepo", FilePath: "other/app/src/lib.rs", Language: "rust", RepoPrefix: "other"},
+	} {
+		g.AddNode(node)
+	}
+	file := &graph.Node{ID: "repo/app/src/lib.rs", Kind: graph.KindFile, FilePath: "repo/app/src/lib.rs", Language: "rust", RepoPrefix: "repo"}
+	old := *file
+	old.Meta = map[string]any{"rust_reexports": "queue::*\nops::*\n"}
+	reordered := *file
+	reordered.Meta = map[string]any{"rust_reexports": "ops::*\nqueue::*\nqueue::*\n"}
+	r := scopedResolver(t, g)
+	r.SetPriorDeclarations(map[string]DeclarationSurface{file.FilePath: DeclarationSurfaceOf([]*graph.Node{&old})})
+	paths := []string{file.FilePath}
+	require.Equal(t, DeclarationSurfaceOf([]*graph.Node{&old}), DeclarationSurfaceOf([]*graph.Node{&reordered}))
+	require.Empty(t, r.vanishedDeclarationKeys(paths, map[string][]*graph.Node{file.FilePath: {&reordered}}))
+	require.ElementsMatch(t, []string{"unresolved::Queue", "unresolved::Service"},
+		r.vanishedDeclarationKeys(paths, map[string][]*graph.Node{file.FilePath: {file}}))
+}
+
 func TestIncomingLegSkipsParkedReferencesOnUnchangedDeclarations(t *testing.T) {
 	for _, entry := range []struct {
 		name string
@@ -426,5 +451,39 @@ func TestResolveLegsAreReportedPerLeg(t *testing.T) {
 		if _, ok := incoming[leg]; !ok {
 			t.Errorf("incoming legs lack %s: %v", leg, incoming)
 		}
+	}
+}
+
+// A source with a repository path but no prefix comes from a graph indexed
+// without one, and scopes the pass to "" as a full pass does. External nodes
+// with a synthetic path (ext::go:…, external-call::…) carry no prefix either;
+// in a prefixed store they must not widen the pass to the whole store.
+func TestPendingRepoPrefixesScopesUnprefixedRepoSourcesOnly(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "tests/conftest.py::app", Kind: graph.KindFunction, Name: "app", FilePath: "tests/conftest.py"})
+	prefixes, _ := pendingRepoPrefixes(New(g), []*graph.Edge{{From: "tests/conftest.py::app", To: "unresolved::send", Kind: graph.EdgeCalls}})
+	assert.Equal(t, []string{""}, prefixes, "an unprefixed repo source scopes like a full pass, not to its first directory")
+
+	g = graph.New()
+	g.AddNode(&graph.Node{ID: "a/pkg/x.go::X", Kind: graph.KindFunction, Name: "X", FilePath: "a/pkg/x.go", RepoPrefix: "a"})
+	g.AddNode(&graph.Node{ID: "ext::go:github.com/acme/lib::Run", Kind: graph.KindFunction, Name: "Run", FilePath: "external::go:github.com/acme/lib"})
+	g.AddNode(&graph.Node{ID: "external-call::pypi::acme/lib", Kind: graph.KindModule, Name: "lib", FilePath: "external-call::pypi::acme/lib"})
+	store := &repoPrefixCountingStore{Graph: g, prefixes: []string{"a"}}
+	prefixes, _ = pendingRepoPrefixes(New(store), []*graph.Edge{
+		{From: "a/pkg/x.go::X", To: "unresolved::Y", Kind: graph.EdgeCalls},
+		{From: "ext::go:github.com/acme/lib::Run", To: "unresolved::Y", Kind: graph.EdgeCalls},
+		{From: "external-call::pypi::acme/lib", To: "unresolved::Y", Kind: graph.EdgeCalls},
+	})
+	assert.Equal(t, []string{"a"}, prefixes, "external sources must not add the whole-store scope")
+
+	// An external ID with no slash has the ID-derived guess "".
+	g.AddNode(&graph.Node{ID: "ext::go:strings::ToUpper", Kind: graph.KindFunction, Name: "ToUpper", FilePath: "external::go:strings"})
+	g.AddNode(&graph.Node{ID: "external-call::stdlib::httpx", Kind: graph.KindModule, Name: "httpx", FilePath: "external-call::stdlib::httpx"})
+	for _, from := range []string{"ext::go:strings::ToUpper", "external-call::stdlib::httpx"} {
+		prefixes, _ = pendingRepoPrefixes(New(store), []*graph.Edge{
+			{From: "a/pkg/x.go::X", To: "unresolved::Y", Kind: graph.EdgeCalls},
+			{From: from, To: "unresolved::Y", Kind: graph.EdgeCalls},
+		})
+		assert.Equal(t, []string{"a"}, prefixes, "%s must not add the whole-store scope", from)
 	}
 }

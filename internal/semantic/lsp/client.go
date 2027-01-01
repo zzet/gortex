@@ -457,6 +457,30 @@ func (c *Client) Notify(method string, params any) error {
 	return c.send(notif)
 }
 
+// notifyPrepared builds a notification in wire order and commits its local
+// bookkeeping only after the full frame was written, before a subsequent
+// request can acquire the writer. prepare and commit must not perform I/O
+// and may only take locks that are never held when acquiring writeMu.
+func (c *Client) notifyPrepared(method string, prepare func() (any, func() error, error)) error {
+	if err := c.checkFrameAdmission(false); err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	params, commit, err := prepare()
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(jsonRPCNotification{JSONRPC: "2.0", Method: method, Params: params})
+	if err != nil {
+		return err
+	}
+	if err := c.writeFrameLocked(data, false); err != nil {
+		return err
+	}
+	return commit()
+}
+
 // send writes a JSON-RPC message using the LSP content-length framing.
 func (c *Client) send(msg any) error {
 	return c.sendFrame(msg, false)
@@ -469,26 +493,46 @@ func (c *Client) sendFrame(msg any, shutdown bool) error {
 	}
 
 	// Refuse new work before queuing behind a possibly blocked old writer.
+	if err := c.checkFrameAdmission(shutdown); err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writeFrameLocked(data, shutdown)
+}
+
+func (c *Client) checkFrameAdmission(shutdown bool) error {
 	c.mu.Lock()
 	refused := c.closed || c.closing && !shutdown
 	c.mu.Unlock()
 	if refused {
 		return fmt.Errorf("client is closed or shutting down")
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	c.mu.Lock()
-	refused = c.closed || c.closing && !shutdown
-	c.mu.Unlock()
-	if refused {
-		return fmt.Errorf("client is closed or shutting down")
-	}
+	return nil
+}
 
-	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))
-	if _, err := io.WriteString(c.stdin, header); err != nil {
+// writeFrameLocked requires writeMu. Recheck admission after waiting for
+// the writer in case shutdown began in the meantime.
+func (c *Client) writeFrameLocked(data []byte, shutdown bool) error {
+	if err := c.checkFrameAdmission(shutdown); err != nil {
 		return err
 	}
-	if _, err := c.stdin.Write(data); err != nil {
+	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))
+	// A partial frame cannot be recovered on this stream. Fence further
+	// sends and wake pending callers before releasing writeMu; Shutdown
+	// still owns transport closure and the reader/writer join.
+	if n, err := io.WriteString(c.stdin, header); err != nil || n != len(header) {
+		c.markClosed()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return err
+	}
+	if n, err := c.stdin.Write(data); err != nil || n != len(data) {
+		c.markClosed()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		return err
 	}
 	return nil

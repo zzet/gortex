@@ -181,15 +181,19 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 
 | Preset | Base URL | Default model | Key | Prompt tier |
 |--------|----------|---------------|-----|-------------|
+| `aiapi-network` | `https://api.aiapi.network/v1` | `deepseek-v4.1-flash` | `AI_API_KEY` | `frontier` |
 | `aigrow` | `https://aigrow.gg/v1` | `gpt-6.1-sol` | `AIGROW_API_KEY` | `frontier` |
 | `airub` | `https://api.airub.ru/v1` | `gpt-5.4-mini` | `AIRUB_API_KEY` | `frontier` |
 | `api-route` | `https://global.api-route.com/v1` | `gpt-6.1-sol` | `API_ROUTE_API_KEY` | `frontier` |
 | `atlara` | `https://api.atlara.ai/v1` | `deepseek/deepseek-v4-flash` | `ATLARA_API_KEY` | `frontier` |
+| `atmorouter` | `https://atmorouter.dev/v1` | `ds/deepseek-flash` | `ATMOROUTER_API_KEY` | `frontier` |
 | `brocoding` | `https://brocod.ing/v1` | `deepseek-v4.1` | `BROCODING_API_KEY` | `frontier` |
 | `cheapaimodel` | `https://api.cheapaimodel.ai/v1` | `deepseek-v4-1-flash` | `CHEAPAIMODEL_API_KEY` | `frontier` |
 | `cheaperinference` | `https://api.cheaperinference.com/v1` | `gpt-5.4-mini` | `CHEAPER_INFERENCE_API_KEY` | `frontier` |
 | `cloudgpu` | `https://cloudgpu.app/v1` | `deepseek-v4.1-flash` | `CLOUDGPU_API_KEY` | `frontier` |
+| `flatkey` | `https://router.flatkey.ai/v1` | `deepseek-v4-1-flash-1214` | `FLATKEY_API_KEY` | `frontier` |
 | `fluence` | `https://api.fluence.cloud/v1` | `openai/gpt-4.1-mini` | `FLUENCE_API_KEY` | `frontier` |
+| `haryai` | `https://api.haryai.com/v1` | `gpt-6-luna` | `HARYAI_API_KEY` | `frontier` |
 | `hopscotch` | `https://api.hopscotchlabs.ai/v1` | `anthropic/claude-haiku-5-5` | `HOPSCOTCH_API_KEY` | `frontier` |
 | `impact-relay` | `https://api.impact-relay.com/v1` | `deepseek-v4.1-flash-free` | `IMPACT_RELAY_API_KEY` | `frontier` |
 | `infer` | `https://infer.flow7.org/v1` | `infer/gpt-6.1-terra:low-cost` | `INFER_API_KEY` | `frontier` |
@@ -201,11 +205,13 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `notholy` | `https://api.notholy.com/v1` | `notholy-vector-1214` | `NOTHOLY_API_KEY` | `frontier` |
 | `opendesign-router` | `https://amr-link.open-design.ai/v1` | `deepseek-v4.1-flash` | `OPENDESIGN_ROUTER_API_KEY` | `frontier` |
 | `opper` | `https://api.opper.ai/v3/compat` | `gpt-6.1-terra` | `OPPER_API_KEY` | `frontier` |
+| `quicksilverpro` | `https://api.quicksilverpro.io/v1` | `deepseek-v4.1-flash-1214` | `QUICKSILVERPRO_API_KEY` | `frontier` |
 | `requesty` | `https://router.requesty.ai/v1` (EU: `https://router.eu.requesty.ai/v1`) | `openai/gpt-4o-mini` | `REQUESTY_API_KEY` | `frontier` |
 | `runcrate` | `https://api.runcrate.ai/v1` | `deepseek-ai/DeepSeek-V4.1-Flash` | `RUNCRATE_API_KEY` | `frontier` |
 | `scrokroad` | `https://api.scrokroad.com/v1` | `deepseek-v4.1-flash-uncensored` | `SCROKROAD_API_KEY` | `frontier` |
 | `standardcompute` | `https://api.stdcmpt.com/v1` (US: `https://us.stdcmpt.com/v1`) | `deepseek/deepseek-v4-flash` | `STANDARDCOMPUTE_API_KEY` | `frontier` |
 | `teamorouter` | `https://api.teamorouter.com/v1` | `deepseek-v4-flash` | `TEAMOROUTER_API_KEY` | `frontier` |
+| `voight` | `https://gateway.voight.xyz/v1` | `qwen/qwen3.8-27b` | `VOIGHT_API_KEY` | `frontier` |
 | `worldrouter` | `https://inference-api.worldrouter.ai/v1` | `claude-sonnet-4-6:value-lite` | `WORLDROUTER_API_KEY` | `frontier` |
 | `xindu` | `https://xindu.xyz/v1` | `gpt-6.1-sol` | `XINDU_API_KEY` | `frontier` |
 
@@ -224,7 +230,9 @@ The `hopscotch` preset uses `schema_mode: prompt` for the same reason: with `jso
 
 Hopscotch also serves embeddings through the same base URL and key. Pass `--embeddings-url https://api.hopscotchlabs.ai/v1 --embeddings-model cohere/embed-english-v3.0` (or set `embedding.provider: api` with that `api_url` and `api_model`) and put the Hopscotch key in `GORTEX_EMBEDDINGS_API_KEY`. Embedding model ids are the ones in `GET /v1/models` whose `uniblock.endpoint_families` includes `embeddings`.
 
-The `cheapaimodel`, `impact-relay`, `notholy`, `scrokroad` and `teamorouter` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
+The `aiapi-network`, `atmorouter`, `cheapaimodel`, `flatkey`, `haryai`, `impact-relay`, `notholy`, `quicksilverpro`, `scrokroad`, `teamorouter` and `voight` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
+
+For `quicksilverpro`, `reasoning_effort: none` was verified with the default model, `deepseek-v4.1-flash-1214`. Other models may need a different setting: `glm-5.4` and `gpt-6.2-sol`, for example, reject `none` with HTTP 400 and accept `low`. When you change `GORTEX_LLM_MODEL`, set `GORTEX_LLM_EFFORT` to a value that model supports.
 
 When `llm.provider` names `X`, gortex resolves it in this order: a true built-in provider `X` → your custom provider `X` (global `providers.json`, the opt-in repo-local one, or inline `llm.custom.X`) → the preset `X`. Your own entry always wins over a same-named preset, as a whole — no preset field leaks into it. `GORTEX_LLM_MODEL` / `GORTEX_LLM_EFFORT` apply on top of whichever entry is resolved.
 

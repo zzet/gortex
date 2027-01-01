@@ -1,0 +1,4 @@
+---
+type: regex
+pattern: Sam
+---

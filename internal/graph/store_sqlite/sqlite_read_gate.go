@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"os"
@@ -465,8 +466,9 @@ type gatedConn struct {
 	// Only the driver connection's owner reads or writes it.
 	started time.Time
 	// since (UnixNano) is when the current active interval began and label
-	// the statement it most recently started: the identity the WAL reclaim
-	// logs for a reader that outlives its attempts.
+	// the statement it most recently started, as the caller wrote it
+	// (statementLabel shortens it for a log line): the identity the WAL
+	// reclaim logs for a reader that outlives its attempts.
 	since atomic.Int64
 	label atomic.Value // string
 	// hold is the current active interval, recorded only while the hold
@@ -474,24 +476,25 @@ type gatedConn struct {
 	hold atomic.Pointer[holdRecord]
 }
 
-// noteStatement records the statement a connection is running.
+// noteStatement records the statement a connection is running. It runs for
+// every statement, so the text is only shortened when a line logs it.
 func (c *gatedConn) noteStatement(query string) {
 	if observe := readStatementObserver; observe != nil {
 		observe(query)
 	}
-	if len(query) > readerLabelMax {
-		query = query[:readerLabelMax]
-	}
-	c.label.Store(strings.Join(strings.Fields(query), " "))
+	c.label.Store(query)
+}
+
+// statement is the label a log line shows for the connection.
+func (c *gatedConn) statement() string {
+	query, _ := c.label.Load().(string)
+	return statementLabel(query)
 }
 
 // readStatementObserver, when a test sets it, is told every statement a pool
 // connection runs, so a test can plan the statements a read actually issues.
 // nil in production.
 var readStatementObserver func(query string)
-
-// readerLabelMax bounds the logged statement text.
-const readerLabelMax = 160
 
 var (
 	_ driver.Conn               = (*gatedConn)(nil)
@@ -546,9 +549,9 @@ func (c *gatedConn) release() {
 		c.gate.untrack(c)
 		c.gate.leaveEpoch(c.epoch)
 		if held := ended.Sub(c.started); c.gate.longReadWarn > 0 && held > c.gate.longReadWarn {
-			label, _ := c.label.Load().(string)
-			log.Printf("store_sqlite: WARN gated read transaction held %s statement=%q", held.Round(time.Millisecond), label)
+			log.Printf("store_sqlite: WARN gated read transaction held %s statement=%q", held.Round(time.Millisecond), c.statement())
 		}
+		c.label.Store("") // an idle connection must not keep a large statement alive
 	}
 }
 
@@ -737,6 +740,12 @@ type activeReader struct {
 	Label string
 }
 
+// logSuffix is how every checkpoint and reclaim line names a reader, so one
+// search finds them all.
+func (r activeReader) logSuffix() string {
+	return fmt.Sprintf(" oldest_gated_reader_age=%s admitted_epoch=%d statement=%q", r.Age.Round(time.Millisecond), r.Epoch, r.Label)
+}
+
 // oldestOlderThan returns the longest-active connection admitted before
 // epoch, and whether there is one.
 func (g *sqliteReadGate) oldestOlderThan(epoch uint64, now time.Time) (activeReader, bool) {
@@ -758,10 +767,10 @@ func (g *sqliteReadGate) oldestReader(now time.Time, eligible func(*gatedConn, i
 	if g == nil {
 		return activeReader{}, false
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	var best activeReader
+	var query string
 	found := false
+	g.mu.Lock()
 	for c := range g.conns {
 		since := c.since.Load()
 		if !c.entered.Load() || !eligible(c, since) {
@@ -769,10 +778,12 @@ func (g *sqliteReadGate) oldestReader(now time.Time, eligible func(*gatedConn, i
 		}
 		age := now.Sub(time.Unix(0, since))
 		if !found || age > best.Age {
-			label, _ := c.label.Load().(string)
-			best, found = activeReader{Epoch: c.epoch, Age: age, Label: label}, true
+			query, _ = c.label.Load().(string)
+			best, found = activeReader{Epoch: c.epoch, Age: age}, true
 		}
 	}
+	g.mu.Unlock()
+	best.Label = statementLabel(query)
 	return best, found
 }
 

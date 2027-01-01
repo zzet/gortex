@@ -311,6 +311,7 @@ func TestCatalogSchemaMigratesExistingStore(t *testing.T) {
 	// Recreate the exact pre-catalog shape: the graph exists, the catalog does
 	// not, and the file is stamped at the version before the catalog shipped.
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		for _, name := range catalogTables {
 			if _, err := db.Exec(`DROP TABLE IF EXISTS ` + name); err != nil {
 				t.Fatalf("drop %s: %v", name, err)

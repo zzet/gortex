@@ -47,9 +47,18 @@ func (e *JSONExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		})
 	}
 
+	// followedByColon looks past whitespace from k for the `:` of a key.
+	followedByColon := func(k int) bool {
+		for k < len(src) && (src[k] == ' ' || src[k] == '\t' || src[k] == '\r' || src[k] == '\n') {
+			k++
+		}
+		return k < len(src) && src[k] == ':'
+	}
+
 	// Manual scan: track brace/bracket depth while skipping strings and
-	// comments (JSON5/JSONC). Emit each string key that sits at depth == 1
-	// inside an object (not an array) and is followed by a `:`.
+	// comments (JSON5/JSONC). Emit each key that sits at depth == 1 inside
+	// an object (not an array) and is followed by a `:`. A key is a double
+	// or single quoted string, or a bare JSON5 identifier.
 	//
 	// Depth convention: incremented on `{` / `[`, decremented on `}` / `]`.
 	// A key is "top-level" when the innermost open container is the
@@ -89,7 +98,7 @@ func (e *JSONExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				stack = stack[:len(stack)-1]
 			}
 			i++
-		case c == '"':
+		case c == '"' || c == '\'':
 			// String literal — capture the contents.
 			keyStart := i + 1
 			j := i + 1
@@ -101,7 +110,7 @@ func (e *JSONExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 					j += 2
 					continue
 				}
-				if src[j] == '"' {
+				if src[j] == c {
 					break
 				}
 				if src[j] == '\n' {
@@ -117,22 +126,23 @@ func (e *JSONExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			// the structural checks prove it is a top-level object key; JSON
 			// values and nested keys vastly outnumber emitted symbols.
 			i = j + 1
-			// Look ahead past whitespace/comments for `:` — if present at
-			// depth 1 inside an object, it's a top-level key.
-			k := i
-			for k < n {
-				if src[k] == ' ' || src[k] == '\t' || src[k] == '\r' || src[k] == '\n' {
-					k++
-					continue
-				}
-				break
+			// Look ahead past whitespace for `:` — if present at depth 1
+			// inside an object, it's a top-level key. Depth 1 means stack
+			// length is exactly 1 and top is '{'.
+			if followedByColon(i) && len(stack) == 1 && stack[0] == '{' {
+				add(string(src[keyStart:j]), line)
 			}
-			if k < n && src[k] == ':' {
-				// At depth 1 means stack length is exactly 1 and top is '{'.
-				if len(stack) == 1 && stack[0] == '{' {
-					add(string(src[keyStart:j]), line)
-				}
+		case isJSON5IdentStart(c):
+			// Bare JSON5 key, or a literal value (true, null, NaN, 0x1F's
+			// tail) that is not followed by a `:` and so is not emitted.
+			j := i + 1
+			for j < n && isJSON5IdentPart(src[j]) {
+				j++
 			}
+			if followedByColon(j) && len(stack) == 1 && stack[0] == '{' {
+				add(string(src[i:j]), line)
+			}
+			i = j
 		default:
 			i++
 		}
@@ -140,6 +150,17 @@ func (e *JSONExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	fileNode.EndLine = line
 	return result, nil
+}
+
+// isJSON5IdentStart and isJSON5IdentPart accept the ASCII identifier
+// characters of a JSON5 key plus any non-ASCII byte, so a key such as café
+// is read whole.
+func isJSON5IdentStart(c byte) bool {
+	return c == '$' || c == '_' || c >= 0x80 || (c|0x20) >= 'a' && (c|0x20) <= 'z'
+}
+
+func isJSON5IdentPart(c byte) bool {
+	return isJSON5IdentStart(c) || c >= '0' && c <= '9'
 }
 
 var _ parser.Extractor = (*JSONExtractor)(nil)

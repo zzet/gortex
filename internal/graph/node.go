@@ -32,12 +32,25 @@ const (
 	// MetaParamTypeImport preserves a Go parameter's package import, which
 	// normalization drops from the type name used by typed_as.
 	MetaParamTypeImport = "param_type_import"
-	// MetaGoPackage is the declaring file's package clause on Go types
-	// and parameters with qualified types, not the imported package.
+	// MetaParamCount is the number of declared parameters. The languages
+	// whose signature is the declared header store it, so that an edit can be
+	// compared without parsing the header.
+	MetaParamCount = "param_count"
+	// MetaGoPackage is the declaring file's package clause on Go files,
+	// functions, methods, types, and parameters with qualified types, not
+	// the imported package.
 	MetaGoPackage = "go_package"
 	// MetaFileScopeType distinguishes a unique top-level Java declaration
 	// from nested types whose graph IDs also use the unqualified name.
 	MetaFileScopeType = "file_scope_type"
+	// MetaPartialIdentity marks a C# `partial` type that can have parts in
+	// other files. Its value is the namespace, the enclosing types and the
+	// number of type parameters: parts of one type have the same name and
+	// the same identity.
+	MetaPartialIdentity = "partial_identity"
+	// MetaEnclosingType is the name of the type a nested C# type is
+	// declared in; a nested type's ID has only its own name.
+	MetaEnclosingType = "enclosing_type"
 )
 
 type NodeKind string
@@ -361,6 +374,26 @@ const (
 	JSInteropDefaultBinding    = ".default"    // compiled CommonJS default, distinct from module.exports
 	JSInteropMarkerBinding     = ".__esModule" // marks a CommonJS module with __esModule = true
 	JSNamespaceBinding         = "*"
+)
+
+// PyReexportsMeta names the file-node metadata in which a Python package's
+// `__init__.py` records its from-import bindings: the names
+// `from <package> import <name>` and `<package>.<name>` reach through it. It
+// maps each bound name to "<source>#<original name>", where source is an
+// absolute dotted module or PyRelativeReexportSource followed by the
+// file-path stem of a relative one (`./pkg/sub/impl`). A star import
+// (`from .impl import *`) is recorded under PyReexportStar: the names it
+// binds aren't known at extraction.
+const (
+	PyReexportsMeta = "py_reexports"
+	// PyBlockEndMeta is the last line of the branch or loop body in which a function
+	// is defined: after it, the definition may not have run. Without it, the
+	// definition always runs with the code around it. PyLoopStartMeta is the first
+	// line of the outermost loop around the definition in its function.
+	PyBlockEndMeta           = "py_block_end"
+	PyLoopStartMeta          = "py_loop_start"
+	PyRelativeReexportSource = "./"
+	PyReexportStar           = "*"
 )
 
 // AppendJSBinding encodes one identifier pair. Unrenamed bindings need only

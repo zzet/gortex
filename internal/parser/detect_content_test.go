@@ -30,6 +30,7 @@ func ambiguityRegistry() *Registry {
 	// extension here, so it never overrides the .json default).
 	r.Register(&mockExtractor{lang: "liquid_json"})
 	r.Register(&mockExtractor{lang: "json", exts: []string{".json"}})
+	r.Register(&mockExtractor{lang: "typescript", exts: []string{".ts", ".tsx"}})
 	return r
 }
 
@@ -135,15 +136,49 @@ func TestDetectLanguageContent_AmbiguousHeader(t *testing.T) {
 	assert.Equal(t, "objc", lang)
 }
 
+// TestDetectLanguageContent_QtTranslation: Qt keeps its translations in XML
+// files that share the .ts ending with TypeScript (#2964).
+func TestDetectLanguageContent_QtTranslation(t *testing.T) {
+	r := ambiguityRegistry()
+	for name, tc := range map[string]struct{ src, want string }{
+		"xml declaration":  {"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE TS>\n<TS version=\"2.1\" language=\"de\">\n", "xml"},
+		"doctype first":    {"<!DOCTYPE TS><TS>\n<context>\n", "xml"},
+		"root with fields": {"<TS version=\"2.1\" language=\"de\">\n<context>\n", "xml"},
+		"root alone":       {"<TS>\n<context>\n", "xml"},
+		"byte order mark":  {"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<TS>\n", "xml"},
+		"blank lines":      {"\r\n\n  <!DOCTYPE TS>\n<TS>\n", "xml"},
+
+		"code":             {"export const a = 1;\n", "typescript"},
+		"generic arrow":    {"<T>(x: T) => x;\n", "typescript"},
+		"cast to TS":       {"<TS>load();\n", "typescript"},
+		"markup in string": {"const s = `<?xml version=\"1.0\"?><TS version=\"2.1\">`;\n", "typescript"},
+		"empty":            {"", "typescript"},
+
+		"bom before code":     {"\xef\xbb\xbfexport const a = 1;\n", "typescript"},
+		"line comment first":  {"// <?xml is not here\nexport const a = 1;\n", "typescript"},
+		"block comment first": {"/** <TS version=\"2.1\"> */\nexport function f() {}\n", "typescript"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lang, ok := r.DetectLanguageContent("locale/app_de.ts", []byte(tc.src))
+			assert.True(t, ok)
+			assert.Equal(t, tc.want, lang)
+		})
+	}
+
+	// Only .ts is shared with Qt.
+	lang, _ := r.DetectLanguageContent("view.tsx", []byte("<TS version=\"2.1\">\n"))
+	assert.Equal(t, "typescript", lang)
+}
+
 // TestExtensionNeedsContentProbe pins the set a name-only detection cannot
 // decide. An indexer that resolves a language before reading the file relies
 // on this to know its answer is provisional: for a contested extension the
 // name yields the default mapping, not a content-backed language.
 func TestExtensionNeedsContentProbe(t *testing.T) {
-	for _, p := range []string{"inc/list.h", "vendor/table.inc", "a/b.m", "conf/beans.xml", "templates/product.json"} {
+	for _, p := range []string{"inc/list.h", "vendor/table.inc", "a/b.m", "conf/beans.xml", "templates/product.json", "locale/app_de.ts"} {
 		assert.Truef(t, ExtensionNeedsContentProbe(p), "%s is decided by content", p)
 	}
-	for _, p := range []string{"main.go", "app.cpp", "lib.c", "src/View.H", "src/View.C", "index.ts", "Makefile"} {
+	for _, p := range []string{"main.go", "app.cpp", "lib.c", "src/View.H", "src/View.C", "index.tsx", "Makefile"} {
 		assert.Falsef(t, ExtensionNeedsContentProbe(p), "%s is decided by its extension", p)
 	}
 }

@@ -68,7 +68,7 @@ func TestExploreFencedMiningRanksMinedTokensAfterProse(t *testing.T) {
 	require.Len(t, anchors, exploreSyntacticAnchorMaxTerms)
 	require.Equal(t, "buildcontent", anchors[0].compact)
 	require.Equal(t, "flushbuffer", anchors[1].compact)
-	require.Equal(t, "retryqueue.drainbatch", anchors[2].source,
+	require.Equal(t, "RetryQueue.drainBatch", anchors[2].source,
 		"mined tokens may only fill the slots prose left unclaimed: %#v", anchors)
 }
 
@@ -87,7 +87,7 @@ func TestExploreFencedMiningRespectsRuneBudget(t *testing.T) {
 	require.NotContains(t, strings.Join(lines, "\n"), "tailOnlyMember",
 		"content past the mining budget must stay unread")
 	for _, anchor := range exploreSyntacticAnchors(task) {
-		require.NotEqual(t, "tailonlyowner.tailonlymember", anchor.source)
+		require.NotEqual(t, "TailOnlyOwner.tailOnlyMember", anchor.source)
 	}
 }
 

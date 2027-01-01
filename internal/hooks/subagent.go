@@ -69,7 +69,7 @@ func enrichTask(toolInput map[string]any, port int) enrichResult {
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString("_First call: `explore` with the task. Inspect with `search`, `read`, `relations`, or `trace`. Before mutation call `change(operation:\"impact\")`; mutate only with `edit` or `refactor`. After mutation call `change(operation:\"detect\")`, then use its symbol IDs with `change` operations `tests`, `guards`, and `contract`._\n")
+	sb.WriteString("_First call: `explore` with the task. Inspect with `search`, `read`, `relations`, or `trace`. Before mutation call `change(operation:\"impact\")`; mutate only with `edit` or `refactor`. After mutation call `change(operation:\"detect\")`, then use its symbol IDs with `change` operations `tests` and `contract`._\n")
 	sb.WriteString("_For compact output, pass `output:{format:\"gcx\"}`._\n")
 
 	return enrichResult{context: sb.String()}
@@ -82,7 +82,7 @@ const gortexToolGuidance = "### MUST use Gortex MCP tools instead of Read/Grep/G
 	"\n" +
 	"1. Call `explore` with the delegated task.\n" +
 	"2. Inspect indexed code only with `search`, `read`, `relations`, and `trace`.\n" +
-	"3. Before mutation call `change(operation:\"impact\")`; for a signature change also call `change(operation:\"verify\")` with the proposed signature. Mutate only with `edit` or `refactor`. After mutation call `change(operation:\"detect\")`, then use its symbol IDs with `change` operations `tests`, `guards`, and `contract`.\n" +
+	"3. Before mutation call `change(operation:\"impact\")`; for a signature change also call `change(operation:\"verify\")` with the proposed signature. Mutate only with `edit` or `refactor`. After mutation call `change(operation:\"detect\")`, then use its symbol IDs with `change` operations `tests` and `contract`.\n" +
 	"4. Call `capabilities` only when an operation's exact fields are unknown.\n" +
 	"\n### Worktree and branch routing\n\n" + profiles.WorktreeBranchRoutingPolicy
 

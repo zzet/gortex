@@ -19,7 +19,7 @@ func TestGenerationCopyCancellationWhileWriterHeld(t *testing.T) {
 					if api == "whole" {
 						return s.CopyGenerationPayloadWhole(ctx, chain[len(chain)-1], target)
 					}
-					return s.FlattenGenerationChain(ctx, chain, target)
+					return s.FlattenGenerationChain(ctx, chain, target, nil)
 				}
 				reference := reservedGeneration(t, s, "reference")
 				want, err := copyPayload(t.Context(), reference)

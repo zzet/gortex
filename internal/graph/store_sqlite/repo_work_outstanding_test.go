@@ -395,6 +395,7 @@ func TestMigrateSchemaAddsRepoWorkOutstanding(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`DROP TABLE repo_work_outstanding`); err != nil {
 			t.Fatalf("drop table: %v", err)
 		}

@@ -564,7 +564,7 @@ func tsTypeRefs(typeText string) []string {
 		for strings.HasSuffix(t, "[]") {
 			t = strings.TrimSpace(strings.TrimSuffix(t, "[]"))
 		}
-		for strings.HasPrefix(t, "(") && strings.HasSuffix(t, ")") {
+		for tsFullyParenthesized(t) {
 			t = strings.TrimSpace(t[1 : len(t)-1])
 		}
 		if t == "" {
@@ -598,6 +598,27 @@ func tsTypeRefs(typeText string) []string {
 	}
 	walk(typeText)
 	return out
+}
+
+// tsFullyParenthesized reports whether one pair of parentheses encloses all
+// of t, as in `(A | B)`. In `(A & B) | (C & D)` the first one closes early.
+func tsFullyParenthesized(t string) bool {
+	if !strings.HasPrefix(t, "(") {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(t); i++ {
+		switch t[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i == len(t)-1
+			}
+		}
+	}
+	return false
 }
 
 // addTSRef appends a bare named type to out (deduped) after stripping

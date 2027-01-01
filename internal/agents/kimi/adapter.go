@@ -110,7 +110,7 @@ func (a *Adapter) applyProject(env agents.Env, opts agents.ApplyOpts, res *agent
 	internalutil.Logf(env.Stderr, "[gortex init] setting up Kimi Code CLI project MCP integration...")
 
 	action, err := agents.MergeJSON(env.Stderr, projectMCPPath(env), func(root map[string]any, _ bool) (bool, error) {
-		return agents.UpsertMCPServer(root, "gortex", agents.DefaultGortexMCPEntry(), opts), nil
+		return agents.UpsertMCPServerChecked(root, "gortex", agents.DefaultGortexMCPEntry(), opts)
 	}, opts)
 	if err != nil {
 		return res, err
@@ -128,7 +128,7 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	internalutil.Logf(env.Stderr, "[gortex install] setting up Kimi Code CLI user integration...")
 
 	mcpAction, err := agents.MergeJSON(env.Stderr, filepath.Join(home, "mcp.json"), func(root map[string]any, _ bool) (bool, error) {
-		return agents.UpsertMCPServer(root, "gortex", agents.DefaultGortexMCPEntry(), opts), nil
+		return agents.UpsertMCPServerChecked(root, "gortex", agents.DefaultGortexMCPEntry(), opts)
 	}, opts)
 	if err != nil {
 		return res, err

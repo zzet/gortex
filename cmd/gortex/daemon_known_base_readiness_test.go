@@ -4,8 +4,14 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -132,4 +138,102 @@ func TestKnownStartupBaseJoinCancellationReleasesHeldGate(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.True(t, gate.IsOpen())
+}
+
+// TestAQuestionWakesAWorktreeOnceTheStartIsOver restarts a daemon that serves a
+// linked worktree, without an upgrade. A question during the start leaves the
+// worktree's coordinator stopped. The first one after the committed bases of
+// that start are published or given up starts it.
+func TestAQuestionWakesAWorktreeOnceTheStartIsOver(t *testing.T) {
+	base := startupPublicationEnv(t)
+	root := startupPublicationRepo(t, base, "tracked")
+	startupPublicationConsumer(t, base, root, "tracked-dependent")
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+
+	// boot runs one daemon's start up to the join of its committed bases.
+	boot := func(t *testing.T, prepare, atReady func(*daemonState)) (*daemonState, *indexer.ViewBuildGate, *warmupTimings) {
+		t.Helper()
+		state, err := buildDaemonState(zap.NewNop())
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			state.basePublisher.Close()
+			_ = state.lifecycle.Close()
+			require.NoError(t, state.shared.Close())
+		})
+		gate := indexer.NewViewBuildGate()
+		state.lifecycle.SetBuildGate(gate)
+		prepare(state)
+		require.NoError(t, state.lifecycle.Seed(ctx))
+		mw, warmup := warmupDaemonStateContext(ctx, state, zap.NewNop(), func() { atReady(state) }, nil)
+		if mw != nil {
+			t.Cleanup(func() { _ = mw.Stop() })
+		}
+		require.NoError(t, warmup.err)
+		return state, gate, warmup
+	}
+	nothing := func(*daemonState) {}
+
+	var worktree string
+	if !t.Run("first start", func(t *testing.T) {
+		var owner indexer.RegisterResult
+		state, gate, _ := boot(t, func(state *daemonState) {
+			var err error
+			owner, err = state.lifecycle.Register(ctx, config.RepoEntry{Path: root}, indexer.TrackSourceCLI)
+			require.NoError(t, err)
+			require.NoError(t, owner.CatalogErr)
+		}, nothing)
+		_, err := joinKnownStartupBases(ctx, state.basePublisher, gate)
+		require.NoError(t, err)
+		gate.Open()
+		catalog := state.graph.(*store_sqlite.Store).Catalog()
+		checkouts, err := catalog.ListCheckouts(ctx, owner.FamilyID)
+		require.NoError(t, err)
+		for _, checkout := range checkouts {
+			if checkout.CheckoutID != owner.CheckoutID {
+				worktree = checkout.CheckoutID
+			}
+		}
+		require.NotEmpty(t, worktree)
+		require.True(t, state.lifecycle.ActivateCheckout(worktree, "test"))
+		require.Eventually(t, func() bool {
+			route, found, err := catalog.GetCheckoutRoute(ctx, worktree)
+			return err == nil && found && graphview.RouteReady(route)
+		}, time.Minute, 20*time.Millisecond, "the worktree was not routed")
+	}) {
+		return
+	}
+
+	for _, tc := range []struct {
+		name string
+		over func(*testing.T, *daemonState, *indexer.ViewBuildGate, *warmupTimings)
+	}{
+		{"base published", func(t *testing.T, state *daemonState, gate *indexer.ViewBuildGate, warmup *warmupTimings) {
+			_, err := joinKnownStartupBases(ctx, state.basePublisher, gate)
+			require.NoError(t, err)
+			publishWarmupCompletion(ctx, state, &realController{graph: state.graph}, zap.NewNop(), gate, warmup, 0, 0)
+		}},
+		{"base given up", func(t *testing.T, state *daemonState, gate *indexer.ViewBuildGate, _ *warmupTimings) {
+			_, err := joinKnownStartupBases(ctx, startupBaseJoinFunc(func(ctx context.Context) ([]indexer.InitialBasePublication, error) {
+				outcomes, err := state.basePublisher.JoinScheduled(ctx)
+				for i := range outcomes {
+					outcomes[i].Err = errors.New("the copy was given up")
+				}
+				return outcomes, err
+			}), gate)
+			require.Error(t, err)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ask := func(state *daemonState) { state.lifecycle.NoteCheckoutUse(worktree, "test") }
+			state, gate, warmup := boot(t, nothing, ask)
+			ask(state)
+			require.Never(t, func() bool { return state.lifecycle.LiveCoordinators("") > 0 },
+				300*time.Millisecond, 10*time.Millisecond, "a question woke the worktree before the start was over")
+			tc.over(t, state, gate, warmup)
+			ask(state)
+			require.Eventually(t, func() bool { return state.lifecycle.LiveCoordinators("") == 1 },
+				30*time.Second, 10*time.Millisecond, "the first question after the start did not wake the worktree")
+		})
+	}
 }

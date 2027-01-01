@@ -107,7 +107,26 @@ func assertManifestParity(t *testing.T, composed, flat graph.Reader) {
 			return n.FilePath == builderGraphPath(builderRepoPrefix, m.path)
 		}) && len(composed.GetInEdges(n.ID)) == 0 && len(composed.GetOutEdges(n.ID)) == 0
 	})
-	builderSameStrings(t, "nodes", builderRenderNodes(nodes), builderRenderNodes(flat.AllNodes()))
+	builderSameStrings(t, "nodes", builderRenderNodes(withoutTextFingerprints(nodes)), builderRenderNodes(withoutTextFingerprints(flat.AllNodes())))
+}
+
+// withoutTextFingerprints is nodes without the fingerprints of plain text
+// files, requirements.txt among them. Any layer that holds an edited one stamps
+// them, and a clean index does not.
+func withoutTextFingerprints(nodes []*graph.Node) []*graph.Node {
+	nodes = slices.Clone(nodes)
+	for i, n := range nodes {
+		if n.Kind != graph.KindFile || n.Meta["asset_kind"] != "text" {
+			continue
+		}
+		file := *n
+		file.Meta = maps.Clone(n.Meta)
+		maps.DeleteFunc(file.Meta, func(key string, _ any) bool {
+			return isFingerprintMeta(key) || key == contractDependencyInputMeta
+		})
+		nodes[i] = &file
+	}
+	return nodes
 }
 
 // TestAChangedGoModReDerivesOnlyTheImportersOfItsChangedModules pins that an

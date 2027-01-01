@@ -128,6 +128,8 @@ func runCodex(data []byte, port int, selected ...CodexMode) {
 		}
 	case peek.HookEventName == "PreToolUse" && CodeModeExecTool(peek.ToolName):
 		runCodexCodeMode(data, port, mode)
+	case peek.HookEventName == "PreToolUse" && (peek.ToolName == "apply_patch" || gortexMutationHookName(peek.ToolName)):
+		runCodexMutationPreToolUse(data, mode)
 	case peek.HookEventName == "PreToolUse" && codexLocalizationPreToolUseTool(peek.ToolName):
 		runCodexLocalizationPreToolUse(data, mode)
 	case peek.HookEventName == "PostToolUse" && (peek.ToolName == "Bash" || peek.ToolName == "apply_patch" || localizationNavigationTool(peek.ToolName) || gortexMutationHookName(peek.ToolName)):
@@ -163,6 +165,64 @@ func captureCodexModelHint(event, cwd, model string) {
 	// Tagged with the agent name; modelhint.SameClient bridges it to the
 	// "codex-mcp-client" the MCP session reports.
 	modelhint.Write(cwd, model, "codex")
+}
+
+func runCodexMutationPreToolUse(data []byte, mode CodexMode) {
+	var e codexBatchEvent
+	if !e.decode(data) || strings.TrimSpace(e.SessionID) == "" {
+		return
+	}
+	switch {
+	case e.ToolName == "apply_patch":
+		recordCodexPatch(e.HookInput)
+	case isBatchTool(e.ToolName, e.ToolInput):
+		items := commitBatchItems(e.ToolName, e.ToolInput)
+		if !codexBatchTool(e.ToolName) || len(items) == 0 {
+			return // never record a preview or status lookup
+		}
+		if !batchIdentity(e.HookInput) || !runCodexBatchPreToolUse(e, mode) {
+			// Keep path-only attribution for unarmed requests, including legacy
+			// JSON-encoded edits. Armed calls must wait for verified evidence.
+			e.ToolInput = map[string]any{"changes": items}
+			recordSessionWriteTargets(e.HookInput)
+		}
+	case gortexMutationHookTool(e.ToolName, e.ToolInput):
+		if dry, present := batchArgument(e.ToolInput, "dry_run"); !present || dry == false {
+			recordSessionWriteTargets(e.HookInput)
+		}
+	}
+}
+
+// Codex sends the patch as tool_input.command, including when a shell call
+// was intercepted. Only headers in column zero name targets; a diff line can
+// itself contain a header. A move changes both the source and destination.
+func recordCodexPatch(input HookInput) {
+	patch, _ := input.ToolInput["command"].(string)
+	header, body, _ := strings.Cut(strings.TrimSpace(patch), "\n")
+	if strings.TrimSuffix(header, "\r") != "*** Begin Patch" || !strings.HasSuffix(body, "\n*** End Patch") {
+		return
+	}
+	var targets []string
+	for line := range strings.SplitSeq(body, "\n") {
+		kind, name, ok := strings.Cut(line, ": ")
+		if !ok {
+			continue
+		}
+		switch kind {
+		case "*** Add File", "*** Update File", "*** Delete File", "*** Move to":
+			if path, ok := hookAbsScopePath(name, input.CWD); ok {
+				appendCapped(&targets, path)
+			}
+		}
+		if len(targets) >= sessionWritePathsPerCall {
+			break
+		}
+	}
+	if len(targets) != 0 {
+		updateSessionState(input.SessionID, func(st *sessionState) bool {
+			return st.recordWrites(targets, strings.TrimSpace(input.AgentID) != "")
+		})
+	}
 }
 
 func runCodexBashHardDeny(data []byte, port int) {
@@ -264,20 +324,18 @@ func bashSearchTargetsWorkspace(command, cwd string, action BashAction) bool {
 		if !ok {
 			return false
 		}
-		for i := patternAt + 1; i < len(tokens); i++ {
+		first := patternAt + 1
+		if grepReadsPatternFile(tokens) {
+			first = 1 // no word is the pattern, so every operand is a path
+		}
+		for i := first; i < len(tokens); i++ {
 			token := tokens[i]
 			if token == "--" {
 				scopes = append(scopes, tokens[i+1:]...)
 				break
 			}
-			if strings.HasPrefix(token, "--") && strings.Contains(token, "=") {
-				continue
-			}
-			if grepFlagsTakingArg[token] {
-				i++
-				continue
-			}
-			if strings.HasPrefix(token, "-") {
+			if strings.HasPrefix(token, "-") && token != "-" {
+				i += grepOptionWidth(tokens[0], token) - 1
 				continue
 			}
 			scopes = append(scopes, token)
@@ -303,9 +361,53 @@ func bashSearchTargetsWorkspace(command, cwd string, action BashAction) bool {
 	return true
 }
 
+// grepReadsPatternFile reports whether a grep or rg invocation takes its
+// patterns from a file (-f, --file).
+func grepReadsPatternFile(tokens []string) bool {
+	for i := 1; i < len(tokens) && tokens[i] != "--"; i++ {
+		if ok, _ := grepPatternFileOption(tokens[0], tokens[i]); ok {
+			return true
+		}
+		if strings.HasPrefix(tokens[i], "-") {
+			i += grepOptionWidth(tokens[0], tokens[i]) - 1 // a value such as `-e -f` is not an option
+		}
+	}
+	return false
+}
+
+// grepPatternFileOption reports whether token is the pattern-file option:
+// `-f`, `--file`, or a short cluster that ends in it, such as `-rf`.
+// nextIsValue means the file is the next word instead of part of token.
+func grepPatternFileOption(tool, token string) (ok, nextIsValue bool) {
+	if name, _, attached := strings.Cut(token, "="); name == "--file" {
+		return true, !attached
+	}
+	if tool == "ag" || strings.HasPrefix(token, "--") || !strings.HasPrefix(token, "-") {
+		return false, false // ag's -f follows symlinks
+	}
+	shortWithArg := grepShortFlagsTakingArg
+	if tool == "rg" {
+		shortWithArg = rgShortFlagsTakingArg
+	}
+	// The first option that takes a value owns the rest of the cluster.
+	at := strings.IndexAny(token, shortWithArg)
+	if at < 0 || token[at] != 'f' {
+		return false, false
+	}
+	return true, at == len(token)-1
+}
+
 func pathWithinWorkspace(cwd, scope string) bool {
 	if strings.TrimSpace(scope) == "" || scope == "-" {
 		return false
+	}
+	// The shell expands a leading `~`, so judge the path it will hand over.
+	if strings.HasPrefix(scope, "~") {
+		expanded, ok := literalShellPath(scope)
+		if !ok {
+			return false
+		}
+		scope = expanded
 	}
 	root, err := filepath.Abs(cwd)
 	if err != nil || strings.TrimSpace(cwd) == "" {
@@ -526,6 +628,9 @@ func runCodexPostToolUse(data []byte, port int, mode CodexMode) {
 			logHookEffectivenessUnknown("PostToolUse", false, 0, time.Since(started))
 		}
 	}()
+	if codexBatchTool(input.ToolName) && isBatchTool(input.ToolName, input.ToolInput) {
+		observeCodexBatch(data)
+	}
 	if observeMutationFallback(input, time.Now()) {
 		return
 	}

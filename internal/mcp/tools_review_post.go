@@ -121,7 +121,10 @@ func (s *Server) postReviewFindingsFor(ctx context.Context, req mcp.CallToolRequ
 	if err != nil {
 		return nil, err
 	}
-	scope, baseRef := siblingDiffScope(req)
+	scope, baseRef, err := siblingDiffScope(req)
+	if err != nil && !diffProvided {
+		return nil, err
+	}
 	if repoRoot == "" && !diffProvided {
 		return nil, fmt.Errorf("no findings supplied and no changeset to review (set `findings` or a repo / diff)")
 	}

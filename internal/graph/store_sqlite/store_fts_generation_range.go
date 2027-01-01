@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"hash/fnv"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -269,7 +270,15 @@ type symbolFTSPageEntry struct {
 }
 
 func symbolFTSPageKey(match string, repoAllow []string, stamp string) string {
-	return stamp + "\x00" + match + "\x00" + strings.Join(repoAllow, "\x01")
+	if len(repoAllow) == 0 {
+		return stamp + "\x00" + match + "\x00"
+	}
+	repos := repoAllow
+	if len(repos) > 1 {
+		repos = append([]string(nil), repoAllow...)
+		sort.Strings(repos)
+	}
+	return stamp + "\x00" + match + "\x00" + strconv.Itoa(len(repos)) + "\x01" + strings.Join(repos, "\x01")
 }
 
 func (c *symbolFTSPageCache) page(key string, limit int, sqlLimit bool) ([]graph.SymbolHit, bool) {

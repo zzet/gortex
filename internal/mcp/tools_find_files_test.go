@@ -15,6 +15,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 )
@@ -106,6 +107,21 @@ func TestFindFiles_PathScoping(t *testing.T) {
 		map[string]any{"query": "handler", "path": "internal/sub"}))
 	require.Equal(t, 1, scoped.Count)
 	require.Equal(t, "internal/sub/handler_test.go", scoped.Files[0].Path)
+}
+
+func TestFindFiles_PathGlob(t *testing.T) {
+	srv := setupFindFilesServer(t)
+	for _, pattern := range []string{"*_test.go", "internal/*", "internal/**/*.go"} {
+		byGlob := decodeFindFiles(t, callTool(t, srv, "find_files", map[string]any{"query": "handler", "glob": pattern}))
+		byPath := decodeFindFiles(t, callTool(t, srv, "find_files", map[string]any{"query": "handler", "path": pattern}))
+		require.NotEmpty(t, byPath.Files)
+		require.Equal(t, byGlob.Files, byPath.Files, pattern)
+	}
+	out := decodeFindFiles(t, callTool(t, srv, "find_files", map[string]any{
+		"query": "handler", "path": "internal/**/*_test.go", "limit": 1,
+	}))
+	require.Equal(t, 1, out.Count)
+	require.Equal(t, "internal/sub/handler_test.go", out.Files[0].Path)
 }
 
 func TestFindFiles_RequiresArg(t *testing.T) {
@@ -270,20 +286,20 @@ func TestFindFiles_GlobOversizedIsRejectedBeforeScanning(t *testing.T) {
 
 	// Exactly at each limit is served; one past it is refused. The
 	// previous fixture built 63 segments and never touched the boundary.
-	atSegmentLimit := strings.Repeat("x/", maxGlobSegments-1) + "**"
-	require.Equal(t, maxGlobSegments, strings.Count(atSegmentLimit, "/")+1)
+	atSegmentLimit := strings.Repeat("x/", graphpath.MaxGlobSegments-1) + "**"
+	require.Equal(t, graphpath.MaxGlobSegments, strings.Count(atSegmentLimit, "/")+1)
 	served(t, atSegmentLimit)
-	refused(t, strings.Repeat("x/", maxGlobSegments)+"**")
+	refused(t, strings.Repeat("x/", graphpath.MaxGlobSegments)+"**")
 
-	atByteLimit := strings.Repeat("a", maxGlobBytes)
-	require.Len(t, atByteLimit, maxGlobBytes)
+	atByteLimit := strings.Repeat("a", graphpath.MaxGlobBytes)
+	require.Len(t, atByteLimit, graphpath.MaxGlobBytes)
 	served(t, atByteLimit)
-	refused(t, strings.Repeat("a", maxGlobBytes+1))
+	refused(t, strings.Repeat("a", graphpath.MaxGlobBytes+1))
 
 	// Native and mixed separators are counted after normalisation, which
 	// is the only reading that agrees with the matcher.
 	t.Run("native separators", func(t *testing.T) {
-		glob := strings.Repeat(`x\`, maxGlobSegments) + `**`
+		glob := strings.Repeat(`x\`, graphpath.MaxGlobSegments) + `**`
 		require.Equal(t, 1, strings.Count(glob, "/")+1,
 			"the fixture must look small before normalisation, or it proves nothing")
 
@@ -296,7 +312,7 @@ func TestFindFiles_GlobOversizedIsRejectedBeforeScanning(t *testing.T) {
 			served(t, glob)
 			return
 		}
-		require.Greater(t, strings.Count(filepath.ToSlash(glob), "/")+1, maxGlobSegments,
+		require.Greater(t, strings.Count(filepath.ToSlash(glob), "/")+1, graphpath.MaxGlobSegments,
 			"on Windows the fixture must expand past the bound, or it proves nothing")
 		refused(t, glob)
 	})
@@ -306,8 +322,8 @@ func TestFindFiles_GlobOversizedIsRejectedBeforeScanning(t *testing.T) {
 		// counts twice as many after normalisation. An assertion that only
 		// fires on one platform would leave an empty passing subtest on the
 		// other.
-		glob := strings.Repeat(`a/b\`, maxGlobSegments) + `**`
-		require.Greater(t, strings.Count(glob, "/")+1, maxGlobSegments,
+		glob := strings.Repeat(`a/b\`, graphpath.MaxGlobSegments) + `**`
+		require.Greater(t, strings.Count(glob, "/")+1, graphpath.MaxGlobSegments,
 			"the forward slashes alone must already exceed the bound")
 		refused(t, glob)
 	})

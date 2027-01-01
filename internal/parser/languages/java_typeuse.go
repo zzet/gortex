@@ -213,10 +213,10 @@ func emitJavaReferenceForms(root *sitter.Node, src []byte, filePath, fileID stri
 			}
 
 		case "superclass", "super_interfaces":
-			// An extends/implements clause belongs to the class, even
-			// when its first method starts on the same line.
+			// An extends/implements clause belongs to the class or record,
+			// even when its first method starts on the same line.
 			declID := fileID
-			if decl := n.Parent(); decl != nil && decl.Type() == "class_declaration" {
+			if decl := n.Parent(); decl != nil && (decl.Type() == "class_declaration" || decl.Type() == "record_declaration") {
 				if name := decl.ChildByFieldName("name"); name != nil {
 					declID = filePath + "::" + name.Content(src)
 				}
@@ -317,6 +317,8 @@ func isJavaTypeName(name string) bool {
 	if i := strings.LastIndex(name, "."); i >= 0 {
 		name = name[i+1:]
 	}
+	// A leading underscore (`_Internal`) does not change the case test.
+	name = strings.TrimLeft(name, "_")
 	if name == "" {
 		return false
 	}

@@ -308,26 +308,42 @@ func TestMarkedRetirementYieldsOverTheWALMarkInsteadOfWaiting(t *testing.T) {
 }
 
 // A full retirement stopped by the yield keeps its fence and finishes on the
-// next pass, as a budget stop does.
+// next pass, as a budget stop does. An open checkout refresh stops it as well:
+// it may wait for the cycle the retirement runs in, and waiting for it before
+// every chunk held the build lane for ten minutes.
 func TestYieldedRetirementResumesOnTheNextPass(t *testing.T) {
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0")
-	store := openPayloadStore(t)
-	seedPayloadBase(t, store)
-	seedPayloadControlPlane(t, store)
-	generationID := publishedPayloadGeneration(t, store)
-	prevYield := retirementWALYieldWait
-	retirementWALYieldWait = 10 * time.Millisecond
-	t.Cleanup(func() { retirementWALYieldWait = prevYield })
+	prevYield, prevEdit := retirementWALYieldWait, retirementEditYieldMax
+	retirementWALYieldWait, retirementEditYieldMax = 10*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { retirementWALYieldWait, retirementEditYieldMax = prevYield, prevEdit })
+	setCeiling := func(s *Store, bytes int64) {
+		s.walReclaim.update(func(st *WALReclaimStats) { st.CeilingBytes = bytes })
+	}
 
-	store.walReclaim.update(func(st *WALReclaimStats) { st.CeilingBytes = 1 })
-	err := store.RetirePayloadGeneration(WithRetirementWALYield(context.Background()), generationID, nil)
-	require.ErrorIs(t, err, ErrPayloadSweepBudgetExhausted)
-	state, found := generationState(t, store, generationID)
-	require.True(t, found)
-	require.Equal(t, ViewGenerationRetiring, state)
+	for name, block := range map[string]func(*Store) (release func()){
+		"log over the mark": func(s *Store) func() {
+			setCeiling(s, 1)
+			return func() { setCeiling(s, 0) }
+		},
+		"open checkout refresh": (*Store).AnnounceCheckoutRefresh,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := openPayloadStore(t)
+			seedPayloadBase(t, store)
+			seedPayloadControlPlane(t, store)
+			generationID := publishedPayloadGeneration(t, store)
 
-	store.walReclaim.update(func(st *WALReclaimStats) { st.CeilingBytes = 0 })
-	require.NoError(t, store.RetirePayloadGeneration(context.Background(), generationID, nil))
-	_, found = generationState(t, store, generationID)
-	require.False(t, found)
+			release := block(store)
+			err := store.RetirePayloadGeneration(WithRetirementWALYield(context.Background()), generationID, nil)
+			release()
+			require.ErrorIs(t, err, ErrPayloadSweepBudgetExhausted)
+			state, found := generationState(t, store, generationID)
+			require.True(t, found)
+			require.Equal(t, ViewGenerationRetiring, state)
+
+			require.NoError(t, store.RetirePayloadGeneration(context.Background(), generationID, nil))
+			_, found = generationState(t, store, generationID)
+			require.False(t, found)
+		})
+	}
 }

@@ -257,7 +257,7 @@ func TestContractConsumerZeroEpochSchedulesMissingOrUnacceptedInputsOnce(t *test
 				return indexer.ContractScheduleResult{Result: indexer.ContractScheduled, Actor: req.Actor, ArrivalSeq: 1}, nil
 			}
 			fake.waitActor = func(context.Context, indexer.ContractActor, uint64) (indexer.ContractActorStatus, error) {
-				return indexer.ContractActorStatus{Result: indexer.ContractActorFailed, State: "idle"}, nil
+				return indexer.ContractActorStatus{Result: indexer.ContractActorFailed, State: "idle", FailureReason: "missing source owner in repo/a.ts:3", RetryAfter: time.Second}, nil
 			}
 			runtime := fake.runtime()
 			runtime.WaitInputs = func(context.Context, uint64) error {
@@ -268,6 +268,7 @@ func TestContractConsumerZeroEpochSchedulesMissingOrUnacceptedInputsOnce(t *test
 			_, refusal := prepareConsumerForTest(t.Context(), f, requestFreshness{}, capabilityRequest{})
 			require.NotNil(t, refusal)
 			require.True(t, refusal.IsError)
+			require.Contains(t, viewResultText(t, refusal), "failed: missing source owner in repo/a.ts:3; retry after 1s")
 			require.Equal(t, int64(1), fake.schedules.Load())
 			require.Equal(t, int64(1), fake.waits.Load())
 		})

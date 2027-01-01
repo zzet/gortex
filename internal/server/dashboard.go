@@ -1342,6 +1342,17 @@ type caveatEntry struct {
 	CallerRepos     []string `json:"caller_repos,omitempty"`
 }
 
+// caveatAnalyzeArgs caps each caveat section at 20 rows. hotspots and cycles
+// stop there by default, so only dead_code needs the limit. An option a kind
+// ignores would add a note to the answer, which is parsed as JSON.
+func caveatAnalyzeArgs(kind string) map[string]any {
+	args := map[string]any{"kind": kind}
+	if kind == "dead_code" {
+		args["limit"] = 20
+	}
+	return args
+}
+
 func (h *Handler) handleCaveats(w http.ResponseWriter, r *http.Request) {
 	ctx, ok := h.requestToolContext(w, r)
 	if !ok {
@@ -1356,7 +1367,7 @@ func (h *Handler) handleCaveats(w http.ResponseWriter, r *http.Request) {
 	// specific commit ran. Boundary/ownership violations come from the
 	// /v1/guards endpoint instead.
 	for _, kind := range []string{"hotspots", "dead_code", "cycles"} {
-		raw, err := h.CallToolStrict(ctx, "analyze", map[string]any{"kind": kind, "limit": 20})
+		raw, err := h.CallToolStrict(ctx, "analyze", caveatAnalyzeArgs(kind))
 		if err != nil {
 			h.logger.Warn("caveats: analyze sub-call failed; section will be empty",
 				zap.String("kind", kind), zap.Error(err))
@@ -1693,7 +1704,7 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	// number disagreeing with the Caveats page on first load.
 	cavs := make([]caveatEntry, 0, 32)
 	for _, kind := range []string{"hotspots", "dead_code", "cycles"} {
-		raw, err := h.CallToolStrict(ctx, "analyze", map[string]any{"kind": kind, "limit": 20})
+		raw, err := h.CallToolStrict(ctx, "analyze", caveatAnalyzeArgs(kind))
 		if err != nil {
 			h.logger.Warn("dashboard: analyze sub-call failed; caveats section will be partial",
 				zap.String("kind", kind), zap.Error(err))

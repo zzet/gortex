@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -376,7 +377,10 @@ func builderRenderEdge(e *graph.Edge) string {
 	copied.Via = ""
 	copied.Alias = ""
 	copied.NameOnly = false
-	meta := copied.Meta
+	// A reference whose target went away remembers it. An index of the tree as it is now
+	// has never seen that target.
+	meta := maps.Clone(copied.Meta)
+	delete(meta, graph.FormerTargetMeta)
 	copied.Meta = nil
 	return fmt.Sprintf("%+v", copied) + " meta=" + builderRenderMeta(meta)
 }

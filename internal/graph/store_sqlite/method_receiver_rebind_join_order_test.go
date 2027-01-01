@@ -30,7 +30,7 @@ import (
 // contribution.
 //
 // The one join that must NOT be CROSS is `t`. Its ON clause carries the
-// phantom-target probe (`t.id = e.to_id AND t.view_gen = ?` with the
+// phantom-target probe (`t.id = target.text AND t.view_gen = ?` with the
 // `t.id IS NULL` test in the WHERE), so turning it inner would change the
 // result set, not just the loop order.
 //
@@ -50,6 +50,7 @@ func TestReceiverRebindPlanLockJoinOrderKeywords(t *testing.T) {
 			want: []sqlJoinRelation{
 				{Keyword: "FROM", Alias: "e"},
 				{Keyword: "CROSS JOIN", Alias: "m"},
+				{Keyword: "CROSS JOIN", Alias: "target"},
 				{Keyword: "LEFT JOIN", Alias: "t"},
 				{Keyword: "CROSS JOIN", Alias: "c"},
 			},
@@ -60,6 +61,7 @@ func TestReceiverRebindPlanLockJoinOrderKeywords(t *testing.T) {
 			want: []sqlJoinRelation{
 				{Keyword: "FROM", Alias: "m"},
 				{Keyword: "CROSS JOIN", Alias: "e"},
+				{Keyword: "CROSS JOIN", Alias: "target"},
 				{Keyword: "LEFT JOIN", Alias: "t"},
 				{Keyword: "CROSS JOIN", Alias: "c"},
 			},
@@ -71,6 +73,7 @@ func TestReceiverRebindPlanLockJoinOrderKeywords(t *testing.T) {
 				{Keyword: "FROM", Alias: "f"},
 				{Keyword: "CROSS JOIN", Alias: "m"},
 				{Keyword: "CROSS JOIN", Alias: "e"},
+				{Keyword: "CROSS JOIN", Alias: "target"},
 				{Keyword: "LEFT JOIN", Alias: "t"},
 				{Keyword: "CROSS JOIN", Alias: "c"},
 			},

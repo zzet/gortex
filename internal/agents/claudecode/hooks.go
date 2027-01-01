@@ -38,9 +38,9 @@ const CurrentPreToolUseMatcher = "*"
 const v060PreToolUseMatcher = "Read|Grep|Glob|Task|Bash|Edit|Write|mcp__gortex__read_file|mcp__gortex__get_editing_context"
 
 // CurrentPostToolUseMatcher names the tools whose response the
-// PostToolUse hook augments. Only the read-shaped tools have an obvious
-// "enrich this output with graph context" payload — Bash / Edit / Write
-// don't benefit from a post-call graph snapshot, so they're omitted.
+// PostToolUse hook augments in enrich mode. Only the read-shaped tools have
+// an obvious "enrich this output with graph context" payload. Edit / Write
+// are watched in every mode, through localizationPostToolUseMatcher.
 const CurrentPostToolUseMatcher = "Read|Grep|Glob"
 
 // Hook timeouts in seconds, the unit Claude Code reads.
@@ -472,14 +472,15 @@ func rewriteGortexHookMode(hooks map[string]any, newCommand string) int {
 				if !ok {
 					continue
 				}
-				cmd, _ := em["command"].(string)
-				if !commandInvokesGortexHook(cmd) {
+				if !commandInvokesGortexHook(hookHandlerCommand(em)) {
 					continue
 				}
-				if cmd == newCommand {
+				if em["command"] == newCommand {
 					continue
 				}
+				// newCommand is a whole command line, so args would be extra.
 				em["command"] = newCommand
+				delete(em, "args")
 				rewritten++
 			}
 		}
@@ -948,8 +949,9 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 		})
 	}
 	// PostToolUse always watches Gortex navigation results for the exact
-	// enforceable localization terminal contract. Enrich mode also augments
-	// native Grep / Glob / Read responses with graph context.
+	// enforceable localization terminal contract, and native edits for the
+	// calls they broke. Enrich mode also augments native Grep / Glob / Read
+	// responses with graph context.
 	postToolUseAdded := false
 	if !postToolUseInstalled {
 		appendHookEntry(hooks, "PostToolUse", map[string]any{

@@ -163,6 +163,8 @@ func TestSharedCodeEmbedder_EnvOptOutsOverrideOptIn(t *testing.T) {
 		{"download_off", "GORTEX_POTION_DOWNLOAD", "OFF", true, "GORTEX_POTION_DOWNLOAD"},
 		{"offline_one", "GORTEX_EMBEDDING_OFFLINE", "1", true, "GORTEX_EMBEDDING_OFFLINE"},
 		{"offline_true", "GORTEX_EMBEDDING_OFFLINE", "true", true, "GORTEX_EMBEDDING_OFFLINE"},
+		{"offline_on", "GORTEX_EMBEDDING_OFFLINE", "on", true, "GORTEX_EMBEDDING_OFFLINE"},
+		{"offline_yes", "GORTEX_EMBEDDING_OFFLINE", " YES ", true, "GORTEX_EMBEDDING_OFFLINE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupIsolatedAppEnv(t)

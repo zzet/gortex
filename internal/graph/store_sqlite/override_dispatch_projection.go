@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"sort"
-	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -35,6 +34,9 @@ func (s *Store) ScanOverrideDispatchCalls(
 		pageSize = maxOverrideDispatchCallPageSize
 	}
 
+	if !s.mayHaveOverrideDispatchCaller() {
+		return
+	}
 	highWater, ok := s.edgeKindHighWater([]string{string(graph.EdgeCalls)})
 	if !ok || highWater <= 0 {
 		return
@@ -51,38 +53,75 @@ func (s *Store) ScanOverrideDispatchCalls(
 	}
 }
 
+// overrideDispatchCallerExistsSQL steps through the distinct kinds of a
+// generation and looks up the caller languages under each, so it reads a few
+// index entries per kind and not the nodes.
+const overrideDispatchCallerExistsSQL = `WITH RECURSIVE kinds(kind) AS (
+  SELECT MIN(kind) FROM nodes INDEXED BY nodes_stats_histogram WHERE view_gen = ?1
+  UNION ALL
+  SELECT (SELECT MIN(n.kind) FROM nodes AS n INDEXED BY nodes_stats_histogram WHERE n.view_gen = ?1 AND n.kind > kinds.kind)
+  FROM kinds WHERE kinds.kind IS NOT NULL
+)
+SELECT EXISTS(
+  SELECT 1 FROM kinds CROSS JOIN nodes AS caller INDEXED BY nodes_stats_histogram
+  WHERE caller.view_gen = ?1 AND caller.kind = kinds.kind AND caller.language IN ('java', 'php')
+)`
+
+// mayHaveOverrideDispatchCaller reports whether the generation holds a Java or
+// PHP node. Without one no call edge can match, and the scan would walk them all
+// to find that out. A cold bulk window drops the index this needs: the answer is
+// then true, and the scan runs.
+func (s *Store) mayHaveOverrideDispatchCaller() bool {
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), overrideDispatchCallerExistsSQL, s.viewGen)
+	if err != nil {
+		if !isNoSuchIndexErr(err) {
+			panicOnFatal(err)
+		}
+		return true
+	}
+	defer release()
+	defer rows.Close()
+
+	exists := true
+	if rows.Next() {
+		if err := rows.Scan(&exists); err != nil {
+			panicOnFatal(err)
+			return true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		panicOnFatal(err)
+		return true
+	}
+	return exists
+}
+
 // overrideDispatchCallPage must not hold writeMu: a page can walk every call edge of a generation before it fills.
 func (s *Store) overrideDispatchCallPage(
 	repoPrefixes []string,
 	after, highWater int64,
 	limit int,
 ) ([]graph.OverrideDispatchCall, int64, bool) {
-	index := edgesByKindIndexName
-	if s.kindGenerationIndexPresent() {
-		index = edgesByKindGenerationIndexName
-	}
-	query := `SELECT e.id, e.from_id, e.to_id, e.file_path, e.line, e.meta, caller.language
-FROM edges AS e INDEXED BY ` + index + `
-JOIN nodes AS caller ON caller.id = e.from_id AND caller.view_gen = e.view_gen
+	query := `SELECT e.id, ` + qualifiedFromText + `, ` + qualifiedToText + `, ` + qualifiedFileText + `, e.line, e.meta, caller.language
+FROM edges AS e` + edgesByKindHint + `
+CROSS JOIN nodes AS caller ON caller.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND caller.view_gen = e.view_gen
 WHERE e.kind = ? AND e.id > ? AND e.id <= ? AND e.view_gen = ?
-  AND (substr(e.to_id, 1, 12) = 'unresolved::'
-       OR instr(e.to_id, '::unresolved::') > 0)
+  AND e.is_unresolved = 1
   AND caller.language IN ('java', 'php')`
 	args := make([]any, 0, len(repoPrefixes)+5)
 	args = append(args, string(graph.EdgeCalls), after, highWater, s.viewGen)
 	if repoPrefixes != nil {
-		query += ` AND e.from_repo IN (` + inPlaceholders(len(repoPrefixes)) + `)`
+		query += ` AND (SELECT repo FROM symbol_ids WHERE key = e.from_key) IN (` + inPlaceholders(len(repoPrefixes)) + `)`
 		args = append(args, toAnyArgs(repoPrefixes)...)
 	}
 	query += ` ORDER BY e.id LIMIT ?`
 	args = append(args, limit)
 
-	rows, release, err := s.queryReadOrActiveBulk(context.Background(), query, args...)
-	if index == edgesByKindGenerationIndexName && isNoSuchIndexErr(err) {
-		s.forgetKindGenerationIndex()
-		query = strings.Replace(query, index, edgesByKindIndexName, 1)
+	release := func() {}
+	rows, err := readIndexed(query, func(query string) (rows *sql.Rows, err error) {
 		rows, release, err = s.queryReadOrActiveBulk(context.Background(), query, args...)
-	}
+		return rows, err
+	})
 	if err != nil {
 		panicOnFatal(err)
 		return nil, after, false

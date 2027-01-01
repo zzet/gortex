@@ -1273,13 +1273,21 @@ func parsePackageForArgReads(t *testing.T) (*token.FileSet, map[string]*ast.File
 const (
 	// argReadMaxNonLiteral caps the read sites whose key the scan cannot fold
 	// to a constant (a computed key) and the ranges over a request map.
-	argReadMaxNonLiteral = 13
+	argReadMaxNonLiteral = 14
 	// argReadMaxOnward caps the residual onward calls: calls passing the
 	// request map, or an alias of it the scan recognises, as an argument, less
 	// those excluded by the callee's name (the builtin len, delete or clear;
 	// x.M(...) with M a key accessor's name; a forwarding helper's name): the
 	// callee's reads are not attributed to the tool.
-	argReadMaxOnward = 47
+	// The tool firewall adds one call to the shared budget classifier. It
+	// uses facade selection and normalization, then only kind, assist or
+	// use_llm can change the canonical budget. The facade budget controls
+	// exercise nested options, override precedence and irrelevant fields.
+	// runAcknowledgedEdit passes the map to localizationauth.TakeBatch to
+	// remove the private hook key before validating the public arguments.
+	// facadeArgGuardVerdict passes the map to facadeIgnoredOptions, which
+	// compares its key names with the operation's options.
+	argReadMaxOnward = 50
 	// argReadBaselineRows is len(argReadBaseline), pinned.
 	argReadBaselineRows = 19
 	// argReadMinScanned is the fewest closed tools the walk may cover.

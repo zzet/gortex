@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -101,4 +102,109 @@ func TestSolidityExtractor_EmptyInput(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
+}
+
+func TestSolidityExtractor_NamesStartingLikeASizedType(t *testing.T) {
+	src := []byte(`contract Vault {
+    uint256 public interestRate;
+    bytes32 public bytesRoot;
+
+    function internalTransfer(uint256 amount) internal {}
+
+    function pay(uint256 amount) public {
+        internalTransfer(uint256(amount));
+        uintToString(int8(1));
+        bytesToHex(bytes32(bytesRoot));
+    }
+}
+`)
+	res, err := NewSolidityExtractor().Extract("Vault.sol", src)
+	require.NoError(t, err)
+
+	var variables, calls []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindVariable {
+			variables = append(variables, n.Name)
+		}
+	}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls {
+			calls = append(calls, e.To)
+		}
+	}
+	assert.ElementsMatch(t, []string{"interestRate", "bytesRoot"}, variables)
+	assert.ElementsMatch(t, []string{
+		"unresolved::internalTransfer",
+		"unresolved::uintToString",
+		"unresolved::bytesToHex",
+	}, calls)
+}
+
+func TestSolidityExtractor_KeywordsBeforeAParenthesisAreNoCalls(t *testing.T) {
+	src := []byte(`contract Vault is Base, Guard {
+    function get(uint256 id) public view override(Base, Guard) returns (uint256) {
+        return min(id, type(uint256).max);
+    }
+
+    function pay(address to) public returns(bool) {
+        try token.send(to) returns (bool ok) {
+            return ok;
+        } catch (bytes memory reason) {
+            log(reason);
+        }
+    }
+}
+`)
+	res, err := NewSolidityExtractor().Extract("Vault.sol", src)
+	require.NoError(t, err)
+
+	var calls []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls {
+			calls = append(calls, e.To)
+		}
+	}
+	assert.ElementsMatch(t, []string{"unresolved::min", "unresolved::send", "unresolved::log"}, calls)
+}
+
+func TestSolidityExtractor_CatchClauseNamesAreNoCalls(t *testing.T) {
+	src := []byte(`contract Vault {
+    event Error(string reason);
+
+    function pay(address to) public {
+        try token.send(to) {
+        } catch Error(string memory reason) {
+            emit Error(reason);
+        } catch Panic (uint256 code) {
+            log(code);
+        }
+        try token.send(to) {} catch
+        Error(string memory) {} catch` + "\r\n" + `Panic(uint) {}
+        try token.send(to) {} catch /* note */ Error(string memory) {} catch // note
+        Panic(uint256) {}
+        string memory url = "https://x/*";
+        try token.send(to) {} catch /* a */ /* b */ Error(string memory) {}
+        // nothing to catch
+        Panic(2);
+    }
+
+    function check() public {
+        Panic(1);
+    }
+}
+`)
+	res, err := NewSolidityExtractor().Extract("Vault.sol", src)
+	require.NoError(t, err)
+
+	var calls []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls {
+			calls = append(calls, fmt.Sprintf("%s:%d", e.To, e.Line))
+		}
+	}
+	assert.Equal(t, []string{
+		"unresolved::send:5", "unresolved::Error:7", "unresolved::log:9",
+		"unresolved::send:11", "unresolved::send:14", "unresolved::send:17",
+		"unresolved::Panic:19", "unresolved::Panic:23",
+	}, calls)
 }

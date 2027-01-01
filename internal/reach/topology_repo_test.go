@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -146,6 +147,23 @@ func TestRepoTopologyMutationsHoldOnlyTheirRepository(t *testing.T) {
 	}
 }
 
+func TestLookupBatchKeepsCallersDuringIndependentRepoSave(t *testing.T) {
+	store := repoTopologyStore(t)
+	awaitRepoCoupling(t, store)
+	defer BeginRepoTopologyMutation(store, "b")(false, nil)
+	// Use the lookup's own deadline, not an explicit coordination cap.
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		d1, _, _, hit, status := LookupBatchContext(t.Context(), store, []string{seedB, seedA})
+		if !hit || !status.Truncated || !status.MutationRunning || status.Pending || joinIDs(d1) != "a/a.go::CallsA" {
+			t.Fatalf("d1=%v hit=%v status=%+v, want the independent caller and a save warning", d1, hit, status)
+		}
+		if time.Since(started) >= lookupTimeout {
+			t.Fatal("the held repository consumed the whole lookup")
+		}
+	})
+}
+
 func TestRepoTopologyMutationRetiresCoupledRecords(t *testing.T) {
 	bFiles := []string{"b/b.go"}
 	cases := []struct {
@@ -171,6 +189,9 @@ func TestRepoTopologyMutationRetiresCoupledRecords(t *testing.T) {
 			extra: []*graph.Edge{{From: "dep::x::X", To: seedA, Kind: graph.EdgeValueFlow, Confidence: 1}},
 			bind:  []*graph.Edge{{From: seedB, To: "dep::x::X", Kind: graph.EdgeCalls, Confidence: 1}},
 		},
+		{name: "a reference bound inside another repository", prefix: "b", frontier: []string{"a/a.go", "b/b.go"}, retireA: true, bind: []*graph.Edge{
+			{From: "a/a.go::CallsA", To: seedA, Kind: graph.EdgeReferences, FilePath: "a/a.go", Confidence: 1},
+		}},
 		{name: "edges anywhere", prefix: "b", retireA: true},
 		{name: "unknown repository", prefix: "", frontier: bFiles, retireA: true},
 	}
@@ -193,6 +214,17 @@ func TestRepoTopologyMutationRetiresCoupledRecords(t *testing.T) {
 				t.Fatalf("record of a hit=%v after a mutation of %q, want %v", hit, tc.prefix, !tc.retireA)
 			}
 		})
+	}
+}
+
+func TestFilesInComparesWholeNames(t *testing.T) {
+	repos := []string{"api", "team/web"}
+	for file, want := range map[string]bool{
+		"api/a.go": true, "team/web/w.ts": true, "apis/a.go": false, "team/api/a.go": false, "team/a.go": false, "a.go": false, "": false,
+	} {
+		if got := filesIn(repos, []string{"api/first.go", file}); got != want {
+			t.Errorf("%q lies in %v: %v, want %v", file, repos, got, want)
+		}
 	}
 }
 
@@ -399,7 +431,10 @@ func TestRepoMutationsHoldTheWholeGraphUntilTheCouplingIsKnown(t *testing.T) {
 				store.hold = make(chan struct{})
 				ensureRepoCoupling(store)
 				awaitCoupling(t, store, func(c *repoCoupling) bool { return c.missed })
-				if read := Topology(store).LastRead; read == nil || read.Outcome != "timed_out" || read.TookMS < float64(couplingStoreReadBudget.Milliseconds()) {
+				// The timer that ends the read can fire a little early on
+				// Windows (49.3 ms for a 50 ms budget), so allow 5 ms.
+				minTook := float64((couplingStoreReadBudget - 5*time.Millisecond).Milliseconds())
+				if read := Topology(store).LastRead; read == nil || read.Outcome != "timed_out" || read.TookMS < minTook {
 					t.Fatalf("last coupling read = %+v, want one that timed out after its budget", read)
 				}
 			},

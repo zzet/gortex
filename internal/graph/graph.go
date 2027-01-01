@@ -1203,6 +1203,11 @@ func (g *Graph) BulkSetConstantValues(repoPrefix string, rows []ConstantValueRow
 	}
 	g.constValuesMu.Lock()
 	defer g.constValuesMu.Unlock()
+	g.setConstantValuesLocked(repoPrefix, rows)
+	return nil
+}
+
+func (g *Graph) setConstantValuesLocked(repoPrefix string, rows []ConstantValueRow) {
 	if g.constValues == nil {
 		g.constValues = make(map[string]constValueEntry, len(rows))
 	}
@@ -1212,7 +1217,6 @@ func (g *Graph) BulkSetConstantValues(repoPrefix string, rows []ConstantValueRow
 		}
 		g.constValues[r.NodeID] = constValueEntry{repoPrefix: repoPrefix, filePath: r.FilePath, value: r.Value}
 	}
-	return nil
 }
 
 // ReplaceConstantValues atomically swaps the in-memory repository projection.
@@ -1248,12 +1252,29 @@ func (g *Graph) DeleteConstantValuesByFiles(repoPrefix string, files []string) e
 	if len(files) == 0 {
 		return nil
 	}
+	g.constValuesMu.Lock()
+	defer g.constValuesMu.Unlock()
+	g.deleteConstantValuesLocked(repoPrefix, files)
+	return nil
+}
+
+// ReplaceConstantValuesByFiles swaps the rows of the supplied files for rows.
+func (g *Graph) ReplaceConstantValuesByFiles(repoPrefix string, files []string, rows []ConstantValueRow) error {
+	if len(files) == 0 {
+		return nil
+	}
+	g.constValuesMu.Lock()
+	defer g.constValuesMu.Unlock()
+	g.deleteConstantValuesLocked(repoPrefix, files)
+	g.setConstantValuesLocked(repoPrefix, rows)
+	return nil
+}
+
+func (g *Graph) deleteConstantValuesLocked(repoPrefix string, files []string) {
 	fileSet := make(map[string]struct{}, len(files))
 	for _, f := range files {
 		fileSet[f] = struct{}{}
 	}
-	g.constValuesMu.Lock()
-	defer g.constValuesMu.Unlock()
 	for id, entry := range g.constValues {
 		if entry.repoPrefix != repoPrefix {
 			continue
@@ -1262,7 +1283,6 @@ func (g *Graph) DeleteConstantValuesByFiles(repoPrefix string, files []string) e
 			delete(g.constValues, id)
 		}
 	}
-	return nil
 }
 
 // ConstantValuesByNodeIDs is the in-memory ConstantValueReader. It returns
@@ -2666,7 +2686,8 @@ func (g *Graph) addNodeLocked(s *shard, n *Node) {
 // keepSharedNodeCopy reports that prev, not n, stays the row of a shared
 // registry node two different files emit: an annotation
 // (`annotation::<lang>::<name>`, Meta["synthetic"]) or a string literal
-// (`string::error_msg::…`, `string::log_message::…`, KindString). A
+// (`string::error_msg::…`, `string::log_message::…`, KindString), a license
+// (`license::<spdx>`) or a CODEOWNERS owner (`team::<owner>`). A
 // declaration's ID embeds its file, so only such nodes arrive from several
 // files, each copy stamped with its own file and line; parse workers add them
 // in whatever order they finish, so "the last add wins" made the stored copy —
@@ -2682,7 +2703,7 @@ func keepSharedNodeCopy(prev, n *Node) bool {
 	if prev.Kind != n.Kind {
 		return false
 	}
-	if n.Kind != KindString {
+	if n.Kind != KindString && n.Kind != KindLicense && n.Kind != KindTeam {
 		prevSynthetic, _ := prev.Meta["synthetic"].(bool)
 		nSynthetic, _ := n.Meta["synthetic"].(bool)
 		if !prevSynthetic || !nSynthetic {
@@ -4451,12 +4472,15 @@ func (g *Graph) MemberMethodsByType() map[string][]MemberMethodInfo {
 			continue
 		}
 		dedup[m.ID] = struct{}{}
+		isStatic, _ := m.Meta["is_static"].(bool)
 		out[typeID] = append(out[typeID], MemberMethodInfo{
 			MethodID:   m.ID,
 			Name:       m.Name,
 			FilePath:   m.FilePath,
 			StartLine:  m.StartLine,
 			RepoPrefix: m.RepoPrefix,
+			Language:   m.Language,
+			IsStatic:   isStatic,
 		})
 	}
 	if len(out) == 0 {
@@ -4496,11 +4520,12 @@ func (g *Graph) StructuralParentEdges() []StructuralParentEdgeRow {
 			continue
 		}
 		out = append(out, StructuralParentEdgeRow{
-			FromID:   from.ID,
-			ToID:     to.ID,
-			FromKind: from.Kind,
-			ToKind:   to.Kind,
-			Origin:   e.Origin,
+			FromID:       from.ID,
+			ToID:         to.ID,
+			FromKind:     from.Kind,
+			ToKind:       to.Kind,
+			FromLanguage: from.Language,
+			Origin:       e.Origin,
 		})
 	}
 	return out

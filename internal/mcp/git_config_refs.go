@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path"
@@ -16,8 +17,9 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
-// gitConfigReadLimit bounds how much of one git config file is parsed.
-const gitConfigReadLimit = 256 << 10
+// gitConfigReadLimit bounds how much of one git config file is parsed. A clone
+// with thousands of branches has a config of several hundred kilobytes.
+const gitConfigReadLimit = 16 << 20
 
 // gitConfigMaxFiles bounds how many config files one include chain may visit.
 const gitConfigMaxFiles = 32
@@ -158,11 +160,12 @@ func parseGitConfig(text string) []gitConfigEntry {
 		}
 		// Gather continuation lines: an unquoted trailing backslash joins
 		// the next line.
-		for strings.HasSuffix(rest, `\`) && !strings.HasSuffix(rest, `\\`) && i+1 < len(lines) {
+		value := []byte(rest)
+		for bytes.HasSuffix(value, []byte(`\`)) && !bytes.HasSuffix(value, []byte(`\\`)) && i+1 < len(lines) {
 			i++
-			rest = rest[:len(rest)-1] + lines[i]
+			value = append(value[:len(value)-1], lines[i]...)
 		}
-		out = append(out, gitConfigEntry{section: section, key: key, value: parseGitConfigValue(rest)})
+		out = append(out, gitConfigEntry{section: section, key: key, value: parseGitConfigValue(string(value))})
 	}
 	return out
 }
@@ -170,7 +173,7 @@ func parseGitConfig(text string) []gitConfigEntry {
 func parseGitConfigValue(raw string) string {
 	var b strings.Builder
 	quoted := false
-	pendingSpace := ""
+	var pendingSpace []byte
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
 		switch {
@@ -179,8 +182,8 @@ func parseGitConfigValue(raw string) string {
 			continue
 		case c == '\\' && i+1 < len(raw):
 			i++
-			b.WriteString(pendingSpace)
-			pendingSpace = ""
+			b.Write(pendingSpace)
+			pendingSpace = pendingSpace[:0]
 			switch raw[i] {
 			case 'n':
 				b.WriteByte('\n')
@@ -194,12 +197,12 @@ func parseGitConfigValue(raw string) string {
 			return strings.TrimSpace(b.String())
 		case !quoted && (c == ' ' || c == '\t'):
 			if b.Len() > 0 {
-				pendingSpace += string(c)
+				pendingSpace = append(pendingSpace, c)
 			}
 			continue
 		}
-		b.WriteString(pendingSpace)
-		pendingSpace = ""
+		b.Write(pendingSpace)
+		pendingSpace = pendingSpace[:0]
 		b.WriteByte(c)
 	}
 	return b.String()
@@ -210,6 +213,12 @@ func parseGitConfigValue(raw string) string {
 // refused at a project root. A pattern ending in "**" covers everything
 // beneath that directory; a component with glob characters ("*",
 // "*.code-workspace") is matched with path.Match.
+//
+// The list covers the tools Gortex integrates with (internal/agents): a new
+// adapter's project config belongs here, which
+// TestAgentWritesRefuseEveryAdapterProjectConfig checks. Configuration of
+// tools Gortex does not integrate with is ordinary project content; the
+// entries for such tools are kept but are not a guarantee (SECURITY.md).
 var agentConfigFiles = [][]string{
 	{".claude", "settings.json"},
 	{".claude", "settings.local.json"},
@@ -243,7 +252,25 @@ var agentConfigFiles = [][]string{
 	{".github", "hooks", "*.json"},
 	{".idea", "runConfigurations", "**"},
 	{".codex", "config.toml"},
+	{".codex", "hooks.json"},
 	{".gemini", "settings.json"},
+	{".clinerules", "hooks", "**"}, // scripts Cline runs
+	{".continue", "mcpServers", "**"},
+	{".continue", "agents", "**"}, // whole configs, which may add MCP servers
+	{".continue", "assistants", "**"},
+	{".continue", "configs", "**"},
+	{".continue", "settings.json"}, // hooks
+	{".continue", "settings.local.json"},
+	{".continuerc.json"}, // merged into the config, MCP servers included
+	{".kilocode", "**"},  // MCP servers, config and plugins (code Kilo runs)
+	{".kilo", "**"},      // the same, under the newer name
+	{"kilo.json"},        // MCP servers, commands, permissions
+	{"kilo.jsonc"},
+	{".kimi-code", "mcp.json"},
+	{".kimi-code", "local.toml"}, // permission rules
+	{".omp", "**"},               // MCP servers, hooks, tools, extensions, the Gortex sidecar
+	{"mcp.json"},                 // Oh My Pi's portable MCP fallback
+	{".pi", "**"},                // packages, extensions, the Gortex sidecar
 	{".gortex", "providers.json"},
 }
 
@@ -306,6 +333,14 @@ var languageServerBuildConfig = [][]string{
 	// workspace TypeScript server and its plugins, ruby-lsp's composed
 	// bundle, and the Terraform provider binaries terraform-ls starts.
 	{"node_modules", "**"},
+	// typescript-language-server also resolves tsserver from Yarn PnP's
+	// SDK directories and VS Code's PnPify copy before falling back to the
+	// server installation. .pnp.cjs and its loader are Yarn's runtime hooks.
+	{".yarn", "sdks", "**"},
+	{".pnpm", "sdks", "**"},
+	{".vscode", "pnpify", "**"},
+	{".pnp.cjs"},
+	{".pnp.loader.mjs"},
 	{".ruby-lsp", "**"},
 	{".terraform", "**"},
 }
@@ -477,18 +512,18 @@ func isRepoOrAnchor(dir string, anchors []string) bool {
 	return err == nil
 }
 
-// componentsEqualFold compares path components a against pattern b, case
-// insensitively; a component of b with glob characters is matched with
-// path.Match ("*" matches any one component).
+// componentsEqualFold compares path components a against pattern b, case and
+// full Unicode case-fold equivalently; a component of b with glob characters
+// is matched with path.Match ("*" matches any one component).
 func componentsEqualFold(a, b []string) bool {
 	for i := range a {
 		if strings.ContainsAny(b[i], "*?[") {
-			if ok, _ := path.Match(strings.ToLower(b[i]), strings.ToLower(a[i])); !ok {
+			if ok, _ := path.Match(pathkey.FoldCase(b[i]), pathkey.FoldCase(a[i])); !ok {
 				return false
 			}
 			continue
 		}
-		if !strings.EqualFold(a[i], b[i]) {
+		if pathkey.FoldCase(a[i]) != pathkey.FoldCase(b[i]) {
 			return false
 		}
 	}

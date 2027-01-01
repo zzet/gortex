@@ -58,3 +58,42 @@ void runInt() { process(42); }
 		t.Errorf("runInt should bind process(int), got param_types=%q (node %s)", pt, in.ID)
 	}
 }
+
+// TestCppStructMembers_AreCandidatesLikeClassMembers indexes a struct and a
+// class that both define area(). Both bodies count as callers of scale(), and a
+// call on the struct no longer ends at the class only because the struct's own
+// area() is missing.
+func TestCppStructMembers_AreCandidatesLikeClassMembers(t *testing.T) {
+	g := indexFixture(t, map[string]string{
+		"shapes.cc": `int scale(int n) { return n * 3; }
+
+struct Circle {
+  int area() const { return scale(radius); }
+  int radius = 1;
+};
+
+class Square {
+ public:
+  int area() const { return scale(side); }
+  int side = 1;
+};
+
+int of_circle(const Circle& circle) { return circle.area(); }
+`,
+	})
+
+	for _, id := range []string{"shapes.cc::Circle.area", "shapes.cc::Square.area"} {
+		found := false
+		for _, e := range g.GetOutEdges(id) {
+			found = found || e.Kind == graph.EdgeCalls && e.To == "shapes.cc::scale"
+		}
+		if !found {
+			t.Errorf("%s should call scale", id)
+		}
+	}
+	for _, e := range g.GetOutEdges("shapes.cc::of_circle") {
+		if e.Kind == graph.EdgeCalls && e.To == "shapes.cc::Square.area" {
+			t.Errorf("circle.area() ends at %s", e.To)
+		}
+	}
+}

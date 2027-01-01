@@ -316,7 +316,7 @@ def process_instance(
                     f"--port {eval_port} --index /testbed "
                     f"> /tmp/gortex-eval-server.log 2>&1 & "
                     f"for i in $(seq 1 60); do "
-                    f"  curl -sf http://127.0.0.1:{eval_port}/health >/dev/null 2>&1 && break; "
+                    f"  curl -sf http://127.0.0.1:{eval_port}/v1/health >/dev/null 2>&1 && break; "
                     f"  sleep 2; "
                     f"done"
                 )
@@ -357,7 +357,7 @@ def process_instance(
                 )
                 # Verify it's running
                 health = mswe_env.execute(
-                    {"command": "curl -sf http://127.0.0.1:4747/health 2>/dev/null || echo 'not ready'"},
+                    {"command": "curl -sf http://127.0.0.1:4747/v1/health 2>/dev/null || echo 'not ready'"},
                     timeout=10,
                 )
                 logger.info("[%s] Eval-server health: %s", run_id, health.get("output", "")[:200])

@@ -218,12 +218,3 @@ func TestAnExplicitPrimaryOffTheDefaultBranchSurvivesReadmission(t *testing.T) {
 	assert.True(t, family.PrimaryOffDefaultBranch, "the overview still reports the branch")
 	assert.Equal(t, int64(1), family.PrimaryEpoch, "the epoch marks the choice as explicit")
 }
-
-// onlyFamilyOverview reads one family's overview entry.
-func (f *lifecycleFixture) onlyFamilyOverview(familyID string) FamilyOverview {
-	f.t.Helper()
-	overview, err := f.lc.FamiliesOverview(context.Background(), familyID)
-	require.NoError(f.t, err)
-	require.Len(f.t, overview.Families, 1)
-	return overview.Families[0]
-}

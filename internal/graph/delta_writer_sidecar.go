@@ -328,6 +328,16 @@ func (dw *DeltaWriter) ScanContent(repoPrefix string, fn func(nodeID, filePath, 
 	return nil
 }
 
+// ContentBodies implements ContentBodyReader over the generation's rows.
+func (dw *DeltaWriter) ContentBodies(nodeIDs []string) (map[string]string, error) {
+	if r, ok := sidecarAs[interface {
+		ContentBodies(nodeIDs []string) (map[string]string, error)
+	}](dw); ok {
+		return r.ContentBodies(nodeIDs)
+	}
+	return map[string]string{}, nil
+}
+
 var (
 	_ ContentSearcher         = (*DeltaWriter)(nil)
 	_ FileMtimeWriter         = (*DeltaWriter)(nil)

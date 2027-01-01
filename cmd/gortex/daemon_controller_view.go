@@ -395,6 +395,12 @@ func (c *realController) fileCoverageWithProbe(ctx context.Context, p daemon.Fil
 		}
 	}
 	if !view.servable {
+		// A refused edit allows native ones, also while no view is served.
+		if c.lifecycle != nil && view.answer != nil && view.root != "" {
+			if reason, refused := c.lifecycle.CheckoutMutationRefusal(ctx, view.answer.CheckoutID, view.root); refused {
+				out.MutationState, out.MutationReason = "read_only", reason
+			}
+		}
 		return out, nil
 	}
 	reader := view.reader

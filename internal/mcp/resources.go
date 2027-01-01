@@ -3,10 +3,13 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 func (s *Server) registerResources() {
@@ -297,7 +300,10 @@ func (s *Server) handleResourceGuideSection(_ context.Context, req mcp.ReadResou
 
 func (s *Server) handleResourceCommunities(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
 	rows, next, err := s.analysisCommunitySummaries(100, "")
-	if err != nil || len(rows) == 0 {
+	if err != nil && !errors.Is(err, errAnalysisGenerationUnavailable) && !errors.Is(err, graph.ErrAnalysisGenerationInactive) {
+		return nil, err
+	}
+	if len(rows) == 0 {
 		return []mcp.ResourceContents{
 			mcp.TextResourceContents{
 				URI:      req.Params.URI,
@@ -403,7 +409,10 @@ func (s *Server) handleResourceCommunity(_ context.Context, req mcp.ReadResource
 
 func (s *Server) handleResourceProcesses(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
 	rows, next, err := s.analysisProcessSummaries(100, "")
-	if err != nil || len(rows) == 0 {
+	if err != nil && !errors.Is(err, errAnalysisGenerationUnavailable) && !errors.Is(err, graph.ErrAnalysisGenerationInactive) {
+		return nil, err
+	}
+	if len(rows) == 0 {
 		return []mcp.ResourceContents{
 			mcp.TextResourceContents{
 				URI:      req.Params.URI,

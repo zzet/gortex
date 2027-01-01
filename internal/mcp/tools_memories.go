@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -119,13 +120,18 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 	id := strings.TrimSpace(req.GetString("id", ""))
 	body := req.GetString("body", "")
 	title := strings.TrimSpace(req.GetString("title", ""))
-	symbolIDs := splitCSV(req.GetString("symbol_ids", ""))
+	symbolIDs := splitSymbolIDField(req.GetString("symbol_ids", ""))
 	filePaths := splitCSV(req.GetString("file_paths", ""))
 	tags := splitCSV(req.GetString("tags", ""))
 	kind := strings.TrimSpace(req.GetString("kind", ""))
 	source := strings.TrimSpace(req.GetString("source", ""))
 	importance := req.GetInt("importance", 0)
-	confidence := float32(req.GetFloat("confidence", 0))
+	rawConfidence, isNumber := floatArgValue(req.GetArguments(), "confidence")
+	confidence := float32(rawConfidence)
+	confidenceSet := requestHasArg(req, "confidence")
+	if confidenceSet && (!isNumber || math.IsNaN(rawConfidence) || math.IsInf(rawConfidence, 0) || rawConfidence < 0 || rawConfidence > 1) {
+		return mcp.NewToolResultError("store_memory: confidence must be between 0 and 1"), nil
+	}
 	pinned := req.GetBool("pinned", false)
 	pinnedSet := requestHasArg(req, "pinned")
 	supersedes := splitCSV(req.GetString("supersedes", ""))
@@ -166,7 +172,7 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 		if importance != 0 {
 			patch.Importance = &importance
 		}
-		if confidence > 0 {
+		if confidenceSet {
 			patch.Confidence = &confidence
 		}
 		if tags != nil {
@@ -265,7 +271,11 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 		Pinned:      pinned,
 	}
 
-	newID, err := store.Save(entry)
+	var saveOpts []memorySaveOption
+	if confidenceSet {
+		saveOpts = append(saveOpts, keepConfidence)
+	}
+	newID, err := store.Save(entry, saveOpts...)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("save memory: %v", err)), nil
 	}
@@ -378,7 +388,7 @@ func (s *Server) handleSurfaceMemories(ctx context.Context, req mcp.CallToolRequ
 
 	opts := SurfaceOptions{
 		Task:              strings.TrimSpace(req.GetString("task", "")),
-		SymbolIDs:         splitCSV(req.GetString("symbol_ids", "")),
+		SymbolIDs:         splitSymbolIDField(req.GetString("symbol_ids", "")),
 		FilePaths:         splitCSV(req.GetString("file_paths", "")),
 		Limit:             req.GetInt("limit", 10),
 		ExcerptCap:        req.GetInt("excerpt_chars", 320),
@@ -464,6 +474,7 @@ func memoryEntryToWire(e persistence.MemoryEntry) map[string]any {
 		"timestamp":  e.Timestamp.UTC().Format(time.RFC3339),
 		"updated_at": e.UpdatedAt.UTC().Format(time.RFC3339),
 		"body":       e.Body,
+		"confidence": e.Confidence,
 	}
 	if e.Title != "" {
 		m["title"] = e.Title
@@ -473,9 +484,6 @@ func memoryEntryToWire(e persistence.MemoryEntry) map[string]any {
 	}
 	if e.Source != "" {
 		m["source"] = e.Source
-	}
-	if e.Confidence > 0 {
-		m["confidence"] = e.Confidence
 	}
 	if e.Importance > 0 {
 		m["importance"] = e.Importance
@@ -762,7 +770,7 @@ func (s *Server) handleRenameMemory(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 
-	newID, serr := toStore.Save(moved)
+	newID, serr := toStore.Save(moved, keepConfidence)
 	if serr != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("save to %s: %v", toScope, serr)), nil
 	}

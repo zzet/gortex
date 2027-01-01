@@ -49,11 +49,11 @@ func TestPendingTextSearchReadsCurrentBytesWithoutWatcherCacheSideEffects(t *tes
 			_, err = idx.Index(root)
 			require.NoError(t, err)
 			for range 4 {
-				require.Len(t, idx.GrepText("func OldPendingText(", 10), 1)
+				require.Len(t, idx.GrepText(t.Context(), "func OldPendingText(", 10), 1)
 			}
 			// Prove cached postings, rather than a streaming fallback, are in use.
 			require.NoError(t, os.WriteFile(path, []byte("package main\n\n"+unique+") {}\n"), 0o600))
-			require.Empty(t, idx.GrepText(unique, 10))
+			require.Empty(t, idx.GrepText(t.Context(), unique, 10))
 			require.NoError(t, os.WriteFile(path, original, 0o600))
 			server := NewServer(query.NewEngine(store), store, idx, nil, zap.NewNop(), nil, MultiRepoOptions{EditAckMode: config.EditAckLocal})
 			done := make(chan indexer.MutationResult, 1)
@@ -121,7 +121,7 @@ func TestPendingTextSearchIncludesActualUnsupportedAndOversizeProjections(t *tes
 			_, err = idx.Index(root)
 			require.NoError(t, err)
 			for range 4 {
-				require.Len(t, idx.GrepText("func Existing(", 10), 1)
+				require.Len(t, idx.GrepText(t.Context(), "func Existing(", 10), 1)
 			}
 			server := NewServer(query.NewEngine(store), store, idx, nil, zap.NewNop(), nil, MultiRepoOptions{EditAckMode: config.EditAckLocal})
 			done := make(chan indexer.MutationResult, 1)

@@ -27,6 +27,11 @@ import (
 type auditReport = gortexmcp.AuditReport
 type symbolScore = gortexmcp.AuditSymbolScore
 
+// auditDaemonTool is the daemon-tool relay seam for `gortex audit`,
+// indirected through a package var so tests can drive runAudit's rendering
+// without a live daemon.
+var auditDaemonTool = requireDaemonTool
+
 var (
 	auditPath   string
 	auditBadge  bool
@@ -78,7 +83,7 @@ func runAudit(cmd *cobra.Command, _ []string) error {
 	// Passing it as the `repo` selector is what makes `gortex audit
 	// --path /tmp/myrepo` grade that tree rather than every repo the
 	// daemon happens to track.
-	out, err := requireDaemonTool(auditPath, "audit_health", map[string]any{"repo": abs})
+	out, err := auditDaemonTool(auditPath, "audit_health", map[string]any{"repo": abs})
 	if err != nil {
 		return err
 	}
@@ -87,9 +92,21 @@ func runAudit(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("decode audit report: %w", err)
 	}
 
+	// --badge=false turns the SVG shield off. It is an alias of --format svg,
+	// so with the shield off and no other format asked for, the one-line text
+	// form is what is left to print. An explicit --badge=true alongside a
+	// non-svg --format is a contradiction; report it instead of ignoring one.
+	format := strings.ToLower(auditFormat)
+	if cmd.Flags().Changed("badge") && auditBadge && cmd.Flags().Changed("format") && format != "svg" {
+		return fmt.Errorf("--badge cannot be combined with --format %s", format)
+	}
+	if !auditBadge && format == "svg" {
+		format = "text"
+	}
+
 	// On non-TTY (or --no-progress / non-svg formats), preserve the legacy
 	// summary line so script parsers keep working.
-	if !progress.IsTTY(w) || noProgress || strings.ToLower(auditFormat) != "svg" {
+	if !progress.IsTTY(w) || noProgress || format != "svg" {
 		fmt.Fprintf(w,
 			"[audit] %d callable symbols · mean complexity-health %.1f · grade %s\n",
 			report.SymbolCount, report.MeanScore, report.Grade)
@@ -97,7 +114,7 @@ func runAudit(cmd *cobra.Command, _ []string) error {
 		emitAuditGradeCard(w, report)
 	}
 
-	switch strings.ToLower(auditFormat) {
+	switch format {
 	case "svg":
 		out := auditOut
 		if out == "" {

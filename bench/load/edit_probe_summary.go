@@ -127,6 +127,10 @@ type editProbeSummary struct {
 	// here rather than failed.
 	AccountingStates      map[string]int `json:"accounting_states,omitempty"`
 	AccountingUnavailable map[string]int `json:"accounting_unavailable,omitempty"`
+	// A qualified queued ACK can have a terminal graph receipt or none.
+	// Count move accounting and actual graph completion separately.
+	MoveAccountingStates map[string]int `json:"move_accounting_states,omitempty"`
+	GraphTerminalBases   map[string]int `json:"graph_terminal_bases,omitempty"`
 	// Readback answers that claimed an exact, unlabelled view and were wrong
 	// (markExactClaimedIncorrect); omitted when there were none.
 	ExactClaimedIncorrect int `json:"exact_claimed_incorrect,omitempty"`
@@ -264,6 +268,18 @@ func summarizeEditProbeAccounting(out *editProbeSummary, records []editProbeReco
 				out.AccountingStates = make(map[string]int)
 			}
 			out.AccountingStates[state]++
+		}
+		if move := record.MoveAccounting; move != nil && move.State != "" {
+			if out.MoveAccountingStates == nil {
+				out.MoveAccountingStates = make(map[string]int)
+			}
+			out.MoveAccountingStates[move.State]++
+		}
+		if record.GraphTerminal && record.GraphTerminalBasis != "" {
+			if out.GraphTerminalBases == nil {
+				out.GraphTerminalBases = make(map[string]int)
+			}
+			out.GraphTerminalBases[record.GraphTerminalBasis]++
 		}
 		if refusal := record.Accounting.BackgroundRefusal; refusal != nil {
 			if out.AccountingUnavailable == nil {

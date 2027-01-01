@@ -1,7 +1,9 @@
 package indexer
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/declparams"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -34,13 +37,14 @@ import (
 // the same slot so only a genuine shape change counts.
 //
 // The comparable shape is derived from more than Meta["signature"]:
-// only Go and C stamp a parameter-bearing signature string there, so a
+// many extractors stamp no parameter-bearing signature string there, so a
 // signature-only delta is blind to a real parameter/return change in
-// every other language. symbolShapeFor folds in the language-agnostic
-// structure the extractors emit around a definition — its parameter
-// nodes (kind, position, type) reached through EdgeParamOf, its return
-// types through EdgeReturns, and the C++ parameter-shape Meta keys — so
-// the delta fires on a Java/Python/TS/… parameter change too.
+// those languages, and some stamp the whole declared header, which also
+// changes when a parameter is renamed. symbolShapeFor folds in the
+// language-agnostic structure the extractors emit around a definition —
+// its parameter nodes (kind, position, type) reached through EdgeParamOf,
+// its return types through EdgeReturns, and the C++ parameter-shape Meta
+// keys — so the delta fires on a Java/C#/Kotlin/… parameter change too.
 //
 // The referencing files come from two sources, unioned:
 //
@@ -367,6 +371,38 @@ func (idx *Indexer) observeDerivedFanoutPass(pass string, fact affectedByTruncat
 type symbolShape struct {
 	kind  graph.NodeKind
 	shape string
+	ids   []string // of its declarations, in the order of the source
+	// returns holds what return_type says of each declaration with a header
+	// signature. The type step fills it in after the file is stored where the
+	// extractor leaves it empty, so an empty one says nothing.
+	returns []string
+}
+
+// sameDeclarations reports whether a name still stands for the same declarations to its
+// referrers. If it has several, their IDs hold lines: a line above them more or less can
+// give one of them the ID that another one had, and its referrers with it.
+func sameDeclarations(old, now symbolShape) bool {
+	if now.kind != old.kind || now.shape != old.shape {
+		return false
+	}
+	for i := range min(len(old.returns), len(now.returns)) {
+		if before, after := old.returns[i], now.returns[i]; before != "" && after != "" && before != after {
+			return false
+		}
+	}
+	if len(old.ids) < 2 || slices.Equal(old.ids, now.ids) {
+		return true
+	}
+	at := make(map[string]int, len(now.ids))
+	for i, id := range now.ids {
+		at[id] = i
+	}
+	for i, id := range old.ids {
+		if place, kept := at[id]; kept && place != i {
+			return false
+		}
+	}
+	return true
 }
 
 // stableSymbolKey is the line-insensitive identity the delta is keyed
@@ -461,16 +497,28 @@ func symbolShapeFor(g graph.Store, n *graph.Node) string {
 }
 
 // symbolShapeFromAdjacency derives the comparable shape string for a
-// referenceable symbol: the stamped signature (Go/C carry a parameter-bearing
-// one), the C++ parameter-shape Meta keys, and the language-agnostic parameter
-// and return structure emitted around the definition.
+// referenceable symbol: the stamped signature (Go and C carry a
+// parameter-bearing one), the C++ parameter-shape Meta keys, and the
+// language-agnostic parameter and return structure emitted around the definition.
+//
+// Where the signature is the declared header, its text is left out: parameter
+// names, defaults, modifiers and spacing change nothing a caller binds to. The
+// parameter count stands in for it, since not every parameter has a node (a
+// destructured one has none). symbolShape.returns has the return type, through
+// which chained calls resolve.
 func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	if n == nil {
 		return ""
 	}
 	var b strings.Builder
 	sig, _ := n.Meta["signature"].(string)
-	b.WriteString(sig)
+	headerSignature := hasHeaderSignature(n)
+	if headerSignature {
+		b.WriteString("|n:")
+		b.WriteString(strconv.Itoa(metaToInt(n.Meta[graph.MetaParamCount])))
+	} else {
+		b.WriteString(sig)
+	}
 	// C++ stamps its parameter shape under dedicated Meta keys rather
 	// than a "signature" string; fold those in so an overload's argument
 	// change registers.
@@ -488,6 +536,19 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	}
 	if _, ok := n.Meta["cpp_variadic"]; ok {
 		b.WriteString("|cppv")
+	}
+	if _, ok := n.Meta["cpp_template"]; ok {
+		b.WriteString("|cpptmpl")
+	}
+	// A qualified C++ call finds a symbol by its namespace, which its ID
+	// doesn't have.
+	if n.Language == "cpp" {
+		for _, key := range []string{"scope_ns", "scope_ns_visible", "scope_ns_read", "scope_specialization"} {
+			if ns, _ := n.Meta[key].(string); ns != "" {
+				b.WriteString("|ns:")
+				b.WriteString(ns)
+			}
+		}
 	}
 	// Language-agnostic parameter shape: the function-shape extractors
 	// emit one KindParam node per parameter, linked to the owner by an
@@ -515,6 +576,9 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 		}
 		if t, ok := p.Meta["type"].(string); ok {
 			ps.typ = t
+			if headerSignature {
+				ps.typ = withoutSpace(t)
+			}
 		}
 		if _, ok := p.Meta["variadic"]; ok {
 			ps.variadic = true
@@ -582,6 +646,17 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	}
 	writeReExportShape(&b, n, adj)
 	return b.String()
+}
+
+// hasHeaderSignature reports whether the signature of n is its declared header.
+func hasHeaderSignature(n *graph.Node) bool {
+	_, counted := n.Meta[graph.MetaParamCount]
+	return counted && declparams.Supports(n.Language)
+}
+
+// withoutSpace drops the spacing of a type, which is stored as written.
+func withoutSpace(typ string) string {
+	return strings.Join(strings.Fields(typ), "")
 }
 
 // writeReExportShape folds where a re-exported name comes from into its shape:
@@ -703,12 +778,6 @@ func (idx *Indexer) snapshotAffectedBy(graphPath string) *affectedBySnapshot {
 	if len(nodes) == 0 {
 		return nil
 	}
-	snap := &affectedBySnapshot{
-		symbols:    make(map[string]symbolShape),
-		refSources: make(map[string]map[string]struct{}),
-		idsByKey:   make(map[string][]string),
-	}
-	refNodes := make([]*graph.Node, 0, len(nodes))
 	keyByID := make(map[string]string, len(nodes))
 	ownIDs := make(map[string]struct{}, len(nodes))
 	for _, n := range nodes {
@@ -716,27 +785,18 @@ func (idx *Indexer) snapshotAffectedBy(graphPath string) *affectedBySnapshot {
 			ownIDs[n.ID] = struct{}{}
 		}
 	}
-	for _, n := range nodes {
-		if n == nil || n.Name == "" || !graph.IsReferenceableSymbol(n.Kind) {
-			continue
-		}
-		refNodes = append(refNodes, n)
-	}
+	refNodes := semanticShapeNodes(nodes)
 	if len(refNodes) == 0 {
 		return nil
 	}
 	adj := loadSymbolShapeAdjacency(idx.graph, refNodes, nodes)
+	snap := &affectedBySnapshot{
+		symbols:    semanticShapeSet(refNodes, adj),
+		refSources: make(map[string]map[string]struct{}),
+		idsByKey:   make(map[string][]string),
+	}
 	for _, n := range refNodes {
 		key := stableSymbolKey(n)
-		// A file can carry two same-name same-kind definitions (an
-		// overload); they share a stable key. Their shapes compose so the
-		// key's shape changes if either overload's shape does — coarse but
-		// correct for a fan-out gate (over-firing is bounded and safe,
-		// under-firing leaves a stale edge).
-		cur := snap.symbols[key]
-		cur.kind = n.Kind
-		cur.shape += symbolShapeFromAdjacency(n, adj) + "\n"
-		snap.symbols[key] = cur
 		snap.idsByKey[key] = append(snap.idsByKey[key], n.ID)
 		keyByID[n.ID] = key
 	}
@@ -779,9 +839,18 @@ func semanticShapeNodes(nodes []*graph.Node) []*graph.Node {
 		}
 		out = append(out, node)
 	}
+	// In the order of the source: a store returns the nodes of a file in another one,
+	// and what several declarations of one name have is joined.
+	slices.SortFunc(out, func(a, b *graph.Node) int {
+		return cmp.Or(a.StartLine-b.StartLine, strings.Compare(a.ID, b.ID))
+	})
 	return out
 }
 
+// semanticShapeSet returns the shape of each stable key. A file can declare a name
+// several times, as overloads or for several types. Their shapes are joined, so the one
+// of the key changes if any of theirs does — coarse but correct for a fan-out gate
+// (over-firing is bounded and safe, under-firing leaves a stale edge).
 func semanticShapeSet(nodes []*graph.Node, adj symbolShapeAdjacency) map[string]symbolShape {
 	shapes := make(map[string]symbolShape, len(nodes))
 	for _, node := range semanticShapeNodes(nodes) {
@@ -789,6 +858,12 @@ func semanticShapeSet(nodes []*graph.Node, adj symbolShapeAdjacency) map[string]
 		shape := shapes[key]
 		shape.kind = node.Kind
 		shape.shape += symbolShapeFromAdjacency(node, adj) + "\n"
+		shape.ids = append(shape.ids, node.ID)
+		returnType := ""
+		if hasHeaderSignature(node) {
+			returnType, _ = node.Meta["return_type"].(string)
+		}
+		shape.returns = append(shape.returns, withoutSpace(returnType))
 		shapes[key] = shape
 	}
 	return shapes
@@ -797,8 +872,7 @@ func semanticShapeSet(nodes []*graph.Node, adj symbolShapeAdjacency) map[string]
 func semanticShapeDelta(before, after map[string]symbolShape) []string {
 	var delta []string
 	for key, old := range before {
-		now, exists := after[key]
-		if !exists || now.kind != old.kind || now.shape != old.shape {
+		if now, exists := after[key]; !exists || !sameDeclarations(old, now) {
 			delta = append(delta, key)
 		}
 	}
@@ -807,6 +881,7 @@ func semanticShapeDelta(before, after map[string]symbolShape) []string {
 }
 
 func affectedByDelta(g graph.Store, snap *affectedBySnapshot, newNodes []*graph.Node) []string {
+	newNodes, _ = storedExtractionIdentities(newNodes, nil)
 	refNodes := semanticShapeNodes(newNodes)
 	current := semanticShapeSet(refNodes, loadSymbolShapeAdjacency(g, refNodes, newNodes))
 	return semanticShapeDelta(snap.symbols, current)
@@ -896,7 +971,8 @@ func (idx *Indexer) reresolveAffectedBy(changedPath string, snap *affectedBySnap
 	}
 	files, truncation := boundAffectedByFiles(files, idx.affectedByMaxFiles())
 	idx.reportAffectedByTruncation(changedPath, truncation)
-	stats := idx.resolver.ResolveFilesAndIncoming(files)
+	// These files did not change, so nothing waits on them for this mutation.
+	stats := idx.resolver.ResolveFilesAndIncomingBounded(files)
 	resolver.SynthesizeExternalCallsForFiles(idx.graph, idx.externalCallSynthesisEnabled(), files)
 	idx.persistRefFactsForFiles(files)
 	return stats.DroppedFiles

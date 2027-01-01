@@ -16,8 +16,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gortexhq/fsnotify"
 	"github.com/zzet/gortex/internal/gitstate"
-	"github.com/zzet/gortex/internal/thirdparty/fsnotify"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 )

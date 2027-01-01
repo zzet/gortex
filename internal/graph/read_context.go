@@ -37,6 +37,28 @@ func BindReadContext(r Reader, ctx context.Context) Reader {
 	return r
 }
 
+type cancellableScansKey struct{}
+
+// WithCancellableScans lets whole-store scans of a reader bound to ctx stop early with a partial result.
+func WithCancellableScans(ctx context.Context) context.Context {
+	return context.WithValue(ctx, cancellableScansKey{}, true)
+}
+
+// CancellableScansRequested reports whether the caller accepts partial scans and checks ctx.Err() itself.
+func CancellableScansRequested(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(cancellableScansKey{}) == true
+}
+
+// RepoNodesContext is r.GetRepoNodes, cut short once ctx ends. The caller checks ctx.Err() before it uses the result.
+func RepoNodesContext(ctx context.Context, r Reader, repoPrefix string) []*Node {
+	if bound, ok := r.(interface {
+		GetRepoNodesContext(context.Context, string) []*Node
+	}); ok {
+		return bound.GetRepoNodesContext(ctx, repoPrefix)
+	}
+	return r.GetRepoNodes(repoPrefix)
+}
+
 type symbolSearchReadKey struct{}
 
 // WithSymbolSearchRead marks supplemental reads that must report search storage errors.

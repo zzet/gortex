@@ -112,8 +112,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		terminalPending := func(selected context.Context, request mcp.CallToolRequest, failure error) (*mcp.CallToolResult, error) {
 			legacy, _ := s.legacyToolName(&request)
 			// Auditing a complete-response replay does not add a data-free
-			// pending response to symbol metadata or caller traversals.
-			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" {
+			// pending response to symbol metadata, usages or caller traversals.
+			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" || legacy == "find_usages" {
 				return nil, nil
 			}
 			pending, err := s.lateStormTransitionPending(selected, request, failure)
@@ -291,6 +291,16 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 			ctx = withBareOwnerExclusions(ctx, excluded)
 		}
+		if controlOperation == "detect_changes" && detectPublicationRequested(req) {
+			publication, refusal := s.prepareDetectPublication(ctx, req, freshness)
+			if refusal != nil {
+				return refusal, nil
+			}
+			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
+			// An explicit route wait spends only what remains of the same bound.
+			freshness = publication.freshness
+			viewless = viewless || publication.status != mutationGraphFresh
+		}
 		ctx = s.withMutationPublicationStamps(ctx, req.Params.Name)
 		byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities)
 		if byteRefusal != nil {
@@ -306,7 +316,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				// Only this selection may serve a linked checkout's withdrawn
 				// working tree, and only to the reads that bind projections.
 				selectCtx := s.withLinkedPendingRead(ctx, &req, legacyName, freshness, capabilities)
-				view, viewErr = s.resolveRequestView(change.from(selectCtx), selector, s.requestViewPolicy(&req, freshness))
+				policy := s.requestViewPolicy(&req, freshness)
+				policy.strictRelations = strictRelationRequest(legacyName, freshness)
+				view, viewErr = s.resolveRequestView(change.from(selectCtx), selector, policy)
 			}
 			if viewErr != nil {
 				control := checkoutControlFromContext(ctx)
@@ -325,6 +337,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if view != nil {
 			view.selectedAutomatically = selector.Kind == graphview.SelectorAuto
 			view.requestedSelector = selector
+			view.sourceCapabilities = capabilities
 			ctx = withRequestView(ctx, view)
 			defer view.close()
 		}
@@ -343,8 +356,21 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Publishing is a no-op when no firewall frame is above us (an
 		// unbounded call).
 		noteRetainedRequest(ctx, view, scope)
-		if refusal := s.awaitWatchedFreshness(ctx, legacyName, req, freshness); refusal != nil {
-			return refusal, nil
+		dedicated := view != nil && view.dedicatedRead != nil
+		if dedicated {
+			ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, view.freshnessOutcome().deadline)
+			var release func()
+			ctx, release = s.captureExplicitFreshness(ctx, req)
+			if release == nil {
+				return mcp.NewToolResultError(exactnessWithdrawnRefusal(baseChangedFallbackReason).Error()), nil
+			}
+			defer release()
+		}
+		ctx = withConsumerWaitDeadline(ctx, legacyName, freshness)
+		if !dedicated {
+			if refusal := s.awaitWatchedFreshness(ctx, legacyName, req, freshness); refusal != nil {
+				return refusal, nil
+			}
 		}
 		ctx = projectedReadBudgetAfterFreshness(ctx)
 		if requireExactView && view != nil && view.rider != nil && !view.rider.Exact {
@@ -446,16 +472,28 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			ctx = withDiffContextTrimHint(ctx)
 		}
 		ctx = withExplicitBudget(ctx, req)
-		ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+		if req.Params.Name == "explore" && explicitBudget(ctx, req) > 0 {
+			ctx = withExploreTaskBudgetMarker(ctx)
+		}
+		if !dedicated {
+			ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+		}
 		// A fresh relation read reads only while no indexed file is half
 		// replaced, and is voided if a replacement began or ended during it
 		// (fresh_read_replace_guard.go).
 		var replaceGuard *freshReadGuard
 		var replaceIDs, replaceFiles []string
-		if freshReadReplaceGuarded(ctx, legacyName, req, freshness) {
-			_, replaceIDs, replaceFiles = freshnessTargets(legacyName, req)
+		if dedicated || freshReadReplaceGuarded(ctx, legacyName, req, freshness) {
+			var baseRepo string
+			if dedicated {
+				// Only the named BASE reader excludes sibling repositories. AUTO
+				// still proves the entire corpus, even for one explicit symbol.
+				baseRepo = baseNarrowedRepoPrefix(view)
+			} else {
+				_, replaceIDs, replaceFiles = freshnessTargets(legacyName, req)
+			}
 			guard, pending, waitErr := s.awaitQuietReplace(ctx, freshness.effectiveDeadline(time.Now(), ctx),
-				s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles))
+				s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles), baseRepo)
 			if waitErr != nil {
 				return nil, waitErr
 			}
@@ -470,9 +508,21 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if view != nil && len(view.pendingGraphProjectionKeys) > 0 {
 			ctx = withRequestProjectionFacts(ctx)
 		}
-		walkCtx, refuseParked := withFreshImpactWalks(ctx, legacyName, req, freshness)
-		res, hErr := s.invokeAcknowledgedLeaf(walkCtx, req, h)
-		res = refuseParked(res, hErr)
+		// Resolve direct selectors only inside the guard. Facades do this at
+		// their normalized leaf. A recoverable miss needs the same overlap
+		// and owner checks as a hit: repository eviction can hide a target.
+		var hErr error
+		if dedicated && req.Params.Name == legacyName {
+			res, hErr = s.bindDedicatedRelations(ctx, view.dedicatedRead, &req)
+		}
+		if res == nil && hErr == nil {
+			if dedicated {
+				ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+			}
+			walkCtx, refuseParked := withFreshImpactWalks(ctx, legacyName, req, freshness)
+			res, hErr = s.invokeAcknowledgedLeaf(walkCtx, req, h)
+			res = refuseParked(res, hErr)
+		}
 		// A refusal carries no answer to tear, so it stands. Audited reads
 		// with a projection allowance are checked later, once their own
 		// ownership checks have passed (below).
@@ -480,7 +530,18 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		replaceAudited := auditedProjectionRead && replaceAllowance
 		if replaceGuard != nil && !replaceAudited && hErr == nil && (res == nil || !res.IsError) &&
 			replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
+			if dedicated {
+				return freshReadReplacePending(view.freshnessOutcome().waited), nil
+			}
 			return nil, errFreshReadReplaced
+		}
+		if dedicated && hErr == nil && res != nil && !res.IsError {
+			if err := s.validateDedicatedRelations(ctx, view, req); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			if view.dedicatedRead.guidance {
+				return res, nil
+			}
 		}
 		if hErr == nil && res != nil && !res.IsError && lateExactnessRefusalIsSafe(req.Params.Name) {
 			if err := contractCoreReadError(ctx); err != nil {
@@ -498,7 +559,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				}
 			}
 		}
-		if view != nil && view.sourceFallback != nil {
+		for view != nil && view.sourceFallback != nil {
 			view = view.sourceFallback
 			ctx = withRequestView(ctx, view)
 		}
@@ -573,7 +634,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			isTextReadResp = res != nil && !res.IsError && ((activeWarmView != nil && activeWarmView.textReadResponse) ||
 				((fitReqForWarming.Params.Name == "read_file" || fitReqForWarming.Params.Name == "search_text") &&
 					s.useTextReadFormat(ctx, fitReqForWarming) && looksLikeRenderedTextReadOrSearch(res)))
-			if isTextReadResp {
+			if cappedExploreTaskMarked(ctx) {
+				// Marked capped task: keep the warming envelope typed in
+				// meta instead of wrapping/escaping or merging it into
+				// content, which would break the caller's byte cap.
+				res = mergeResultMeta(res, map[string]any{"warming": env})
+			} else if isTextReadResp {
 				res = decorateTextResultWithWarming(res, env)
 			} else {
 				res = decorateResultWithWarming(res, env)
@@ -662,7 +728,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// remind the agent that what it already holds is citeable
 		// (momentum.go). No-op for non-read tools and error results.
 		if hErr == nil {
-			res = s.maybeAttachMomentumNote(ctx, req.Params.Name, res)
+			// Keep facade counting, but route both file-read entry points alike.
+			momentumTool := req.Params.Name
+			if legacyName == "read_file" {
+				momentumTool = legacyName
+			}
+			res = s.maybeAttachMomentumNote(ctx, momentumTool, res)
 			res = separateExplicitJSONDiagnostics(req, res)
 			fitReq := s.normalizeFacadeFitRequest(req)
 			_, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget)
@@ -670,10 +741,11 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			if activeView == nil {
 				activeView = view
 			}
-			if reserved || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
+			if reserved || reviewPackWithTiers(fitReq) || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
 				res = s.fitToolFreshnessBudgetForServer(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)
+			res = guardExploreTaskExplicitBudget(ctx, req, res)
 		}
 		return res, hErr
 	}))))
@@ -782,6 +854,25 @@ func explicitBudget(ctx context.Context, req mcp.CallToolRequest) int {
 		return recorded
 	}
 	return explicitBudgetFromReq(req)
+}
+
+// exploreTaskBudgetMarkerKey carries the request-local *bool set only by a
+// capped non-localize explore(task) leaf; replays/localize never set it.
+type exploreTaskBudgetMarkerKey struct{}
+
+func withExploreTaskBudgetMarker(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exploreTaskBudgetMarkerKey{}, new(bool))
+}
+
+func markCappedExploreTask(ctx context.Context) {
+	if marker, ok := ctx.Value(exploreTaskBudgetMarkerKey{}).(*bool); ok && marker != nil {
+		*marker = true
+	}
+}
+
+func cappedExploreTaskMarked(ctx context.Context) bool {
+	marker, ok := ctx.Value(exploreTaskBudgetMarkerKey{}).(*bool)
+	return ok && marker != nil && *marker
 }
 
 // ensureExplicitJSONPayload guarantees Content[0] is valid JSON on non-error
@@ -899,6 +990,19 @@ func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *
 	if !hasIgnored && len(excluded) == 0 {
 		return res
 	}
+	if cappedExploreTaskMarked(ctx) && hasIgnored {
+		// Marked capped task: only the ignored-option rider moves to
+		// diagnostics (screened inside attachPendingArgGuardRider);
+		// exclusions below still merge visibly into the JSON body.
+		res = s.attachPendingArgGuardRider(ctx, res)
+		if pending.text == "" {
+			res = appendResultDiagnostics(res, pending.ignored)
+		}
+		hasIgnored = false
+		if len(excluded) == 0 {
+			return res
+		}
+	}
 	text, ok := singleTextContent(res)
 	if !ok || !json.Valid([]byte(text)) {
 		// Defensive fallback if Content[0] is unexpectedly non-JSON.
@@ -922,18 +1026,7 @@ func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *
 			}
 		}
 	}
-	if len(excluded) > 0 {
-		prefixes := make([]string, 0, len(excluded))
-		for _, fence := range excluded {
-			prefixes = append(prefixes, fence.Graph.RepoPrefix)
-		}
-		if _, taken := obj["incomplete"]; !taken {
-			obj["incomplete"] = true
-		}
-		if _, taken := obj["excluded_repositories"]; !taken {
-			obj["excluded_repositories"] = prefixes
-		}
-	}
+	applyBareOwnerExclusionsJSON(obj, excluded)
 	body, err := json.Marshal(obj)
 	if err != nil {
 		return res
@@ -981,6 +1074,28 @@ func fitExplicitWrappedTextBudget(ctx context.Context, req mcp.CallToolRequest, 
 	return res
 }
 
+// guardExploreTaskExplicitBudget refuses a marked capped task reply whose
+// decorated content bytes exceed the caller's cap, at its actual size.
+func guardExploreTaskExplicitBudget(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if res == nil || res.IsError || !cappedExploreTaskMarked(ctx) {
+		return res
+	}
+	budget := explicitBudget(ctx, req)
+	if budget <= 0 {
+		return res
+	}
+	total := 0
+	for _, item := range res.Content {
+		if tc, ok := mcp.AsTextContent(item); ok {
+			total += len(tc.Text)
+		}
+	}
+	if total <= budget {
+		return res
+	}
+	return responseBudgetError(total, budget)
+}
+
 // separateExplicitJSONDiagnostics moves ephemeral appended diagnostic text
 // blocks (such as session momentum notes in Content[1:]) into _meta.diagnostics
 // on explicit-JSON responses so Content remains a single valid JSON block for
@@ -1008,25 +1123,28 @@ func separateExplicitJSONDiagnostics(req mcp.CallToolRequest, res *mcp.CallToolR
 	}
 	out := *res
 	out.Content = kept
-	res = &out
-	if len(extracted) > 0 {
-		var combined []string
-		if res.Meta != nil && res.Meta.AdditionalFields != nil {
-			switch prev := res.Meta.AdditionalFields["diagnostics"].(type) {
-			case []string:
-				combined = append(combined, prev...)
-			case []any:
-				for _, item := range prev {
-					if s, ok := item.(string); ok {
-						combined = append(combined, s)
-					}
+	return appendResultDiagnostics(&out, extracted...)
+}
+
+func appendResultDiagnostics(res *mcp.CallToolResult, diagnostics ...string) *mcp.CallToolResult {
+	if len(diagnostics) == 0 {
+		return res
+	}
+	var combined []string
+	if res.Meta != nil && res.Meta.AdditionalFields != nil {
+		switch prev := res.Meta.AdditionalFields["diagnostics"].(type) {
+		case []string:
+			combined = append(combined, prev...)
+		case []any:
+			for _, v := range prev {
+				if s, ok := v.(string); ok {
+					combined = append(combined, s)
 				}
 			}
 		}
-		combined = append(combined, extracted...)
-		res = mergeResultMeta(res, map[string]any{"diagnostics": combined})
 	}
-	return res
+	combined = append(combined, diagnostics...)
+	return mergeResultMeta(res, map[string]any{"diagnostics": combined})
 }
 
 // refuseWithdrawnExactness is require_exact's post-handler half: it refuses an

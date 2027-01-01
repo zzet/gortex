@@ -334,7 +334,7 @@ func TestViewGenerationsRankInMemoryLikeTheStore(t *testing.T) {
 	gens := []int64{1, 2, 3, 4}
 	for _, q := range []string{"config", "checkout route", "load config"} {
 		store.sql = 0
-		got, err := search.SearchViewGenerationsForTest(ctx, store, q, gens, 17)
+		got, err := search.SearchViewGenerationsForTest(ctx, store, q, nil, gens, 17)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -377,5 +377,46 @@ func TestFTSRankerFloorsTheIDFLikeFTS5(t *testing.T) {
 		if renderHits(got) != renderHits(want) {
 			t.Fatalf("%q:\n memory %s\n fts5   %s", q, renderHits(got), renderHits(want))
 		}
+	}
+}
+
+type cappedOutOfScopeSource struct {
+	*ftsTable
+	rows []search.FTSRankRow
+}
+
+func (c *cappedOutOfScopeSource) SymbolFTSGenerationRows(_ context.Context, _ int64, _ string, _ []string) ([]search.FTSRankRow, error) {
+	return c.rows, nil
+}
+
+// An adapter that stops one row past the ranker's cap before applying repoAllow
+// could return 50,001 out-of-scope rows and zero in-scope rows. The ranker must
+// decline that generation instead of caching a truncated empty match list.
+func TestFTSRankerDeclinesCappedUnfilteredReadWhenRepoScoped(t *testing.T) {
+	ctx := context.Background()
+	f := newFTSTable(t)
+	f.addGeneration(t, 1, [][3]string{
+		{"beta/b1.go::Config", "beta", "config loader"},
+	})
+	rows := make([]search.FTSRankRow, 50_001)
+	for i := range rows {
+		rows[i] = search.FTSRankRow{
+			Rowid:      int64(i + 1),
+			NodeID:     fmt.Sprintf("alpha/a%d.go::Config", i),
+			RepoPrefix: "alpha",
+			Tokens:     "config loader",
+			TokenCount: 2,
+		}
+	}
+	ranker := search.NewFTSRanker(&cappedOutOfScopeSource{ftsTable: f, rows: rows})
+	ranked, declined, err := ranker.RankGenerations(ctx, []int64{1}, "config loader", []string{"beta"}, 10)
+	if err != nil {
+		t.Fatalf("RankGenerations: %v", err)
+	}
+	if len(ranked) != 0 {
+		t.Fatalf("ranked = %v, want empty when unfiltered read hit cap", ranked)
+	}
+	if len(declined) != 1 || declined[0] != 1 {
+		t.Fatalf("declined = %v, want [1]", declined)
 	}
 }

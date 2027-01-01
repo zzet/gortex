@@ -332,13 +332,12 @@ func TestClosureCarriesAQualifiedNameBindingAcrossLanguages(t *testing.T) {
 // every `unresolved::import::…` edge through resolveImport — which ends by
 // stamping `e.To = "external::" + importPath` (resolver.go:4123). The C-family
 // arm (:204-241) and the PHP arm (:242-249) both test for the
-// `unresolved::import::` prefix that rewrite destroyed, so neither ever fires;
-// the python arm here misses for a second reason, resolvePython probing its
-// stem against repository-prefixed node IDs.
+// `unresolved::import::` prefix that rewrite destroyed, so neither ever fires.
+// A relative Python import binds its file, so the closure carries that one.
 //
-// So the closure places nothing for those shapes, and this case is what keeps
+// The closure places nothing for the other shapes, and this case is what keeps
 // that honest: it builds the real commit layer for all three, requires the
-// closure NOT to carry the targets (the cost bound), and requires the composed
+// closure NOT to carry the C and PHP targets (the cost bound), and requires the composed
 // reader to equal a whole index anyway (the correctness bound). If the resolver
 // is ever fixed to reach those edges, the reader comparison goes red and names
 // the mirror that then has to be written.
@@ -369,6 +368,10 @@ func TestClosureLeavesTheRelativeImportPassShapesUnplaced(t *testing.T) {
 				unwanted, c.report.ClosurePaths)
 		}
 	}
+	if !slices.Contains(c.report.ClosurePaths, "pypkg/leaf.py") {
+		t.Errorf("the closure lacks pypkg/leaf.py, which the relative Python import binds; it carries %v",
+			c.report.ClosurePaths)
+	}
 	builderAssertReadersAgree(t, c.composed, c.flat)
 }
 
@@ -386,7 +389,8 @@ func TestClosureRelativePassShapesStayExternalInAWholeIndex(t *testing.T) {
 		{"csame/main.cpp", "external::sibling.h"},
 		{"native/main.cpp", "external::helper.h"},
 		{"phpdir/app.php", "external::/lib.php"},
-		{"pypkg/app.py", "external::pypkg/leaf"},
+		// Not external: the closure places this one (pythonStemFiles).
+		{"pypkg/app.py", builderGraphPath(builderRepoPrefix, "pypkg/leaf.py")},
 	} {
 		t.Run(tc.importer, func(t *testing.T) {
 			var targets []string

@@ -53,14 +53,6 @@ func (p *Provider) callCurrentClient(method string, params, result any) error {
 	return err
 }
 
-func (p *Provider) notifyCurrentClient(method string, params any) error {
-	client, err := p.requestClient()
-	if err != nil {
-		return err
-	}
-	return client.Notify(method, params)
-}
-
 // ensureClient shares one admitted initialization. Waiters own no separate
 // subprocess; closure cancels/detaches that same start before joining it.
 func (p *Provider) ensureClient(workspaceRoot string) error {
@@ -168,6 +160,7 @@ func (p *Provider) BeginClose() <-chan struct{} {
 			// the snapshot; captureStartingClient joins it before starts.Done.
 			p.starts.Wait()
 			closing.Wait()
+			p.clearDocuments()
 			p.lifetimeMu.Lock()
 			var errs []error
 			for _, err := range p.closeErrors {

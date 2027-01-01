@@ -423,6 +423,22 @@ func scopeZeroNote(scope ResolvedScope, outside int) string {
 	}
 }
 
+// scopeZeroNoteWithRoot adds the searched checkout to the widening guidance. No
+// other field of a request without a view names it, so a zero for text that only
+// a linked worktree holds would read as absence.
+func (s *Server) scopeZeroNoteWithRoot(ctx context.Context, scope ResolvedScope) string {
+	note := scopeZeroNote(scope, -1)
+	if s.multiIndexer == nil || len(scope.RepoAllow) != 1 || requestViewFromContext(ctx) != nil {
+		return note
+	}
+	for repo := range scope.RepoAllow {
+		if root, ok := s.multiIndexer.RepoRoot(repo); ok {
+			note += fmt.Sprintf("; searched the checkout at %s — for a linked worktree pass view:{kind:\"worktree\",path:\"/path/to/worktree\"}", root)
+		}
+	}
+	return note
+}
+
 func withScopeResult(res *mcp.CallToolResult, err error, scope ResolvedScope) (*mcp.CallToolResult, error) {
 	if err != nil {
 		return res, err

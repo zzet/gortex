@@ -3,10 +3,12 @@ package languages
 import (
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/declparams"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/elixir"
 )
@@ -19,6 +21,16 @@ var elixirKeywords = map[string]bool{
 	"defstruct": true, "defprotocol": true, "defimpl": true,
 	"defdelegate": true, "defexception": true, "defoverridable": true,
 	"test": true, "describe": true, "setup": true,
+	// Control flow and quoting forms take a do block or clauses and call nothing.
+	"if": true, "unless": true, "case": true, "cond": true, "with": true,
+	"for": true, "try": true, "receive": true, "quote": true,
+	"unquote": true, "unquote_splicing": true, "raise": true, "reraise": true,
+}
+
+// elixirReplaceable are the elixirKeywords that Kernel defines like any other
+// macro, so a module may have its own. The others are special forms.
+var elixirReplaceable = map[string]bool{
+	"if": true, "unless": true, "raise": true, "reraise": true,
 }
 
 // ElixirExtractor extracts Elixir source files. Elixir's grammar
@@ -55,17 +67,18 @@ func (e *ElixirExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	result.Nodes = append(result.Nodes, fileNode)
 
 	seen := make(map[string]bool)
+	clauses := make(map[string]string)
 
 	// Walk the AST manually to handle Elixir's call-based structure.
 	// A single cursor: structural constructs are extracted as the walk
 	// descends and call sites are collected from each def body.
-	e.walkNode(root, src, filePath, fileNode.ID, "", result, seen)
+	e.walkNode(root, src, filePath, fileNode.ID, "", result, seen, clauses)
 
 	return result, nil
 }
 
 // walkNode recursively walks the AST to extract modules, functions, imports, and attributes.
-func (e *ElixirExtractor) walkNode(node *sitter.Node, src []byte, filePath, fileID, currentModule string, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *ElixirExtractor) walkNode(node *sitter.Node, src []byte, filePath, fileID, currentModule string, result *parser.ExtractionResult, seen map[string]bool, clauses map[string]string) {
 	if node == nil {
 		return
 	}
@@ -74,10 +87,10 @@ func (e *ElixirExtractor) walkNode(node *sitter.Node, src []byte, filePath, file
 		target := e.getCallTarget(node, src)
 		switch target {
 		case "defmodule":
-			e.handleDefmodule(node, src, filePath, fileID, result, seen)
+			e.handleDefmodule(node, src, filePath, fileID, result, seen, clauses)
 			return // handleDefmodule recurses into the body
 		case "def", "defp":
-			e.handleDef(node, src, filePath, fileID, currentModule, target == "defp", result, seen)
+			e.handleDef(node, src, filePath, fileID, currentModule, target == "defp", result, seen, clauses)
 			return
 		case "import", "alias", "use", "require":
 			e.handleImport(node, src, filePath, fileID, target, result)
@@ -92,7 +105,7 @@ func (e *ElixirExtractor) walkNode(node *sitter.Node, src []byte, filePath, file
 	// Recurse into children.
 	for i, _nc := 0, int(node.ChildCount()); i < _nc; i++ {
 		child := node.Child(i)
-		e.walkNode(child, src, filePath, fileID, currentModule, result, seen)
+		e.walkNode(child, src, filePath, fileID, currentModule, result, seen, clauses)
 	}
 }
 
@@ -108,7 +121,7 @@ func (e *ElixirExtractor) getCallTarget(callNode *sitter.Node, src []byte) strin
 }
 
 // handleDefmodule extracts a module node and recurses into its body.
-func (e *ElixirExtractor) handleDefmodule(callNode *sitter.Node, src []byte, filePath, fileID string, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *ElixirExtractor) handleDefmodule(callNode *sitter.Node, src []byte, filePath, fileID string, result *parser.ExtractionResult, seen map[string]bool, clauses map[string]string) {
 	modName := e.extractModuleName(callNode, src)
 	if modName == "" {
 		return
@@ -135,7 +148,7 @@ func (e *ElixirExtractor) handleDefmodule(callNode *sitter.Node, src []byte, fil
 	body := e.findDoBlock(callNode)
 	if body != nil {
 		for i, _nc := 0, int(body.ChildCount()); i < _nc; i++ {
-			e.walkNode(body.Child(i), src, filePath, fileID, modName, result, seen)
+			e.walkNode(body.Child(i), src, filePath, fileID, modName, result, seen, clauses)
 		}
 		// Phoenix plug dispatch: `plug :name` (optionally with
 		// `when action in [...]`) declares a middleware that fires
@@ -153,7 +166,7 @@ func (e *ElixirExtractor) handleDefmodule(callNode *sitter.Node, src []byte, fil
 
 // handleDef extracts a function or method node, then collects the
 // call sites inside its body in the same walk pass.
-func (e *ElixirExtractor) handleDef(callNode *sitter.Node, src []byte, filePath, fileID, currentModule string, isPrivate bool, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *ElixirExtractor) handleDef(callNode *sitter.Node, src []byte, filePath, fileID, currentModule string, isPrivate bool, result *parser.ExtractionResult, seen map[string]bool, clauses map[string]string) {
 	funcName := e.extractFuncName(callNode, src)
 	if funcName == "" {
 		return
@@ -162,22 +175,29 @@ func (e *ElixirExtractor) handleDef(callNode *sitter.Node, src []byte, filePath,
 	startLine := int(callNode.StartPoint().Row) + 1
 	endLine := int(callNode.EndPoint().Row) + 1
 
-	var id string
+	baseID, clause := filePath+"::"+funcName, ""
+	if currentModule != "" {
+		baseID = filePath + "::" + currentModule + "." + funcName
+		clause = baseID
+	} else {
+		clause = e.clauseScope(callNode, src) + " " + baseID
+	}
+	if id, ok := clauses[clause]; ok {
+		e.collectDefCalls(callNode, src, filePath, id, result)
+		return
+	}
+	id, ok := disambiguateIDAt(seen, baseID, startLine, int(callNode.StartPoint().Column)+1)
+	if !ok {
+		return
+	}
+	clauses[clause] = id
+
 	if currentModule != "" {
 		// Function inside a module -> method with MemberOf edge.
-		id = filePath + "::" + currentModule + "." + funcName
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-
-		meta := map[string]any{
-			"receiver":  currentModule,
-			"signature": "def " + funcName + "(...)",
-		}
+		meta := headerMeta("elixir", e.header(callNode, src), callNode, src)
+		meta["receiver"] = currentModule
 		if isPrivate {
 			meta["visibility"] = "private"
-			meta["signature"] = "defp " + funcName + "(...)"
 		}
 
 		result.Nodes = append(result.Nodes, &graph.Node{
@@ -196,16 +216,9 @@ func (e *ElixirExtractor) handleDef(callNode *sitter.Node, src []byte, filePath,
 		})
 	} else {
 		// Top-level function.
-		id = filePath + "::" + funcName
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-
-		meta := map[string]any{"signature": "def " + funcName + "(...)"}
+		meta := headerMeta("elixir", e.header(callNode, src), callNode, src)
 		if isPrivate {
 			meta["visibility"] = "private"
-			meta["signature"] = "defp " + funcName + "(...)"
 		}
 
 		result.Nodes = append(result.Nodes, &graph.Node{
@@ -223,9 +236,33 @@ func (e *ElixirExtractor) handleDef(callNode *sitter.Node, src []byte, filePath,
 	// exact attribution without a line-range lookup. walkNode does not
 	// descend into def bodies, so the body region is scanned here and
 	// every other region by walkNode: one cursor over the whole tree.
-	if body := e.findDoBlock(callNode); body != nil {
-		e.collectCalls(body, src, filePath, id, result)
+	e.collectDefCalls(callNode, src, filePath, id, result)
+}
+
+func (e *ElixirExtractor) collectDefCalls(callNode *sitter.Node, src []byte, filePath, callerID string, result *parser.ExtractionResult) {
+	e.collectCalls(e.findDoBlock(callNode), src, filePath, callerID, result)
+	args := e.findArguments(callNode)
+	if args == nil {
+		return
 	}
+	for i, n := 0, int(args.NamedChildCount()); i < n; i++ {
+		if child := args.NamedChild(i); child.Type() == "keywords" {
+			e.collectCalls(child, src, filePath, callerID, result)
+		}
+	}
+}
+
+func (e *ElixirExtractor) clauseScope(callNode *sitter.Node, src []byte) string {
+	for node := callNode.Parent(); node != nil; node = node.Parent() {
+		if node.Type() != "call" {
+			continue
+		}
+		switch e.getCallTarget(node, src) {
+		case "defimpl", "defprotocol":
+			return strconv.FormatUint(uint64(node.StartByte()), 10)
+		}
+	}
+	return ""
 }
 
 // handleImport extracts import/alias/use/require edges.
@@ -337,7 +374,7 @@ func (e *ElixirExtractor) emitCallEdge(callNode *sitter.Node, src []byte, filePa
 			})
 		case "identifier":
 			name := child.Content(src)
-			if elixirKeywords[name] || name == "do" || name == "end" {
+			if name == "do" || name == "end" || elixirKeywords[name] && (!elixirReplaceable[name] || !e.replacesKernel(callNode, name, src)) {
 				return
 			}
 			result.Edges = append(result.Edges, &graph.Edge{
@@ -347,6 +384,120 @@ func (e *ElixirExtractor) emitCallEdge(callNode *sitter.Node, src []byte, filePa
 		}
 		return
 	}
+}
+
+// replacesKernel reports whether a call of name around callNode means something
+// other than the Kernel macro of that name and arity: a function or macro of the
+// module, or one that an import brings in where Kernel's is excepted. Both are
+// looked for in the blocks around the call.
+func (e *ElixirExtractor) replacesKernel(callNode *sitter.Node, name string, src []byte) bool {
+	arity := e.callArity(callNode, src)
+	for block := callNode.Parent(); block != nil; block = block.Parent() {
+		if block.Type() != "do_block" {
+			continue
+		}
+		for stmt := range block.NamedChildren() {
+			if stmt.Type() != "call" {
+				continue
+			}
+			switch e.getCallTarget(stmt, src) {
+			case "def", "defp", "defmacro", "defmacrop":
+				if e.extractFuncName(stmt, src) == name && e.takesArity(stmt, arity, src) {
+					return true
+				}
+			case "import":
+				if e.exceptsKernel(stmt, name, arity, src) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// callArity counts the arguments of a call, with its do block and with the value
+// that is piped into it.
+func (e *ElixirExtractor) callArity(callNode *sitter.Node, src []byte) int {
+	arity := 0
+	if args := e.findArguments(callNode); args != nil {
+		arity = elixirArgCount(args)
+	}
+	for c := range callNode.NamedChildren() {
+		if c.Type() == "do_block" {
+			arity++
+		}
+	}
+	if p := callNode.Parent(); p != nil && p.Type() == "binary_operator" {
+		op, right := p.ChildByFieldName("operator"), p.ChildByFieldName("right")
+		if op != nil && op.Content(src) == "|>" && right != nil && right.StartByte() == callNode.StartByte() {
+			arity++
+		}
+	}
+	return arity
+}
+
+// takesArity reports whether a def takes that many arguments. An argument with a
+// default may be left out.
+func (e *ElixirExtractor) takesArity(def *sitter.Node, arity int, src []byte) bool {
+	head := e.findArguments(def).NamedChild(0)
+	if head.Type() == "binary_operator" { // name(args) when guard
+		head = head.ChildByFieldName("left")
+	}
+	if head == nil || head.Type() != "call" {
+		return arity == 0
+	}
+	args := e.findArguments(head)
+	if args == nil {
+		return arity == 0
+	}
+	most := elixirArgCount(args)
+	least := most
+	for arg := range args.NamedChildren() {
+		if arg.Type() != "binary_operator" {
+			continue
+		}
+		if op := arg.ChildByFieldName("operator"); op != nil && op.Content(src) == "\\\\" {
+			least--
+		}
+	}
+	return least <= arity && arity <= most
+}
+
+func elixirArgCount(args *sitter.Node) int {
+	count := 0
+	for arg := range args.NamedChildren() {
+		if arg.Type() != "comment" {
+			count++
+		}
+	}
+	return count
+}
+
+// exceptsKernel reports whether an import statement is
+// `import Kernel, except: [name: arity]`.
+func (e *ElixirExtractor) exceptsKernel(imp *sitter.Node, name string, arity int, src []byte) bool {
+	if e.extractFirstArgText(imp, src) != "Kernel" {
+		return false
+	}
+	excepted := false
+	var walk func(n *sitter.Node, inside bool)
+	walk = func(n *sitter.Node, inside bool) {
+		if n.Type() == "pair" {
+			key, value := n.ChildByFieldName("key"), n.ChildByFieldName("value")
+			if key != nil && value != nil {
+				label := strings.TrimSuffix(strings.TrimSpace(key.Content(src)), ":")
+				if inside && label == name && value.Content(src) == strconv.Itoa(arity) {
+					excepted = true
+				}
+				inside = inside || label == "except"
+			}
+		}
+		for c := range n.NamedChildren() {
+			walk(c, inside)
+		}
+	}
+	walk(e.findArguments(imp), false)
+	return excepted
 }
 
 // dotCallMethod returns the right-hand identifier of a `dot` node
@@ -420,6 +571,16 @@ func (e *ElixirExtractor) extractFuncName(callNode *sitter.Node, src []byte) str
 		}
 	}
 	return ""
+}
+
+// header returns `def name(args)` with its guard, without the body.
+func (e *ElixirExtractor) header(callNode *sitter.Node, src []byte) string {
+	args := e.findArguments(callNode)
+	if args == nil || args.NamedChildCount() == 0 {
+		return ""
+	}
+	decl := args.NamedChild(0)
+	return declparams.Header(src, callNode, callNode.StartByte(), decl.EndByte())
 }
 
 // extractFirstArgText gets the text of the first argument (for import/alias/use/require).

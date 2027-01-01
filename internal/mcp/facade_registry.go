@@ -54,6 +54,8 @@ type facadeRegistry struct {
 	// captured tool set. capture drops it so a late registration is never
 	// answered from a pre-registration result.
 	repoFields sync.Map
+	// optionPaths does the same for facadePublishedOptions.
+	optionPaths sync.Map
 }
 
 func newFacadeRegistry() *facadeRegistry {
@@ -87,6 +89,7 @@ func (r *facadeRegistry) capture(tool mcpgo.Tool, handler server.ToolHandlerFunc
 	r.captured[tool.Name] = capturedFacadeTool{tool: tool, handler: handler}
 	r.mu.Unlock()
 	r.repoFields.Clear()
+	r.optionPaths.Clear()
 }
 
 func (r *facadeRegistry) cachedRepositoryField(key string) (string, bool) {
@@ -432,7 +435,7 @@ func facadeOperationSpecs() []facadeOperationSpec {
 		"inline": "inline_symbol", "move": "move_symbol", "rename": "rename_symbol",
 	})
 	addFacadeGroup(&specs, "review", facadeEffectRead, map[string]string{
-		"critique": "critique_review", "diff_context": "diff_context", "pack": "review_pack",
+		"critique": "critique_review", "diff_context": "diff_context", "pack": "review_pack", "patch": "review_patch",
 		"pr_context": "pr_review_context", "questions": "suggested_review_questions", "run": "review",
 		"sibling_context": "sibling_diff_context",
 	})

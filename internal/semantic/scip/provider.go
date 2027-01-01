@@ -144,6 +144,22 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 
 	outputPath := filepath.Join(tmpDir, "index.scip")
 
+	// Some indexers ignore --output and drop index.scip/dump.scip in the
+	// repository root instead. Only a fallback this run produced may be
+	// taken as its output: one that predates the run is the user's file, so
+	// record its FileInfo now to tell an untouched file from one the
+	// indexer rewrote in place.
+	alternatives := []string{
+		filepath.Join(repoRoot, "index.scip"),
+		filepath.Join(repoRoot, "dump.scip"),
+	}
+	before := make(map[string]os.FileInfo, len(alternatives))
+	for _, alt := range alternatives {
+		if info, err := os.Stat(alt); err == nil {
+			before[alt] = info
+		}
+	}
+
 	args := indexerArgs(p.args, outputPath)
 
 	// The indexer is often a launcher (a .cmd file, npm's wrapper for a Node
@@ -172,30 +188,58 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 		return "", fmt.Errorf("%s failed: %w\noutput: %s", p.command, err, output.String())
 	}
 
-	// Check if the output file exists.
-	if _, err := os.Stat(outputPath); os.IsNotExist(err) {
-		// Some SCIP indexers use different output conventions.
-		// Try common alternatives.
-		alternatives := []string{
-			filepath.Join(repoRoot, "index.scip"),
-			filepath.Join(repoRoot, "dump.scip"),
-		}
-		for _, alt := range alternatives {
-			if _, err := os.Stat(alt); err == nil {
-				// Move to our tmp dir.
-				data, err := os.ReadFile(alt)
-				if err == nil {
-					_ = os.WriteFile(outputPath, data, 0644)
-					_ = os.Remove(alt)
-					return outputPath, nil
-				}
-			}
-		}
-		_ = os.RemoveAll(tmpDir)
-		return "", fmt.Errorf("scip output not found at %s", outputPath)
+	if _, err := os.Stat(outputPath); err == nil {
+		return outputPath, nil
 	}
 
-	return outputPath, nil
+	// The indexer used a different output convention: copy a fallback this
+	// run produced into the temp dir. A fallback is this run's output when
+	// it appeared now, or when it predates the run but the indexer rewrote
+	// it in place — such a tool may keep the same file, so identity alone
+	// cannot tell, and size or mtime must differ too. An untouched
+	// pre-existing file is the user's and stays ignored.
+	for _, alt := range alternatives {
+		after, err := os.Stat(alt)
+		if err != nil {
+			continue
+		}
+		beforeInfo, existed := before[alt]
+		if existed && os.SameFile(beforeInfo, after) &&
+			after.Size() == beforeInfo.Size() && after.ModTime().Equal(beforeInfo.ModTime()) {
+			continue
+		}
+		data, err := os.ReadFile(alt)
+		if err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("read scip fallback output %s: %w", alt, err)
+		}
+		if err := os.WriteFile(outputPath, data, 0644); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("copy scip fallback output %s to %s: %w", alt, outputPath, err)
+		}
+		if existed {
+			// The file was the user's before the run and the indexer
+			// rewrote it: the copy is taken, the file itself is left
+			// in place.
+			return outputPath, nil
+		}
+		// The original is removed only after the copy succeeds, so a
+		// failed copy never loses the index. A failed removal leaves a
+		// valid index in hand, so it warns instead of failing the run.
+		if err := os.Remove(alt); err != nil {
+			if p.logger != nil {
+				p.logger.Warn("scip: copied fallback output but could not remove the original; continuing with the copy",
+					zap.String("path", alt),
+					zap.String("output", outputPath),
+					zap.Error(err),
+				)
+			}
+			return outputPath, nil
+		}
+		return outputPath, nil
+	}
+	_ = os.RemoveAll(tmpDir)
+	return "", fmt.Errorf("scip output not found at %s", outputPath)
 }
 
 // outputPlaceholder in a provider's args stands for the path the index must

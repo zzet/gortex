@@ -283,7 +283,7 @@ func TestContractBoundaryReceiptPendingRestartFoldAndBulk(t *testing.T) {
 	if err := s.AtGeneration(upper).SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{empty}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.FlattenGenerationChain(ctx, []int64{bottom, upper}, folded); err != nil {
+	if _, err := s.FlattenGenerationChain(ctx, []int64{bottom, upper}, folded, nil); err != nil {
 		t.Fatal(err)
 	}
 	matches, err = s.AtGeneration(folded).ContractBoundaryReceiptsForLookupKeysContext(ctx, old.LookupKeys, 10)
@@ -309,7 +309,7 @@ func TestContractBoundaryReceiptPendingRestartFoldAndBulk(t *testing.T) {
 		t.Fatal(err)
 	}
 	pendingFold := reservedGeneration(t, s, "receipt-pending-fold")
-	if _, err := s.FlattenGenerationChain(ctx, []int64{bottom, pending}, pendingFold); err != nil {
+	if _, err := s.FlattenGenerationChain(ctx, []int64{bottom, pending}, pendingFold, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range []string{old.LookupKeys[0], "*::type::New"} {

@@ -3,6 +3,8 @@
 package mcp
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,12 +53,37 @@ func setupDeterminismServer(t *testing.T) *Server {
 	return srv
 }
 
+// stableToolText returns the tool's complete answer. A file read that spends
+// its fileStoreRowsBudget, as on a loaded machine, answers without the rows and
+// marks the file as busy. That is by design and says nothing about determinism,
+// so the tool is asked again.
 func stableToolText(t *testing.T, srv *Server, tool string, args map[string]any) string {
 	t.Helper()
-	res := callTool(t, srv, tool, args)
-	require.Falsef(t, res.IsError, "%s returned an error", tool)
-	require.NotEmpty(t, res.Content)
-	return res.Content[0].(mcplib.TextContent).Text
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = tool
+	req.Params.Arguments = args
+	for range 100 {
+		ctx := withRequestProjectionFacts(t.Context())
+		res, err := findAndCallHandler(srv, tool, ctx, req)
+		require.NoError(t, err)
+		require.Falsef(t, res.IsError, "%s returned an error", tool)
+		require.NotEmpty(t, res.Content)
+		if len(requestStoreBusyFiles(ctx)) == 0 {
+			return res.Content[0].(mcplib.TextContent).Text
+		}
+	}
+	t.Fatalf("%s: the store was busy in 100 calls in a row", tool)
+	return ""
+}
+
+// indentJSON puts every field of a JSON answer on its own line, so that a
+// failure prints a diff of the fields that changed. Other text is kept.
+func indentJSON(text string) string {
+	var out bytes.Buffer
+	if json.Indent(&out, []byte(text), "", "  ") != nil {
+		return text
+	}
+	return out.String()
 }
 
 // TestDeterminism_ReadToolsByteIdentical asserts that repeated
@@ -71,7 +98,8 @@ func TestDeterminism_ReadToolsByteIdentical(t *testing.T) {
 			first := stableToolText(t, srv, tool, args)
 			for run := 1; run < runs; run++ {
 				if got := stableToolText(t, srv, tool, args); got != first {
-					t.Fatalf("%s run %d is not byte-identical to run 0", tool, run)
+					require.Equal(t, indentJSON(first), indentJSON(got), "%s run %d is not byte-identical to run 0", tool, run)
+					t.Fatalf("%s run %d differs from run 0 only in white space", tool, run)
 				}
 			}
 		})

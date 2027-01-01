@@ -2,7 +2,7 @@
 
 In ``native_augment`` mode, grep/rg output is post-processed with Gortex
 graph annotations (callers, callees, execution flows) via the eval-server's
-``/augment`` endpoint.
+``/v1/augment`` endpoint.
 
 Feature: eval-framework
 """
@@ -59,8 +59,8 @@ def augment_grep_output(
     if pattern is None or len(pattern) < min_len:
         return raw_output
 
-    # POST to /augment endpoint.
-    url = f"{eval_server_url.rstrip('/')}/augment"
+    # POST to /v1/augment endpoint.
+    url = f"{eval_server_url.rstrip('/')}/v1/augment"
     payload = json.dumps({"pattern": pattern}).encode("utf-8")
 
     req = urllib.request.Request(
@@ -93,7 +93,7 @@ def augment_grep_output(
 def _format_annotations(data: Dict[str, Any]) -> str:
     """Format augmentation response data as ``[Gortex]`` annotation lines.
 
-    The eval-server ``/augment`` endpoint returns a dict with optional keys:
+    The eval-server ``/v1/augment`` endpoint returns a dict with optional keys:
     ``callers``, ``callees``, ``flows`` — each a list of
     ``{"name": ..., "location": ...}`` dicts.
 

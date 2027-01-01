@@ -92,6 +92,9 @@ type ChainFoldRequest struct {
 	// The caller retains it across Begin retries and through publication/landing;
 	// neither a refused Begin nor Release completes borrowed ownership.
 	BuildFlight *PayloadBuildFlight
+	// Repairable names the incomplete producer rows that complete members
+	// above can make up for (repairedProducers). nil keeps every such row.
+	Repairable func(ProducerCompleteness) bool
 }
 
 // chainFoldPhase is where in a member the fold is.
@@ -115,6 +118,7 @@ type ChainFold struct {
 	owner          string
 	flight         *PayloadBuildFlight
 	borrowedFlight bool
+	repairable     func(ProducerCompleteness) bool
 	shapes         []payloadTableShape
 	keys           [][]string // per shape: the page key columns
 
@@ -235,7 +239,7 @@ func (s *Store) BeginChainFold(ctx context.Context, req ChainFoldRequest) (*Chai
 		}
 	}
 	f := &ChainFold{
-		s: s, chain: append([]int64(nil), req.Chain...), to: req.To, owner: req.Owner, flight: flight, borrowedFlight: borrowed, stepTarget: req.StepTarget,
+		s: s, chain: append([]int64(nil), req.Chain...), to: req.To, owner: req.Owner, flight: flight, borrowedFlight: borrowed, stepTarget: req.StepTarget, repairable: req.Repairable,
 		member: len(req.Chain) - 1, phase: foldPhasePrepare,
 		hiddenPaths: map[string]struct{}{}, hiddenIDs: map[string]struct{}{}, hiddenSources: map[string]struct{}{},
 	}
@@ -608,6 +612,7 @@ DELETE FROM generation_node_tombstones
 		if err != nil {
 			return 0, nil, err
 		}
+		masks.repaired = repairedProducers(masks, f.speakers, f.repairable)
 		endpoints, err := flattenHiddenEndpointsTx(ctx, tx, member, f.speakers)
 		if err != nil {
 			return 0, nil, err
@@ -685,7 +690,7 @@ DELETE FROM generation_node_tombstones
 	case foldPhaseMasks:
 		if f.table < len(foldMaskOperations) {
 			op := foldMaskOperations[f.table]
-			last, finished, err := foldMaskPageTx(ctx, tx, op, member, f.to, f.after, budget)
+			last, finished, err := foldMaskPageTx(ctx, tx, op, member, f.to, f.masks.repaired, f.after, budget)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -731,7 +736,7 @@ DELETE FROM generation_node_tombstones
 			for id := range f.memberIDs {
 				f.hiddenIDs[id] = struct{}{}
 			}
-			f.speakers = append(f.speakers, flattenSpeaker{covered: f.masks.covered, identity: f.masks.identity, carried: f.memberIDs})
+			f.speakers = append(f.speakers, flattenSpeaker{generationMaskSet: f.masks, carried: f.memberIDs})
 			for id := range f.masks.sources {
 				if !idInPaths(id, f.masks.covered) {
 					f.hiddenSources[id] = struct{}{}
@@ -883,50 +888,6 @@ func flattenFTSFilter(docidMap ftsDocidMap, member, to int64, exclude *flattenEx
 		return ` AND file_path NOT IN (SELECT p FROM ` + scratch + `_hidden_paths)`, nil
 	}
 	return "", nil
-}
-
-// copyFTSDocidsTx copies the listed documents of one docid map into `to`
-// under freshly minted docids.
-func copyFTSDocidsTx(ctx context.Context, tx *sql.Tx, docidMap ftsDocidMap, to int64, docids []int64) (int64, error) {
-	if len(docids) == 0 {
-		return 0, nil
-	}
-	mapColumns, err := generationCopyColumns(ctx, tx, docidMap.ids)
-	if err != nil {
-		return 0, err
-	}
-	carried := make([]string, 0, len(mapColumns))
-	for _, column := range mapColumns {
-		if column == viewGenColumnName || column == "fts_rowid" {
-			continue
-		}
-		carried = append(carried, column)
-	}
-	ftsColumns, err := generationCopyColumns(ctx, tx, docidMap.fts)
-	if err != nil {
-		return 0, err
-	}
-	next, err := nextFTSRowIDTx(tx, docidMap.fts)
-	if err != nil {
-		return 0, err
-	}
-	var moved int64
-	for start := 0; start < len(docids); start += generationCopyFTSChunk {
-		end := min(start+generationCopyFTSChunk, len(docids))
-		chunk, err := generationCopyFTSChunkRows(ctx, tx, docidMap, carried, ftsColumns, docids[start:end])
-		if err != nil {
-			return moved, err
-		}
-		if len(chunk) == 0 {
-			continue
-		}
-		written, err := generationCopyWriteFTSChunk(ctx, tx, docidMap, carried, ftsColumns, chunk, to, &next)
-		if err != nil {
-			return moved, err
-		}
-		moved += written
-	}
-	return moved, nil
 }
 
 // chainFoldMetadataHook is a serialized test seam: false before metadata reads,

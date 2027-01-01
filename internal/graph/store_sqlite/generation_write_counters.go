@@ -246,7 +246,7 @@ ORDER BY m.name`)
 		return census, fmt.Errorf("store_sqlite: count node files for generation %d: %w", generationID, err)
 	}
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(DISTINCT file_path) FROM edges WHERE view_gen = ?`+positive, generationID).Scan(&census.EdgeFiles); err != nil {
+		`SELECT COUNT(DISTINCT file_key) FROM edges WHERE view_gen = ?`+positive, generationID).Scan(&census.EdgeFiles); err != nil {
 		return census, fmt.Errorf("store_sqlite: count edge files for generation %d: %w", generationID, err)
 	}
 	return census, nil

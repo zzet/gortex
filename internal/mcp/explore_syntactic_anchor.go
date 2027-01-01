@@ -29,9 +29,11 @@ const (
 // prose query shaping poorly, but often name the missing implementation more
 // precisely than the surrounding natural language.
 type exploreSyntacticAnchor struct {
-	task          string
-	intent        exploreQueryIntent
-	query         string
+	task   string
+	intent exploreQueryIntent
+	query  string
+	// source keeps the spelling the task used: the source scan that takes it is
+	// case-sensitive. Everything else compares it case-insensitively.
 	source        string
 	terms         []string
 	compact       string
@@ -169,7 +171,7 @@ func newExploreSyntacticAnchor(raw string) (exploreSyntacticAnchor, bool) {
 	}
 	return exploreSyntacticAnchor{
 		query:         query,
-		source:        strings.ToLower(raw),
+		source:        raw,
 		terms:         terms,
 		compact:       compact,
 		qualifiedName: qualifiedName,
@@ -466,24 +468,7 @@ func exploreSourceRangeDefinitions(index *fileSymbolIndex, start, end int) []*gr
 	seen := make(map[string]struct{})
 	out := make([]*graph.Node, 0, 2)
 	for line := start; line <= end; line++ {
-		var best *graph.Node
-		bestSpan := int(^uint(0) >> 1)
-		for _, node := range index.syms {
-			if node == nil {
-				continue
-			}
-			if node.StartLine > line {
-				break
-			}
-			if node.Kind == graph.KindClosure || node.EndLine < line {
-				continue
-			}
-			span := node.EndLine - node.StartLine
-			if best == nil || span < bestSpan {
-				best = node
-				bestSpan = span
-			}
-		}
+		best := index.enclosingLine(line, true)
 		if best == nil {
 			best = index.smallestEnclosing(line)
 		}
@@ -2050,12 +2035,15 @@ func (s *Server) gatherExploreSyntacticAnchorCandidatesCollectingWithIntent(
 		ids = append(ids, hit.nodeID)
 	}
 	nodes := s.readerFor(ctx).GetNodesByIDs(ids)
-	for localIndex, anchorIndex := range missed {
+	for _, anchorIndex := range missed {
+		// The recall orders its terms itself, so a hit names its anchor by the
+		// literal it was found with, not by a position in missed.
+		literal := anchors[anchorIndex].source
 		var fallback *graph.Node
 		var selected *graph.Node
 		selectedRank := 0
 		for _, hit := range recall.hits {
-			if hit.anchor != localIndex {
+			if hit.literal != literal {
 				continue
 			}
 			node := nodes[hit.nodeID]
@@ -2082,7 +2070,7 @@ func (s *Server) gatherExploreSyntacticAnchorCandidatesCollectingWithIntent(
 			continue
 		}
 		for _, hit := range recall.hits {
-			if hit.anchor == localIndex && hit.nodeID == selected.ID && hit.rank == selectedRank {
+			if hit.literal == literal && hit.nodeID == selected.ID && hit.rank == selectedRank {
 				collector.add(hit)
 				break
 			}

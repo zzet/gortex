@@ -17,8 +17,7 @@ type GraphQLExtractor struct{}
 
 var (
 	// Schema providers: type Query { field: Type } or type Mutation { ... }
-	gqlTypeBlockRe = regexp.MustCompile(`(?m)type\s+(Query|Mutation|Subscription)\s*\{([^}]*)\}`)
-	gqlFieldRe     = regexp.MustCompile(`(?m)^\s*(\w+)`)
+	gqlTypeBlockRe = regexp.MustCompile(`(?m)type\s+(Query|Mutation|Subscription)\s*\{`)
 
 	// Consumer query strings: query { users { ... } } or mutation { createUser(...) { ... } }
 	gqlQueryOpRe  = regexp.MustCompile(`(?m)(query|mutation|subscription)\s*(?:\w+\s*)?\{([^}]*)\}`)
@@ -85,25 +84,9 @@ func (e *GraphQLExtractor) extractSchemaProviders(filePath string, src []byte) [
 
 	for _, blockMatch := range gqlTypeBlockRe.FindAllStringSubmatchIndex(text, -1) {
 		typeName := text[blockMatch[2]:blockMatch[3]] // Query, Mutation, Subscription
-		body := text[blockMatch[4]:blockMatch[5]]
-		bodyOffset := blockMatch[4]
-
-		for _, fLine := range strings.Split(body, "\n") {
-			fLine = strings.TrimSpace(fLine)
-			if fLine == "" || strings.HasPrefix(fLine, "#") {
-				continue
-			}
-			fm := gqlFieldRe.FindStringSubmatch(fLine)
-			if fm == nil {
-				continue
-			}
-			fieldName := fm[1]
-			// Approximate offset for line number.
-			idx := strings.Index(text[bodyOffset:], fLine)
-			line := 1
-			if idx >= 0 {
-				line = lineNumber(lines, bodyOffset+idx)
-			}
+		for _, field := range gqlSchemaFields(text, blockMatch[1]) {
+			fieldName := text[field[0]:field[1]]
+			line := lineNumber(lines, field[0])
 			contracts = append(contracts, Contract{
 				ID:         fmt.Sprintf("graphql::%s::%s", typeName, fieldName),
 				Type:       ContractGraphQL,
@@ -117,6 +100,81 @@ func (e *GraphQLExtractor) extractSchemaProviders(filePath string, src []byte) [
 	}
 
 	return contracts
+}
+
+// gqlSchemaFields returns the [start, end) offsets of the field names in the
+// type body that starts at offset i, after its opening brace. Arguments,
+// directives, descriptions and comments are not fields.
+func gqlSchemaFields(text string, i int) [][2]int {
+	var fields [][2]int
+	depth := 0 // inside (...), [...] or a nested {...}
+	for i < len(text) {
+		switch c := text[i]; {
+		case c == '#':
+			i = gqlSkipIgnored(text, i)
+		case c == '"':
+			i = gqlSkipString(text, i)
+		case c == '(' || c == '[' || c == '{':
+			depth++
+			i++
+		case c == ')' || c == ']' || c == '}':
+			if depth == 0 {
+				return fields
+			}
+			depth--
+			i++
+		case c == '@' || c == '$' || isIdentByte(c):
+			start := i
+			for i++; i < len(text) && isIdentByte(text[i]); i++ {
+			}
+			if depth > 0 || c == '@' || c == '$' {
+				continue
+			}
+			// A field name is followed by its arguments or its type; the
+			// name of a type is followed by neither.
+			if next := gqlSkipIgnored(text, i); next < len(text) && (text[next] == '(' || text[next] == ':') {
+				fields = append(fields, [2]int{start, i})
+			}
+		default:
+			i++
+		}
+	}
+	return fields
+}
+
+// gqlSkipIgnored returns the offset of the first character at or after i that
+// is not white space, a comma or part of a comment.
+func gqlSkipIgnored(text string, i int) int {
+	for i < len(text) {
+		switch text[i] {
+		case ' ', '\t', '\r', '\n', ',':
+			i++
+		case '#':
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// gqlSkipString returns the offset after the string or """block string""" that
+// opens at i.
+func gqlSkipString(text string, i int) int {
+	quote := `"`
+	if strings.HasPrefix(text[i:], `"""`) {
+		quote = `"""`
+	}
+	for i += len(quote); i < len(text); i++ {
+		if text[i] == '\\' {
+			i++
+		} else if strings.HasPrefix(text[i:], quote) {
+			return i + len(quote)
+		}
+	}
+	return len(text)
 }
 
 // gqlNestOpRe matches a NestJS code-first operation decorator.

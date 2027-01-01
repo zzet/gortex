@@ -617,13 +617,13 @@ func (e *CSharpExtractor) extractCSharpSource(filePath string, src []byte, asWri
 			e.emitMethod(m, filePath, fileID, src, result, seen, annotationSeen, ifaceMethods, funcBytes)
 
 		case m.Captures["ctor.def"] != nil:
-			e.emitConstructor(m, filePath, fileID, src, result, seen, funcBytes)
+			e.emitConstructor(m, filePath, fileID, src, result, seen, annotationSeen, funcBytes)
 
 		case m.Captures["field.def"] != nil:
-			e.emitField(m, filePath, fileID, src, result, seen, fileAliases, funcBytes, funcLines)
+			e.emitField(m, filePath, fileID, src, result, seen, annotationSeen, fileAliases, funcBytes, funcLines)
 
 		case m.Captures["prop.def"] != nil:
-			e.emitProperty(m, filePath, fileID, src, result, seen, fileAliases, funcBytes, funcLines, valueProps)
+			e.emitProperty(m, filePath, fileID, src, result, seen, annotationSeen, fileAliases, funcBytes, funcLines, valueProps)
 
 		case m.Captures["indexer.def"] != nil:
 			e.emitAccessorMember(m.Captures["indexer.def"], csharpIndexerName, "indexer", filePath, fileID, src, result, seen, fileAliases, funcBytes, funcLines, valueProps)
@@ -1386,6 +1386,12 @@ func (e *CSharpExtractor) emitContainer(m parser.QueryResult, kind string, nodeK
 	if ns := csharpEnclosingNamespace(def.Node, src); ns != "" {
 		meta["scope_ns"] = ns
 	}
+	if outer := csharpEnclosingTypeName(def.Node, src); outer != "" {
+		meta[graph.MetaEnclosingType] = outer
+	}
+	if pi := partialSeen[id]; pi != nil && csharpPartialAcrossFiles(def.Node, src) {
+		meta[graph.MetaPartialIdentity] = pi.key()
+	}
 	if doc := extractCSharpDoc(src, def.Node); doc != "" {
 		meta["doc"] = doc
 	}
@@ -1423,7 +1429,7 @@ func (e *CSharpExtractor) emitContainer(m parser.QueryResult, kind string, nodeK
 			pi.extendsBase = took
 		}
 	case "enum":
-		e.emitCSharpEnumMembers(def.Node, src, filePath, id, name, result, seen)
+		e.emitCSharpEnumMembers(def.Node, src, filePath, id, name, result, seen, annotationSeen)
 	}
 	if kind == "record" {
 		e.emitCSharpRecordPositionalProps(id, name, def.Node, src, filePath, fileID, result, seen, fileAliases)
@@ -1501,7 +1507,7 @@ func (e *CSharpExtractor) emitCSharpRecordPositionalProps(ownerID, ownerName str
 // emitCSharpEnumMembers emits one KindEnumMember per `enum_member_declaration`
 // in an enum body, with its explicit value (when given) and a MemberOf edge to
 // the enum — so an enum's members are navigable symbols, not lost in the type.
-func (e *CSharpExtractor) emitCSharpEnumMembers(enumNode *sitter.Node, src []byte, filePath, enumID, enumName string, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *CSharpExtractor) emitCSharpEnumMembers(enumNode *sitter.Node, src []byte, filePath, enumID, enumName string, result *parser.ExtractionResult, seen, annotationSeen map[string]bool) {
 	var list *sitter.Node
 	for i, _nc := 0, int(enumNode.ChildCount()); i < _nc; i++ {
 		if c := enumNode.Child(i); c != nil && c.Type() == "enum_member_declaration_list" {
@@ -1517,18 +1523,9 @@ func (e *CSharpExtractor) emitCSharpEnumMembers(enumNode *sitter.Node, src []byt
 		if mem.Type() != "enum_member_declaration" {
 			continue
 		}
-		var nameNode, valNode *sitter.Node
-		if nn := mem.ChildByFieldName("name"); nn != nil {
-			nameNode = nn
-		}
-		for j, _nc := 0, int(mem.NamedChildCount()); j < _nc; j++ {
-			c := mem.NamedChild(j)
-			if c.Type() == "identifier" && nameNode == nil {
-				nameNode = c
-			} else if c != mem.ChildByFieldName("name") && c.Type() != "identifier" {
-				valNode = c
-			}
-		}
+		// Attributes and comments are children of the member too, so the
+		// value is read from its own field.
+		nameNode, valNode := mem.ChildByFieldName("name"), mem.ChildByFieldName("value")
 		if nameNode == nil {
 			continue
 		}
@@ -1546,6 +1543,7 @@ func (e *CSharpExtractor) emitCSharpEnumMembers(enumNode *sitter.Node, src []byt
 			ID: id, Kind: graph.KindEnumMember, Name: mname,
 			FilePath: filePath, StartLine: line, EndLine: line, Language: "csharp", Meta: emeta,
 		})
+		emitCSharpAnnotationEdges(csharpCollectAttributes(mem, src), id, filePath, result, annotationSeen)
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: id, To: enumID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: line,
 		})
@@ -1959,7 +1957,7 @@ func (e *CSharpExtractor) emitMethod(m parser.QueryResult, filePath, fileID stri
 	emitCSharpFunctionShape(id, def.Node, src, filePath, startLine1, result)
 }
 
-func (e *CSharpExtractor) emitConstructor(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool, funcBytes map[string][2]int) {
+func (e *CSharpExtractor) emitConstructor(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool, funcBytes map[string][2]int) {
 	def := m.Captures["ctor.def"]
 	startLine1 := def.StartLine + 1
 	owner := csharpDirectMemberOwner(def.Node, src, "class_declaration", "struct_declaration", "record_declaration")
@@ -1990,6 +1988,7 @@ func (e *CSharpExtractor) emitConstructor(m parser.QueryResult, filePath, fileID
 		Language: "csharp",
 		Meta:     meta,
 	})
+	emitCSharpAnnotationEdges(csharpCollectAttributes(def.Node, src), id, filePath, result, annotationSeen)
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,
 	})
@@ -2005,7 +2004,7 @@ func (e *CSharpExtractor) emitConstructor(m parser.QueryResult, filePath, fileID
 	emitCSharpFunctionShape(id, def.Node, src, filePath, startLine1, result)
 }
 
-func (e *CSharpExtractor) emitField(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool, fileAliases map[string]bool, funcBytes, funcLines map[string][2]int) {
+func (e *CSharpExtractor) emitField(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool, fileAliases map[string]bool, funcBytes, funcLines map[string][2]int) {
 	def := m.Captures["field.def"]
 	owner := csharpDirectMemberOwner(def.Node, src, "class_declaration", "struct_declaration", "interface_declaration", "record_declaration")
 	if owner.kind == "" {
@@ -2102,6 +2101,7 @@ func (e *CSharpExtractor) emitField(m parser.QueryResult, filePath, fileID strin
 		Language: "csharp",
 		Meta:     meta,
 	})
+	emitCSharpAnnotationEdges(csharpCollectAttributes(def.Node, src), id, filePath, result, annotationSeen)
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
 	})
@@ -2194,7 +2194,7 @@ func csharpSetInitAccessorSpans(def *sitter.Node) []csharpLocalScope {
 	return spans
 }
 
-func (e *CSharpExtractor) emitProperty(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool, fileAliases map[string]bool, funcBytes, funcLines map[string][2]int, valueProps map[string]csharpValueProp) {
+func (e *CSharpExtractor) emitProperty(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool, fileAliases map[string]bool, funcBytes, funcLines map[string][2]int, valueProps map[string]csharpValueProp) {
 	def := m.Captures["prop.def"]
 	owner := csharpDirectMemberOwner(def.Node, src, "class_declaration", "struct_declaration", "interface_declaration", "record_declaration")
 	if owner.kind == "" {
@@ -2202,6 +2202,7 @@ func (e *CSharpExtractor) emitProperty(m parser.QueryResult, filePath, fileID st
 	}
 	name := m.Captures["prop.name"].Text
 	id := filePath + "::" + owner.name + "." + name
+	emitCSharpAnnotationEdges(csharpCollectAttributes(def.Node, src), id, filePath, result, annotationSeen)
 	if seen[id] {
 		// A same-file duplicate declaration mints no second node — but a
 		// C# 13 partial property splits declaration and implementation
@@ -2920,16 +2921,56 @@ func (p csharpPartialIdentity) sameType(o csharpPartialIdentity) bool {
 	return p.ns == o.ns && p.outerChain == o.outerChain && p.arity == o.arity
 }
 
+// key renders the identity as the node stamp by which the resolver finds
+// the type's parts in other files.
+func (p csharpPartialIdentity) key() string {
+	return fmt.Sprintf("%s|%s|%d", p.ns, p.outerChain, p.arity)
+}
+
+// csharpPartialAcrossFiles reports whether other files can declare parts of
+// decl's type. That takes `partial` on the type and on every type around it,
+// or two files declare two types; a `file` type exists in one file only.
+func csharpPartialAcrossFiles(decl *sitter.Node, src []byte) bool {
+	for n := decl; n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "class_declaration", "struct_declaration", "record_declaration", "interface_declaration":
+			if !csharpHasModifier(n, src, "partial") || csharpHasModifier(n, src, "file") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// csharpEnclosingTypeName returns the name of the type decl is declared in,
+// "" for a top-level type.
+func csharpEnclosingTypeName(decl *sitter.Node, src []byte) string {
+	for n := decl.Parent(); n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "class_declaration", "struct_declaration", "record_declaration", "interface_declaration":
+			if nm := n.ChildByFieldName("name"); nm != nil {
+				return csharpCanonBaseIdent(nm.Content(src))
+			}
+		}
+	}
+	return ""
+}
+
 // csharpEnclosingTypeChain joins the names of every enclosing type
-// declaration, innermost first. Only equality is consumed, so the
-// direction just needs to be deterministic.
+// declaration, innermost first, each generic one with its arity (Outer and
+// Outer<T> are two types). Only equality is consumed, so the direction just
+// needs to be deterministic.
 func csharpEnclosingTypeChain(decl *sitter.Node, src []byte) string {
 	var parts []string
 	for n := decl.Parent(); n != nil; n = n.Parent() {
 		switch n.Type() {
 		case "class_declaration", "struct_declaration", "record_declaration", "interface_declaration":
 			if nm := n.ChildByFieldName("name"); nm != nil {
-				parts = append(parts, csharpCanonBaseIdent(nm.Content(src)))
+				part := csharpCanonBaseIdent(nm.Content(src))
+				if arity := csharpTypeParamArity(n); arity > 0 {
+					part = fmt.Sprintf("%s`%d", part, arity)
+				}
+				parts = append(parts, part)
 			}
 		}
 	}

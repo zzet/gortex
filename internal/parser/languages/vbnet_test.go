@@ -1138,3 +1138,71 @@ End Module
 		assert.Equal(t, n.StartLine, n.EndLine, name)
 	}
 }
+
+// A call through another receiver is a call even when the caller carries the
+// same name: `_conn.Dispose()` inside `Dispose` reaches the connection's
+// Dispose, not the method itself. Only a bare `Call Dispose()` is recursion.
+func TestVBNetExtractor_SameNameMemberCall(t *testing.T) {
+	src := []byte(`Public Class Repo
+    Implements IDisposable
+    Private _conn As SqlConnection
+
+    Public Sub Dispose() Implements IDisposable.Dispose
+        _conn.Dispose()
+    End Sub
+
+    Public Sub Close()
+        Call _conn.Close()
+    End Sub
+
+    Public Sub Reset()
+        Call Reset()
+    End Sub
+
+    Public Sub Walk()
+        Me.Walk()
+        Call me.Walk()
+        MyClass.Walk()
+    End Sub
+
+    Public Sub Init()
+        MyBase.Init()
+    End Sub
+
+    Public Sub Stop()
+        _outer.Me.Stop()
+    End Sub
+End Class
+`)
+	res, err := NewVBNetExtractor().Extract("repo.vb", src)
+	require.NoError(t, err)
+
+	dispose := vbFind(res.Nodes, "Dispose")
+	require.NotNil(t, dispose)
+	assert.True(t, vbHasEdge(res.Edges, graph.EdgeCalls, dispose.ID, "unresolved::Dispose"),
+		"_conn.Dispose() inside Dispose is a call")
+
+	closeNode := vbFind(res.Nodes, "Close")
+	require.NotNil(t, closeNode)
+	assert.True(t, vbHasEdge(res.Edges, graph.EdgeCalls, closeNode.ID, "unresolved::Close"),
+		"Call _conn.Close() inside Close is a call")
+
+	reset := vbFind(res.Nodes, "Reset")
+	require.NotNil(t, reset)
+	assert.False(t, vbHasEdge(res.Edges, graph.EdgeCalls, reset.ID, "unresolved::Reset"),
+		"a bare Call Reset() inside Reset stays unrecorded")
+
+	walk := vbFind(res.Nodes, "Walk")
+	require.NotNil(t, walk)
+	assert.False(t, vbHasEdge(res.Edges, graph.EdgeCalls, walk.ID, "unresolved::Walk"),
+		"Me.Walk() and MyClass.Walk() inside Walk stay unrecorded")
+
+	for name, why := range map[string]string{
+		"Init": "MyBase.Init() inside Init is a call",
+		"Stop": "a member named Me is another receiver",
+	} {
+		n := vbFind(res.Nodes, name)
+		require.NotNil(t, n, name)
+		assert.True(t, vbHasEdge(res.Edges, graph.EdgeCalls, n.ID, "unresolved::"+name), why)
+	}
+}

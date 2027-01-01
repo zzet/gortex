@@ -259,6 +259,47 @@ func TestAnalyzeImpact_FastPathSubMillisecond(t *testing.T) {
 	}
 }
 
+func TestAnalyzeImpactBusySeedLeavesRoomForQuietCaller(t *testing.T) {
+	g := &measuredImpactGraph{Graph: newFanInChain(10_000)}
+	g.AddNode(&graph.Node{ID: "z-quiet", Name: "Quiet", Kind: graph.KindType})
+	g.AddNode(&graph.Node{ID: "z-caller", Name: "Check", Kind: graph.KindFunction, FilePath: "quiet_test.go"})
+	g.AddEdge(&graph.Edge{From: "types.rs", To: "z-quiet", Kind: graph.EdgeDefines})
+	for i := range 24 {
+		g.AddEdge(&graph.Edge{From: fmt.Sprintf("field-%d", i), To: "z-quiet", Kind: graph.EdgeMemberOf})
+	}
+	g.AddEdge(&graph.Edge{From: "z-caller", To: "z-quiet", Kind: graph.EdgeReferences, Confidence: 1})
+	got := AnalyzeImpactContext(t.Context(), g, []string{"sink", "z-quiet"}, nil, nil)
+	require.True(t, got.Truncated)
+	require.True(t, got.LowerBound)
+	require.LessOrEqual(t, g.scanned, 10_000)
+	require.Contains(t, idSet(got.ByDepth[1]), "caller-0")
+	require.Contains(t, idSet(got.ByDepth[1]), "caller-1", "a late representative must not displace a lower ID")
+	require.Contains(t, idSet(got.ByDepth[1]), "z-caller")
+	require.Contains(t, got.TestFiles, "quiet_test.go")
+}
+
+// The quiet seed sorts first and its only caller reaches it by name only,
+// while a proven call to the busy seed stands for the same caller in the
+// tier. Sampling must still keep that caller as the quiet seed's
+// representative instead of crediting it only to the busy seed.
+func TestAnalyzeImpactBusySeedKeepsQuietSeedNameOnlyCaller(t *testing.T) {
+	g := &measuredImpactGraph{Graph: newFanInChain(10_000)}
+	g.AddNode(&graph.Node{ID: "a-quiet", Name: "Quiet", Kind: graph.KindType})
+	g.AddNode(&graph.Node{ID: "z-caller", Name: "Check", Kind: graph.KindFunction, FilePath: "quiet_test.go"})
+	g.AddEdge(&graph.Edge{From: "types.rs", To: "a-quiet", Kind: graph.EdgeDefines})
+	for i := range 24 {
+		g.AddEdge(&graph.Edge{From: fmt.Sprintf("field-%d", i), To: "a-quiet", Kind: graph.EdgeMemberOf})
+	}
+	g.AddEdge(&graph.Edge{From: "z-caller", To: "a-quiet", Kind: graph.EdgeReferences})
+	g.AddEdge(&graph.Edge{From: "z-caller", To: "sink", Kind: graph.EdgeCalls, Confidence: 1})
+	got := AnalyzeImpactContext(t.Context(), g, []string{"sink", "a-quiet"}, nil, nil)
+	require.True(t, got.Truncated)
+	require.LessOrEqual(t, g.scanned, 10_000)
+	require.Contains(t, idSet(got.ByDepth[1]), "caller-0")
+	require.Contains(t, idSet(got.ByDepth[1]), "caller-1", "a late representative must not displace a lower ID")
+	require.Contains(t, idSet(got.ByDepth[1]), "z-caller")
+}
+
 // newFanInChain builds a graph with N nodes that all call a single
 // sink. Reach for "sink" at depth 1 contains every other node.
 func newFanInChain(n int) *graph.Graph {

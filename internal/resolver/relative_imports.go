@@ -198,6 +198,11 @@ func (r *Resolver) resolveRelativeImports() {
 			switch lang {
 			case "python":
 				resolved = resolvePython(path)
+				// A miss carries no repository prefix, so in a repository that
+				// has one the hit is a file of another.
+				if resolved != "" && r.callerRepoPrefix(e) != "" {
+					resolved = ""
+				}
 			case "dart":
 				resolved = resolveDart(e.From, path)
 			}
@@ -256,7 +261,7 @@ func (r *Resolver) resolveRelativeImports() {
 			// pass + audits don't see the internal marker prefix.
 			if strings.HasPrefix(e.To, "unresolved::pyrel::") {
 				oldTo := e.To
-				e.To = "external::" + path
+				e.To = r.pythonRelativeMiss(e, path)
 				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 			}
 			continue

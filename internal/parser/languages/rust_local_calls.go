@@ -29,7 +29,10 @@ func rustCallHasLocalBinding(call *sitter.Node, name string, src []byte) bool {
 		}
 		switch parent.Type() {
 		case "block":
-			for previous := child.PrevNamedSibling(); previous != nil; previous = previous.PrevNamedSibling() {
+			for previous := range parent.NamedChildren() {
+				if previous.StartByte() >= child.StartByte() {
+					break
+				}
 				if previous.Type() == "let_declaration" && rustPatternBinds(previous.ChildByFieldName("pattern"), name, src) {
 					return true
 				}

@@ -77,12 +77,29 @@ func TestReuseCaptureKeepsOneBindPerKeyOnlyWhenEverySiteAgrees(t *testing.T) {
 			for _, n := range nodes {
 				byID[n.ID], existing[n.ID] = n, struct{}{}
 			}
-			viewReuse, _ := captureIncrementalStateFromView(nodes[:1], map[string][]*graph.Edge{from: {&first, &second}}, byID)
+			viewReuse, _ := captureIncrementalStateFromView(nodes[:1], map[string][]*graph.Edge{from: {&first, &second}}, byID, nil)
 			edges = fresh()
-			require.Equal(t, tc.reusedFromStaging, applyResolvedOutEdgesFromView(edges, viewReuse, existing), "captureIncrementalStateFromView")
+			require.Equal(t, tc.reusedFromStaging, applyResolvedOutEdgesFromView(edges, viewReuse, existing, nil), "captureIncrementalStateFromView")
 			if tc.reusedFromStaging > 0 {
 				assertHeuristic(edges)
 			}
 		})
+	}
+}
+
+// The key holds only the name, so a variable `key` of a Go function shares it
+// with `entry.key`. A reference takes only a target its own form can mean.
+func TestReuseKeepsGoMembersApartFromBareNames(t *testing.T) {
+	for kind, member := range map[graph.NodeKind]bool{
+		graph.KindParam: false, graph.KindLocal: false, graph.KindBuiltin: false, graph.KindFunction: false, graph.KindField: true, graph.KindMethod: true,
+	} {
+		target := &graph.Node{ID: "a.go::key", Kind: kind, Name: "key", FilePath: "a.go"}
+		reference := func(to string) *graph.Edge {
+			return &graph.Edge{From: "a.go::A", To: to, Kind: graph.EdgeReads, FilePath: "a.go"}
+		}
+		reuse := map[reuseKey]*reuseVal{}
+		recordReuseEdge(reuse, reference(target.ID), target, false)
+		require.Equal(t, member, lookupReuseVal(reuse, reference(graph.UnresolvedMarker+"*.key")) != nil, "%s as a member", kind)
+		require.Equal(t, !member, lookupReuseVal(reuse, reference(graph.UnresolvedMarker+"key")) != nil, "%s as a bare name", kind)
 	}
 }

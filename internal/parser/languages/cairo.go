@@ -14,13 +14,16 @@ import (
 // not change how we capture it; the regex for `fn` tolerates
 // leading whitespace only, so attributes on a prior line are simply
 // ignored.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	cairoFnRe     = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?fn\s+([A-Za-z_]\w*)`)
-	cairoStructRe = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?struct\s+([A-Za-z_]\w*)`)
-	cairoEnumRe   = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?enum\s+([A-Za-z_]\w*)`)
-	cairoTraitRe  = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?trait\s+([A-Za-z_]\w*)`)
-	cairoModRe    = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?mod\s+([A-Za-z_]\w*)`)
-	cairoUseRe    = regexp.MustCompile(`(?m)^\s*use\s+([\w:]+)`)
+	cairoFnRe     = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?fn\s+([A-Za-z_]\w*)`)
+	cairoStructRe = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?struct\s+([A-Za-z_]\w*)`)
+	cairoEnumRe   = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?enum\s+([A-Za-z_]\w*)`)
+	cairoTraitRe  = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?trait\s+([A-Za-z_]\w*)`)
+	cairoModRe    = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?mod\s+([A-Za-z_]\w*)`)
+	cairoUseRe    = regexp.MustCompile(`(?m)^[ \t]*use\s+([\w:]+)`)
 )
 
 // CairoExtractor extracts StarkNet Cairo source using regex.
@@ -76,14 +79,7 @@ func (e *CairoExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 	captureBlock(cairoTraitRe, graph.KindType)
 	captureBlock(cairoModRe, graph.KindType)
 
-	for _, m := range cairoUseRe.FindAllSubmatchIndex(src, -1) {
-		mod := string(src[m[2]:m[3]])
-		line := lineAt(src, m[0])
-		result.Edges = append(result.Edges, &graph.Edge{
-			From: fileNode.ID, To: "unresolved::import::" + mod,
-			Kind: graph.EdgeImports, FilePath: filePath, Line: line,
-		})
-	}
+	result.Edges = append(result.Edges, useImportEdges(filePath, src, cairoUseRe)...)
 
 	return result, nil
 }

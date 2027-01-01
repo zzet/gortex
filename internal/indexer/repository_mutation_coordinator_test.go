@@ -18,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/parser"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func waitForRepositoryMutationStats(
@@ -817,5 +818,45 @@ func TestConcurrentUntrackRepoLeavesFreshRetrackLaneOpen(t *testing.T) {
 	mi.mu.Unlock()
 	if err := replacement.runExclusive(context.Background(), func() error { return nil }); err != nil {
 		t.Fatalf("fresh retrack lane rejected mutation: %v", err)
+	}
+}
+
+func TestStoppedByAllWaitersKeepsSharedPassForOtherCallers(t *testing.T) {
+	first, cancelFirst := context.WithCancel(context.Background())
+	second, cancelSecond := context.WithCancel(context.Background())
+	defer cancelFirst()
+	defer cancelSecond()
+
+	if stoppedByAllWaiters([]*repositoryMutationWaiter{{stop: first}, {}}) != nil {
+		t.Fatal("a caller without a stop context must keep the pass running to the end")
+	}
+	stopped := stoppedByAllWaiters([]*repositoryMutationWaiter{{stop: first}, {stop: second}})
+	cancelFirst()
+	if stopped() {
+		t.Fatal("one stopped caller ended a pass another caller still waits for")
+	}
+	cancelSecond()
+	if !stopped() {
+		t.Fatal("the pass must end once every caller has stopped")
+	}
+}
+
+func TestStopReportsPassItCannotEnd(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	stop, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reportStopsWaitingForPass([]*repositoryMutationWaiter{{stop: stop}}, zap.New(core))()
+	end := reportStopsWaitingForPass([]*repositoryMutationWaiter{{stop: stop}, {}}, zap.New(core))
+	defer end()
+	if logs.Len() != 0 {
+		t.Fatal("reported before any stop")
+	}
+	cancel()
+	deadline := time.Now().Add(10 * time.Second)
+	for logs.Len() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if logs.Len() != 1 {
+		t.Fatalf("reported %d times, want once for the shared pass", logs.Len())
 	}
 }

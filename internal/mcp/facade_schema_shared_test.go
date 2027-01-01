@@ -34,6 +34,18 @@ func validateFacadeSchema(schema map[string]any, value any, path string) error {
 			return fmt.Errorf("%s: value %v is not in enum", path, value)
 		}
 	}
+	if choices, ok := schema["enum"].([]string); ok {
+		matched := false
+		for _, choice := range choices {
+			if facadeJSONValuesEqual(choice, value) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("%s: value %v is not in enum", path, value)
+		}
+	}
 	if alternatives, ok := schema["anyOf"].([]any); ok {
 		matched := false
 		for _, raw := range alternatives {

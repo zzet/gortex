@@ -24,7 +24,7 @@ func TestContractFileNodesSQLitePreservesFullRowsAndSkipsUnrelatedPayload(t *tes
 	require.NoError(t, s.AddBatchChecked([]*graph.Node{node, target}, []*graph.Edge{{From: node.ID, To: target.ID, Kind: graph.EdgeProvides, FilePath: path}}))
 	_, err = s.writerDB.Exec(`UPDATE nodes SET meta = ? WHERE id = ? AND view_gen=0`, []byte("invalid canonical metadata"), target.ID)
 	require.NoError(t, err)
-	_, err = s.writerDB.Exec(`UPDATE edges SET meta = ? WHERE from_id = ? AND view_gen=0`, []byte("invalid ordinary edge metadata"), node.ID)
+	_, err = s.writerDB.Exec(`UPDATE edges SET meta = ? WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen=0`, []byte("invalid ordinary edge metadata"), node.ID)
 	require.NoError(t, err)
 	rows, err := graph.ContractFileNodesContext(t.Context(), s, "repo", []string{path, path, "missing.go"})
 	require.NoError(t, err, "a node consumer must not decode outgoing edges or canonical groups")

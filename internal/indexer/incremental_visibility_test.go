@@ -169,6 +169,44 @@ namespace App {
 		"the global-using swap changed every dependent's visibility — Caller.cs must re-bind to LibB")
 }
 
+func TestIncrementalSave_GlobalUsingEditKeepsTheObjectFormOfAnExtensionCall(t *testing.T) {
+	write := func(dir, using string) {
+		for name, src := range map[string]string{
+			"W.cs": csVisCrate, "E1.cs": csVisExtA, "E2.cs": csVisExtB, "Usings.cs": using,
+			"Caller.cs": `using W;
+namespace App {
+    public class R {
+        public void M() {
+            Crate c = new Crate();
+            c.Foo();
+        }
+
+        private void Foo(int n) {}
+    }
+}
+`,
+		} {
+			writeFile(t, filepath.Join(dir, name), src)
+		}
+	}
+	dir := t.TempDir()
+	write(dir, "global using LibA;\n")
+	g, idx := newCSVisIndexer(t, dir)
+	mID := fnNodeID(t, g, "Caller.cs", "M")
+	require.Contains(t, fooCallEdgeTarget(t, g, mID), "E1.Foo")
+
+	for _, using := range []string{"global using LibB;\n", "\n", "global using LibA;\n"} {
+		usings := filepath.Join(dir, "Usings.cs")
+		writeFile(t, usings, using)
+		require.NoError(t, idx.IndexFile(usings))
+
+		freshDir := t.TempDir()
+		write(freshDir, using)
+		fresh, _ := newCSVisIndexer(t, freshDir)
+		assert.Equal(t, fooCallEdgeTarget(t, fresh, mID), fooCallEdgeTarget(t, g, mID), "%q", using)
+	}
+}
+
 // TestIncrementalEvict_GlobalUsingsFileReresolvesDependents: deleting
 // the global-usings file removes the visibility every dependent's
 // extension bind was narrowed under. Eviction must re-price them —

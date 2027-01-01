@@ -11,7 +11,7 @@ import (
 // appendJSONBEdgeRow emits the scalar row consumed by jsonbEdgeIngestSQL
 // without boxing each column in []any. Like the placeholder writer, it
 // extracts promoted fields and encodes the remaining metadata separately.
-func appendJSONBEdgeRow(buffers *jsonbIngestBuffers, viewGen int64, edge *graph.Edge, rows int) (bool, error) {
+func appendJSONBEdgeRow(buffers *jsonbIngestBuffers, viewGen int64, edge *graph.Edge, key edgeIdentityKeys, rows int) (bool, error) {
 	promoted, blobMeta := extractPromotedEdgeMeta(edge.Meta)
 	meta, err := encodeMeta(blobMeta)
 	if err != nil {
@@ -56,10 +56,10 @@ func appendJSONBEdgeRow(buffers *jsonbIngestBuffers, viewGen int64, edge *graph.
 	encoder.Reset(&buffers.payload, json.DefaultOptionsV1())
 	for _, token := range [...]jsontext.Token{
 		jsontext.BeginArray, jsontext.Int(viewGen),
-		jsontext.String(edge.From), jsontext.String(edge.To), jsontext.String(string(edge.Kind)),
-		jsontext.String(edge.FilePath), jsontext.Int(int64(edge.Line)), jsontext.Float(edge.Confidence),
+		jsontext.Int(key.from), jsontext.Int(key.to), jsontext.String(string(key.kind)),
+		jsontext.Int(key.file), jsontext.Int(int64(key.line)), jsontext.Float(edge.Confidence),
 		jsontext.String(edge.ConfidenceLabel), jsontext.String(edge.Origin), jsontext.String(edge.Tier),
-		crossRepo, offset, length, terminal, reason, semantic, jsontext.EndArray,
+		crossRepo, offset, length, terminal, reason, semantic, jsontext.Int(unresolvedFlag(edge.To)), jsontext.EndArray,
 	} {
 		if err := encoder.WriteToken(token); err != nil {
 			buffers.payload.Truncate(rowStart)

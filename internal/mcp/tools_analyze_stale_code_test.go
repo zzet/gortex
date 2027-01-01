@@ -63,6 +63,17 @@ func TestAnalyzeStaleCode_OlderThanCustom(t *testing.T) {
 	}
 }
 
+func TestAnalyzeStaleCode_OlderThanZeroIncludesEverything(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	addBlameEnrichedNode(srv.graph, "f.go::Recent", "f.go", 1, "alice@x", "aaa", 30)
+
+	out := callAnalyzeStaleCode(t, srv, map[string]any{"older_than": 0.0})
+	rows, _ := out["stale"].([]any)
+	if len(rows) != 1 {
+		t.Errorf("expected 1 with older_than=0 (every authored symbol is older than 0 days), got %d", len(rows))
+	}
+}
+
 func TestAnalyzeStaleCode_EmailFilter(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	addBlameEnrichedNode(srv.graph, "f.go::A", "f.go", 1, "alice@x", "aaa", 500)

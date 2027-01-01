@@ -69,6 +69,17 @@ func TestReadOnlyFallbackScopesTTLAndSuccessfulMutation(t *testing.T) {
 	}
 }
 
+func TestStaleRefusalTextOfEveryAdmission(t *testing.T) {
+	for _, admission := range []string{
+		"checkout mutation was not admitted", "physical mutation admission refused", "byte mutation admission refused",
+	} {
+		text := "view_read_only: " + admission + "; no files were changed: indexer: checkout mutation view is stale: checkout HEAD changed"
+		if !staleMutationRefusalText(text) {
+			t.Errorf("not recognized: %s", text)
+		}
+	}
+}
+
 func TestReadOnlyFallbackNeverArmsFromUnprovenOrOtherToolFailures(t *testing.T) {
 	t.Setenv(hookSessionDirEnvVar, t.TempDir())
 	root := mutationRootFixture(t)

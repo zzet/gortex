@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	// DefaultMCPToolCallTimeout leaves time for a host to receive a terminal
-	// response before its common 300-second transport timeout.
+	// DefaultMCPToolCallTimeout bounds every request outside the long budget
+	// class (MCPToolBudgetLong). Long-class tools/call requests get
+	// MCPLongToolCallTimeout instead.
 	DefaultMCPToolCallTimeout = 60 * time.Second
 
 	mcpRequestCancelledCode = -32800
@@ -709,8 +710,17 @@ func serveMCPConnectionWithHooks(conn net.Conn, reader *bufio.Reader, timeout ti
 	}
 
 	launchRequest := func(line []byte, envelope mcpRequestEnvelope, responseID json.RawMessage, tracked bool) {
+		received := time.Now()
 		longLived := isLongLivedMCPRequest(envelope.Method)
 		requestTimeout := timeout
+		// A tools/call's budget class decides its lifetime, so it is decoded
+		// and lowered before the lifetime starts; admission reuses the result.
+		var toolCall *mcpToolCallPreparation
+		if envelope.Method == "tools/call" {
+			prepared := prepareMCPToolCall(envelope, classifier)
+			toolCall = &prepared
+			requestTimeout = MCPToolCallBudget(prepared.budget, timeout)
+		}
 		if longLived {
 			requestTimeout = 0
 		}
@@ -737,6 +747,9 @@ func serveMCPConnectionWithHooks(conn net.Conn, reader *bufio.Reader, timeout ti
 		}
 		if longLived {
 			requestCtx = withMCPDispatchUnbounded(requestCtx)
+		}
+		if toolCall != nil {
+			requestCtx = withMCPToolCallPreparation(requestCtx, *toolCall)
 		}
 
 		var initialized chan struct{}
@@ -810,20 +823,33 @@ func serveMCPConnectionWithHooks(conn net.Conn, reader *bufio.Reader, timeout ti
 				code := mcpRequestCancelledCode
 				message := "request cancelled"
 				data := map[string]any{"outcome": "cancelled"}
+				outcome := MCPToolOutcomeAbandoned
 				if errors.Is(requestErr, context.DeadlineExceeded) {
 					code = mcpRequestTimeoutCode
 					message = "request deadline exceeded"
 					data = map[string]any{
 						"outcome":     "deadline",
-						"deadline_ms": timeout.Milliseconds(),
+						"deadline_ms": requestTimeout.Milliseconds(),
 					}
+					outcome = MCPToolOutcomeTimeout
 				}
 				if envelope.Method == "tools/call" {
-					data["delivery_unknown"] = dispatchInvoked && !mcpDispatchNotStarted(dispatchErr)
+					started := dispatchInvoked && !mcpDispatchNotStarted(dispatchErr)
+					data["delivery_unknown"] = started
 					data["retryable"] = false
+					if !started && toolCall != nil {
+						// No handler saw it; the tool firewall records the rest.
+						reportMCPToolOutcome(MCPToolOutcome{Tool: envelope.Params.Name, Outcome: outcome, Elapsed: time.Since(received), Budget: toolCall.budget, Limit: requestTimeout, Session: StatusSessionID(sessionID)})
+					}
 				}
 				reply = mcpErrorResponse(requestID, code, message, data)
 			} else if errors.Is(dispatchErr, errMCPDispatchSaturated) {
+				if !dispatchInvoked && toolCall != nil {
+					// Refused before dispatch (the initialized-notification
+					// waiter was taken). Dispatch-side refusals are recorded
+					// by DispatchMCPFrame.
+					reportMCPToolOutcome(MCPToolOutcome{Tool: envelope.Params.Name, Outcome: MCPToolOutcomeRefused, Elapsed: time.Since(received), Budget: toolCall.budget, Limit: requestTimeout, Session: StatusSessionID(sessionID)})
+				}
 				reply = mcpDispatchBusyResponse(requestID, envelope.Method, dispatchErr)
 			} else if dispatchErr != nil {
 				reply = mcpErrorResponse(requestID, -32603, "request dispatch failed", map[string]any{

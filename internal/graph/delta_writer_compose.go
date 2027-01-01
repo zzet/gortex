@@ -383,15 +383,7 @@ func (dw *DeltaWriter) composeEdgesByKindOver(s deltaStack, kind EdgeKind) ([]*E
 		}
 	}
 	var out []*Edge
-	baseRows := s.base.EdgesByKind(kind)
-	if kindFirst, ok := s.base.(interface {
-		EdgesByKindKindFirst(EdgeKind) iter.Seq[*Edge]
-	}); ok {
-		// The bottom of the stack is a whole corpus (generation zero, or a
-		// dedicated root generation): read it by kind, not generation-first.
-		baseRows = kindFirst.EdgesByKindKindFirst(kind)
-	}
-	for e := range baseRows {
+	for e := range s.base.EdgesByKind(kind) {
 		if e != nil && s.edgeVisibleFrom(e, 0) {
 			out = append(out, e)
 		}

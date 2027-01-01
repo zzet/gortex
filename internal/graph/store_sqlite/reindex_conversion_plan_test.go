@@ -16,34 +16,40 @@ import (
 )
 
 // legacyResolvedConversionUpdateJSONStatement is the resolved-conversion
-// UPDATE as it shipped before its join order was pinned: UPDATE ... FROM a
-// json_each CTE joined on the edge identity. It is kept verbatim as the
-// reference the production statement must be observationally identical to.
+// UPDATE as it shipped before its join order was pinned, on the columns edges
+// has now: UPDATE ... FROM a json_each CTE joined on the edge identity. It is
+// the reference the production statement must be observationally identical to.
 // The planner ran it with edges outer (view_gen index) and json_each inner, so
 // it re-parsed the whole chunk payload once per stored edge of the generation.
 func legacyResolvedConversionUpdateJSONStatement(updateKind bool) string {
+	newKind, setKind, shift := "", "", 0
 	if updateKind {
-		return `WITH patch AS (SELECT
+		newKind, setKind, shift = "value ->> 7 AS new_kind,", "kind = p.new_kind,", 1
+	}
+	col := func(i int) string { return fmt.Sprintf("value ->> %d", i+shift) }
+	return `WITH patch AS (SELECT
 		value ->> 0 AS old_from_id,
 		value ->> 1 AS old_to_id,
 		value ->> 2 AS old_kind,
 		value ->> 3 AS file_path,
 		value ->> 4 AS line,
-		value ->> 5 AS new_to_id,
-		value ->> 6 AS new_kind,
-		CAST(value ->> 7 AS REAL) AS confidence,
-		value ->> 8 AS confidence_label,
-		value ->> 9 AS origin,
-		value ->> 10 AS tier,
-		value ->> 11 AS cross_repo,
-		unhex(value ->> 12) AS meta,
-		value ->> 13 AS resolve_terminal,
-		value ->> 14 AS resolve_terminal_reason,
-		value ->> 15 AS semantic_source
+		value ->> 5 AS new_to_key,
+		value ->> 6 AS new_is_unresolved,
+		` + newKind + `
+		CAST(` + col(7) + ` AS REAL) AS confidence,
+		` + col(8) + ` AS confidence_label,
+		` + col(9) + ` AS origin,
+		` + col(10) + ` AS tier,
+		` + col(11) + ` AS cross_repo,
+		unhex(` + col(12) + `) AS meta,
+		` + col(13) + ` AS resolve_terminal,
+		` + col(14) + ` AS resolve_terminal_reason,
+		` + col(15) + ` AS semantic_source
 	FROM json_each(?))
 	UPDATE OR IGNORE edges AS e
-	SET to_id = p.new_to_id,
-		kind = p.new_kind,
+	SET to_key = p.new_to_key,
+		is_unresolved = p.new_is_unresolved,
+		` + setKind + `
 		confidence = p.confidence,
 		confidence_label = p.confidence_label,
 		origin = p.origin,
@@ -54,46 +60,10 @@ func legacyResolvedConversionUpdateJSONStatement(updateKind bool) string {
 		resolve_terminal_reason = p.resolve_terminal_reason,
 		semantic_source = p.semantic_source
 	FROM patch AS p
-	WHERE e.from_id = p.old_from_id
-		AND e.to_id = p.old_to_id
+	WHERE e.from_key = (SELECT key FROM symbol_ids WHERE text = p.old_from_id)
+		AND e.to_key = (SELECT key FROM symbol_ids WHERE text = p.old_to_id)
 		AND e.kind = p.old_kind
-		AND e.file_path = p.file_path
-		AND e.line = p.line
-		AND e.view_gen = ?`
-	}
-	return `WITH patch AS (SELECT
-		value ->> 0 AS old_from_id,
-		value ->> 1 AS old_to_id,
-		value ->> 2 AS kind,
-		value ->> 3 AS file_path,
-		value ->> 4 AS line,
-		value ->> 5 AS new_to_id,
-		CAST(value ->> 6 AS REAL) AS confidence,
-		value ->> 7 AS confidence_label,
-		value ->> 8 AS origin,
-		value ->> 9 AS tier,
-		value ->> 10 AS cross_repo,
-		unhex(value ->> 11) AS meta,
-		value ->> 12 AS resolve_terminal,
-		value ->> 13 AS resolve_terminal_reason,
-		value ->> 14 AS semantic_source
-	FROM json_each(?))
-	UPDATE OR IGNORE edges AS e
-	SET to_id = p.new_to_id,
-		confidence = p.confidence,
-		confidence_label = p.confidence_label,
-		origin = p.origin,
-		tier = p.tier,
-		cross_repo = p.cross_repo,
-		meta = p.meta,
-		resolve_terminal = p.resolve_terminal,
-		resolve_terminal_reason = p.resolve_terminal_reason,
-		semantic_source = p.semantic_source
-	FROM patch AS p
-	WHERE e.from_id = p.old_from_id
-		AND e.to_id = p.old_to_id
-		AND e.kind = p.kind
-		AND e.file_path = p.file_path
+		AND e.file_key = (SELECT key FROM edge_paths WHERE text = p.file_path)
 		AND e.line = p.line
 		AND e.view_gen = ?`
 }
@@ -234,6 +204,12 @@ func runConversionStatement(t *testing.T, store *Store, batch []graph.EdgeReinde
 	tx, err := store.beginWriteContext(context.Background())
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
+	targets := newEdgeTextSet()
+	for _, mutation := range mutations {
+		targets.add(mutation.newRow.key.toID)
+	}
+	targetKeys, err := targets.intern(context.Background(), tx, "symbol_ids", false)
+	require.NoError(t, err)
 	var affected []int64
 	for _, updateKind := range []bool{false, true} {
 		var candidates []sqliteReindexMutation
@@ -243,7 +219,7 @@ func runConversionStatement(t *testing.T, store *Store, batch []graph.EdgeReinde
 			}
 		}
 		for start := 0; start < len(candidates); {
-			payload, rowCount, err := encodeResolvedConversionRows(candidates[start:], updateKind)
+			payload, rowCount, err := encodeResolvedConversionRows(candidates[start:], targetKeys, updateKind)
 			require.NoError(t, err)
 			result, err := exec(tx, updateKind, payload, store.viewGen)
 			require.NoError(t, err)
@@ -327,7 +303,7 @@ func TestReindexEdgesResolvedConversionPipelineAppliesEveryRebind(t *testing.T) 
 	// The base corpus twins are untouched.
 	var moved int
 	require.NoError(t, store.db.QueryRow(
-		`SELECT count(*) FROM edges WHERE view_gen = 0 AND (origin <> 'base' OR to_id NOT LIKE ?)`,
+		`SELECT count(*) FROM edges_text WHERE view_gen = 0 AND (origin <> 'base' OR to_id NOT LIKE ?)`,
 		graph.UnresolvedMarker+"%").Scan(&moved))
 	require.Zero(t, moved, "a generation-scoped conversion must not touch base rows")
 }
@@ -364,7 +340,7 @@ func TestResolvedConversionUpdatePlanDrivesFromPayload(t *testing.T) {
 					if strings.Contains(line, "json_each") && jsonAt < 0 {
 						jsonAt = i
 					}
-					if strings.HasPrefix(line, "SEARCH e USING") && strings.Contains(line, "from_id=?") &&
+					if strings.HasPrefix(line, "SEARCH e USING") && strings.Contains(line, "from_key=?") &&
 						strings.Contains(line, "view_gen=?") && probeAt < 0 {
 						probeAt = i
 					}
@@ -412,7 +388,7 @@ func TestReindexEdgesReleasesWriterGateBetweenChunks(t *testing.T) {
 	converted := func() int {
 		var n int
 		require.NoError(t, store.db.QueryRow(
-			`SELECT count(*) FROM edges WHERE view_gen = ? AND to_id NOT LIKE ?`,
+			`SELECT count(*) FROM edges_text WHERE view_gen = ? AND to_id NOT LIKE ?`,
 			conversionFixtureGeneration, graph.UnresolvedMarker+"%").Scan(&n))
 		return n
 	}

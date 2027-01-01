@@ -34,6 +34,7 @@ func TestOpenV6PurgesUnprefixedSoloRepoRows(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		type seedNode struct{ id, filePath, repo string }
 		nodes := []seedNode{
 			// Solo-repo residue: file-backed, unowned. Must go.
@@ -115,7 +116,7 @@ func TestOpenV6PurgesUnprefixedSoloRepoRows(t *testing.T) {
 	assertStringsEqual(t, "surviving nodes", survivors, wantSurvivors)
 
 	// Every edge touching a purged node is gone; the survivor-only edge stays.
-	edges := queryIDs(t, s.db, `SELECT from_id || ' -> ' || to_id FROM edges ORDER BY from_id, to_id`)
+	edges := queryIDs(t, s.db, `SELECT from_id || ' -> ' || to_id FROM edges_text ORDER BY from_id, to_id`)
 	assertStringsEqual(t, "surviving edges", edges,
 		[]string{"repo/internal/foo.go::Bar -> dep::go.uber.org/zap::Logger"})
 
@@ -144,6 +145,7 @@ func TestPurgeUnprefixedRepoRowsIsIdempotent(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(
 			`INSERT INTO nodes (id, kind, name, file_path, repo_prefix) VALUES ('dep::x::Y', 'function', 'Y', '', '')`); err != nil {
 			t.Fatalf("seed global external: %v", err)

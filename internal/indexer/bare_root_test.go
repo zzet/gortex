@@ -135,6 +135,17 @@ func TestResolveBareRootWorktree(t *testing.T) {
 		}
 	})
 
+	t.Run("a folder that does not name its entry does not count", func(t *testing.T) {
+		repo, mainWT := bareFamily(t, git)
+		git(repo, "worktree", "lock", mainWT)
+		if err := os.WriteFile(filepath.Join(mainWT, ".git"), []byte("gitdir: elsewhere\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := ResolveBareRootWorktree(ctx, repo); !errors.Is(err, ErrBareRootNoWorktree) {
+			t.Fatalf("ResolveBareRootWorktree = %+v, %v; want ErrBareRootNoWorktree", res, err)
+		}
+	})
+
 	t.Run("several worktrees and none on HEAD is refused with the list", func(t *testing.T) {
 		repo, mainWT := bareFamily(t, git)
 		git(repo, "worktree", "remove", "--force", mainWT)

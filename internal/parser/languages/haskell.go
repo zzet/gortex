@@ -3,7 +3,7 @@ package languages
 import (
 	"regexp"
 
-	haskellforest "github.com/alexaandru/go-sitter-forest/haskell"
+	haskellgrammar "github.com/gortexhq/tree-sitter-haskell/bindings/go"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -28,7 +28,7 @@ type HaskellExtractor struct {
 
 func NewHaskellExtractor() *HaskellExtractor {
 	return &HaskellExtractor{
-		forest: forest.New("haskell", []string{".hs", ".lhs"}, haskellforest.GetLanguage, haskellforest.GetQuery),
+		forest: forest.New("haskell", []string{".hs", ".lhs"}, haskellgrammar.Language, nil),
 	}
 }
 
@@ -75,19 +75,19 @@ func (e *HaskellExtractor) Extract(filePath string, src []byte) (*parser.Extract
 	for _, m := range haskellInstanceRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
 		line := lineAt(src, m[0])
-		instanceID := filePath + "::instance:" + name
-		if !seen[instanceID] {
-			seen[instanceID] = true
-			res.Nodes = append(res.Nodes, &graph.Node{
-				ID: instanceID, Kind: graph.KindType, Name: name + " instance",
-				FilePath: filePath, StartLine: line, EndLine: line,
-				Language: "haskell", Meta: map[string]any{"type_kind": "instance", "type_flavor": "instance"},
-			})
-			res.Edges = append(res.Edges, &graph.Edge{
-				From: filePath, To: instanceID, Kind: graph.EdgeDefines,
-				FilePath: filePath, Line: line,
-			})
+		instanceID, ok := disambiguateID(seen, filePath+"::instance:"+name, line)
+		if !ok {
+			continue
 		}
+		res.Nodes = append(res.Nodes, &graph.Node{
+			ID: instanceID, Kind: graph.KindType, Name: name + " instance",
+			FilePath: filePath, StartLine: line, EndLine: line,
+			Language: "haskell", Meta: map[string]any{"type_kind": "instance", "type_flavor": "instance"},
+		})
+		res.Edges = append(res.Edges, &graph.Edge{
+			From: filePath, To: instanceID, Kind: graph.EdgeDefines,
+			FilePath: filePath, Line: line,
+		})
 		res.Edges = append(res.Edges, &graph.Edge{
 			From: instanceID, To: "unresolved::" + name,
 			Kind: graph.EdgeImplements, FilePath: filePath, Line: line,

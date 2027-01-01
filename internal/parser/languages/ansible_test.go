@@ -140,6 +140,41 @@ func TestAnsible_StandaloneTasksFile(t *testing.T) {
 		"standalone task should call its module")
 }
 
+// A task keyword beside the module (`async`, `poll`, a `with_<lookup>`
+// loop) must not hide the module. In a standalone file one such task
+// used to leave every task of the file out.
+func TestAnsible_TaskKeywordsKeepTheModule(t *testing.T) {
+	src := []byte(`- name: Run backup
+  ansible.builtin.command: /usr/local/bin/backup
+  async: 3600
+  poll: 0
+- name: Probe host
+  ansible.builtin.ping:
+  ignore_unreachable: true
+  become_flags: -i
+- name: Add users
+  ansible.builtin.user:
+    name: "{{ item }}"
+  with_indexed_items: "{{ users }}"
+`)
+	const file = "roles/web/tasks/main.yml"
+	result, err := NewYAMLExtractor().Extract(file, src)
+	require.NoError(t, err)
+
+	nodes := nodesByID(result.Nodes)
+	for name, module := range map[string]string{
+		"Run backup": "ansible.builtin.command",
+		"Probe host": "ansible.builtin.ping",
+		"Add users":  "ansible.builtin.user",
+	} {
+		taskID := file + "::task:" + name
+		require.Contains(t, nodes, taskID)
+		assert.Equal(t, module, metaString(nodes[taskID], "module"), name)
+		assert.True(t, hasEdgeBetween(result.Edges, graph.EdgeCalls, taskID,
+			"unresolved::ansible_module::"+module), "%s should call its module", name)
+	}
+}
+
 // A plain YAML list of config objects (no hosts, not under a role tree)
 // must NOT be classified as Ansible — it falls through to the generic
 // top-level-keys walker, which emits no play/task nodes.

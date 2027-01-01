@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -45,17 +46,19 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 				idx := indexer.New(g, parser.NewRegistry(), config.IndexConfig{}, logger)
 				idx.SetRootPath(root)
 				srv := gortexmcp.NewServer(query.NewEngine(g), g, idx, nil, logger, nil)
-				var h http.Handler
+				var h, tokenless http.Handler
 				switch surface {
 				case "daemon":
 					api := server.NewHandler(srv.MCPServer(), g, "test", logger)
-					h = composeDaemonHTTPHandler(http.NotFoundHandler(), api, func() string { return "" }, corsOrigin)
+					h = composeDaemonHTTPHandler(http.NotFoundHandler(), api, func() string { return "synthetic" }, corsOrigin)
+					tokenless = composeDaemonHTTPHandler(http.NotFoundHandler(), api, nil, corsOrigin)
 				case "eval-server":
 					// The handler runEvalServer actually serves.
 					h = newEvalHTTPServer(eval.NewHandler(srv.MCPServer(), g, "test", logger), "127.0.0.1:0", "", nil).Handler
 				default:
 					api := server.NewHandler(srv.MCPServer(), g, "test", logger)
-					h = composeMCPServerHandler(api, "", corsOrigin, nil)
+					h = composeMCPServerHandler(api, "synthetic", corsOrigin, nil)
+					tokenless = composeMCPServerHandler(api, "", corsOrigin, nil)
 				}
 
 				target := filepath.Join(root, ".git", "hooks", "pre-commit")
@@ -75,7 +78,14 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 					req.Header.Set("Content-Type", "text/plain")
 					bc.apply(req)
 					rec := httptest.NewRecorder()
-					h.ServeHTTP(rec, req)
+					if tokenless != nil && slices.Contains(blockedBrowserContexts, bc) {
+						tokenless.ServeHTTP(rec, req)
+					} else {
+						if surface != "eval-server" {
+							req.Header.Set("Authorization", "Bearer synthetic")
+						}
+						h.ServeHTTP(rec, req)
+					}
 					return rec
 				}
 				call := func(tool string, args map[string]any, bc browserContext) *httptest.ResponseRecorder {
@@ -298,8 +308,7 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 					switch surface {
 					case "daemon":
 						h = composeDaemonHTTPHandler(inner, inner, func() string { return tc.token }, tc.cors)
-						// The streamable handler has its own auth; here the fake
-						// only checks the outer Origin gate and CORS ordering.
+						// Exercise the daemon streamable and public health routes too.
 						if tc.token == "" {
 							paths = append(paths, "/mcp", "/healthz")
 						}
@@ -330,6 +339,10 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 								rec := httptest.NewRecorder()
 								h.ServeHTTP(rec, req)
 								want := tc.want
+								if surface != "eval-server" && want == http.StatusOK && tc.token == "" &&
+									(path != "/healthz" || method != http.MethodGet) {
+									want = http.StatusUnauthorized
+								}
 								if method == http.MethodOptions && tc.cors != "" && want != http.StatusForbidden {
 									want = http.StatusNoContent
 								}
@@ -410,9 +423,9 @@ func TestDaemonHTTPAllowedHosts(t *testing.T) {
 	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	h := composeDaemonHTTPHandler(inner, inner, func() string { return "" }, "")
 	for host, want := range map[string]int{
-		"gortex.internal:7411":         http.StatusOK,
-		"devbox.lan:7411":              http.StatusOK,
-		"127.0.0.1:7411":               http.StatusOK,
+		"gortex.internal:7411":         http.StatusUnauthorized,
+		"devbox.lan:7411":              http.StatusUnauthorized,
+		"127.0.0.1:7411":               http.StatusUnauthorized,
 		"rebind.attacker.example:7411": http.StatusForbidden,
 	} {
 		for _, path := range []string{"/v1/graph", "/mcp"} {

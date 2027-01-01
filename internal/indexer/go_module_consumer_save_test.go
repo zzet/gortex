@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -60,4 +61,42 @@ func TestGoModuleConsumerSaveKeepsImportMarkerForRelink(t *testing.T) {
 			check("provider retracked", false)
 		})
 	}
+}
+
+// The root package of a module `…/m/v2` is called as `m`. A save must keep the
+// link of such a call without the Go type check, and must not give a call into
+// another module to a method of the project that has the same name.
+func TestSaveLinksCallsIntoRootOfMajorVersionModule(t *testing.T) {
+	const caller = `package sub
+
+import (
+	"example.com/m/v2"
+	"example.org/other/v3"
+)
+
+func Call() {
+	m.Run()
+	other.Dial()
+}
+`
+	root := t.TempDir()
+	path := filepath.Join(root, "sub", "sub.go")
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/m/v2\n\ngo 1.22\n\nrequire example.org/other/v3 v3.0.0\n")
+	writeFile(t, filepath.Join(root, "m.go"), "package m\n\ntype Pool struct{}\n\nfunc (Pool) Dial() {}\n\nfunc Run() {}\n")
+	writeFileMk(t, path, caller)
+	mi, store := fnValueSQLiteMultiIndexer(t, root)
+	calls := func() (targets []string) {
+		for _, e := range store.GetOutEdges("repo/sub/sub.go::Call") {
+			if e.Kind == graph.EdgeCalls {
+				targets = append(targets, e.To)
+			}
+		}
+		return targets
+	}
+	want := []string{"repo/m.go::Run", "external-call::dep::example.org/other/v3"}
+	require.ElementsMatch(t, want, calls(), "new index")
+	writeFile(t, path, strings.Replace(caller, "m.Run()", "_ = 1\n\tm.Run()", 1))
+	_, err := mi.IncrementalReindexRepo("repo", []string{path})
+	require.NoError(t, err)
+	require.ElementsMatch(t, want, calls(), "after a save")
 }

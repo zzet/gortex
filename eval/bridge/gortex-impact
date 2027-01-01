@@ -19,10 +19,10 @@ if [ -z "$symbol_ids" ]; then
     exit 1
 fi
 
-payload=$(printf '{"symbol_ids":"%s"}' "$symbol_ids")
+payload=$(printf '{"ids":"%s"}' "$symbol_ids")
 
 # Try eval-server (fast path)
-response=$(curl -sf -X POST "${GORTEX_EVAL_URL}/tool/explain_change_impact" \
+response=$(curl -sf -X POST "${GORTEX_EVAL_URL}/v1/tools/explain_change_impact" \
     -H "Content-Type: application/json" \
     -d "$payload" 2>/dev/null) && server_ok=true || server_ok=false
 

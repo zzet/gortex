@@ -113,34 +113,53 @@ func (s *Server) handlePreviewEdit(ctx context.Context, req mcp.CallToolRequest)
 	// Snapshot the unpublished edits before the simulation reads relations;
 	// the symbols that scope the label are known only once it has run.
 	gaps := s.laggingMutationReceipts(ctx)
-	sim, simErr := s.buildSimulation(ctx, []lsp.WorkspaceEdit{edit}, inherit)
-	if simErr != nil {
-		if ctxErr := requestContextError(ctx, simErr); ctxErr != nil {
-			return nil, ctxErr
+	simulate := func(ctx context.Context) (simulationStep, map[string]any, error) {
+		sim, err := s.buildSimulation(ctx, []lsp.WorkspaceEdit{edit}, inherit)
+		if err != nil {
+			return simulationStep{}, nil, err
 		}
-		return mcp.NewToolResultError(simErr.Error()), nil
+		step := sim.steps[0]
+		result := step.report()
+		result["overlay_paths"] = sim.coveredPaths
+		if wantDiag {
+			diags := s.simulateDiagnostics(ctx, sim, step.touchedFiles, diagTimeout)
+			result["diagnostics"] = diags
+			result["diagnostics_summary"] = summariseDiagnostics(diags)
+		}
+		return step, result, ctx.Err()
 	}
-	step := sim.steps[0]
-
-	result := step.report()
-	result["overlay_paths"] = sim.coveredPaths
-
-	if wantDiag {
-		diags := s.simulateDiagnostics(ctx, sim, step.touchedFiles, diagTimeout)
-		result["diagnostics"] = diags
-		result["diagnostics_summary"] = summariseDiagnostics(diags)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	step, result, err := simulate(ctx)
+	if err != nil {
+		return changeLoweringError(ctx, err)
 	}
 
 	// Scope both the wait and its label to the same pre-edit declarations
 	// we walked, never the spelling of a removed binding.
+	freshness := takeRequestFreshness(&req)
+	behind := freshness.requireFresh &&
+		s.labelRelations(ctx, gaps, step.impactSeeds, step.graphPaths).state != ""
+	waitStarted := time.Now()
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", step.impactSeeds, step.graphPaths, time.Time{}); err != nil {
 		return nil, err
 	}
-	s.labelRelations(ctx, gaps, step.impactSeeds, step.graphPaths).apply(result)
-	return mcp.NewToolResultText(jsonOK(result)), nil
+	waited := time.Since(waitStarted)
+	// As in handleChangeContract: an edit that was unpublished during the
+	// simulation and is published now can add callers, so simulate again.
+	if behind && s.freshnessFor(ctx, "relations", step.impactSeeds, step.graphPaths).state == "" {
+		var release func()
+		ctx, gaps, release = s.renewReadEvidence(ctx, req)
+		defer release()
+		if step, result, err = simulate(ctx); err != nil {
+			return changeLoweringError(ctx, err)
+		}
+	}
+	label := s.labelRelations(ctx, gaps, step.impactSeeds, step.graphPaths)
+	label.apply(result)
+	res := mcp.NewToolResultText(jsonOK(result))
+	if freshness.requireFresh && label.state == "" && step.issues == 0 {
+		res = s.proveConsumerFreshness(ctx, req, freshness, step.impactSeeds, step.graphPaths, waited, res)
+	}
+	return res, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1476,18 +1495,9 @@ func (s *Server) simulateFileDiagnostics(ctx context.Context, overlayPath, absPa
 		return nil
 	}
 	defer release()
-	// Open the file on the LSP server (idempotent — keeps base
-	// content visible to other sessions until the change pass).
+	// Synchronize the view's on-disk bytes before replacing the buffer.
 	if err := provider.EnsureFileOpen(filepath.Dir(absPath), filepath.Base(absPath)); err != nil {
 		return nil
-	}
-	// Read the on-disk authoritative content so we can restore.
-	original, readErr := s.readSimFile(ctx, absPath)
-	if readErr != nil {
-		// File may not exist on disk yet (new file via overlay).
-		// Treat the LSP server as having "" as the prior state;
-		// restore via didChange("") at the end.
-		original = ""
 	}
 	// Push the simulated content via didChange (full-text
 	// replace) so the server re-analyses.
@@ -1496,18 +1506,15 @@ func (s *Server) simulateFileDiagnostics(ctx context.Context, overlayPath, absPa
 	if hadSim && !ov.Deleted {
 		simContent = ov.Content
 	}
-	if err := provider.PushSimulatedContent(absPath, simContent); err != nil {
+	restore, err := provider.PushSimulatedContent(absPath, simContent)
+	if err != nil {
 		return nil
 	}
+	defer restore()
 	if s.simulateDiagnosticsHook != nil {
 		s.simulateDiagnosticsHook(absPath)
 	}
 	diags := provider.WaitForDiagnostics(ctx, absPath, timeout)
-	// Restore the on-disk state so other sessions don't see the
-	// simulation. We use the same didChange path, which bumps
-	// the version monotonically (the simulated push already
-	// did) — no leaks.
-	_ = provider.PushSimulatedContent(absPath, original)
 	return map[string]any{
 		"path":        overlayPath,
 		"server":      provider.Name(),

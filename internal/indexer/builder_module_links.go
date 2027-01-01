@@ -13,8 +13,9 @@ const moduleLinkReadBatch = 4096
 
 // moduleLinks is what a tree's root manifests link an import path to.
 type moduleLinks struct {
-	manifests []manifestRequirements
-	byPath    map[string][]string
+	repoPrefix string
+	manifests  []manifestRequirements
+	byPath     map[string][]string
 }
 
 // manifestRequirements is one root manifest as modules.LinkImportsIn uses it:
@@ -28,7 +29,7 @@ type manifestRequirements struct {
 // parsers an index reads them with. One that is absent, unreadable or does not
 // parse requires nothing here, as it does there.
 func targetModuleLinks(req BuildRequest) *moduleLinks {
-	links := &moduleLinks{byPath: make(map[string][]string)}
+	links := &moduleLinks{repoPrefix: req.RepoPrefix, byPath: make(map[string][]string)}
 	for _, m := range rootManifests() {
 		if _, err := req.Target.Stat(m.path); err != nil {
 			continue
@@ -63,7 +64,8 @@ func (l *moduleLinks) of(importPath string) []string {
 	var ids []string
 	for _, m := range l.manifests {
 		if spec := modules.ImportProvider(importPath, m.specs, m.own); spec.Path != "" {
-			ids = append(ids, modules.ModuleNodeID(spec.Ecosystem, spec.Path, spec.Version))
+			// A manifest's module nodes carry the repository's prefix.
+			ids = append(ids, builderGraphPath(l.repoPrefix, modules.ModuleNodeID(spec.Ecosystem, spec.Path, spec.Version)))
 		}
 	}
 	slices.Sort(ids)
@@ -101,8 +103,8 @@ func editsModuleLinks(changes []LayerPathChange) bool {
 // it, another package, one where there was none, or none where there was one.
 //
 // Nothing else leads from such a manifest to them. The link runs from the
-// import node to a shared module node, is no reference collectDependents
-// follows, and a package.json or a lockfile has no node its importers bind to.
+// import node to a module node, is no reference collectDependents follows, and
+// a package.json or a lockfile has no node its importers bind to.
 //
 // The stored links are compared, not the manifest's two contents. A layer's
 // answer is right when its links are the target's, and what the base holds is

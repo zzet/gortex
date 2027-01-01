@@ -4,13 +4,10 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-const benchmarkLegacyReceiverIndexDDL = `CREATE INDEX edges_go_member_receiver ON edges(member_receiver_dir, member_receiver, from_id, to_id, id) WHERE kind = 'member_of' AND member_receiver IS NOT NULL AND member_receiver_dir IS NOT NULL`
 
 func seedResolverIndexBenchmark(b *testing.B, methodCount int) *Store {
 	b.Helper()
@@ -54,29 +51,17 @@ func seedResolverIndexBenchmark(b *testing.B, methodCount int) *Store {
 	return store
 }
 
-// BenchmarkSQLiteReceiverCandidateQuery compares the production kind-driven
-// candidate generation with the removed covering index on the same corpus.
-// Both execute the exact INSERT-SELECT used by receiver repair; candidate rows
-// stay in SQLite and are cleared outside the timed region.
+// BenchmarkSQLiteReceiverCandidateQuery times the exact INSERT-SELECT used by
+// receiver repair; candidate rows stay in SQLite and are cleared outside the
+// timed region.
 func BenchmarkSQLiteReceiverCandidateQuery(b *testing.B) {
 	const methodCount = 8192
 	store := seedResolverIndexBenchmark(b, methodCount)
-	if _, err := store.writerDB.Exec(benchmarkLegacyReceiverIndexDDL); err != nil {
-		b.Fatalf("create legacy receiver index: %v", err)
-	}
-	legacySQL := strings.Replace(
-		goMethodReceiverCandidatesGlobalSQL,
-		"INDEXED BY edges_by_kind",
-		"INDEXED BY edges_go_member_receiver",
-		1,
-	)
-
 	for _, bench := range []struct {
 		name string
 		sql  string
 	}{
 		{name: "kind_index", sql: goMethodReceiverCandidatesGlobalSQL},
-		{name: "legacy_covering_index", sql: legacySQL},
 	} {
 		b.Run(bench.name, func(b *testing.B) {
 			ctx := context.Background()
@@ -121,8 +106,8 @@ func BenchmarkSQLiteReceiverCandidateQuery(b *testing.B) {
 }
 
 // BenchmarkSQLiteResolverIndexBuild isolates CREATE INDEX wall time over one
-// stable mixed corpus. The dense v5 and removed receiver DDLs are retained only
-// as benchmark controls; production creates only the unresolved partial index.
+// stable mixed corpus. The dense DDL is retained only as a benchmark control;
+// production creates only the partial index.
 func BenchmarkSQLiteResolverIndexBuild(b *testing.B) {
 	const methodCount = 16384
 	store := seedResolverIndexBenchmark(b, methodCount)
@@ -131,9 +116,8 @@ func BenchmarkSQLiteResolverIndexBuild(b *testing.B) {
 		index string
 		ddl   string
 	}{
-		{name: "unresolved_partial", index: "edges_by_unresolved", ddl: `CREATE INDEX edges_by_unresolved ON edges(is_unresolved) WHERE is_unresolved = 1`},
-		{name: "unresolved_dense_v5", index: "edges_by_unresolved", ddl: `CREATE INDEX edges_by_unresolved ON edges(is_unresolved)`},
-		{name: "receiver_covering_removed", index: "edges_go_member_receiver", ddl: benchmarkLegacyReceiverIndexDDL},
+		{name: "unresolved_partial", index: "edges_by_unresolved", ddl: `CREATE INDEX edges_by_unresolved ON edges(view_gen) WHERE is_unresolved = 1`},
+		{name: "unresolved_dense", index: "edges_by_unresolved", ddl: `CREATE INDEX edges_by_unresolved ON edges(is_unresolved)`},
 	}
 	for _, bench := range cases {
 		b.Run(bench.name, func(b *testing.B) {

@@ -240,12 +240,13 @@ func TestOutEdgePathsFromAppliesTheStructuralReadFilter(t *testing.T) {
 	}
 	structural := []graph.EdgeKind{graph.EdgeImplements, graph.EdgeExtends, graph.EdgeOverrides, graph.EdgeInstantiates, graph.EdgeMemberOf, graph.EdgeCalls}
 	line := 1
+	writeTextEdges(t, s.writerDB)
 	for _, kind := range structural {
 		for _, target := range []string{"x.go::F#param:p", "y.go::G#local:v", "z.go::Valid"} {
 			// Each row in its own file so OutEdgePathsFrom's DISTINCT cannot
 			// hide a leaked row behind a valid one.
 			file := fmt.Sprintf("rec/%s_%d.go", kind, line)
-			if _, err := s.writerDB.Exec(`INSERT INTO edges(view_gen, from_id, to_id, kind, file_path, line) VALUES (0, ?, ?, ?, ?, ?)`,
+			if _, err := s.writerDB.Exec(`INSERT INTO edges_text(view_gen, from_id, to_id, kind, file_path, line) VALUES (0, ?, ?, ?, ?, ?)`,
 				"a.go::A", target, string(kind), file, line); err != nil {
 				t.Fatalf("raw insert: %v", err)
 			}
@@ -283,6 +284,44 @@ func TestOutEdgePathsFromAppliesTheStructuralReadFilter(t *testing.T) {
 	}
 	if got := s.EdgeEndpointsRecordedAt(files); !reflect.DeepEqual(sortEndpoints(got), sortEndpoints(wantEndpoints)) {
 		t.Fatalf("EdgeEndpointsRecordedAt:\n got %v\nwant %v", sortEndpoints(got), sortEndpoints(wantEndpoints))
+	}
+}
+
+func TestVisibleEdgeSourcesRespectGenerationAndDroppedRows(t *testing.T) {
+	s, _ := openTempStore(t)
+	writeEndpointFixture(t, s)
+	writeTextEdges(t, s.writerDB)
+	for i, target := range []string{"good.go::Type", "bad.go::F#local:local", "bad.go::F#param:param"} {
+		_, err := s.writerDB.Exec(`INSERT INTO edges_text(view_gen,from_id,to_id,kind,file_path,line) VALUES(3,?,?,?,?,?)`, fmt.Sprintf("orphan%d", i), target, string(graph.EdgeImplements), "", 900+i)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Unmapped sources, targets and file keys are all hidden by AllEdges.
+	_, err := s.writerDB.Exec(`INSERT INTO edges(view_gen,from_key,to_key,file_key,kind,line)
+ SELECT 3,90000000,to_key,file_key,kind,1001 FROM edges WHERE view_gen=0 AND line=1
+ UNION ALL SELECT 3,from_key,90000000,file_key,kind,1002 FROM edges WHERE view_gen=0 AND line=2
+ UNION ALL SELECT 3,from_key,to_key,90000000,kind,1003 FROM edges WHERE view_gen=0 AND line=3`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gen := range endpointFixtureGenerations {
+		h := s.AtGeneration(gen)
+		rows := h.AllEdges()
+		want, got := map[string]int{}, map[string]int{}
+		for _, e := range rows {
+			want[e.From] = 1
+		}
+		n, err := h.VisitVisibleEdgeSources(func(id string) { got[id]++ })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != len(rows) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("generation %d: %d edges from %v, want %d from %v", gen, n, got, len(rows), want)
+		}
+		if (gen == 3) != (got["orphan0"] == 1) || got["orphan1"] != 0 || got["orphan2"] != 0 {
+			t.Fatalf("generation %d: wrong orphan sources: %v", gen, got)
+		}
 	}
 }
 
@@ -333,38 +372,45 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 		pathsArgs := append([]any{generation}, ids...)
 		return []lockedQuery{
 			{
+				name:   "visible_sources",
+				query:  visibleEdgeSourcesSQL,
+				args:   []any{generation},
+				want:   "edges_by_from_line_kind (view_gen=?)",
+				forbid: []string{"USE TEMP B-TREE"},
+			},
+			{
 				name:   "recorded_at",
-				query:  edgeEndpointsRecordedAtPrefix + inPlaceholders(len(paths)) + edgeEndpointsRecordedAtSuffix,
+				query:  edgeEndpointsRecordedAtPrefix + inPlaceholders(len(paths)) + recordedAtSuffix,
 				args:   recordedArgs,
-				want:   "USING INDEX edges_by_file (file_path=?)",
+				want:   "USING INDEX edges_by_file (view_gen=? AND file_key=?)",
 				forbid: []string{"SCAN edges", "edges_by_generation"},
 			},
 			{
 				name:   "from_kinds",
-				query:  edgeEndpointsFromPrefix + inPlaceholders(len(ids)) + `) AND kind IN (` + inPlaceholders(len(kinds)) + `)`,
+				query:  edgeEndpointsFromPrefix + symbolKeysSQL(len(ids)) + ` AND kind IN (` + inPlaceholders(len(kinds)) + `)`,
 				args:   fromArgs,
-				want:   "from_id=?",
+				want:   "from_key=?",
 				forbid: []string{"SCAN edges"},
 			},
 			{
 				name:   "from_all_kinds",
-				query:  edgeEndpointsFromPrefix + inPlaceholders(len(ids)) + `)`,
+				query:  edgeEndpointsFromPrefix + symbolKeysSQL(len(ids)),
 				args:   append([]any{generation}, ids...),
-				want:   "from_id=?",
+				want:   "from_key=?",
 				forbid: []string{"SCAN edges"},
 			},
 			{
 				name:   "node_names",
 				query:  nodeNamesByIDsPrefix + inPlaceholders(len(ids)) + `) AND view_gen = ?`,
 				args:   namesArgs,
-				want:   "USING PRIMARY KEY (id=? AND view_gen=?)",
+				want:   "USING PRIMARY KEY (view_gen=? AND id=?)",
 				forbid: []string{"SCAN nodes"},
 			},
 			{
 				name:   "out_edge_paths",
-				query:  outEdgePathsFromPrefix + inPlaceholders(len(ids)) + `)`,
+				query:  outEdgePathsFromSQL(len(ids)),
 				args:   pathsArgs,
-				want:   "from_id=?",
+				want:   "from_key=?",
 				forbid: []string{"SCAN edges"},
 			},
 		}
@@ -389,10 +435,8 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 	}
 
 	t.Run("no_stats", func(t *testing.T) {
-		if statsTableExists(t, s) {
-			t.Fatal("fixture created sqlite_stat1 without an explicit refresh")
-		}
 		withReceiverPlanLockWriter(t, s, func(ctx context.Context, conn *sql.Conn) {
+			pinnedStatsOnly(t, ctx, conn)
 			assertLocked(t, ctx, conn)
 		})
 	})
@@ -408,6 +452,9 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 				if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?, ?, ?)`, row[0], row[1], row[2]); err != nil {
 					t.Fatalf("insert stat row %v: %v", row, err)
 				}
+			}
+			if err := pinGenerationKeyStats(ctx, conn); err != nil {
+				t.Fatalf("pin generation key statistics: %v", err)
 			}
 			if _, err := conn.ExecContext(ctx, `ANALYZE sqlite_schema`); err != nil {
 				t.Fatalf("reload statistics: %v", err)

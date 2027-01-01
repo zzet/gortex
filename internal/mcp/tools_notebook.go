@@ -122,7 +122,11 @@ func (s *Server) handleNotebookSave(ctx context.Context, req mcp.CallToolRequest
 	}
 	// Preserve creation timestamp + used_count on update.
 	if id != "" {
-		if existing, ok := s.notebook.Get(id); ok {
+		existing, ok, err := s.notebook.GetChecked(id)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("load notebook entry: %v", err)), nil
+		}
+		if ok {
 			entry.Created = existing.Created
 			entry.UsedCount = existing.UsedCount
 			entry.LastUsed = existing.LastUsed
@@ -153,7 +157,10 @@ func (s *Server) handleNotebookFind(ctx context.Context, req mcp.CallToolRequest
 	}
 	query := req.GetString("query", "")
 	limit := max(req.GetInt("limit", 50), 1)
-	hits := s.notebook.Find(query)
+	hits, err := s.notebook.FindChecked(query)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("load notebook: %v", err)), nil
+	}
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
@@ -173,7 +180,10 @@ func (s *Server) handleNotebookList(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError("notebook not initialised"), nil
 	}
 	limit := max(req.GetInt("limit", 50), 1)
-	all := s.notebook.List()
+	all, err := s.notebook.ListChecked()
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("load notebook: %v", err)), nil
+	}
 	if len(all) > limit {
 		all = all[:limit]
 	}
@@ -195,7 +205,10 @@ func (s *Server) handleNotebookShow(ctx context.Context, req mcp.CallToolRequest
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
-	entry, ok := s.notebook.Get(id)
+	entry, ok, err := s.notebook.GetChecked(id)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("load notebook entry: %v", err)), nil
+	}
 	if !ok {
 		return mcp.NewToolResultError(fmt.Sprintf("notebook entry %q not found", id)), nil
 	}

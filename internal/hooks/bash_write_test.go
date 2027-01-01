@@ -16,6 +16,8 @@ func TestClassifyBashWriteTargets(t *testing.T) {
 		{"clobber redirect", `echo x >| internal/x.go`, []string{"internal/x.go"}, "redirect"},
 		{"heredoc into source", "cat > internal/x.go <<'EOF'\npackage x\nEOF", []string{"internal/x.go"}, "redirect"},
 		{"redirect after &&", `go build ./... && echo done > internal/x.go`, []string{"internal/x.go"}, "redirect"},
+		{"redirect closing a subshell", `(echo x > internal/x.go)`, []string{"internal/x.go"}, "redirect"},
+		{"quoted parenthesis stays in the name", `echo x > "internal/x(1).go"`, []string{"internal/x(1).go"}, "redirect"},
 		{"second statement writes", "cat internal/a.go\necho x > internal/b.go", []string{"internal/b.go"}, "redirect"},
 
 		// --- tee, including after a pipe (a read classification drops it) ---

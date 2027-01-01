@@ -14,6 +14,7 @@ One signed binary, no npm, pip or dependency chain · 100% local · Apache-2.0
 [![Sigstore signed](https://img.shields.io/badge/sigstore-signed-66D4FF?logo=sigstore&logoColor=white)](docs/installation.md#verifying-releases-supply-chain-security)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/zzet/gortex/badge)](https://scorecard.dev/viewer/?uri=github.com/zzet/gortex)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/39MFHu3J5d)
+[![Sponsor Gortex](https://img.shields.io/badge/Sponsor-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/zzet?metadata_campaign=gortex_readme_badge)
 <br />
 [![macOS](https://img.shields.io/badge/macOS-supported-blue.svg)](#)
 [![Linux](https://img.shields.io/badge/Linux-supported-blue.svg)](#)
@@ -152,8 +153,8 @@ Contracts get canonical IDs such as `http::GET::/api/users/{id}`, so orphans and
   graph.
 - **Memory that outlives the session.** Decisions, gotchas and invariants are stored against the symbols they concern and surface
   when the next agent touches that code.
-- **Share one graph over HTTP.** `gortex daemon --http-addr` serves the MCP Streamable HTTP endpoint and a versioned `/v1` REST API,
-  with token auth for non-local binds ([server](docs/server.md)).
+- **Share one graph over HTTP.** `gortex daemon start --http-addr` serves the MCP Streamable HTTP endpoint and a versioned `/v1` REST API,
+  with token auth ([server](docs/server.md)).
 
 ## Languages
 
@@ -203,6 +204,16 @@ make build   # requires Go 1.26+ and CGO (tree-sitter)
 make test
 make lint
 ```
+
+## Support Gortex
+
+If Gortex saves you or your team time, please consider sponsoring its development.
+Sponsorship helps the Gortex team maintain language support, review contributions,
+and cover the infrastructure behind our benchmarks, automated testing, and releases.
+
+[♥ Sponsor Gortex on GitHub](https://github.com/sponsors/zzet?metadata_campaign=gortex_readme)
+
+[![Gortex sponsors](https://sponsor-credits.zzet.org/readme.svg)](https://sponsor-credits.zzet.org/readme)
 
 ## License
 

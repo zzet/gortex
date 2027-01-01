@@ -77,6 +77,7 @@ func newParityFixture(t *testing.T) *parityFixture {
 	for _, d := range []string{primaryRoot, worktreeRoot, strangerRoot} {
 		require.NoError(t, os.MkdirAll(d, 0o755))
 	}
+	linkCheckoutFolder(t, worktreeRoot, filepath.Join(primaryRoot, ".git", "worktrees", "feature"))
 
 	store, err := store_sqlite.Open(filepath.Join(dir, "store.sqlite"))
 	require.NoError(t, err)

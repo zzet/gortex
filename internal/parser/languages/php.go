@@ -23,15 +23,30 @@ func NewPHPExtractor() *PHPExtractor {
 }
 
 func (e *PHPExtractor) Language() string { return "php" }
+
+// phpSourceExtensions is the extension list the PHP extractor indexes.
+// Drupal module files (.module/.install/.inc/.theme/.profile/.engine) are
+// PHP source whose function names follow the hook convention. `.phtml` is
+// the PHP-template extension Zend / Laminas / Magento use, and the grammar
+// is the HTML-framing one, so a template parses as PHP already.
+var phpSourceExtensions = []string{
+	".php", ".phtml",
+	".module", ".install", ".inc", ".theme", ".profile", ".engine",
+}
+
 func (e *PHPExtractor) Extensions() []string {
-	// Drupal module files (.module/.install/.inc/.theme/.profile/.engine) are
-	// PHP source whose function names follow the hook convention. `.phtml` is
-	// the PHP-template extension Zend / Laminas / Magento use, and the grammar
-	// is the HTML-framing one, so a template parses as PHP already.
-	return []string{
-		".php", ".phtml",
-		".module", ".install", ".inc", ".theme", ".profile", ".engine",
+	return append([]string(nil), phpSourceExtensions...)
+}
+
+// IsPHPSourcePath reports a path the PHP extractor indexes. A `.php` suffix
+// check misses the other extensions that parser reads.
+func IsPHPSourcePath(filePath string) bool {
+	for _, ext := range phpSourceExtensions {
+		if strings.HasSuffix(filePath, ext) {
+			return true
+		}
 	}
+	return false
 }
 
 func (e *PHPExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
@@ -770,6 +785,7 @@ func (e *PHPExtractor) extractFunction(
 		ApplyComplexityMeta(meta, cyc, cog, loop)
 		e.extractCallSitesInScope(body, src, filePath, id, result,
 			newPHPReceiverEnv(node, src, "", nil))
+		e.extractNestedAnonymousClasses(body, src, filePath, fileNode, result, seen)
 	}
 }
 
@@ -842,6 +858,7 @@ func (e *PHPExtractor) extractMethod(
 		ApplyComplexityMeta(meta, cyc, cog, loop)
 		e.extractCallSitesInScope(body, src, filePath, id, result,
 			newPHPReceiverEnv(node, src, className, props))
+		e.extractNestedAnonymousClasses(body, src, filePath, fileNode, result, seen)
 	}
 }
 
@@ -1006,7 +1023,31 @@ func (e *PHPExtractor) extractCallSitesInScope(
 	// Recurse into children.
 	for i, _nc := 0, int(node.NamedChildCount()); i < _nc; i++ {
 		child := node.NamedChild(i)
+		if node.Type() == "anonymous_class" && child.Type() == "declaration_list" {
+			e.extractCallSitesOutsideMethodBodies(child, src, filePath, callerID, result, env)
+			continue
+		}
 		e.extractCallSitesInScope(child, src, filePath, callerID, result, env)
+	}
+}
+
+func (e *PHPExtractor) extractCallSitesOutsideMethodBodies(
+	members *sitter.Node, src []byte,
+	filePath string, callerID string,
+	result *parser.ExtractionResult,
+	env phpReceiverEnv,
+) {
+	for i, n := 0, int(members.NamedChildCount()); i < n; i++ {
+		member := members.NamedChild(i)
+		if member.Type() != "method_declaration" {
+			e.extractCallSitesInScope(member, src, filePath, callerID, result, env)
+			continue
+		}
+		for j, m := 0, int(member.NamedChildCount()); j < m; j++ {
+			if part := member.NamedChild(j); part.Type() != "compound_statement" {
+				e.extractCallSitesInScope(part, src, filePath, callerID, result, env)
+			}
+		}
 	}
 }
 

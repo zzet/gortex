@@ -4,6 +4,19 @@ import "slices"
 
 type EdgeKind string
 
+// ParentImportMeta records the module named by a parent type's binding. The
+// module of a relative Python import is written as in PyReexportsMeta, and
+// ParentInOwnFile says that a Python class of the same file has the name there.
+// It belongs to the hierarchy edge so changing just that binding also
+// changes the hierarchy fingerprint used by incremental indexing.
+const (
+	ParentImportMeta = "parent_import"
+	// LuaModuleMeta is the module that the receiver of a Lua or Luau call requires. On a
+	// function, it is the required module that the function is put into.
+	LuaModuleMeta   = "lua_module"
+	ParentInOwnFile = "."
+)
+
 const (
 	EdgeImports EdgeKind = "imports"
 	// EdgeReExports links a file to a binding it forwards from another
@@ -189,7 +202,7 @@ const (
 	// EdgeAccessesField links a function/method to a struct field / class
 	// property it reads or writes — the union of EdgeReads and EdgeWrites
 	// restricted to KindField targets, as one traversable capability edge.
-	// Meta["access"] ∈ read|write. Synthesised from EdgeReads / EdgeWrites
+	// Meta["access"] ∈ read|write|read,write. Synthesised from EdgeReads / EdgeWrites
 	// edges that target a KindField node.
 	EdgeAccessesField EdgeKind = "accesses_field"
 	// EdgeTogglesFlag links a function to a feature flag it checks or
@@ -289,9 +302,8 @@ const (
 	// can answer "where does this value flow?" with a single graph
 	// walk instead of hand-tracing source.
 	//
-	// Local-binding ID convention. For language extractors that emit
-	// dataflow without materialising a graph node per local variable,
-	// edges target a synthetic ID of the form:
+	// Local-binding ID convention. Dataflow edges for a local variable
+	// target a synthetic ID of the form:
 	//
 	//   <ownerID>#local:<name>@+<offsetFromOwnerStartLine>
 	//
@@ -302,11 +314,10 @@ const (
 	// that shift the function as a whole — only edits inside the
 	// function above a binding shift that binding's ID. Each ID is
 	// also materialised as a KindLocal node linked to the owner
-	// via EdgeMemberOf; the search index excludes KindLocal so
-	// these per-binding nodes don't pollute name lookups.
-	// These IDs are valid edge endpoints — BFS traverses them — but
-	// no graph node is created, keeping search results free of
-	// every transient binding in every function body.
+	// via EdgeMemberOf, so the IDs are valid edge endpoints that
+	// BFS traverses. The search index excludes KindLocal, which
+	// keeps search results free of every transient binding in
+	// every function body.
 	//
 	// EdgeValueFlow links a value-producing position to a value-
 	// consuming position within the same function/method/closure
@@ -385,7 +396,9 @@ const (
 	// resolver lifts the unresolved callee target the same way
 	// EdgeCalls is lifted; a follow-up indexer pass rewrites the
 	// edge target from the callee function ID to the param node ID
-	// at the recorded position (Meta["arg_position"]).
+	// at the recorded position (Meta["arg_position"]). A call that
+	// takes one value more than once lists every position in
+	// Meta["arg_positions"] and gets one edge per parameter.
 	EdgeArgOf EdgeKind = "arg_of"
 	// EdgeReturnsTo links a callee function/method to the receiving
 	// binding at a call site (`x := f(...)` produces returns_to(f, x)).
@@ -755,6 +768,11 @@ const (
 // edge. It is the single source of truth for default-exclusion: any
 // edge-returning surface drops these unless the caller opts in.
 const MetaSpeculative = "speculative"
+
+// ResolutionFirstOverload is the value of Meta["resolution"] on a call whose receiver
+// type is known to declare several methods of the name. The link goes to the first one
+// declared; a type analysis that finds the overload may change it.
+const ResolutionFirstOverload = "first_overload"
 
 // DI-container binding contract (full shape documented in
 // internal/parser/languages/di_container.go): container extractors emit
@@ -1195,6 +1213,15 @@ const (
 // of a call site. Single source of truth for the extractors that stamp
 // it and the read paths (find_usages, verify_change) that surface it.
 const MetaReturnUsage = "return_usage"
+
+// MetaReceiverResults is the edge Meta key a type analysis stamps on a call
+// whose receiver it typed through the declared result of in-repo callables
+// (`s.next().start()`, `make().start()`): a map from each such callable's node
+// ID to the return_type it declared at the time. The call's target holds only
+// while every one of them still declares that type, so a build that reuses the
+// edge without running the analysis again checks it (the commit layer's
+// builderSemanticEdgeBelow).
+const MetaReceiverResults = "receiver_results"
 
 // ReturnUsageOf returns the extractor-stamped return-usage label of a
 // call edge, or "" when the edge carries none (non-call edges, call

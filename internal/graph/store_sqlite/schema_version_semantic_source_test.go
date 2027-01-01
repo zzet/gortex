@@ -63,6 +63,7 @@ func TestBackfillEdgeSemanticSourcesPrefiltersLargeCorpus(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	defer store.Close()
+	useTextEdges(t, store.writerDB)
 
 	noiseMeta, err := encodeMeta(map[string]any{"noise": "ordinary metadata"})
 	if err != nil {
@@ -217,6 +218,7 @@ func TestBackfillEdgeSemanticSourcesHonorsPageBounds(t *testing.T) {
 				t.Fatalf("open store: %v", err)
 			}
 			defer store.Close()
+			useTextEdges(t, store.writerDB)
 
 			blob, err := encodeMeta(map[string]any{
 				edgeSemanticSourceMetaMarker: "provider",
@@ -271,6 +273,7 @@ func TestOpenV4MigratesEdgeSemanticSourceOnce(t *testing.T) {
 		t.Fatalf("encode legacy Meta: %v", err)
 	}
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		insertMigrationEdge(t, db, "reopen", legacy)
 		if _, err := db.Exec(`PRAGMA user_version = 4`); err != nil {
 			t.Fatalf("mark store v4: %v", err)
@@ -283,7 +286,7 @@ func TestOpenV4MigratesEdgeSemanticSourceOnce(t *testing.T) {
 	}
 	var firstSource string
 	var firstMeta []byte
-	if err := upgraded.db.QueryRow(`SELECT semantic_source, meta FROM edges WHERE from_id = 'reopen-from'`).Scan(&firstSource, &firstMeta); err != nil {
+	if err := upgraded.db.QueryRow(`SELECT semantic_source, meta FROM edges_text WHERE from_id = 'reopen-from'`).Scan(&firstSource, &firstMeta); err != nil {
 		t.Fatalf("read upgraded edge: %v", err)
 	}
 	if firstSource != "goanalysis" {
@@ -307,7 +310,7 @@ func TestOpenV4MigratesEdgeSemanticSourceOnce(t *testing.T) {
 	defer reopened.Close()
 	var secondSource string
 	var secondMeta []byte
-	if err := reopened.db.QueryRow(`SELECT semantic_source, meta FROM edges WHERE from_id = 'reopen-from'`).Scan(&secondSource, &secondMeta); err != nil {
+	if err := reopened.db.QueryRow(`SELECT semantic_source, meta FROM edges_text WHERE from_id = 'reopen-from'`).Scan(&secondSource, &secondMeta); err != nil {
 		t.Fatalf("read reopened edge: %v", err)
 	}
 	if secondSource != firstSource || !bytes.Equal(secondMeta, firstMeta) {
@@ -341,6 +344,7 @@ func TestOpenV4SemanticSourceMigrationFailureRollsBackEveryPage(t *testing.T) {
 	// it, after the first page's batched UPDATEs have executed in the same tx.
 	malformed := append([]byte{metaFlatMagic0, metaFlatVersion, 1, byte(len(edgeSemanticSourceMetaMarker))}, edgeSemanticSourceMetaMarker...)
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		seedRepeatedMigrationEdges(t, db, "rollback-good", edgeSemanticSourceMigrationPageRows, good)
 		insertMigrationEdge(t, db, "rollback-bad", malformed)
 		if _, err := db.Exec(`PRAGMA user_version = 4`); err != nil {

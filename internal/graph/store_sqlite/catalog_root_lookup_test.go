@@ -9,9 +9,22 @@ import (
 	"strings"
 	"testing"
 
+	"modernc.org/sqlite"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/pathkey"
 )
+
+// The order of checkouts_by_root_folded in released databases, written out here
+// so that a change of the product's rule cannot change it too.
+const releasedFoldedOrder = "gortex_test_released_folded"
+
+func init() {
+	key := func(p string) string { return strings.ToLower(pathkey.Normalize(filepath.Clean(p))) }
+	sqlite.MustRegisterCollationUtf8(releasedFoldedOrder, func(a, b string) int {
+		return strings.Compare(key(a), key(b))
+	})
+}
 
 func seedRootLookupCheckout(t *testing.T, store *Store, family, id, root string) {
 	t.Helper()
@@ -154,4 +167,75 @@ func TestCheckoutRootLookupMigrationPreservesAnalysisAndReopens(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// A database from a release holds the folded index in its order. Accented
+// directories sort differently under wider folding, and SQLite then misses
+// rows and reports the index as corrupt.
+func TestCheckoutRootLookupReadsIndexOfReleasedDatabase(t *testing.T) {
+	before := pathkey.CaseInsensitivePaths
+	pathkey.CaseInsensitivePaths = true
+	t.Cleanup(func() { pathkey.CaseInsensitivePaths = before })
+
+	path := filepath.Join(t.TempDir(), "released.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each root with its other accent spelling and another case.
+	roots := [][2]string{
+		{"/u/me/D\u00e9veloppement/a", "/u/me/de\u0301veloppement/A"},
+		{"/u/me/De\u0301pot/b", "/u/me/d\u00e9pot/B"},
+		{"/u/me/Desktop/c", "/u/me/desktop/C"},
+		{"/u/me/Documents/d", "/u/me/documents/D"},
+		{"/u/me/dev/e", "/u/me/Dev/E"},
+		{"/u/me/Downloads/f", "/u/me/downloads/F"},
+	}
+	for i, root := range roots {
+		seedRootLookupCheckout(t, s, fmt.Sprintf("family-%d", i), fmt.Sprintf("checkout-%d", i), root[0])
+	}
+	if _, err := s.writerDB.Exec(`
+DROP INDEX checkouts_by_root_folded;
+CREATE INDEX checkouts_by_root_folded ON checkouts(root_path COLLATE ` + releasedFoldedOrder + `);
+PRAGMA writable_schema = ON;
+UPDATE sqlite_master SET sql = replace(sql, '` + releasedFoldedOrder + `', 'gortex_path_folded')
+ WHERE name = 'checkouts_by_root_folded';
+PRAGMA writable_schema = OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	var ddl string
+	if err := s.db.QueryRow("SELECT sql FROM sqlite_master WHERE name = 'checkouts_by_root_folded'").Scan(&ddl); err != nil || !strings.Contains(ddl, "COLLATE gortex_path_folded") {
+		t.Fatalf("reopened index=%q error=%v", ddl, err)
+	}
+	integrity := func(when string) {
+		t.Helper()
+		var got string
+		if err := s.writerDB.QueryRow("PRAGMA integrity_check").Scan(&got); err != nil || got != "ok" {
+			t.Errorf("integrity %s: %q error=%v", when, got, err)
+		}
+	}
+	integrity("after reopening")
+	for i, root := range roots {
+		for _, spelling := range root {
+			got, err := s.Catalog().CheckoutsByRootPaths(t.Context(), []string{spelling})
+			if err != nil || len(got) != 1 || got[0].CheckoutID != fmt.Sprintf("checkout-%d", i) {
+				t.Errorf("lookup %q: rows=%v error=%v", spelling, got, err)
+			}
+		}
+	}
+	for i, root := range roots {
+		if err := s.Catalog().DeleteCheckout(t.Context(), fmt.Sprintf("checkout-%d", i)); err != nil {
+			t.Errorf("delete %q: %v", root[0], err)
+		}
+	}
+	integrity("after deleting")
 }

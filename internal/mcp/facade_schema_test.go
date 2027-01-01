@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -22,7 +23,7 @@ func TestFacadeCapabilityRequestShapeIsDirectCallerInput(t *testing.T) {
 		t.Run(test.domain+"."+test.operation, func(t *testing.T) {
 			spec, ok := srv.facades.operation(test.domain, test.operation)
 			require.True(t, ok)
-			capability := srv.facadeCapability(spec, true)
+			capability := srv.facadeCapability(spec, "schema")
 			requestShape := capability["request_shape"].(map[string]any)
 			publicSchema := facadeSchemaMapForTest(t, capability["input_schema"])
 
@@ -31,6 +32,29 @@ func TestFacadeCapabilityRequestShapeIsDirectCallerInput(t *testing.T) {
 			require.NotContains(t, requestShape, "arguments")
 			require.NoError(t, validateFacadeSchema(publicSchema, requestShape, "$"))
 			require.Contains(t, capability["request_shape_note"], "directly")
+		})
+	}
+}
+
+func TestFacadeExploreTaskCapabilitySchemaAdvertisesSupportedOutputControls(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	spec, ok := srv.capabilityOperation("explore", "task")
+	require.True(t, ok)
+	args := map[string]any{
+		"operation": "task",
+		"task":      "<task>",
+		"options":   map[string]any{"max_symbols": 4},
+		"output":    map[string]any{"format": "json", "max_bytes": 4096, "max_tokens": 512, "fields": "id,line"},
+	}
+	for _, detail := range []string{"schema", capabilityFullSchema} {
+		t.Run(detail, func(t *testing.T) {
+			schema := facadeSchemaMapForTest(t, srv.facadeCapability(spec, detail)["input_schema"])
+			require.NoError(t, validateFacadeSchema(schema, args, "$"))
+			properties := schema["properties"].(map[string]any)
+			output := properties["output"].(map[string]any)["properties"].(map[string]any)
+			require.ElementsMatch(t, []any{"text", "json"}, output["format"].(map[string]any)["enum"])
+			options := properties["options"].(map[string]any)["properties"].(map[string]any)
+			require.Contains(t, options["max_symbols"].(map[string]any)["description"], fmt.Sprintf("(default %d)", exploreDefaultMaxSymbols))
 		})
 	}
 }
@@ -62,6 +86,7 @@ func TestFacadeInvalidArgumentsEnvelopeErrorIsSelfCorrecting(t *testing.T) {
 			require.Contains(t, message, `unexpected top-level key`)
 			require.Contains(t, message, `received `+test.receivedType)
 			require.Contains(t, message, `pass `+strings.Join(acceptedFields, "/")+` at the top level`)
+			require.NotContains(t, message, requireFreshArgName)
 			require.NotContains(t, message, "interface {}")
 			require.NotContains(t, message, "float64")
 		})
@@ -87,7 +112,7 @@ func TestFacadeCapabilitiesPublicSchemasMatchEveryAvailableOperation(t *testing.
 			checked++
 			name := domain + "." + spec.Operation
 			t.Run(name, func(t *testing.T) {
-				capability := srv.facadeCapability(spec, true)
+				capability := srv.facadeCapability(spec, "schema")
 				publicSchema := facadeSchemaMapForTest(t, capability["input_schema"])
 				arguments := capability["request_shape"].(map[string]any)
 
@@ -122,10 +147,21 @@ func assertFacadeSchemaWithinStatic(t *testing.T, public, static map[string]any,
 	}
 	publicProperties, _ := public["properties"].(map[string]any)
 	staticProperties, _ := static["properties"].(map[string]any)
-	staticAdditional, _ := static["additionalProperties"].(bool)
+	// A bare object in tools/list accepts arbitrary properties. Still require
+	// explicit fields for structured objects unless they opt into extras.
+	staticAdditional, constrained := static["additionalProperties"].(bool)
+	if !constrained && staticProperties == nil && static["type"] == "object" {
+		staticAdditional = true
+	}
 	for field, raw := range publicProperties {
 		staticRaw, declared := staticProperties[field]
 		if !declared {
+			// Request-level freshness controls are accepted on every call and
+			// published by capability schemas, but deliberately stay out of
+			// the compact tools/list schemas.
+			if _, freshness := requestFreshnessArgKeys[field]; freshness {
+				continue
+			}
 			require.True(t, staticAdditional, "%s.%s is absent from the static facade schema", path, field)
 			continue
 		}
@@ -142,7 +178,12 @@ func facadeSchemaDeclaresProperty(schema map[string]any, field string) bool {
 	if _, exists := properties[field]; exists {
 		return true
 	}
-	for _, raw := range properties {
+	for name, raw := range properties {
+		// Only operation argument containers can override a fixed field.
+		// For example, view.kind selects a graph, not an analysis kind.
+		if !facadePublicContainer(name) {
+			continue
+		}
 		if child, ok := raw.(map[string]any); ok && facadeSchemaDeclaresProperty(child, field) {
 			return true
 		}

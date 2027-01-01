@@ -16,6 +16,8 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/platform"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -98,6 +100,10 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	var reenter func(context.Context, bool) (context.Context, error)
 	var leave func()
 	req.PrePublish = func(ctx context.Context, generation int64) error {
+		if watcher, _ := ctx.Value(treeMoveCommitKey{}).(*backgroundLaneYield); watcher != nil &&
+			req.captureControlAbsences != nil {
+			req.captureControlAbsences(ctx)
+		}
 		if req.prePublishBarrier != nil {
 			req.prePublishBarrier()
 		}
@@ -340,6 +346,11 @@ type EditDeltaReport struct {
 	// Dependents are the unchanged files the delta re-derived because the
 	// change can move their own rows (editDeltaDependents).
 	Dependents []string
+	// ImportersRead is how many times the plan of the dependents read a file
+	// to see whether it spells a name the change moved.
+	ImportersRead int
+	// DependentsTruncated reports that the cap left dependents out.
+	DependentsTruncated bool
 	// EnrichmentRestated counts edges the enrichment stage wrote outside the
 	// delta's ownership that restated a row the view below serves, removed
 	// before publication (edit_delta_enrich.go).
@@ -358,10 +369,10 @@ type EditDeltaReport struct {
 	// major page faults the process took meanwhile.
 	// PhaseFaults are the major page faults per delta phase (Phases).
 	PhaseFaults map[string]int64
-	// PhaseCPU is the process CPU (every goroutine's, RUSAGE_SELF) and
-	// PhaseReaderWait the store readers' gate and pool wait during each
-	// phase. A phase whose wall is close to PhaseCPU was working; one whose
-	// wall far exceeds both was waiting for the processor or on I/O.
+	// PhaseCPU is the process CPU (every goroutine's; empty when the platform
+	// reports none) and PhaseReaderWait the store readers' gate and pool wait
+	// during each phase. A phase whose wall is close to PhaseCPU was working;
+	// one whose wall far exceeds both was waiting for the processor or on I/O.
 	PhaseCPU        map[string]time.Duration
 	PhaseReaderWait map[string]time.Duration
 	// PhaseStoreWaits is each phase's store waits by kind (the writer pool,
@@ -537,6 +548,13 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			}
 		}()
 		var cloneProjection *cloneFollowupProjection
+		// A build prepared outside the lane still has to queue for it: a
+		// mutation goes on canceling that one.
+		if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane == nil || !lane.detached {
+			if err := holdByteMutation(ctx, true); err != nil {
+				return err
+			}
+		}
 		delta, err := b.runEditDelta(ctx, req, plan, handle, &report, &cloneProjection)
 		if err != nil {
 			return err
@@ -555,7 +573,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		}
 		enrichTx, enrichIO, enrichStarted := store_sqlite.WriteTransactionsBegun(), editDeltaProcessIO(), time.Now()
 		enrichWrites := handle.WriteMark()
-		enrichCPU, enrichStore := processCPUTime(), b.storeWaitMark()
+		enrichCPU, enrichStore := platform.MarkProcessCPU(), b.storeWaitMark()
 		b.runEnrichment(ctx, req, handle, &report)
 		enrichStageMs := float64(time.Since(enrichStarted).Microseconds()) / 1000
 		if err := ctx.Err(); err != nil {
@@ -592,7 +610,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				// the provider's lines); the rest of ms settles and claims
 				// the stage's rows.
 				zap.Float64("stage_ms", enrichStageMs),
-				zap.Float64("cpu_ms", float64((processCPUTime()-enrichCPU).Microseconds())/1000),
+				processCPUField("cpu_ms", enrichCPU, platform.MarkProcessCPU()),
 				zap.Any("store_io", storeWaitMillis(b.storeWaitMark().Split(enrichStore))),
 				zap.Int64("major_faults", editDeltaProcessIO().since(enrichIO).majorFaults),
 				zap.Inline(patchWriteLog{split: handle.WriteMark().Since(enrichWrites)}),
@@ -613,6 +631,9 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		}
 		report.Work.mark("separate_masks_producers")
 		if req.PrePublish != nil {
+			if req.contentProof.active() && !req.contentProof.isUnbounded() {
+				defer pauseTreeMoveAbort(ctx)()
+			}
 			if err := b.measurePrepublish(&report, func() error {
 				return req.PrePublish(req.contentProof.readSet(ctx, plan.indexed, plan.deleted), generationID)
 			}); err != nil {
@@ -651,6 +672,8 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		published = true
 		return nil
 	}()
+	// Refused or torn, the build must not start over while a mutation waits.
+	_ = holdByteMutation(ctx, false)
 	report.Work.finish(b.Store, generationID, &report)
 	report.Duration = time.Since(started)
 	return generationID, report, buildErr
@@ -734,7 +757,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		}
 		return b.Store.ReaderWaitMark()
 	}
-	cpuLast, storeLast := processCPUTime(), storeMark()
+	cpuLast, storeLast := platform.MarkProcessCPU(), storeMark()
 	out.PhaseWALBytes = make(map[string]int64)
 	out.PhaseWALReset = make(map[string]bool)
 	out.PhaseMainBytes = make(map[string]int64)
@@ -755,8 +778,10 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		now := editDeltaProcessIO()
 		out.PhaseFaults[name] += now.since(ioLast).majorFaults
 		ioLast = now
-		cpuNow, storeNow := processCPUTime(), storeMark()
-		out.PhaseCPU[name] += cpuNow - cpuLast
+		cpuNow, storeNow := platform.MarkProcessCPU(), storeMark()
+		if used, ok := cpuNow.Since(cpuLast); ok {
+			out.PhaseCPU[name] += used
+		}
 		split := storeNow.Split(storeLast)
 		out.PhaseReaderWait[name] += split.Gate + split.ReadPool
 		acc := out.PhaseStoreWaits[name]
@@ -977,10 +1002,11 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	if key, ok := editDeltaBaseCacheKey(keyBase, b.Store); ok {
 		installEditDeltaProvides(idx, cacheBase, key, append(append([]string(nil), plan.indexed...), plan.deleted...))
 	}
+	var goOwnership *editDeltaGoOwnership
 	// The stack's Go file inventory behind package ownership, kept the same
 	// way (edit_delta_go_ownership.go); read before the delta writes.
 	if key, ok := editDeltaContractCacheKey(keyBase, b.Store, req.RepoPrefix, "", ""); ok {
-		if primeEditDeltaGoOwnership(idx, key, append(append([]string(nil), plan.indexed...), plan.deleted...)) != nil {
+		if goOwnership = primeEditDeltaGoOwnership(idx, key, append(append([]string(nil), plan.indexed...), plan.deleted...)); goOwnership != nil {
 			lap("go_ownership_inventory")
 		}
 	}
@@ -999,14 +1025,14 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	// content hash among them), which an inert save leaves unwritten.
 	// The resolver catch-up is the engine's largest phase with no log of its
 	// own; the delta times it and counts the pages it brings in.
-	idx.incrementalResolveFilesHook = func(frontier []string) []string {
+	idx.incrementalResolveFilesHook = func(frontier []string) *resolver.ResolveStats {
 		started, io := time.Now(), editDeltaProcessIO()
 		stats := idx.resolver.ResolveFilesAndIncoming(frontier)
 		used := editDeltaProcessIO().since(io)
 		out.ResolveFrontier += len(frontier)
 		out.ResolveDuration += time.Since(started)
 		out.ResolveFaults += used.majorFaults
-		return stats.DroppedFiles
+		return stats
 	}
 	// Each engine pass is split into the stages the engine announces
 	// (observeIncrementalCatchup): the reconcile before the resolver, then
@@ -1118,17 +1144,23 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		lap("shared_rows_plan")
 		passPrefix = "dependents"
 	}
-	dependents, walked, err := b.editDeltaDependents(ctx, req, plan, dw)
+	dependents, err := b.editDeltaDependents(ctx, req, plan, dw, func(dir string) []string {
+		return goPackageFilesOf(goOwnership, idx, dir)
+	})
 	if err != nil {
 		return nil, err
 	}
-	out.DependentsWalked = walked
+	out.DependentsWalked = dependents.walked
+	out.ImportersRead = dependents.importersRead
+	out.DependentsTruncated = dependents.truncated
+	report.DependentsCut = dependents.incomplete
 	lap("dependents_plan")
-	if len(dependents) > 0 {
-		if err := rederive("dependent", dependents); err != nil {
+	if len(dependents.files) > 0 {
+		if err := rederive("dependent", dependents.files); err != nil {
 			return nil, err
 		}
-		out.Dependents = dependents
+		out.Dependents = dependents.files
+		report.ClosureDependentPaths = dependents.files
 		endPass("")
 	}
 	idx.incrementalCatchupHook = nil
@@ -1353,6 +1385,8 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			zap.Any("layer_rows_by_read", out.LayerRowsByRead),
 			zap.Int("below_rows_served", out.BelowRowsServed),
 			zap.Strings("dependents", out.Dependents),
+			zap.Int("importers_read", out.ImportersRead),
+			zap.Bool("dependents_truncated", out.DependentsTruncated),
 			zap.Int("resolve_frontier", out.ResolveFrontier),
 			zap.Float64("resolve_ms", float64(out.ResolveDuration.Microseconds())/1000),
 			zap.Int64("resolve_major_faults", out.ResolveFaults),
@@ -1360,7 +1394,6 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			zap.Bool("contract_registry_cached", out.ContractRegistryCached),
 			zap.Bool("base_projection_cache", baseCache != nil && baseCache.MaxBytes() > 0),
 			zap.Any("phase_major_faults", out.PhaseFaults),
-			zap.Any("phase_cpu_ms", editDeltaPhaseMillis(out.PhaseCPU)),
 			zap.Any("phase_reader_wait_ms", editDeltaPhaseMillis(out.PhaseReaderWait)),
 			zap.Any("phase_store_waits", editDeltaPhaseStoreWaits(out.PhaseStoreWaits)),
 			zap.Any("phase_sched_wait_ms", editDeltaPhaseMillis(out.PhaseSchedWait)),
@@ -1376,6 +1409,9 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			// file's rows sit beside every generation's copy of them, so the
 			// delta's writes and evictions grow with it until a fold.
 			zap.Int("chain_depth", len(dw.StackShape())-1),
+		}
+		if len(out.PhaseCPU) > 0 {
+			fields = append(fields, zap.Any("phase_cpu_ms", editDeltaPhaseMillis(out.PhaseCPU)))
 		}
 		if idx.contractRegistryLoadPhases != nil {
 			fields = append(fields, zap.Any("contract_registry_phases", idx.contractRegistryLoadPhases))

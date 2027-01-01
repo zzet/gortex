@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 
@@ -14,16 +15,23 @@ import (
 // state variables, and struct / enum definitions. Imports resolve
 // to file paths (`./X.sol`) or named symbols
 // (`import {IERC20} from "./IERC20.sol"`).
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	solContractRe = regexp.MustCompile(`(?m)^\s*(abstract\s+contract|contract|library|interface)\s+(\w+)`)
-	solFuncRe     = regexp.MustCompile(`(?m)^\s*function\s+(\w+)\s*\(`)
-	solModifierRe = regexp.MustCompile(`(?m)^\s*modifier\s+(\w+)\s*\(?`)
-	solEventRe    = regexp.MustCompile(`(?m)^\s*event\s+(\w+)\s*\(`)
-	solStructRe   = regexp.MustCompile(`(?m)^\s*struct\s+(\w+)\s*\{`)
-	solEnumRe     = regexp.MustCompile(`(?m)^\s*enum\s+(\w+)\s*\{`)
-	solImportRe   = regexp.MustCompile(`(?m)^\s*import\s+(?:\{[^}]*\}\s+from\s+)?["']([^"']+)["']`)
+	solContractRe = regexp.MustCompile(`(?m)^[ \t]*(abstract\s+contract|contract|library|interface)\s+(\w+)`)
+	solFuncRe     = regexp.MustCompile(`(?m)^[ \t]*function\s+(\w+)\s*\(`)
+	solModifierRe = regexp.MustCompile(`(?m)^[ \t]*modifier\s+(\w+)\s*\(?`)
+	solEventRe    = regexp.MustCompile(`(?m)^[ \t]*event\s+(\w+)\s*\(`)
+	solStructRe   = regexp.MustCompile(`(?m)^[ \t]*struct\s+(\w+)\s*\{`)
+	solEnumRe     = regexp.MustCompile(`(?m)^[ \t]*enum\s+(\w+)\s*\{`)
+	solImportRe   = regexp.MustCompile(`(?m)^[ \t]*import\s+(?:\{[^}]*\}\s+from\s+)?["']([^"']+)["']`)
 	solVarRe      = regexp.MustCompile(`(?m)^\s+(?:public|private|internal|external)?\s*(\w+(?:\[\])?)\s+(?:public\s+|private\s+|internal\s+|constant\s+|immutable\s+)*(\w+)\s*(?:=|;)`)
 	solCallRe     = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*\(`)
+
+	// Sized types: int, uint and bytes, with or without a width. A name that
+	// only starts like one, such as interestRate, is an ordinary identifier.
+	solSizedTypeRe = regexp.MustCompile(`^(u?int|bytes)[0-9]*$`)
 )
 
 // SolidityExtractor extracts Solidity source using regex.
@@ -127,9 +135,13 @@ func (e *SolidityExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 	}
 
 	funcRanges := buildFuncRanges(result)
+	code := solBlankComments(src)
 	for _, m := range solCallRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
 		if isSolidityKeyword(name) || isSolidityType(strings.ToLower(name)) {
+			continue
+		}
+		if (name == "Error" || name == "Panic") && isSolidityCatchClause(code[:m[0]]) {
 			continue
 		}
 		line := lineAt(src, m[0])
@@ -146,6 +158,33 @@ func (e *SolidityExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 	return result, nil
 }
 
+// isSolidityCatchClause reports whether the name that follows before is the one
+// of a `catch Error(...)` or `catch Panic(...)` clause. It names the built-in
+// error the clause handles. Elsewhere, as in `emit Error(reason)`, it can be a
+// call, so neither word is a keyword. before must have its comments blanked.
+func isSolidityCatchClause(before []byte) bool {
+	return bytes.HasSuffix(bytes.TrimRight(before, " \t\r\n"), []byte("catch"))
+}
+
+// solBlankComments returns a copy of src with every comment replaced by
+// spaces, so offsets stay. A `//` or `/*` inside a string opens no comment.
+func solBlankComments(src []byte) []byte {
+	out := bytes.Clone(src)
+	for i := 0; i < len(src); {
+		switch {
+		case src[i] == '"' || src[i] == '\'':
+			i = skipCppQuoted(src, i, src[i])
+		case src[i] == '/' && i+1 < len(src) && (src[i+1] == '/' || src[i+1] == '*'):
+			for end := skipCppComment(src, i); i < end; i++ {
+				out[i] = ' '
+			}
+		default:
+			i++
+		}
+	}
+	return out
+}
+
 func isSolidityKeyword(s string) bool {
 	switch s {
 	case "if", "else", "for", "while", "do", "break", "continue", "return",
@@ -153,22 +192,19 @@ func isSolidityKeyword(s string) bool {
 		"library", "interface", "abstract", "pragma", "import", "using",
 		"new", "delete", "emit", "payable", "view", "pure", "public",
 		"private", "internal", "external", "memory", "storage", "calldata",
-		"require", "assert", "revert", "assembly", "true", "false", "null":
+		"require", "assert", "revert", "assembly", "true", "false", "null",
+		"returns", "override", "catch", "type":
 		return true
 	}
 	return false
 }
 
 func isSolidityType(s string) bool {
-	if strings.HasPrefix(s, "uint") || strings.HasPrefix(s, "int") ||
-		strings.HasPrefix(s, "bytes") {
-		return true
-	}
 	switch s {
-	case "address", "bool", "string", "bytes", "byte", "mapping":
+	case "address", "bool", "string", "byte", "mapping":
 		return true
 	}
-	return false
+	return solSizedTypeRe.MatchString(s)
 }
 
 var _ parser.Extractor = (*SolidityExtractor)(nil)

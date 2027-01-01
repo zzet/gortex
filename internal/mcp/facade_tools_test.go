@@ -29,7 +29,7 @@ func TestFacadeRegistryCoversRegisteredLegacyCatalog(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	var missing []string
 	for _, descriptor := range srv.ToolDescriptors() {
-		if isFacadeToolName(descriptor.Name) {
+		if isDedicatedFacadeTool(descriptor.Name) {
 			continue
 		}
 		if len(srv.facades.byLegacy[descriptor.Name]) == 0 {
@@ -37,7 +37,8 @@ func TestFacadeRegistryCoversRegisteredLegacyCatalog(t *testing.T) {
 		}
 	}
 	require.Empty(t, missing, "every registered legacy tool must map into facade-v1")
-	require.Len(t, srv.facades.byLegacy, 181, "facade-v1 migration table must cover the full legacy catalog")
+	// The migration table also covers optional handlers absent from this server.
+	require.Len(t, srv.facades.byLegacy, 182, "facade-v1 migration table must cover the full legacy catalog")
 	require.Len(t, facadeToolNames(), 21)
 	for _, name := range facadeToolNames() {
 		if name == "capabilities" {
@@ -819,6 +820,35 @@ func TestFacadeDispatchNormalizesTargetAndEditAliases(t *testing.T) {
 	editResult, err = srv.handleFacade(context.Background(), "edit", inferredEdit)
 	require.NoError(t, err)
 	require.Equal(t, "internal/mcp/server.go::Server.addTool", unmarshalResult(t, editResult)["id"])
+}
+
+func TestFacadeChangeImpactPreservesCommasInSymbolIDs(t *testing.T) {
+	target := newTestNode("repo/two,defs.go::Target", "Target", graph.KindFunction, "repo/two,defs.go", 1)
+	caller := newTestNode("repo/call,site.go::Caller", "Caller", graph.KindFunction, "repo/call,site.go", 1)
+	other := newTestNode("repo/other.go::Other", "Other", graph.KindFunction, "repo/other.go", 1)
+	second := newTestNode("repo/use.go::Use", "Use", graph.KindFunction, "repo/use.go", 1)
+	g := graph.New()
+	g.AddBatch([]*graph.Node{target, caller, other, second}, []*graph.Edge{
+		{From: caller.ID, To: target.ID, Kind: graph.EdgeCalls, Confidence: 1},
+		{From: second.ID, To: other.ID, Kind: graph.EdgeCalls, Confidence: 1},
+	})
+	srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil)
+	callers := func(selector map[string]any) []string {
+		t.Helper()
+		res, err := srv.handleFacade(t.Context(), "change", makeReq("change", map[string]any{
+			"operation": "impact", "target": selector, "output": map[string]any{"format": "json"},
+		}))
+		require.NoError(t, err)
+		body := unmarshalResult(t, res)
+		require.Equal(t, true, body["complete"], "%v", body)
+		var ids []string
+		for _, row := range body["by_depth"].(map[string]any)["1"].([]any) {
+			ids = append(ids, row.(map[string]any)["id"].(string))
+		}
+		return ids
+	}
+	require.Equal(t, []string{caller.ID}, callers(map[string]any{"symbol": target.ID}))
+	require.ElementsMatch(t, []string{caller.ID, second.ID}, callers(map[string]any{"symbols": []any{target.ID, other.ID}}))
 }
 
 func TestFacadeOperationAliasesMatchLegacyContracts(t *testing.T) {
@@ -1723,7 +1753,7 @@ func TestFacadeSchemasEnumerateOnlyAvailableOperations(t *testing.T) {
 	), capture)
 	spec, ok := srv.capabilityOperation("read", "symbols")
 	require.True(t, ok)
-	capability := srv.facadeCapability(spec, true)
+	capability := srv.facadeCapability(spec, "schema")
 	schema := capability["input_schema"].(map[string]any)
 	properties := schema["properties"].(map[string]any)
 	exactOperation := properties["operation"].(map[string]any)

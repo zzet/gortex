@@ -1,0 +1,30 @@
+name: Cancel runs of closed pull requests
+
+# Nobody needs the checks of a pull request that is merged or closed, but
+# GitHub runs them to the end. Each job here enters the concurrency group of
+# one workflow, which cancels that workflow's run for the pull request.
+#
+# pull_request_target covers pull requests from forks too, whose own runs may
+# wait for an approval. The jobs get no token permissions and read nothing
+# from the pull request but its number.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        # The group of every workflow that runs for pull requests, without the
+        # number. A test in scripts/ci-result compares this list with them.
+        group: [CI, security, perf, homebrew-cask, init-smoke, install-script, Skill drift]
+    concurrency:
+      group: ${{ matrix.group }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - run: echo "Entering the group has cancelled the unfinished run."

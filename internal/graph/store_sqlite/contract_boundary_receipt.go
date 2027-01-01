@@ -19,6 +19,13 @@ const contractBoundaryReceiptColumns = `repo_prefix,checkout_id,file_path,versio
 const contractBoundaryPayloadLimit = 8 << 20
 const contractBoundaryKeyLimit = 4096
 
+// contractBoundaryStagedKeyLimit bounds the keys of one file while a receipt is
+// staged. The keys of the accepted receipt stay until the next one is accepted,
+// and so do those of saves that were overtaken before that. One new line can
+// change half of the keys of a file, because names inside an object have their
+// line in the ID.
+const contractBoundaryStagedKeyLimit = 4 * contractBoundaryKeyLimit
+
 func normalizeContractBoundaryReceipt(row graph.ContractBoundaryReceipt) (graph.ContractBoundaryReceipt, error) {
 	if row.FilePath == "" || row.Version == "" || row.Fingerprint == "" || row.SourceFingerprint == "" {
 		return row, fmt.Errorf("%w: incomplete contract boundary receipt", ErrCatalogInvalidValue)
@@ -309,6 +316,50 @@ func (s *Store) SetContractBoundaryReceiptsContext(ctx context.Context, rows []g
 	return s.contractBoundaryWriteTx(ctx, rows, nil, contractCoreWindowOpened, func(tx *sql.Tx) error { return s.setContractBoundaryReceiptsTx(ctx, tx, rows) })
 }
 
+// contractBoundaryKey is one row of a file in the key table.
+type contractBoundaryKey struct{ kind, key string }
+
+// dropStaleContractBoundaryKeysTx deletes the file's stored keys that the
+// accepted row no longer names, and reports which of the named ones are stored
+// already. The table is ordered by key, so the keys of one file are spread over
+// many pages, and writing all of them back would write those pages again for a
+// save that changed none of them.
+func (s *Store) dropStaleContractBoundaryKeysTx(ctx context.Context, tx *sql.Tx, row graph.ContractBoundaryReceipt) (map[contractBoundaryKey]bool, error) {
+	stored := make(map[contractBoundaryKey]bool, len(row.LookupKeys)+len(row.ProducedKeys))
+	for _, key := range row.LookupKeys {
+		stored[contractBoundaryKey{"lookup", key}] = false
+	}
+	for _, key := range row.ProducedKeys {
+		stored[contractBoundaryKey{"produced", key}] = false
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT key_kind,lookup_key FROM generation_contract_boundary_keys WHERE view_gen=? AND repo_prefix=? AND checkout_id=? AND file_path=?`, s.viewGen, row.RepoPrefix, row.CheckoutID, row.FilePath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var stale []contractBoundaryKey
+	for rows.Next() {
+		var k contractBoundaryKey
+		if err := rows.Scan(&k.kind, &k.key); err != nil {
+			return nil, err
+		}
+		if _, named := stored[k]; named {
+			stored[k] = true
+		} else {
+			stale = append(stale, k)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	for _, k := range stale {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM generation_contract_boundary_keys WHERE view_gen=? AND key_kind=? AND lookup_key=? AND repo_prefix=? AND checkout_id=? AND file_path=?`, s.viewGen, k.kind, k.key, row.RepoPrefix, row.CheckoutID, row.FilePath); err != nil {
+			return nil, err
+		}
+	}
+	return stored, nil
+}
+
 func (s *Store) setContractBoundaryReceiptsTx(ctx context.Context, tx *sql.Tx, rows []graph.ContractBoundaryReceipt) error {
 	if len(rows) > contractWorkReadLimit {
 		return ErrContractBoundaryReceiptLimit
@@ -330,7 +381,10 @@ func (s *Store) setContractBoundaryReceiptsTx(ctx context.Context, tx *sql.Tx, r
 			return err
 		}
 		row.Previous = nil
+		sameVersion := false
 		if err == nil {
+			// A pending receipt shares the key table with its predecessor.
+			sameVersion = old.Version == row.Version && (old.Previous == nil || old.Previous.Version == row.Version)
 			if old.Accepted {
 				old.Previous = nil
 				row.Previous = &old
@@ -338,9 +392,14 @@ func (s *Store) setContractBoundaryReceiptsTx(ctx context.Context, tx *sql.Tx, r
 				row.Previous = old.Previous
 			}
 		}
+		var stored map[contractBoundaryKey]bool
 		if row.Accepted {
 			row.Previous = nil
-			if _, err := tx.ExecContext(ctx, `DELETE FROM generation_contract_boundary_keys WHERE view_gen=? AND repo_prefix=? AND checkout_id=? AND file_path=?`, s.viewGen, row.RepoPrefix, row.CheckoutID, row.FilePath); err != nil {
+			if sameVersion {
+				if stored, err = s.dropStaleContractBoundaryKeysTx(ctx, tx, row); err != nil {
+					return err
+				}
+			} else if _, err := tx.ExecContext(ctx, `DELETE FROM generation_contract_boundary_keys WHERE view_gen=? AND repo_prefix=? AND checkout_id=? AND file_path=?`, s.viewGen, row.RepoPrefix, row.CheckoutID, row.FilePath); err != nil {
 				return err
 			}
 		}
@@ -359,6 +418,9 @@ func (s *Store) setContractBoundaryReceiptsTx(ctx context.Context, tx *sql.Tx, r
 			keys []string
 		}{{"lookup", row.LookupKeys}, {"produced", row.ProducedKeys}} {
 			for _, k := range group.keys {
+				if stored[contractBoundaryKey{group.kind, k}] {
+					continue
+				}
 				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO generation_contract_boundary_keys(view_gen,key_kind,lookup_key,repo_prefix,checkout_id,file_path) VALUES(?,?,?,?,?,?)`, s.viewGen, group.kind, k, row.RepoPrefix, row.CheckoutID, row.FilePath); err != nil {
 					return err
 				}
@@ -370,10 +432,9 @@ func (s *Store) setContractBoundaryReceiptsTx(ctx context.Context, tx *sql.Tx, r
 		if err := tx.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(length(lookup_key)+length(repo_prefix)+length(checkout_id)+length(file_path)),0),coalesce(sum(CASE WHEN key_kind='lookup' AND lookup_key=? THEN 1 ELSE 0 END),0) FROM generation_contract_boundary_keys WHERE view_gen=? AND repo_prefix=? AND checkout_id=? AND file_path=?`, graph.ContractBoundaryUnknownMembershipKey, s.viewGen, row.RepoPrefix, row.CheckoutID, row.FilePath).Scan(&keyCount, &keyBytes, &unknownMetadata); err != nil {
 			return err
 		}
-		// Keep all prior memberships while a normal 4096-key row crosses an
-		// opaque source witness. One reserved lookup metadata row can make the
-		// physical pending union 4097; ordinary keys and byte caps do not grow.
-		if unknownMetadata > 1 || keyCount-unknownMetadata > contractBoundaryKeyLimit || keyCount > contractBoundaryKeyLimit+1 || keyBytes > 4*contractBoundaryPayloadLimit {
+		// The one reserved lookup metadata row of an opaque source witness takes no
+		// place of an ordinary key.
+		if unknownMetadata > 1 || keyCount-unknownMetadata > contractBoundaryStagedKeyLimit || keyBytes > 4*contractBoundaryPayloadLimit {
 			return ErrContractBoundaryReceiptLimit
 		}
 	}

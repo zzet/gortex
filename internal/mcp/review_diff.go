@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/review"
+	"github.com/zzet/gortex/internal/secretredact"
 )
 
 // Package-level ceilings (vars rather than consts so unit tests can exercise
@@ -552,6 +553,7 @@ type collectedBatchMatch struct {
 }
 
 type reviewBatchRunner struct {
+	server       *Server
 	detectors    []string
 	detLangs     map[string]map[string]bool
 	keyPrefix    string
@@ -565,8 +567,9 @@ type reviewBatchRunner struct {
 	fileStates   []reviewFileState
 }
 
-func newReviewBatchRunner(detectors []string, detLangs map[string]map[string]bool, keyPrefix string, fileStates []reviewFileState) *reviewBatchRunner {
+func newReviewBatchRunner(s *Server, detectors []string, detLangs map[string]map[string]bool, keyPrefix string, fileStates []reviewFileState) *reviewBatchRunner {
 	return &reviewBatchRunner{
+		server:       s,
 		detectors:    detectors,
 		detLangs:     detLangs,
 		keyPrefix:    keyPrefix,
@@ -587,6 +590,7 @@ func (r *reviewBatchRunner) add(ctx context.Context, target astquery.Target, met
 	key := fmt.Sprintf("%s%d", r.keyPrefix, r.nextIdx)
 	r.nextIdx++
 	target.GraphPath = key
+	target.RelPath = meta.relPath
 	r.metas[key] = meta
 	r.targets = append(r.targets, target)
 	r.batchBytes += sz
@@ -605,6 +609,7 @@ func (r *reviewBatchRunner) flush(ctx context.Context) error {
 		Limit:        reviewDetectorMatchLimit,
 		ExcludeTests: true,
 	})
+	r.withholdMatchText(batchTargets, bundleResults)
 	// Immediately release Target.Source references so GC reclaims memory before
 	// the next chunked batch.
 	batchKeys := make([]string, len(batchTargets))
@@ -672,6 +677,34 @@ func (r *reviewBatchRunner) flush(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// withholdMatchText withholds the text of a match, which becomes the message of
+// a finding, when it overlaps a line read_file changes. The text can be cut, so
+// the lines of the file decide.
+func (r *reviewBatchRunner) withholdMatchText(targets []astquery.Target, results []astquery.DetectorResult) {
+	sources := make(map[string]astquery.Target, len(targets))
+	for _, t := range targets {
+		sources[t.GraphPath] = t
+	}
+	redactions := map[string]fileRedaction{}
+	for _, dr := range results {
+		if dr.Err != nil {
+			continue
+		}
+		for i := range dr.Result.Matches {
+			m := &dr.Result.Matches[i]
+			fr, ok := redactions[m.File]
+			if !ok {
+				t := sources[m.File]
+				fr = r.server.computeFileRedaction(t.Language, t.RelPath, t.Source)
+				redactions[m.File] = fr
+			}
+			if redactedASTSpan(fr, fr.sourceHash, m.Line, m.EndLine) {
+				m.Text = secretredact.Placeholder
+			}
+		}
+	}
 }
 
 func reviewDetectorCatalog() (names []string, reviewLangs map[string]bool, detLangs map[string]map[string]bool) {
@@ -767,10 +800,18 @@ func (s *Server) prepareReviewChangeset(ctx context.Context, req mcp.CallToolReq
 	if err != nil {
 		return nil, err
 	}
+	var prep *preparedChangeset
+	diffRoot := opts.repoRoot
 	if opts.diffProvided {
-		return s.preparePastedDiffChangeset(ctx, opts, repoAllowed, diskReadAllowed)
+		diffRoot = ""
+		prep, err = s.preparePastedDiffChangeset(ctx, opts, repoAllowed, diskReadAllowed)
+	} else {
+		prep, err = s.prepareOnDiskChangeset(ctx, opts, repoAllowed, diskReadAllowed)
 	}
-	return s.prepareOnDiskChangeset(ctx, opts, repoAllowed, diskReadAllowed)
+	if err == nil && prep.changeView != nil {
+		prep.changeView.PackView = s.packViewFor(ctx, diffRoot, prep.rawDiff, prep.changeView)
+	}
+	return prep, err
 }
 
 func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangesetOpts, repoAllowed, diskReadAllowed bool) (*preparedChangeset, error) {
@@ -894,7 +935,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	}
 
 	fileStates := make([]reviewFileState, len(parsed))
-	runner := newReviewBatchRunner(detectorNames, detLangs, "\x00t:", fileStates)
+	runner := newReviewBatchRunner(s, detectorNames, detLangs, "\x00t:", fileStates)
 
 	// Deduplicate on-disk rulepack candidates by clean NewPath (first entry wins
 	// for identical path, while rename a.go -> b.go + added a.go keep distinct
@@ -936,7 +977,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 
 		eligible := !f.UnsafeNewPath &&
 			(len(f.Hunks) > 0 || f.Kind == analysis.FileAdded) &&
-			!astquery.IsTestPath(fs.absPath) &&
+			!astquery.IsTestPath(f.NewPath) &&
 			reviewLangs[fs.lang] &&
 			!seenRulepackPath[f.NewPath]
 		if eligible {
@@ -1214,7 +1255,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	detectorNames, reviewLangs, detLangs := reviewDetectorCatalog()
 	indexedCache := make(map[string]bool)
 	fileStates := make([]reviewFileState, len(parsed))
-	pass1 := newReviewBatchRunner(detectorNames, detLangs, "\x00t:", fileStates)
+	pass1 := newReviewBatchRunner(s, detectorNames, detLangs, "\x00t:", fileStates)
 
 	var matchSpans []analysis.MatchSpan
 	// Tier 2 spans wait for Step C, which joins them to graph symbols only
@@ -1311,7 +1352,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 				}
 			}
 			fs.absPath = syntheticAbsPath(opts.repoRoot, f.NewPath, f.UnsafeNewPath)
-			prelimRulepack := (len(f.Hunks) > 0) && !astquery.IsTestPath(fs.absPath) && reviewLangs[fs.lang]
+			prelimRulepack := (len(f.Hunks) > 0) && !astquery.IsTestPath(f.NewPath) && reviewLangs[fs.lang]
 			if !prelimRulepack && opts.needImpact {
 				if !pkNew {
 					if l, _ := ensureNonRulepackIndexed(f.NewPath, f.UnsafeNewPath); l != "" && fs.lang == "" {
@@ -1330,7 +1371,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 			fs.absPath = syntheticAbsPath(opts.repoRoot, f.NewPath, f.UnsafeNewPath)
 		}
 		fs.rulepackEligible = (len(f.Hunks) > 0 || f.Kind == analysis.FileAdded) &&
-			!astquery.IsTestPath(fs.absPath) &&
+			!astquery.IsTestPath(f.NewPath) &&
 			reviewLangs[fs.lang]
 
 		// Zero-hunk entries handled before anchor checks.
@@ -1640,7 +1681,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 
 	// Process Pass-1 parse errors across ALL tiers and queue Tier 3 Pass 2
 	// in deterministic key order.
-	pass2 := newReviewBatchRunner(detectorNames, detLangs, "\x00t2:", fileStates)
+	pass2 := newReviewBatchRunner(s, detectorNames, detLangs, "\x00t2:", fileStates)
 	parseErrKeys := make([]string, 0, len(pass1.parseErrKeys))
 	for pk := range pass1.parseErrKeys {
 		parseErrKeys = append(parseErrKeys, pk)
@@ -2658,11 +2699,11 @@ func (s *Server) collectReviewRulepackTargets(
 			continue
 		}
 		abs, err := s.resolveNodePath(ctx, fileNode)
-		if err != nil || astquery.IsTestPath(abs) {
+		if err != nil {
 			continue
 		}
 		root, rel, ok := s.reviewCheckoutRelPath(ctx, fileNode, abs)
-		if !ok {
+		if !ok || astquery.IsTestPath(rel) {
 			continue
 		}
 		conf := confineFor(root)
@@ -2675,10 +2716,10 @@ func (s *Server) collectReviewRulepackTargets(
 		}
 		group := make([]astquery.Target, 0, 2)
 		if wantBase {
-			group = append(group, astquery.Target{AbsPath: abs, GraphPath: fileNode.FilePath, Language: lang, Source: data})
+			group = append(group, astquery.Target{AbsPath: abs, RelPath: rel, GraphPath: fileNode.FilePath, Language: lang, Source: data})
 		}
 		if wantTSX {
-			group = append(group, astquery.Target{AbsPath: abs, GraphPath: fileNode.FilePath, Language: "tsx", Source: data})
+			group = append(group, astquery.Target{AbsPath: abs, RelPath: rel, GraphPath: fileNode.FilePath, Language: "tsx", Source: data})
 		}
 		if err := emit(group, len(data)); err != nil {
 			return err

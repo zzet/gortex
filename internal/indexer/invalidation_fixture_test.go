@@ -381,7 +381,7 @@ func (r *invalidationRun) invalidationGenerationRowsAt(id int64, rel string) map
 	out := map[string]int{}
 	for table, query := range map[string]string{
 		"nodes":             `SELECT COUNT(*) FROM nodes WHERE view_gen = ? AND file_path = ?`,
-		"edges":             `SELECT COUNT(*) FROM edges WHERE view_gen = ? AND file_path = ?`,
+		"edges":             `SELECT COUNT(*) FROM edges_text WHERE view_gen = ? AND file_path = ?`,
 		"files":             `SELECT COUNT(*) FROM files WHERE view_gen = ? AND file_path = ?`,
 		"content_fts_rowid": `SELECT COUNT(*) FROM content_fts_rowid WHERE view_gen = ? AND file_path = ?`,
 		"symbol_fts_rowid": `SELECT COUNT(*) FROM symbol_fts_rowid AS s JOIN nodes AS n

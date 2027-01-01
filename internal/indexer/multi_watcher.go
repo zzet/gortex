@@ -176,6 +176,9 @@ type MultiWatcher struct {
 	// readingAhead is the read of the resolver inputs Start launches.
 	readingAhead sync.WaitGroup
 
+	// catchingUp is the pass CatchUpStartedWatchers launches.
+	catchingUp sync.WaitGroup
+
 	// onWatcherCreated is an optional test hook invoked in createWatcher before
 	// Start runs. Nil in production.
 	onWatcherCreated func(prefix string, w *Watcher)
@@ -295,6 +298,9 @@ func (mw *MultiWatcher) createWatcher(prefix string, cfg config.WatchConfig) err
 	w.batchReindex = func(paths []string) (*IndexResult, error) {
 		return mw.multi.IncrementalReindexRepo(prefix, paths)
 	}
+	w.treeReindex = func(stop context.Context) (*IndexResult, error) {
+		return mw.multi.reconcileRepo(prefix, nil, nil, stop)
+	}
 	w.discoverReindex = func(paths []string) (*IndexResult, error) {
 		return mw.multi.incrementalDiscoverRepo(prefix, paths)
 	}
@@ -310,8 +316,13 @@ func (mw *MultiWatcher) configureGitWatcher(prefix string, gw *GitWatcher) {
 	gw.currentIndexer = func() *Indexer {
 		return mw.multi.GetIndexer(prefix)
 	}
+	var stop context.Context
+	if w := mw.watchers[prefix]; w != nil {
+		stop = w.stopCtx
+	}
+	gw.stop = stop
 	gw.batchReindex = func(paths []string) (*IndexResult, error) {
-		return mw.multi.IncrementalReindexRepo(prefix, paths)
+		return mw.multi.reconcileRepo(prefix, paths, nil, stop)
 	}
 }
 
@@ -764,6 +775,45 @@ func (mw *MultiWatcher) Start() error {
 	return nil
 }
 
+// CatchUpStartedWatchers compares every started repository with the disk once
+// more. The daemon compares its repositories long before it starts their
+// watchers, so a file saved in between reached neither (#2933). Like a watcher
+// promoted from the poller, this runs once live events are flowing. It returns
+// at once and takes one repository at a time, as the hourly reconcile does, so
+// many repositories do not all compare while the first requests come in.
+func (mw *MultiWatcher) CatchUpStartedWatchers(reason string) {
+	mw.mu.Lock()
+	defer mw.mu.Unlock()
+	if mw.stopped {
+		return
+	}
+	prefixes := make([]string, 0, len(mw.watchers))
+	for prefix := range mw.watchers {
+		if mw.started[prefix] {
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	sort.Strings(prefixes)
+	mw.catchingUp.Add(1)
+	go func() {
+		defer mw.catchingUp.Done()
+		for _, prefix := range prefixes {
+			// A repository added again while it waited has a new watcher.
+			mw.mu.Lock()
+			w, watched := mw.watchers[prefix], mw.started[prefix] && !mw.stopped
+			mw.mu.Unlock()
+			if !watched {
+				continue
+			}
+			select {
+			case <-w.triggerFullTreeReconcile(reason, true):
+			case <-mw.done:
+				return
+			}
+		}
+	}()
+}
+
 func (mw *MultiWatcher) startForwarderLocked(prefix string, w *Watcher) *watcherForwarder {
 	if w == nil || mw.stopped {
 		return nil
@@ -1064,6 +1114,7 @@ func (mw *MultiWatcher) completeStop(plan multiWatcherStopPlan) error {
 	waitTopologyDispatchDrains(plan.topologyDrains...)
 	waitWatcherForwarders(plan.forwarders...)
 	mw.readingAhead.Wait()
+	mw.catchingUp.Wait()
 
 	var firstErr error
 	for _, entry := range plan.watchers {

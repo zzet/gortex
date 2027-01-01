@@ -448,6 +448,7 @@ func (idx *Indexer) parkModuleDependents(deltas []jsModuleDelta, priorForwarders
 	if len(changed) == 0 {
 		return nil
 	}
+	batch.recordExportsChanged()
 	var aliases *tsalias.Collection
 	if needAliases {
 		aliases = idx.tsAliasCollection()
@@ -667,6 +668,13 @@ func (b *reparsePendingEnrichmentBatch) priorJSForwardersOf() map[string][]*grap
 		return nil
 	}
 	return b.priorJSForwarders
+}
+
+// recordExportsChanged is nil-safe.
+func (b *reparsePendingEnrichmentBatch) recordExportsChanged() {
+	if b != nil {
+		b.exportsChanged = true
+	}
 }
 
 // dropPriorJSForwarders releases the evicted forwarding edges once the

@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"path/filepath"
 	"slices"
@@ -503,7 +504,10 @@ func (mi *MultiIndexer) RunGlobalResolveContext(ctx context.Context) error {
 // watchers may have started. master reruns the whole-graph master resolve
 // (RunPreEnrichResolve) ahead of the cross-repo pass; the cross-repo pass
 // alone does not replace it, because its same-repo tier matches by name only.
-// Without master it reruns the whole-graph cross-repo catch-up.
+// Without master it reruns the whole-graph cross-repo catch-up. Either way the
+// derived links follow (implements, overrides, tests, capabilities and so on):
+// the startup derived them from the references that were bound by then. A write
+// the store refuses anywhere in this fails the retry.
 //
 // It holds the batch transition gate's write side and the reachability
 // topology writer for the complete pass, as EndBatch does, so every watcher,
@@ -524,19 +528,113 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	}
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
-	if !master {
-		return mi.runCrossRepoResolveContext(ctx, true)
-	}
-	// The gate's write side is held here, so the go.mod drain inside takes
-	// repository lanes only (goModGateHeld): batch admission would wait on
-	// this hold.
-	if err := mi.runPreEnrichResolve(ctx, nil, nil, goModGateHeld); err != nil {
+	refusedBefore := refusedRebinds(mi.graph)
+	if master {
+		// The gate's write side is held here, so the go.mod drain inside takes
+		// repository lanes only (goModGateHeld): batch admission would wait on
+		// this hold.
+		if err := mi.runPreEnrichResolve(ctx, nil, nil, goModGateHeld); err != nil {
+			return err
+		}
+		// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the
+		// later global pass, which a startup retry does not run.
+		mi.ReconcileContractEdges()
+	} else if err := mi.runCrossRepoResolveContext(ctx, true); err != nil {
 		return err
 	}
-	// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the
-	// later global pass, which a startup retry does not run.
-	mi.ReconcileContractEdges()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mi.runGlobalGraphPassesTopologyHeld(ctx, nil, false)
+	// Those passes do not report a refused write themselves.
+	if refusedRebinds(mi.graph) != refusedBefore {
+		return fmt.Errorf("derive links after the startup resolve: %w", resolver.ErrReindexWriteRefused)
+	}
 	return ctx.Err()
+}
+
+// refusedRebinds samples how many rebind batches the store dropped so far
+// (store_sqlite.Store.RefusedRebinds); a store without that count drops none. The
+// store counts for all its writers, so a step that compares two samples also
+// repeats or fails for a write that another one lost meanwhile.
+func refusedRebinds(g graph.Store) int64 {
+	if counter, ok := g.(interface{ RefusedRebinds() int64 }); ok {
+		return counter.RefusedRebinds()
+	}
+	return 0
+}
+
+const (
+	derivationTries       = 2
+	derivationRetryBudget = 5 * time.Second
+)
+
+func (mi *MultiIndexer) SetDerivationRetryBudgetForTest(budget time.Duration) {
+	mi.derivationBudget = budget
+}
+
+func (mi *MultiIndexer) retryBudget() time.Duration {
+	if mi.derivationBudget > 0 {
+		return mi.derivationBudget
+	}
+	return derivationRetryBudget
+}
+
+func (mi *MultiIndexer) graphWithRebindBudget(budget time.Duration) graph.Store {
+	if limiter, ok := mi.graph.(interface {
+		WithRebindWaitBudget(time.Duration) graph.Store
+	}); ok {
+		return limiter.WithRebindWaitBudget(budget)
+	}
+	return mi.graph
+}
+
+// RetryStartupDerivation derives the links of the whole graph again, without
+// resolving references. It holds the batch gate's write side meanwhile, so edits
+// wait for it, and it fails if the store refuses one of its writes, as in
+// RetryStartupResolve: keep the two in step.
+func (mi *MultiIndexer) RetryStartupDerivation(ctx context.Context) error {
+	mi.batchMutationGate.Lock()
+	held := time.Now()
+	defer func() {
+		mi.batchMutationGate.Unlock()
+		mi.logger.Info("indexer: startup derivation retry released mutation admission", zap.Duration("held", time.Since(held)))
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
+	defer finishTopologyMutation(true)
+	refusedBefore := refusedRebinds(mi.graph)
+	mi.runGlobalGraphPassesOn(ctx, mi.graphWithRebindBudget(mi.retryBudget()), nil, false)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if refusedRebinds(mi.graph) != refusedBefore {
+		return fmt.Errorf("derive links: %w", resolver.ErrReindexWriteRefused)
+	}
+	return nil
+}
+
+func (mi *MultiIndexer) repeatRefusedDerivation(ctx context.Context, derive func(graph.Store)) error {
+	g := mi.graph
+	for try := 1; ; try++ {
+		before := refusedRebinds(mi.graph)
+		started := time.Now()
+		derive(g)
+		took := time.Since(started)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if refusedRebinds(mi.graph) == before {
+			return nil
+		}
+		if try == derivationTries {
+			return fmt.Errorf("derive links: %w", resolver.ErrReindexWriteRefused)
+		}
+		mi.logger.Warn("indexer: the store refused a write of the derived links; deriving them again")
+		g = mi.graphWithRebindBudget(min(mi.retryBudget(), took))
+	}
 }
 
 // SetResolveRecoveredRepoHookForTest installs a hook on mi that fires inside
@@ -652,12 +750,13 @@ func (mi *MultiIndexer) newCrossRepoResolver() *resolver.CrossRepoResolver {
 		return nil
 	}
 	cr := resolver.NewCrossRepo(mi.graph)
+	cr.SetIncomingBacklog(&mi.incomingBacklog)
 	cr.SetLogger(mi.logger)
 	cr.SetCrossWorkspaceDepLookup(mi.crossWorkspacePassLookup())
-	modules, revision := mi.goModuleSnapshot()
-	cr.SetGoModules(modules)
-	cr.SetGoModuleReplacements(mi.trackedGoModuleReplacements())
-	cr.SetGoModuleDepRetry(&mi.goModuleRetry, revision)
+	view := mi.goModuleSnapshotView()
+	cr.SetGoModules(view.modules)
+	cr.SetGoModuleReplacements(view.replacements)
+	cr.SetGoModuleDepRetry(&mi.goModuleRetry, view.generation)
 	cr.SetNpmAliasResolver(mi.npmAliasResolver())
 	cr.SetNpmDependencyLookup(mi.npmDependencyLookup())
 	lookup, recheck := mi.npmPackageLookups()
@@ -754,14 +853,17 @@ func (mi *MultiIndexer) runCrossRepoResolveMutationFiles(resolutionFiles, materi
 }
 
 func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiers(resolutionFiles, edgeSourceFiles, definitionFiles []string) *resolver.CrossRepoStats {
-	return mi.runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles, nil)
+	return mi.runCrossRepoResolveMutation("", nil, resolutionFiles, edgeSourceFiles, definitionFiles, nil, 0)
 }
 
-func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObserved(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time)) *resolver.CrossRepoStats {
-	return mi.runCrossRepoResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles, observe, 0)
+// runCrossRepoResolveForRepo is runCrossRepoResolveFiles for the catch-up of one
+// repository's mutation. evidence is what the repository's own pass learned
+// about the references parked on the names it declares (nil without any).
+func (mi *MultiIndexer) runCrossRepoResolveForRepo(repoPrefix string, evidence *resolver.IncomingEvidence, files []string, observe func(time.Time, time.Time), maxWait time.Duration) *resolver.CrossRepoStats {
+	return mi.runCrossRepoResolveMutation(repoPrefix, evidence, files, files, files, observe, maxWait)
 }
 
-func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time), maxWait time.Duration) *resolver.CrossRepoStats {
+func (mi *MultiIndexer) runCrossRepoResolveMutation(repoPrefix string, evidence *resolver.IncomingEvidence, resolutionFiles, edgeSourceFiles, definitionFiles []string, observe func(time.Time, time.Time), maxWait time.Duration) *resolver.CrossRepoStats {
 	if len(resolutionFiles) == 0 && len(edgeSourceFiles) == 0 && len(definitionFiles) == 0 {
 		return nil
 	}
@@ -769,6 +871,7 @@ func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObservedWithTimeout(
 	if cr == nil {
 		return nil
 	}
+	cr.SetMutation(repoPrefix, evidence)
 	stats := cr.ResolveMutationFrontiersObservedWithTimeout(resolutionFiles, edgeSourceFiles, definitionFiles, observe, maxWait)
 	if maxWait > 0 && stats != nil && stats.WriteRefused {
 		return stats
@@ -783,17 +886,9 @@ func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObservedWithTimeout(
 	return stats
 }
 
-// crossWorkspaceLookup builds a resolver.CrossWorkspaceDepLookup from
-// the MultiIndexer's per-repo configs. The closure captures `mi` so a
-// post-construction config reload (`Reload` on the ConfigManager) is
-// picked up automatically — each call walks the current per-repo
-// configs and aggregates declarations whose source workspace matches.
-//
-// Why iterate per-repo: the schema places `cross_workspace_deps`
-// inside a repo's `.gortex.yaml`, keyed implicitly to that repo's
-// `workspace`. Two repos can both declare workspace = "tuck" with
-// overlapping but possibly extended dep lists; the union forms the
-// effective rule set for source workspace "tuck".
+// crossWorkspaceRuleSnapshot groups operator declarations by the source
+// workspace granted to each live repository. Repositories sharing a workspace
+// contribute the union of their rules in prefix order.
 type crossWorkspaceRuleSnapshot struct {
 	revision         uint64
 	repoCount        int
@@ -829,39 +924,31 @@ func (mi *MultiIndexer) crossWorkspaceRepoCount() int {
 }
 
 func (mi *MultiIndexer) collectCrossWorkspaceRules() (map[string][]resolver.CrossWorkspaceDepRule, int) {
-	rulesByWorkspace := make(map[string][]resolver.CrossWorkspaceDepRule)
-	mi.mu.RLock()
-	repoPrefixes := make([]string, 0, len(mi.repos))
-	roots := make(map[string]string, len(mi.repos))
-	for prefix, meta := range mi.repos {
-		repoPrefixes = append(repoPrefixes, prefix)
-		if meta != nil {
-			roots[prefix] = meta.RootPath
-		}
-	}
-	repoCount := len(mi.repos)
-	mi.mu.RUnlock()
+	repoPrefixes := mi.RepoPrefixes()
 	sort.Strings(repoPrefixes)
-	// Live prefixes already have an owner. Read overrides by that owner's
-	// root without resolving configured collisions or reading other workspaces.
-	liveSlugs := mi.liveRepoSlugs()
+
+	var liveSlugs map[string]slugPair
+	var rulesByWorkspace map[string][]resolver.CrossWorkspaceDepRule
 	for _, prefix := range repoPrefixes {
 		cfg := mi.configMgr.GetRepoConfig(prefix)
-		if cfg == nil {
-			continue
-		}
-		repoWS := liveSlugs[prefix].ws
 		for _, dep := range cfg.CrossWorkspaceDeps {
 			if dep.Workspace == "" {
 				continue
 			}
+			// Only a usable operator rule needs a source workspace. Resolve
+			// all owners together: a repo without rules can still win a claim.
+			if liveSlugs == nil {
+				liveSlugs = mi.liveRepoSlugs()
+				rulesByWorkspace = make(map[string][]resolver.CrossWorkspaceDepRule)
+			}
+			repoWS := liveSlugs[prefix].ws
 			rulesByWorkspace[repoWS] = append(rulesByWorkspace[repoWS], resolver.CrossWorkspaceDepRule{
 				Workspace: dep.Workspace,
 				Modules:   append([]string(nil), dep.Modules...),
 			})
 		}
 	}
-	return rulesByWorkspace, repoCount
+	return rulesByWorkspace, len(repoPrefixes)
 }
 
 // crossWorkspacePassLookup freezes one immutable config snapshot for an
@@ -944,7 +1031,7 @@ func (mi *MultiIndexer) resolveIncomingGoModules(repo string) error {
 }
 
 func (mi *MultiIndexer) resolveIncomingGoModulesTracked(repo string) (bool, error) {
-	if mi.graph == nil || len(mi.graph.RepoPrefixes()) < 2 || mi.trackedGoModules()[repo] == "" {
+	if mi.graph == nil || len(mi.graph.RepoPrefixes()) < 2 || !hasGoModule(mi.trackedGoModules(), repo) {
 		return false, nil
 	}
 	cr := mi.newCrossRepoResolver()
@@ -1132,7 +1219,7 @@ func (mi *MultiIndexer) postPublishGoModulesForRecovery(ctx context.Context, idx
 	if idx.deferResolve.Load() {
 		return total, nil // the batch's shared pass owns resolution
 	}
-	if mi.graph != nil && len(mi.graph.RepoPrefixes()) >= 2 && mi.trackedGoModules()[prefix] != "" {
+	if mi.graph != nil && len(mi.graph.RepoPrefixes()) >= 2 && hasGoModule(mi.trackedGoModules(), prefix) {
 		cr := mi.newCrossRepoResolver()
 		res, err := cr.ResolveGoModuleIncomingForScope(prefix)
 		total.Merge(res)

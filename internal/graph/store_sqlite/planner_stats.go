@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -25,7 +26,7 @@ const plannerStatsAnalysisLimit = 1000
 // access path or are explicitly selected with INDEXED BY; statistics do not
 // change those plans. The exceptions below participate in real planner choices:
 // node lookup/join order, edge-kind join order, and exact-site lookups where
-// edges_by_from_line must beat the from_id-leading table key.
+// edges_by_from_line_kind competes with the other keys over the source.
 //
 // Keep this list paired with the EXPLAIN plan locks in
 // planner_stats_checkpoint_test.go. A new index belongs here only when a plan
@@ -47,10 +48,10 @@ var plannerStatsIndexQuery = buildPlannerStatsIndexQuery()
 var plannerStatsIndexesOutside = map[string]string{
 	contractSeedCandidateIndexName:      "partial covering, kind IN " + contractSeedCandidateKindsSQL + ": checked seed eligibility pins this projection explicitly; generic key-list reads do not imply its candidate-kind predicate",
 	contractOwnerGenerationIndexName:    "partial, kind IN " + contractOwnerKindsSQL + ": contract ownership projection pins this index explicitly; generic key-list reads do not imply its owner-kind predicate",
-	"edges_by_file":                     "(file_path, kind): only edges_by_file_generation shares file_path, and the default model prefers the one that keys more of a statement",
-	"edges_by_file_generation":          "(file_path, view_gen): the lazy index, see edges_by_file",
-	"edges_by_from":                     "(view_gen, from_id, kind): its rivals edges_by_from_line and edges_by_from_line_kind carry the rows",
-	"edges_by_to":                       "(view_gen, to_id, kind): no other index leads with to_id",
+	edgesByFileIndexName:                "(view_gen, file_key, kind): pinGenerationKeyStats gives it a row",
+	"edges_by_from":                     "(view_gen, from_key, kind): pinGenerationKeyStats gives it a row",
+	"edges_by_from_to":                  "(view_gen, from_key, to_key): pinGenerationKeyStats gives it a row",
+	"edges_by_to":                       "(view_gen, to_key, kind): pinGenerationKeyStats gives it a row",
 	"nodes_by_qual":                     "partial, qual_name <> '': the qualified-name reads only",
 	"nodes_missing_workspace_slugs":     "partial, workspace_id = '' OR project_id = '': the slug backfill only",
 	"nodes_repo_files":                  "partial, kind = 'file': the repository file listing only",
@@ -59,8 +60,6 @@ var plannerStatsIndexesOutside = map[string]string{
 	"nodes_deadcode_eligible_workspace": "partial, external IS NOT 1: only explicitly eligible workspace dead-code reads imply this predicate and pin this key",
 	"edges_by_unresolved":               "partial, is_unresolved = 1: the resolver's unresolved scan only",
 	"edges_by_js_module":                "partial expression, non-null JS module stem: only reverse module dependency reads use this key",
-	"edges_fnvalue_prefixed":            "partial, to_id LIKE '%::unresolved::fnvalue::%': the fnvalue pass only",
-	"edges_external":                    "partial, the external-call target predicate: the external-call synthesizer only",
 }
 
 func buildPlannerStatsIndexQuery() string {
@@ -158,13 +157,9 @@ func (p plannerStatsIndexProbe) countQuery(index string) string {
 // population.
 var plannerStatsIndexProbes = map[string]plannerStatsIndexProbe{
 	// Non-partial edge indexes.
-	"edges_by_from_line":      {table: "edges"},
 	"edges_by_from_line_kind": {table: "edges"},
 	"edges_by_generation":     {table: "edges"},
 	"edges_by_kind":           {table: "edges"},
-	// The lazy (kind, view_gen) index: without its row a read by file and
-	// kind takes it over edges_by_file (planner_stats_checkpoint_test.go).
-	edgesByKindGenerationIndexName: {table: "edges"},
 	// Non-partial node indexes.
 	"nodes_by_file":       {table: "nodes"},
 	"nodes_by_generation": {table: "nodes"},
@@ -357,6 +352,9 @@ func analyzePlannerStatsIndexOnConn(ctx context.Context, conn *sql.Conn, name st
 	}
 	if _, err := conn.ExecContext(ctx, `ANALYZE `+quoteSQLiteIdentifier(name)); err != nil {
 		return removedStatRow, fmt.Errorf("analyze graph index %s: %w", name, err)
+	}
+	if err := pinGenerationKeyStats(ctx, conn); err != nil {
+		log.Printf("store_sqlite: planner stats pin failed index=%s error=%q", name, err)
 	}
 	return removedStatRow, nil
 }
@@ -582,4 +580,91 @@ func healPlannerStats(db *sql.DB) (repaired bool, reason string) {
 	}
 	log.Printf("store_sqlite: planner stats repair reason=%s elapsed=%s", reason, time.Since(started))
 	return true, reason
+}
+
+// generationKeyStats is, for each key that leads with view_gen, the statistics
+// row it is planned with until ANALYZE measures it: one generation is a large
+// share of the table. measuredKeyStat keeps it one after that. Without a row the
+// planner assumes an equality on the first column selects about ten rows, and
+// answers a lookup by file, repository or endpoint by walking the whole
+// generation on the primary key or the covering dedup key. The adjacency rows
+// price a node's edges of one kind far below all its edges, so a read naming
+// kinds seeks them.
+var generationKeyStats = []struct{ table, index, stat string }{
+	{"nodes", "nodes", "2000000 1000000 1"},
+	{"nodes", "nodes_by_name", "2000000 1000000 2 1 1 1 1 1 1"},
+	{"edges", "edges_by_from_line_kind", "2000000 1000000 50 5 4 1 1"},
+	{"edges", "edges_by_from_to", "2000000 1000000 100 2"},
+	{"edges", "edges_by_from", "2000000 1000000 100 1"},
+	{"edges", "edges_by_to", "2000000 1000000 100 1"},
+	{"edges", edgesByFileIndexName, "2000000 1000000 500 50"},
+	{"edges", edgesByKindIndexName, "2000000 1000000 50000"},
+	{"edges", edgesByGenerationIndexName, "2000000 1000000"},
+}
+
+// measuredKeyStat is the row of a key that leads with view_gen once ANALYZE has
+// measured it. ANALYZE stops counting after plannerStatsAnalysisLimit equal
+// entries, so in a larger table a generation of any size counts as about 1,000
+// rows, and walking a whole one looks cheaper than looking up endpoints in a key
+// that still has its fixed row. So no number after the first stays below the
+// fixed one, up to half of the table. The first, the number of rows, stays: the
+// growth check compares it with the table.
+func measuredKeyStat(measured, fixed string) string {
+	numbers, atLeast := strings.Fields(measured), strings.Fields(fixed)
+	if len(numbers) == 0 {
+		return measured
+	}
+	total, err := strconv.ParseInt(numbers[0], 10, 64)
+	if err != nil {
+		return measured
+	}
+	for i := 1; i < min(len(numbers), len(atLeast)); i++ {
+		n, nErr := strconv.ParseInt(numbers[i], 10, 64)
+		least, leastErr := strconv.ParseInt(atLeast[i], 10, 64)
+		if nErr != nil || leastErr != nil {
+			break
+		}
+		numbers[i] = strconv.FormatInt(max(n, min(least, total/2)), 10)
+	}
+	return strings.Join(numbers, " ")
+}
+
+type contextQuerier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// pinGenerationKeyStats writes the generationKeyStats rows that are missing,
+// corrects the measured ones of edges (measuredKeyStat), and reloads the connection's
+// statistics if it wrote any. A later ANALYZE of the same index replaces its
+// row. Dropping an index, or analysing it while its table is empty, deletes the
+// row, so this runs at Open (before any read pool opens), after a bulk load or
+// a repair rebuilds the dense indexes, and after each ANALYZE. sqlite_stat1
+// must exist.
+func pinGenerationKeyStats(ctx context.Context, db contextQuerier) error {
+	pinned := false
+	for _, key := range generationKeyStats {
+		write, stat, measured := `INSERT INTO sqlite_stat1(stat, tbl, idx) VALUES(?, ?, ?)`, key.stat, ""
+		err := db.QueryRowContext(ctx, `SELECT stat FROM sqlite_stat1 WHERE tbl = ? AND idx = ?`, key.table, key.index).Scan(&measured)
+		if err == nil {
+			if key.table != "edges" {
+				continue // raising nodes_by_name would cost whole-generation reads the index that covers them
+			}
+			write, stat = `UPDATE sqlite_stat1 SET stat = ? WHERE tbl = ? AND idx = ?`, measuredKeyStat(measured, key.stat)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if stat == measured {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, write, stat, key.table, key.index); err != nil {
+			return err
+		}
+		pinned = true
+	}
+	if !pinned {
+		return nil
+	}
+	_, err := db.ExecContext(ctx, `ANALYZE sqlite_schema`)
+	return err
 }

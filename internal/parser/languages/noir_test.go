@@ -70,3 +70,40 @@ func TestNoirExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestNoirExtractor_FnInTwoImpls(t *testing.T) {
+	res, err := NewNoirExtractor().Extract("a.nr", []byte(`struct A {}
+struct B {}
+
+impl A {
+    fn new() -> A {
+        A {}
+    }
+}
+
+impl B {
+    fn new() -> B {
+        B {}
+    }
+}
+`))
+	require.NoError(t, err)
+
+	var functions, types, defined []string
+	for _, n := range res.Nodes {
+		switch n.Kind {
+		case graph.KindFunction:
+			functions = append(functions, n.ID)
+		case graph.KindType:
+			types = append(types, n.ID)
+		}
+	}
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeDefines {
+			defined = append(defined, ed.To)
+		}
+	}
+	assert.Equal(t, []string{"a.nr::new", "a.nr::new_L11"}, functions)
+	assert.Equal(t, []string{"a.nr::A", "a.nr::B"}, types)
+	assert.ElementsMatch(t, append(functions, types...), defined)
+}

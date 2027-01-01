@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -24,7 +25,6 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 type controllableBackend struct {
@@ -593,7 +593,7 @@ func TestWatcherStart_BackgroundRetryPromotesFromPollerToLive(t *testing.T) {
 		}
 		foundPromoteInfo := false
 		for _, entry := range logs.FilterLevelExact(zapcore.InfoLevel).All() {
-			if entry.Message == "watcher: live watcher promoted — scheduling catch-up reconcile" {
+			if entry.Message == "watcher: scheduling catch-up reconcile" {
 				foundPromoteInfo = true
 				break
 			}
@@ -2285,13 +2285,18 @@ func TestConfirmBackendWatchActiveMatchesProbeAndBuffersEvents(t *testing.T) {
 		w, err := NewWatcher(idx, config.WatchConfig{DebounceMs: 1}, zap.NewNop())
 		require.NoError(t, err)
 		fake := newStartupBarrierFakeWatcher()
+		reported := canonicalTempRoot(t)
+		w.watchRoots.Store(&[]watchRoot{{registered: dir, reported: reported}})
+		var nested string
 		w.confirmProbeWritten = func(probe string) {
+			nested = filepath.Join(dir, "sub", filepath.Base(probe))
+			fake.events <- fswatcher.WatchEvent{Path: nested, Types: []fswatcher.EventType{fswatcher.EventCreate}}
 			fake.events <- fswatcher.WatchEvent{
 				Path:  filepath.Join(dir, "main.go"),
 				Types: []fswatcher.EventType{fswatcher.EventMod},
 			}
 			fake.events <- fswatcher.WatchEvent{
-				Path:  filepath.Join("/other/symlink/prefix", filepath.Base(probe)),
+				Path:  filepath.Join(reported, filepath.Base(probe)),
 				Types: []fswatcher.EventType{fswatcher.EventCreate},
 			}
 		}
@@ -2299,8 +2304,9 @@ func TestConfirmBackendWatchActiveMatchesProbeAndBuffersEvents(t *testing.T) {
 		buffered, overflow, err := w.confirmBackendWatchActive(fake, []string{dir}, time.Second)
 		require.NoError(t, err)
 		assert.False(t, overflow)
-		require.Len(t, buffered, 1)
-		assert.Equal(t, filepath.Join(dir, "main.go"), buffered[0].Path)
+		require.Len(t, buffered, 2)
+		assert.Equal(t, nested, buffered[0].Path)
+		assert.Equal(t, filepath.Join(dir, "main.go"), buffered[1].Path)
 	})
 
 	t.Run("timeout_leaves_watcher_done_open", func(t *testing.T) {

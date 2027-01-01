@@ -9,6 +9,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,8 +30,8 @@ import (
 func (s *Server) registerMoveInlineTools() {
 	s.addTool(
 		mcp.NewTool("move_symbol",
-			mcp.WithDescription("Relocate a Go function, type, method, variable, or const to another file. Same-package moves leave callers untouched; cross-package moves rewrite every qualified reference (`pkga.Foo` becomes `pkgb.Foo`), strip the import in the new home, and add the new import in the old home. Returns the touched files plus a per-file before/after summary. Non-Go symbols are refused with an explicit unsupported-language error."),
-			mcp.WithString("id", mcp.Required(), mcp.Description("Symbol ID to move (e.g. pkga/a.go::Foo)")),
+			mcp.WithDescription("Relocate a Go function, type, method, variable, or const, or a TypeScript/JavaScript declaration, to another file. Go: same-package moves leave callers untouched; cross-package moves rewrite every qualified reference (`pkga.Foo` becomes `pkgb.Foo`), strip the import in the new home, and add the new import in the old home. TypeScript and JavaScript ES modules: moves a top-level function, class, interface, type alias, enum, or single-name variable with its comments, carries the imports it uses, and points every relative import and re-export of it at the new file; an importer whose only load of the source was that statement keeps a bare import of the source, so the source still runs, and the source likewise keeps a bare import of a module only the moved code imported; default exports, CommonJS, `export *`, namespace imports of the name, imports through a path alias, and moves that would change what runs or in which order (a new import cycle, a declaration the target needs early that itself needs the target, a declaration that runs code when its module loads, a file that would start loading a target that runs code, an existing target that would start loading a module that runs code or cannot be checked, a rewrite that would change the order in which a file loads its modules, or a TypeScript import only the moved code used whose runtime load depends on compiler settings) are refused. Returns the touched files plus a per-file before/after summary. Other languages are refused with an explicit unsupported-language error."),
+			mcp.WithString("id", mcp.Required(), mcp.Description("Symbol ID to move (e.g. pkga/a.go::Foo or src/a.ts::Foo)")),
 			mcp.WithString("target_file", mcp.Required(), mcp.Description("Destination file path (relative repo-prefixed or absolute). The tool detects same-package vs cross-package by comparing the parent directories of the source and target files.")),
 			mcp.WithString("target_package", mcp.Description("Optional package-name override. When the target file does not yet exist and the target directory has no other Go files, this names the new package. Defaults to the existing target-dir package, then to the directory leaf name.")),
 			mcp.WithBoolean("dry_run", mcp.Description("Preview the change set without writing anything (default: false)")),
@@ -68,9 +69,9 @@ type moveTouchedFile struct {
 }
 
 func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	id, err := s.editedSymbolIDArg(ctx, req)
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	targetFileArg, err := req.RequireString("target_file")
 	if err != nil {
@@ -92,12 +93,15 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		return mcp.NewToolResultError("symbol not found: " + id + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
+	if isJSTSModulePath(node.FilePath) {
+		return s.moveJSTSSymbol(ctx, req, node, targetFileArg, dryRun)
+	}
 	if !isGoSourcePath(node.FilePath) {
 		s.noteAcknowledgementParser(ctx, "unsupported_non_go_move")
-		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: move_symbol only supports Go files (got %q)", node.FilePath)), nil
+		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: move_symbol supports Go and TypeScript/JavaScript ES modules (got %q)", node.FilePath)), nil
 	}
 	if node.Name == "" {
 		return mcp.NewToolResultError("symbol has no name: " + id), nil
@@ -244,6 +248,21 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		totalRewritten int
 	)
 	callerFiles := map[string]struct{}{}
+	linksPending := !samePackage && s.multiIndexer.StartupLinksPending()
+	var quiet reindexSnapshot
+	if !samePackage && !dryRun {
+		snapshot, refusal, err := s.referenceReadGate(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		if refusal != nil {
+			return refusal, nil
+		}
+		quiet = snapshot
+		if parked := s.parkedReferences([]*graph.Node{node}); len(parked) > 0 {
+			return pendingRebindRefusal(parked), nil
+		}
+	}
 	usages := s.engineFor(ctx).FindUsages(id)
 	for _, edge := range usages.Edges {
 		fromNode := nodeFromUsages(usages.Nodes, edge.From)
@@ -329,6 +348,63 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		totalRewritten += info.references
 	}
 
+	return s.commitMove(ctx, req, moveCommit{
+		id:             id,
+		node:           node,
+		srcAbs:         srcAbs,
+		tgtAbs:         tgtAbs,
+		tgtRel:         tgtRel,
+		srcContent:     srcContent,
+		newSrcContent:  newSrcContent,
+		tgtContent:     tgtContent,
+		newTgtContent:  newTgtContent,
+		tgtExists:      tgtExists,
+		targetCreated:  targetCreated,
+		callerEdits:    callerEdits,
+		totalRewritten: totalRewritten,
+		dryRun:         dryRun,
+		linksPending:   linksPending,
+		quiet:          quiet,
+		simpleMove:     samePackage && len(callerEdits) == 0,
+		fields: map[string]any{
+			"target_package": targetPackage,
+			"source_package": srcPackage,
+			"same_package":   samePackage,
+		},
+	})
+}
+
+// moveCommit is a planned move_symbol: the new content of the source, the
+// target and every rewritten caller. commitMove applies it the same way for
+// every language.
+type moveCommit struct {
+	id                        string
+	node                      *graph.Node
+	srcAbs, tgtAbs, tgtRel    string
+	srcContent, newSrcContent []byte
+	tgtContent, newTgtContent []byte
+	tgtExists, targetCreated  bool
+	callerEdits               []moveCallerEdit
+	totalRewritten            int
+	dryRun, linksPending      bool
+	quiet                     reindexSnapshot
+	// simpleMove marks a move that touches only the source and the target.
+	simpleMove bool
+	// fields are language-specific response fields.
+	fields map[string]any
+}
+
+// commitMove reports a dry run, or locks every planned file and writes the
+// target, the source and the callers in that order.
+func (s *Server) commitMove(ctx context.Context, req mcp.CallToolRequest, m moveCommit) (*mcp.CallToolResult, error) {
+	id, node := m.id, m.node
+	srcAbs, tgtAbs, tgtRel := m.srcAbs, m.tgtAbs, m.tgtRel
+	srcContent, newSrcContent := m.srcContent, m.newSrcContent
+	tgtContent, newTgtContent := m.tgtContent, m.newTgtContent
+	tgtExists, targetCreated := m.tgtExists, m.targetCreated
+	callerEdits, totalRewritten := m.callerEdits, m.totalRewritten
+	dryRun, linksPending, quiet := m.dryRun, m.linksPending, m.quiet
+
 	touched := []moveTouchedFile{}
 	srcRel := s.repoRelative(srcAbs)
 	tgtRelOut := tgtRel
@@ -378,15 +454,18 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	resp := map[string]any{
 		"source_id":            id,
 		"target_id":            buildMovedSymbolID(s, tgtAbs, node.Name),
-		"target_package":       targetPackage,
-		"source_package":       srcPackage,
-		"same_package":         samePackage,
 		"references_rewritten": totalRewritten,
 		"touched":              touched,
 		"files_touched":        len(touched),
 		"dry_run":              dryRun,
 	}
+	for k, v := range m.fields {
+		resp[k] = v
+	}
 	if dryRun {
+		if linksPending {
+			s.noteUnresolvedReferences(resp)
+		}
 		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
@@ -399,11 +478,14 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError(lockErr.Error()), nil
 	}
 	defer release()
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
+	}
 	// Preserve the move's existing terminal write sequence after the complete
 	// CAS/cancellation boundary; do not strand its target half on cancellation.
 	ctx = context.WithoutCancel(ctx)
 	physical := make(map[string]*mutationCommitRecord, len(plans))
-	measurement := s.beginMoveObservation(ctx, id, resp["target_id"].(string), srcAbs, tgtAbs, srcRel, tgtRelOut, samePackage && len(callerEdits) == 0)
+	measurement := s.beginMoveObservation(ctx, id, resp["target_id"].(string), srcAbs, tgtAbs, srcRel, tgtRelOut, m.simpleMove)
 	defer measurement.finishWrites(false)
 	var targets []sourceMutationTarget
 	completed := false
@@ -1139,9 +1221,9 @@ type inlineRefusal struct {
 }
 
 func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	id, err := s.editedSymbolIDArg(ctx, req)
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	deleteAfter := req.GetBool("delete_after", true)
 	dryRun := req.GetBool("dry_run", false)
@@ -1154,7 +1236,7 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		return mcp.NewToolResultError("symbol not found: " + id + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
 	if !isGoSourcePath(node.FilePath) {
@@ -1187,13 +1269,52 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError("cannot inline: " + err.Error()), nil
 	}
 
+	packageFiles := []*ast.File{calleeFile}
+	siblings, err := filepath.Glob(filepath.Join(filepath.Dir(calleeAbs), "*.go"))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	for _, sibling := range siblings {
+		if sibling == calleeAbs || strings.HasSuffix(sibling, "_test.go") {
+			continue
+		}
+		content, rerr := s.readFileWithinRepo(ctx, sibling)
+		if rerr != nil {
+			continue
+		}
+		parsed, perr := parser.ParseFile(calleeFset, sibling, content, 0)
+		if perr == nil && parsed.Name.Name == calleeFile.Name.Name {
+			packageFiles = append(packageFiles, parsed)
+		}
+	}
+	params, err := isolateParamReferences(calleeFset, packageFiles, calleeDecl)
+	if err != nil {
+		return mcp.NewToolResultError("cannot inline: " + err.Error()), nil
+	}
+
 	// Compute the substitution recipe: the body expression (return X)
 	// or the single statement.
 	recipe, err := buildInlineRecipe(calleeDecl)
+	recipe.params = params
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	linksPending := s.multiIndexer.StartupLinksPending()
+	var quiet reindexSnapshot
+	if !dryRun {
+		snapshot, refusal, err := s.referenceReadGate(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		if refusal != nil {
+			return refusal, nil
+		}
+		quiet = snapshot
+		if parked := s.parkedReferences([]*graph.Node{node}); len(parked) > 0 {
+			return pendingRebindRefusal(parked), nil
+		}
+	}
 	// Collect callsites via FindUsages, filter to EdgeCalls, group by file.
 	usages := s.engineFor(ctx).FindUsages(id)
 	calleePkg := calleeFile.Name.Name
@@ -1273,6 +1394,13 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		if count == 0 {
 			continue
 		}
+		if _, perr := parser.ParseFile(token.NewFileSet(), absPath, patched, parser.ParseComments); perr != nil {
+			refusals = append(refusals, inlineRefusal{
+				Site:   absPath,
+				Reason: "rewritten file would not parse: " + perr.Error(),
+			})
+			continue
+		}
 		patches = append(patches, callerPatch{
 			absPath:    absPath,
 			orig:       raw,
@@ -1283,21 +1411,33 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		total += count
 	}
 
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
+	}
+
 	if len(refusals) > 0 {
-		return s.respondJSONOrTOON(ctx, req, map[string]any{
+		resp := map[string]any{
 			"status":   "refused",
 			"refusals": refusals,
 			"note":     "inline_symbol refuses partial inlines; resolve every refusal and retry",
-		})
+		}
+		if linksPending && dryRun {
+			s.noteUnresolvedReferences(resp)
+		}
+		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
 	if total == 0 {
-		return s.respondJSONOrTOON(ctx, req, map[string]any{
+		resp := map[string]any{
 			"status":  "no_callsites",
 			"callee":  id,
 			"note":    "no inlineable callsites were found",
 			"dry_run": dryRun,
-		})
+		}
+		if linksPending && dryRun {
+			s.noteUnresolvedReferences(resp)
+		}
+		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
 	// A caller in the callee's own file is one physical source plan. Remove
@@ -1379,6 +1519,9 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 	}
 	if dryRun {
 		resp["status"] = "previewed"
+		if linksPending {
+			s.noteUnresolvedReferences(resp)
+		}
 		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
@@ -1394,6 +1537,9 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(lockErr.Error()), nil
 	}
 	defer release()
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
+	}
 	ctx = context.WithoutCancel(ctx)
 	physical := make(map[string]*mutationCommitRecord, len(plans))
 	var targets []sourceMutationTarget
@@ -1501,6 +1647,11 @@ func checkGoInlinable(fd *ast.FuncDecl) error {
 		case *ast.FuncLit:
 			refusal = errors.New("function contains a closure")
 			return false
+		case *ast.ReturnStmt:
+			if n != fd.Body.List[0] {
+				refusal = errors.New("function returns from inside its statement")
+				return false
+			}
 		}
 		return true
 	})
@@ -1512,6 +1663,7 @@ func checkGoInlinable(fd *ast.FuncDecl) error {
 // to substitute.
 type inlineRecipe struct {
 	paramNames []string
+	params     inlineParams
 	// bodyExpr is the single expression returned by a `return <expr>`
 	// body. Nil when the body is a non-return statement (in which case
 	// bodyStmtSrc is set instead).
@@ -1553,6 +1705,114 @@ func buildInlineRecipe(fd *ast.FuncDecl) (inlineRecipe, error) {
 	return r, nil
 }
 
+type inlineParams struct {
+	uses   []int
+	locals map[string]bool
+}
+
+type noImports struct{}
+
+func (noImports) Import(path string) (*types.Package, error) {
+	return nil, fmt.Errorf("import %q is not resolved", path)
+}
+
+func isolateParamReferences(fset *token.FileSet, files []*ast.File, fd *ast.FuncDecl) (inlineParams, error) {
+	info := &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
+	conf := types.Config{Importer: noImports{}, Error: func(error) {}}
+	_, _ = conf.Check(files[0].Name.Name, fset, files, info)
+
+	result := inlineParams{locals: map[string]bool{}}
+	names := map[string]bool{}
+	indexes := map[types.Object]int{}
+	placeholder := func(index int) string { return fmt.Sprintf("__gortex_param_%d__", index) }
+	for _, field := range fd.Type.Params.List {
+		for _, ident := range field.Names {
+			index := len(result.uses)
+			if obj := info.Defs[ident]; obj != nil && ident.Name != "_" {
+				names[ident.Name] = true
+				indexes[obj] = index
+			}
+			ident.Name = placeholder(index)
+			result.uses = append(result.uses, 0)
+		}
+	}
+
+	paramOf := func(expr ast.Expr) (string, bool) {
+		ident, ok := ast.Unparen(expr).(*ast.Ident)
+		if !ok {
+			return "", false
+		}
+		_, isParam := indexes[info.Uses[ident]]
+		return ident.Name, isParam
+	}
+	var refusal error
+	refuseWrite := func(expr ast.Expr) {
+		if name, ok := paramOf(expr); ok && refusal == nil {
+			refusal = fmt.Errorf("the body assigns to parameter %q or takes its address", name)
+		}
+	}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range node.Lhs {
+				refuseWrite(lhs)
+			}
+		case *ast.IncDecStmt:
+			refuseWrite(node.X)
+		case *ast.RangeStmt:
+			refuseWrite(node.Key)
+			refuseWrite(node.Value)
+		case *ast.UnaryExpr:
+			if node.Op == token.AND {
+				refuseWrite(node.X)
+			}
+		}
+		return true
+	})
+	if refusal != nil {
+		return result, refusal
+	}
+
+	selectors := map[*ast.Ident]bool{}
+	var stack []ast.Node
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			selectors[sel.Sel] = true
+		}
+		ident, ok := n.(*ast.Ident)
+		if !ok || selectors[ident] {
+			return true
+		}
+		if info.Defs[ident] != nil {
+			result.locals[ident.Name] = true
+			return true
+		}
+		obj, used := info.Uses[ident]
+		index, isParam := indexes[obj]
+		if !isParam {
+			if _, defined := info.Defs[ident]; !used && !defined && names[ident.Name] && refusal == nil {
+				refusal = fmt.Errorf("cannot tell whether %q in the body refers to the parameter", ident.Name)
+			}
+			return true
+		}
+		ident.Name = placeholder(index)
+		result.uses[index]++
+		for _, parent := range stack {
+			switch parent.(type) {
+			case *ast.ForStmt, *ast.RangeStmt:
+				result.uses[index]++
+			}
+		}
+		return true
+	})
+	return result, refusal
+}
+
 type inlineApplyOpts struct {
 	calleeName       string
 	calleePackage    string
@@ -1592,6 +1852,13 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 
 	var refusals []inlineRefusal
 	rewritten := 0
+	replacements := map[string]string{}
+	splice := func(c *astutil.Cursor, call *ast.CallExpr, src string) {
+		marker := fmt.Sprintf("__INLINE_MARK_%d__", rewritten)
+		c.Replace(&ast.Ident{NamePos: call.Pos(), Name: marker})
+		replacements[marker] = src
+		rewritten++
+	}
 
 	apply := func(c *astutil.Cursor) bool {
 		call, ok := c.Node().(*ast.CallExpr)
@@ -1620,16 +1887,29 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 			return true
 		}
 
+		refuse := func(reason string) bool {
+			refusals = append(refusals, inlineRefusal{
+				Site:   fmt.Sprintf("%s:%d", absPath, fset.Position(call.Pos()).Line),
+				Reason: reason,
+			})
+			return true
+		}
+		switch c.Parent().(type) {
+		case *ast.GoStmt, *ast.DeferStmt:
+			return refuse("call is started by a go or defer statement; inlining would change when the body runs")
+		}
+
 		// Refusal: any argument that's itself a call expression — its
 		// side effects would be reordered by naive substitution.
-		for _, arg := range call.Args {
+		for i, arg := range call.Args {
+			if i < len(opts.recipe.params.uses) && allocatesArg(arg) && opts.recipe.params.uses[i] > 1 {
+				return refuse("argument may allocate a new value and the parameter is used more than once; inlining could create separate values")
+			}
 			if hasSideEffectArg(arg) {
-				pos := fset.Position(call.Pos())
-				refusals = append(refusals, inlineRefusal{
-					Site:   fmt.Sprintf("%s:%d", absPath, pos.Line),
-					Reason: "argument has side effects (call expression); inlining would change evaluation order",
-				})
-				return true
+				return refuse("argument has side effects (call or channel receive); inlining would change evaluation order")
+			}
+			if name := capturedName(arg, opts.recipe.params.locals); name != "" {
+				return refuse(fmt.Sprintf("argument uses %q, which the body declares itself", name))
 			}
 		}
 
@@ -1654,8 +1934,14 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 				})
 				return true
 			}
-			c.Replace(substituted)
-			rewritten++
+			if _, deref := substituted.(*ast.StarExpr); deref || needsParens(substituted) {
+				substituted = &ast.ParenExpr{X: substituted}
+			}
+			var rendered bytes.Buffer
+			if err := format.Node(&rendered, token.NewFileSet(), substituted); err != nil {
+				return refuse(err.Error())
+			}
+			splice(c, call, rendered.String())
 			return true
 		}
 		// No-result body: only inlineable when the call appears as an
@@ -1672,17 +1958,7 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 			})
 			return true
 		}
-		// Synthesize an Ident with the resolved source so the printer
-		// emits it verbatim. Wrap it as an *ast.BadExpr would, but a
-		// simpler trick: emit the stmt-source as a comment-anchored
-		// literal via ast.Ident with a special marker, then run a
-		// regex/string fix-up pass on the formatted output.
-		marker := fmt.Sprintf("__INLINE_MARK_%d__", rewritten)
-		c.Replace(&ast.Ident{Name: marker})
-		rewritten++
-		// Record the substitution in a side-channel — the apply func
-		// doesn't carry state easily, so attach to the file's comments.
-		file.Comments = append(file.Comments, &ast.CommentGroup{List: []*ast.Comment{{Text: "//gortex-inline-marker:" + marker + ":" + stmtSrc}}})
+		splice(c, call, stmtSrc)
 		return true
 	}
 
@@ -1704,41 +1980,17 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 		return nil, 0, false, nil, err
 	}
 	out := buf.Bytes()
-	// Extract markers from comments + their substitutions.
-	type sub struct{ marker, src string }
-	subs := []sub{}
-	keepComments := file.Comments[:0]
-	for _, cg := range file.Comments {
-		newList := cg.List[:0]
-		for _, c := range cg.List {
-			if strings.HasPrefix(c.Text, "//gortex-inline-marker:") {
-				rest := strings.TrimPrefix(c.Text, "//gortex-inline-marker:")
-				parts := strings.SplitN(rest, ":", 2)
-				if len(parts) == 2 {
-					subs = append(subs, sub{marker: parts[0], src: parts[1]})
-				}
-				continue
-			}
-			newList = append(newList, c)
-		}
-		if len(newList) > 0 {
-			cg.List = newList
-			keepComments = append(keepComments, cg)
-		}
+	for marker, src := range replacements {
+		out = bytes.ReplaceAll(out, []byte(marker), []byte(src))
 	}
-	for _, sub := range subs {
-		out = bytes.ReplaceAll(out, []byte(sub.marker), []byte(sub.src))
-	}
-	// Strip residual marker comments that survived the format pass.
-	cleaned := stripInlineMarkerComments(out)
 
 	// Drop unused imports for the callee package if we converted a
 	// qualified call into a bare expression that no longer references
 	// the alias.
-	formatted, err := format.Source(cleaned)
+	formatted, err := format.Source(out)
 	if err != nil {
 		// Fall back to unformatted bytes.
-		formatted = cleaned
+		formatted = out
 	}
 
 	// After inlining, the import may be orphaned.
@@ -1765,33 +2017,59 @@ func inlineCallsInFile(content []byte, absPath string, opts inlineApplyOpts) ([]
 	return formatted, rewritten, removedImp, nil, nil
 }
 
-func stripInlineMarkerComments(src []byte) []byte {
-	lines := bytes.Split(src, []byte{'\n'})
-	out := lines[:0]
-	for _, ln := range lines {
-		t := bytes.TrimSpace(ln)
-		if bytes.HasPrefix(t, []byte("//gortex-inline-marker:")) {
-			continue
-		}
-		out = append(out, ln)
-	}
-	return bytes.Join(out, []byte{'\n'})
-}
-
 func hasSideEffectArg(e ast.Expr) bool {
 	found := false
 	ast.Inspect(e, func(n ast.Node) bool {
 		if found {
 			return false
 		}
-		switch n.(type) {
+		switch node := n.(type) {
 		case *ast.CallExpr:
 			found = true
 			return false
+		case *ast.UnaryExpr:
+			if node.Op == token.ARROW {
+				found = true
+				return false
+			}
 		}
 		return true
 	})
 	return found
+}
+
+func allocatesArg(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.UnaryExpr:
+			if _, ok := node.X.(*ast.CompositeLit); ok && node.Op == token.AND {
+				found = true
+			}
+		case *ast.CompositeLit:
+			array, ok := node.Type.(*ast.ArrayType)
+			found = found || !ok || array.Len == nil
+		}
+		return !found
+	})
+	return found
+}
+
+func capturedName(e ast.Expr, locals map[string]bool) string {
+	name := ""
+	ast.Inspect(e, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if inner := capturedName(sel.X, locals); inner != "" {
+				name = inner
+			}
+			return false
+		}
+		if ident, ok := n.(*ast.Ident); ok && locals[ident.Name] {
+			name = ident.Name
+		}
+		return name == ""
+	})
+	return name
 }
 
 func substituteExprForParams(body ast.Expr, params []string, args []ast.Expr) (ast.Expr, error) {
@@ -1824,6 +2102,9 @@ func substituteStmtForParams(stmtSrc string, params []string, args []ast.Expr, f
 			return "", err
 		}
 		rendered[i] = buf.String()
+		if _, deref := a.(*ast.StarExpr); deref || needsParens(a) {
+			rendered[i] = "(" + rendered[i] + ")"
+		}
 	}
 	// Do a token-aware identifier replacement by re-parsing the stmt with
 	// a placeholder package, walking idents, and rewriting.

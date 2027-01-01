@@ -177,7 +177,7 @@ func TestAcknowledgementParserPreservesErrorAndRawAllocationBehaviour(t *testing
 }
 
 func TestAcknowledgementMoveUnsupportedLanguagesKeepNullParserTime(t *testing.T) {
-	for _, extension := range []string{"py", "ts"} {
+	for _, extension := range []string{"py", "rs"} {
 		t.Run(extension, func(t *testing.T) {
 			s, _ := setupMoveInlineRepo(t, map[string]string{"pkg/a.go": "package pkg\nfunc F() {}\n"})
 			s.ToolCallTimeout = -1

@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"strconv"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -36,6 +38,11 @@ const fnValueUnresolvedPrefix = graph.FnValuePlaceholderMarker
 // share the string convention, not a symbol, to avoid an import cycle.
 const fnValueCandidateVia = "callback_candidate"
 
+// fnRefFormBare is the form of a bare name in a Go file, which only a function
+// can bind: a method is always named through a selector. The gate in the
+// resolver shares the string.
+const fnRefFormBare = "bare"
+
 // FnValueCandidate is one captured function-as-value reference: the identifier
 // used in a value position (Name), the enclosing symbol or registration site it
 // was found in (FromID), and its source location. A per-language walk
@@ -47,7 +54,7 @@ type FnValueCandidate struct {
 	FilePath string
 	Line     int
 	// Form is the wrapper form the value sat in: "" (plain), "address_of"
-	// (`&fn` / `@fn`), or "eta" (Scala `f _`).
+	// (`&fn` / `@fn`), "eta" (Scala `f _`), or "bare" (fnRefFormBare).
 	Form string
 	// Lang is the capturing grammar; Ungated marks a qualified-path candidate
 	// the gate may resolve cross-module.
@@ -77,18 +84,25 @@ type FnValueCandidate struct {
 // the file actually declares means it never emits a candidate that cannot bind.
 // Call it once at the end of an extractor's Extract with the parse-tree root.
 func captureFnValueCandidates(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte) {
-	captureFnValueCandidatesWithGoWork(result, root, filePath, src, nil)
+	captureFnValueCandidatesExcept(result, root, filePath, src, nil)
+}
+
+// captureFnValueCandidatesExcept leaves out the names for which meansNoFunction
+// is true: there, the name can't mean a function or method of this file.
+func captureFnValueCandidatesExcept(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, meansNoFunction func(*sitter.Node) bool) {
+	captureFnValueCandidatesWithGoWork(result, root, filePath, src, nil, meansNoFunction)
 }
 
 // captureFnValueCandidatesWithGoWork retains the common semantic callback.
 // Only Go supplies the two qualifying grammar kinds from its existing tail
 // preorder; other extractors keep the original all-node walk through the wrapper.
-func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, goWork *goTailWork) {
+func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, goWork *goTailWork, meansNoFunction func(*sitter.Node) bool) {
 	if root == nil || result == nil {
 		return
 	}
 	var lang, fileID string
 	var funcs map[string]bool
+	redefined := map[string]bool{} // Python names that mean one function here and another there
 	var funcRanges []funcRange
 	if goWork != nil {
 		scope := goWork.referenceScope
@@ -109,6 +123,9 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 				}
 			}
 			if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod {
+				if funcs[n.Name] && n.Language == "python" {
+					redefined[n.Name] = true
+				}
 				funcs[n.Name] = true
 			}
 		}
@@ -189,6 +206,9 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 			return n.Parent()
 		}()
 		if p := parent; p != nil {
+			if lang == "rust" && (p.Type() == "scoped_identifier" || p.Type() == "scoped_type_identifier") {
+				return // in api::model::Item, neither api nor model is a callback
+			}
 			if _, _, ok := normalize(p, src); ok {
 				return
 			}
@@ -200,6 +220,10 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 			name = fnRefNodeName(n, src)
 		}
 		if name == "" {
+			return
+		}
+		bare := fact != nil && fact.kind == "identifier"
+		if bare && !goWork.referenceScope.plainFunctions[name] {
 			return
 		}
 		ungated := false
@@ -231,19 +255,30 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 		if isDecl {
 			return // the declaration of the function, not a use of it
 		}
+		if meansNoFunction != nil && meansNoFunction(n) {
+			return
+		}
 		line := int(n.StartPoint().Row) + 1
 		fromID := findEnclosingFunc(funcRanges, line)
 		if fromID == "" {
 			return
 		}
+		form := spec.fnRefForm(n)
 		key := fromID + "\x00" + name
+		if bare {
+			form = fnRefFormBare
+			key += "\x00" + fnRefFormBare
+		}
+		if redefined[name] {
+			key += "\x00" + strconv.Itoa(line)
+		}
 		if seen[key] {
 			return
 		}
 		seen[key] = true
 		cands = append(cands, FnValueCandidate{
 			FromID: fromID, Name: name, FilePath: filePath, Line: line,
-			Form: spec.fnRefForm(n), Lang: lang, Ungated: ungated,
+			Form: form, Lang: lang, Ungated: ungated,
 		})
 	}
 	if goWork == nil {
@@ -304,9 +339,14 @@ func EmitFnValueCandidates(result *parser.ExtractionResult, cands []FnValueCandi
 		if c.SkipGate {
 			meta["skip_gate"] = true
 		}
+		to := fnValueUnresolvedPrefix + c.Name
+		if c.Form == fnRefFormBare {
+			// Apart from a member of the same name on the same line.
+			to = fnValueUnresolvedPrefix + fnRefFormBare + "::" + c.Name
+		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     c.FromID,
-			To:       fnValueUnresolvedPrefix + c.Name,
+			To:       to,
 			Kind:     graph.EdgeReferences,
 			FilePath: c.FilePath,
 			Line:     c.Line,

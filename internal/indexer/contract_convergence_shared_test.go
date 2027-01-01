@@ -670,12 +670,19 @@ func (w *contractLinkedWorktree) view(t *testing.T) *graphview.RepoView {
 // capture and runs one attachment job; contracts reads what it published.
 func (w *contractLinkedWorktree) job(t *testing.T, view *graphview.RepoView, hooks *contractConvergenceHooks) (ContractFollowupReport, error) {
 	t.Helper()
+	return w.jobOf(t, view, contractLinkedCheckout, hooks)
+}
+
+// jobOf is job for a view of the given checkout, which is empty for a view of
+// a commit.
+func (w *contractLinkedWorktree) jobOf(t *testing.T, view *graphview.RepoView, checkout string, hooks *contractConvergenceHooks) (ContractFollowupReport, error) {
+	t.Helper()
 	ctx := t.Context()
 	options := w.f.options
-	inputs, err := options.Materializer.CaptureContractInputs(ctx, view, "fixture", contractLinkedCheckout)
+	inputs, err := options.Materializer.CaptureContractInputs(ctx, view, "fixture", checkout)
 	require.NoError(t, err)
 	require.True(t, inputs.State.Accepted)
-	snapshot, targets, err := NewContractFollowupCapture(options)(ctx, view, inputs, "fixture", contractLinkedCheckout)
+	snapshot, targets, err := NewContractFollowupCapture(options)(ctx, view, inputs, "fixture", checkout)
 	require.NoError(t, err)
 	require.Len(t, targets, 1)
 	snapshot.Work = targets[0].Work
@@ -688,8 +695,13 @@ func (w *contractLinkedWorktree) job(t *testing.T, view *graphview.RepoView, hoo
 
 func (w *contractLinkedWorktree) contracts(t *testing.T, view *graphview.RepoView) map[string]*graph.Node {
 	t.Helper()
+	return w.contractsOf(t, view, contractLinkedCheckout)
+}
+
+func (w *contractLinkedWorktree) contractsOf(t *testing.T, view *graphview.RepoView, checkout string) map[string]*graph.Node {
+	t.Helper()
 	ctx := t.Context()
-	inputs, err := w.f.options.Materializer.CaptureContractInputs(ctx, view, "fixture", contractLinkedCheckout)
+	inputs, err := w.f.options.Materializer.CaptureContractInputs(ctx, view, "fixture", checkout)
 	require.NoError(t, err)
 	analysis, err := w.f.options.Materializer.OpenContractAnalysisForInputs(ctx, view, inputs)
 	require.NoError(t, err)

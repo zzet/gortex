@@ -116,6 +116,72 @@ func TestNormalizeFacadeReadFileRangeClampsBounds(t *testing.T) {
 	}
 }
 
+func TestFacadeReadFileRejectsUnsupportedOptions(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	spec, ok := srv.facades.operation("read", "file")
+	require.True(t, ok)
+	for _, test := range []struct {
+		name  string
+		input map[string]any
+		want  string
+	}{
+		{"options line_range", map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "options": map[string]any{"line_range": []any{2, 4}}}, "options.line_range"},
+		{"window line_range", map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "options": map[string]any{"window": map[string]any{"line_range": []any{2, 4}}}}, "options.window.line_range"},
+		{"misspelled limit", map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "limt": 2}, "limt"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := srv.validateFacadeInput(spec, test.input)
+			require.NotNil(t, result)
+			require.True(t, result.IsError)
+			var structured StructuredError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(result)), &structured))
+			require.Equal(t, ErrCodeInvalidArgument, structured.ErrorCode)
+			require.Equal(t, test.want, structured.Data["field"])
+			require.Contains(t, structured.Message, test.want)
+			require.Contains(t, structured.Message, "offset:120,limit:41")
+			require.Contains(t, structured.Message, `capabilities(domain:"read",operation:"file",detail:"schema")`)
+		})
+	}
+	// Rejected before dispatch: the error carries no file content.
+	req := mcpgo.CallToolRequest{}
+	req.Params.Name = "read"
+	req.Params.Arguments = map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "options": map[string]any{"line_range": []any{2, 4}}, "output": map[string]any{"format": "json"}}
+	res, err := srv.handleFacade(context.Background(), "read", req)
+	require.NoError(t, err)
+	require.True(t, res.IsError, toolResultText(res))
+	require.Contains(t, toolResultText(res), "options.line_range")
+	require.NotContains(t, toolResultText(res), "func helper")
+}
+
+func TestFacadeReadFileSupportedWindowAliases(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	call := func(options map[string]any) map[string]any {
+		t.Helper()
+		req := mcpgo.CallToolRequest{}
+		req.Params.Name = "read"
+		req.Params.Arguments = map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "options": options, "output": map[string]any{"format": "json"}}
+		res, err := srv.handleFacade(context.Background(), "read", req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		return unmarshalResult(t, res)
+	}
+	for _, test := range []struct {
+		name    string
+		options map[string]any
+		want    string
+	}{
+		{"canonical", map[string]any{"offset": 3, "limit": 2}, "type Config struct {\n\tPort int"},
+		{"window", map[string]any{"window": map[string]any{"offset": 7, "limit": 1}}, "func main() {"},
+		{"line", map[string]any{"line": 11}, "func helper() {}"},
+		{"start_line", map[string]any{"start_line": 8, "end_line": 9}, "\thelper()\n}"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, call(test.options)["content"])
+		})
+	}
+	require.Equal(t, "type Config struct {\n\tPort int", call(map[string]any{"new_user_task": true, "offset": 3, "limit": 2})["content"])
+}
+
 func TestNormalizeFacadeRangeDoesNotAffectOtherTools(t *testing.T) {
 	out := normalizeFacadeArguments(facadeOperationSpec{Legacy: "get_symbol_source"}, map[string]any{
 		"options": map[string]any{"start_line": 3, "end_line": 7},
@@ -239,7 +305,7 @@ func TestReadSymbolsFileRefusalsAndCapabilityAgree(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	spec, ok := srv.facades.operation("read", "symbols")
 	require.True(t, ok)
-	capability := srv.facadeCapability(spec, true)
+	capability := srv.facadeCapability(spec, "schema")
 	schema := facadeSchemaMapForTest(t, capability["input_schema"])
 	target := schema["properties"].(map[string]any)["target"].(map[string]any)
 	require.Contains(t, target["properties"], "file", "read.symbols capability must advertise target.file")
@@ -281,17 +347,19 @@ func TestParseBatchSymbolIDsKeepsArrayElementsAtomic(t *testing.T) {
 	want := []string{
 		"crates/searcher/src/searcher/glue.rs::MultiLine<'s, M, S>.run",
 		"crates/printer/src/util.rs::Replacer<M>.replace_all",
+		"src/a,b.cpp::Foo::operator<",
 	}
 	for name, raw := range map[string]any{
-		"json array":       []any{want[0], want[1]},
+		"json array":       []any{want[0], want[1], want[2]},
 		"typed array":      append([]string(nil), want...),
-		"facade transport": `["crates/searcher/src/searcher/glue.rs::MultiLine<'s, M, S>.run","crates/printer/src/util.rs::Replacer<M>.replace_all"]`,
+		"facade transport": `["crates/searcher/src/searcher/glue.rs::MultiLine<'s, M, S>.run","crates/printer/src/util.rs::Replacer<M>.replace_all","src/a,b.cpp::Foo::operator<"]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, ok := parseBatchSymbolIDs(raw)
 			if !ok || !reflect.DeepEqual(got, want) {
 				t.Fatalf("parseBatchSymbolIDs(%T) = (%#v, %v), want (%#v, true)", raw, got, ok, want)
 			}
+			require.Equal(t, want, splitSymbolIDField(raw))
 		})
 	}
 }
@@ -342,6 +410,88 @@ func TestFacadeReadSymbolsKeepsGenericIDsAtomicThroughResolution(t *testing.T) {
 	if !ok || !reflect.DeepEqual(got, ids) {
 		t.Fatalf("forwarded ids = %#v, want atomic generic IDs %#v", forwarded["ids"], ids)
 	}
+}
+
+func TestRustOutlineSymbolSelectors(t *testing.T) {
+	const method = "src/table.rs::Table<'a, K, V>.get"
+	const caller = "src/use.rs::lookup"
+	const other = "src/a,b.rs::other"
+	g := graph.New()
+	g.AddNode(&graph.Node{
+		ID: method, Name: "get", FilePath: "src/table.rs", Kind: graph.KindMethod,
+		Language: "rust", Meta: map[string]any{"signature": "fn get(&self, key: K) -> V"},
+	})
+	g.AddNode(&graph.Node{ID: caller, Name: "lookup", FilePath: "src/use.rs", Kind: graph.KindFunction})
+	g.AddNode(&graph.Node{ID: other, Name: "other", FilePath: "src/a,b.rs", Kind: graph.KindFunction})
+	g.AddEdge(&graph.Edge{From: caller, To: method, Kind: graph.EdgeCalls})
+	srv := gateServer(t, g)
+	call := func(tool, operation, field string, selector map[string]any) map[string]any {
+		t.Helper()
+		req := makeReq(tool, map[string]any{
+			"operation": operation, field: selector, "output": map[string]any{"format": "json"},
+		})
+		res, err := srv.handleFacade(t.Context(), tool, req)
+		require.NoError(t, err)
+		return unmarshalResult(t, res)
+	}
+
+	outline := call("read", "symbols", "target", map[string]any{"file": "src/table.rs"})
+	rows := outline["symbols"].([]any)
+	require.Len(t, rows, 1)
+	id := rows[0].(map[string]any)["id"].(string)
+	require.Equal(t, method, id)
+
+	single := map[string]any{"symbol": id}
+	plan := call("change", "edit_plan", "target", single)
+	require.Equal(t, "src/table.rs", plan["edit_order"].([]any)[0].(map[string]any)["file"])
+	contract := call("change", "contract", "target", single)
+	changed := contract["changed_symbols"].([]any)
+	require.Len(t, changed, 1)
+	require.Equal(t, id, changed[0].(map[string]any)["id"])
+
+	batch := map[string]any{"symbols": []any{id, other}}
+	impact := call("change", "impact", "target", batch)
+	require.Empty(t, impact["unresolved_ids"])
+	require.Positive(t, impact["total_affected"])
+	tests := call("change", "tests", "target", batch)
+	require.Equal(t, []any{id, other}, tests["uncovered"])
+
+	verify := call("change", "verify", "source", map[string]any{
+		"changes": []any{map[string]any{"symbol_id": id, "new_signature": "fn get(&self) -> V"}},
+	})
+	require.Empty(t, verify["errors"])
+	violations := verify["violations"].([]any)
+	require.Len(t, violations, 1)
+	require.Equal(t, caller, violations[0].(map[string]any)["symbol_id"])
+}
+
+func TestRustSymbolSelectorLists(t *testing.T) {
+	const first = "src/lib.rs::Table<'a, Result<K, V>, fn(K, V) -> V, [u8; 2]>.get"
+	const second = "src/other.rs::Pair<(A, B), C>.set"
+	const projected = "src/lib.rs::Wrap<<T as Trait<K, V>>::Item, U>.get"
+	for _, tc := range []struct {
+		raw  string
+		want []string
+	}{
+		{first, []string{first}},
+		{" " + first + " , " + second, []string{first, second}},
+		{"f(A,B),g[K,V],h{a,b}", []string{"f(A,B)", "g[K,V]", "h{a,b}"}},
+		{"first, second", []string{"first", "second"}},
+		{"operator<,next", []string{"operator<", "next"}},
+		{"Foo::operator<,Foo::operator>", []string{"Foo::operator<", "Foo::operator>"}},
+		{"Foo.< , Foo.>", []string{"Foo.<", "Foo.>"}},
+		{"Foo.<=,Foo.<=>,Foo.>", []string{"Foo.<=", "Foo.<=>", "Foo.>"}},
+		{"Foo::operator<<," + projected + ",Foo::operator>>", []string{"Foo::operator<<", projected, "Foo::operator>>"}},
+	} {
+		got, ok := parseBatchSymbolIDs(tc.raw)
+		require.True(t, ok)
+		require.Equal(t, tc.want, got)
+		require.Equal(t, tc.want, splitSymbolIDField(tc.raw))
+	}
+	_, err := facadeChangeTargetIDs(first+","+second, true)
+	require.Error(t, err, "a singular selector must still reject a real list")
+	_, ok := parseBatchSymbolIDs(first + ",," + second)
+	require.False(t, ok, "strict batches must still reject empty selectors")
 }
 
 func BenchmarkReadFileResponseCap(b *testing.B) {

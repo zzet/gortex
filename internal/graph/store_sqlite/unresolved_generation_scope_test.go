@@ -114,10 +114,9 @@ func TestGenerationUnresolvedScanIsBoundedToItsOwnRows(t *testing.T) {
 		t.Fatalf("scan window [%d, %d] is empty", scan.LowWaterID, scan.HighWaterID)
 	}
 
-	from, generation := derived.unresolvedScanSource(unresolvedHighWaterBaseSource)
 	plan := strings.ToLower(queryPlan(t, derived,
-		unresolvedEdgePageSQL(from, generation, ""), scopeGeneration, 0, scan.HighWaterID, 8))
-	if !strings.Contains(plan, edgesByGenerationIndexName) || !strings.Contains(plan, "view_gen=?") {
+		unresolvedEdgePageSQL(""), scopeGeneration, 0, scan.HighWaterID, 8))
+	if !strings.Contains(plan, "edges_by_unresolved (view_gen=?") {
 		t.Fatalf("the generation's page statement does not seek by generation:\n%s", plan)
 	}
 
@@ -143,11 +142,10 @@ func TestGenerationUnresolvedIdentityScanIsBoundedToItsOwnRows(t *testing.T) {
 	_, derived := seedScopedGenerationStore(t, "generation-identity")
 
 	kinds := []graph.EdgeKind{graph.EdgeCalls}
-	from, generation := derived.unresolvedScanSource(unresolvedIdentityBaseSource)
 	plan := strings.ToLower(queryPlan(t, derived,
-		unresolvedIdentityPageSQL(from, generation, 1),
+		unresolvedIdentityPageSQL(1),
 		scopeGeneration, 0, int64(1<<40), string(graph.EdgeCalls), 8))
-	if !strings.Contains(plan, edgesByGenerationIndexName) || !strings.Contains(plan, "view_gen=?") {
+	if !strings.Contains(plan, "edges_by_unresolved (view_gen=?") {
 		t.Fatalf("the generation's identity statement does not seek by generation:\n%s", plan)
 	}
 
@@ -171,9 +169,8 @@ func TestGenerationUnresolvedIdentityScanIsBoundedToItsOwnRows(t *testing.T) {
 func TestGenerationUnresolvedFrontierIsBoundedToItsOwnRows(t *testing.T) {
 	_, derived := seedScopedGenerationStore(t, "generation-frontier")
 
-	from, generation := derived.unresolvedScanSource(unresolvedFrontierBaseSource)
-	plan := strings.ToLower(queryPlan(t, derived, unresolvedFrontierSQL(from, generation), scopeGeneration))
-	if !strings.Contains(plan, edgesByGenerationIndexName) || !strings.Contains(plan, "view_gen=?") {
+	plan := strings.ToLower(queryPlan(t, derived, unresolvedFrontierSQL, scopeGeneration))
+	if !strings.Contains(plan, "edges_by_unresolved (view_gen=?") {
 		t.Fatalf("the generation's frontier statement does not seek by generation:\n%s", plan)
 	}
 
@@ -205,11 +202,10 @@ func TestBaseUnresolvedScanKeepsItsWholeScope(t *testing.T) {
 		t.Fatalf("base high water = %d, want %d", scan.HighWaterID, want)
 	}
 
-	from, generation := store.unresolvedScanSource(unresolvedHighWaterBaseSource)
 	plan := strings.ToLower(queryPlan(t, store,
-		unresolvedEdgePageSQL(from, generation, ""), baseViewGeneration, 0, scan.HighWaterID, 8))
-	if strings.Contains(plan, edgesByGenerationIndexName) {
-		t.Fatalf("the base corpus's page statement was retargeted at the generation index:\n%s", plan)
+		unresolvedEdgePageSQL(""), baseViewGeneration, 0, scan.HighWaterID, 8))
+	if !strings.Contains(plan, "edges_by_unresolved (view_gen=?") {
+		t.Fatalf("the base corpus's page statement left the frontier index:\n%s", plan)
 	}
 
 	total := 0

@@ -46,7 +46,9 @@ func TestSearchSymbolsScopedMissHintDoesNotRetrieveOutsideScope(t *testing.T) {
 			require.Zero(t, backend.contextCalls.Load(), "scope guidance must not retrieve an unscoped bundle")
 			require.Zero(t, backend.legacyBundleCalls.Load())
 			require.Zero(t, backend.legacySearchCalls.Load())
-			require.Equal(t, scopeZeroNote(ResolvedScope{Applied: "repo:repo-a"}, -1), resp["scope_note"])
+			note, _ := resp["scope_note"].(string)
+			require.Contains(t, note, scopeZeroNote(ResolvedScope{Applied: "repo:repo-a"}, -1))
+			require.Contains(t, note, fixture.repoA, "the note must name the searched checkout")
 		})
 	}
 }

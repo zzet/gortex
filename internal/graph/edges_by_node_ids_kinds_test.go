@@ -29,7 +29,7 @@ func TestEdgesByNodeIDsOfKindsFallbackMatchesCapability(t *testing.T) {
 	for _, kinds := range [][]EdgeKind{{EdgeCalls}, {EdgeCalls, EdgeExtends}, {EdgeMemberOf, EdgeParamOf}, nil} {
 		for _, dir := range []struct {
 			name     string
-			read     func(Store, []string, []EdgeKind) map[string][]*Edge
+			read     func(Reader, []string, []EdgeKind) map[string][]*Edge
 			unfilter func(Store, []string) map[string][]*Edge
 		}{
 			{"out", OutEdgesByNodeIDsOfKinds, Store.GetOutEdgesByNodeIDs},

@@ -331,7 +331,7 @@ func TestReadGraphPreviewTopEdgeBatchPlan(t *testing.T) {
 				args[i] = fmt.Sprintf("id%d", i)
 			}
 			plan := sqliteExplainPlan(t, s.db, query, args...)
-			if !strings.Contains(plan, "from_id=?") || strings.Contains(plan, "to_id=?") {
+			if !strings.Contains(plan, "from_key=?") || strings.Contains(plan, "to_key=?") {
 				t.Fatalf("expected source seeks for %d sources%s: %s", sources, filter, plan)
 			}
 		}

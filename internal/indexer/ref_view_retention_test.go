@@ -238,7 +238,7 @@ func TestRefViewRetentionDefaultChargesEachGraphSeparately(t *testing.T) {
 		id := f.publishGenerationInGraph(graphID, graphID)
 		f.serveInGraph(graphID, graphID, id, f.now)
 		// Price one warm payload at exactly 24 GiB without building it.
-		execRetainedTestSQL(t, f.store, "UPDATE generation_row_counts SET nodes=? WHERE view_gen=?", (24<<30)/store_sqlite.IndexedNodeCostBytes, id)
+		priceGenerationAt(t, f.store, id, 24<<30)
 	}
 	f.lifecycle.queueRefViewRetirements(t.Context())
 	require.Zero(t, viewmetrics.Read().Gauges[viewmetrics.RefViewProtectedOverBudgetBytes])

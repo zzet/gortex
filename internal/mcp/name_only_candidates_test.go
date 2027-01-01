@@ -3,12 +3,21 @@
 package mcp
 
 import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/query"
 )
 
 // unboundCallSitesGraph reproduces the reported shape end to end: a
@@ -150,4 +159,120 @@ func TestGetCallers_NoCandidatesWhenEverythingResolved(t *testing.T) {
 	res := decodeJSONResult(t, callTool(t, serverForGraph(t, g), "get_callers", map[string]any{"id": "a.go::Target"}))
 	_, present := res["name_only_candidates"]
 	assert.False(t, present, "a fully-resolved symbol must not carry the field at all")
+}
+
+// A value read or written on a receiver of unknown type binds to nothing. The
+// usages of the property or field must say how many such places there are, or a
+// short list looks complete; the callers must not count them.
+func TestFindUsages_CountsOpenReadsAndWrites(t *testing.T) {
+	for _, tt := range []struct {
+		name, target, open string
+		files              map[string]string
+	}{
+		{
+			name: "TypeScript property", target: "src/context.ts::Context.res", open: "unresolved::*.res",
+			files: map[string]string{
+				"src/context.ts": `export class Context {
+  #response: Response | undefined
+
+  get res(): Response {
+    return (this.#response ||= new Response('404'))
+  }
+
+  set res(value: Response) {
+    this.#response = value
+  }
+}
+
+export type Handler = (c: Context) => void
+`,
+				"src/powered-by.ts": `import type { Handler } from './context'
+
+export const poweredBy: Handler = (c) => {
+  c.res.headers.set('X-Powered-By', 'test')
+}
+
+export const replace: Handler = (c) => {
+  c.res = new Response('replaced')
+}
+`,
+			},
+		},
+		{
+			name: "Go field", target: "box/box.go::Box.Size", open: "unresolved::*.Size",
+			files: map[string]string{
+				"go.mod":     "module example.com/shop\n\ngo 1.24\n",
+				"box/box.go": "package box\n\ntype Box struct{ Size int }\n\ntype Crate struct{ Size int }\n",
+				"shop/shop.go": `package shop
+
+import "example.org/elsewhere/store"
+
+func Read() int {
+	item := store.Load()
+	return item.Size
+}
+
+func Write() {
+	item := store.Load()
+	item.Size = 3
+}
+`,
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			for name, body := range tt.files {
+				path := filepath.Join(root, filepath.FromSlash(name))
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+			}
+			g := graph.New()
+			idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+			t.Cleanup(idx.Close)
+			_, err := idx.Index(root)
+			require.NoError(t, err)
+			require.NotNil(t, g.GetNode(tt.target))
+			places := map[string]string{} // function and place -> what it does with the value
+			for _, e := range g.GetInEdges(tt.open) {
+				places[fmt.Sprintf("%s %s:%d", e.From, e.FilePath, e.Line)] = string(e.Kind)
+			}
+			require.ElementsMatch(t, []string{"reads", "writes"}, slices.Collect(maps.Values(places)), "the project has one open read and one open write")
+
+			srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+			var res map[string]any
+			ask := func(tool string, args map[string]any) (map[string]string, any) {
+				args["id"] = tt.target
+				res = decodeJSONResult(t, callTool(t, srv, tool, args))
+				rows := map[string]string{}
+				edges, _ := res["edges"].([]any)
+				for _, raw := range edges {
+					e, _ := raw.(map[string]any)
+					if e["name_only"] != true {
+						continue
+					}
+					rows[fmt.Sprintf("%v %v:%v", e["from"], e["file_path"], e["line"])] = fmt.Sprint(e["kind"])
+					assert.Equal(t, graph.OriginTextMatched, e["origin"])
+					assert.Equal(t, tt.target, e["to"])
+				}
+				return rows, res["name_only_candidates"]
+			}
+
+			_, count := ask("find_usages", map[string]any{})
+			assert.EqualValues(t, len(places), count, "the open read and the open write are counted")
+			assert.Empty(t, res["edges"], "the default answer lists no guesses")
+			caveat, _ := res["caveat"].(map[string]any)
+			assert.Equal(t, string(graph.ZeroEdgeCoverageIncomplete), caveat["class"], "not \"likely unused\" beside open places")
+
+			rows, count := ask("find_usages", map[string]any{"min_tier": graph.OriginTextMatched})
+			assert.EqualValues(t, len(places), count)
+			assert.Equal(t, places, rows, "each row says whether it reads or writes")
+
+			for _, args := range []map[string]any{{}, {"min_tier": graph.OriginTextMatched}} {
+				rows, count = ask("get_callers", args)
+				assert.Nil(t, count, "a read or a write is not a call")
+				assert.Empty(t, rows)
+			}
+		})
+	}
 }

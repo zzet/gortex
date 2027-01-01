@@ -224,10 +224,12 @@ func TestEditProbeTOONSignatureFollowingCallerWireWitness(t *testing.T) {
 				depth                   int
 			}{{"read", "summary", file, 1}, {"relations", "callers", file + "::Target", 1}, {"trace", "call_chain", file + "::Following", 2}} {
 				target := map[string]any{"symbol": call.target}
+				options := map[string]any{"depth": call.depth, "limit": 1000}
 				if call.operation == "summary" {
 					target = map[string]any{"file": call.target}
+					options = nil // read.summary has neither
 				}
-				body := decode(callEditOperationFrame(t, s, ctx, call.name, map[string]any{"operation": call.operation, "target": target, "options": map[string]any{"depth": call.depth, "limit": 1000}, "output": output}))
+				body := decode(callEditOperationFrame(t, s, ctx, call.name, map[string]any{"operation": call.operation, "target": target, "options": options, "output": output}))
 				require.Equal(t, false, body["truncated"])
 				require.Equal(t, strings.Count(after, "\n")+2, gap(body, call.operation != "summary"))
 				if call.operation == "summary" {

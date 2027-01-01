@@ -7,6 +7,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 const (
@@ -65,19 +66,67 @@ type DerivedInvalidationPlan struct {
 	// derived rows. Files also includes metadata refreshes and deleted/frontier
 	// paths, which must not trigger source-row restatement.
 	structuralFiles []string
+	// callerFiles are the files that joined Files only because references in
+	// them are bound again. They were not re-parsed and kept their own rows.
+	callerFiles []string
+	// A previous or current path mount needs reconciliation even if a
+	// structural save didn't change a derived fingerprint.
+	rustMount bool
+	// A deleted SQL overload has no node in the fresh file frontier.
+	sqlPriorNames []string
 }
 
-// hierarchyUnchanged reports whether every file of the plan left its
+// changedFiles is Files without callerFiles: the files that can have lost or
+// changed the rows derived from them.
+func (p DerivedInvalidationPlan) changedFiles() []string {
+	return filesExcept(p.Files, p.callerFiles)
+}
+
+// joinCallers adds files in which references are bound again.
+func (p *DerivedInvalidationPlan) joinCallers(files []string) {
+	p.Merge(DerivedInvalidationPlan{Files: appendUniqueSorted(nil, files...), callerFiles: appendUniqueSorted(nil, files...)})
+}
+
+// joinRetryFiles adds the files of a retried resolution to the derived pass.
+// The retry does not say what they lost, so no file counts as unchanged or
+// covered any more.
+func (r *IndexResult) joinRetryFiles(files []string) {
+	plan := &r.DerivedInvalidation
+	plan.HierarchyUnchanged, plan.callerFiles, r.capabilityPrior = nil, nil, nil
+	plan.Files = appendUniqueSorted(plan.Files, files...)
+	plan.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+}
+
+// filesExcept returns the files that drop does not name.
+func filesExcept(files, drop []string) []string {
+	if len(drop) == 0 {
+		return files
+	}
+	dropped := make(map[string]struct{}, len(drop))
+	for _, f := range drop {
+		dropped[f] = struct{}{}
+	}
+	var kept []string
+	for _, f := range files {
+		if _, ok := dropped[f]; !ok {
+			kept = append(kept, f)
+		}
+	}
+	return kept
+}
+
+// hierarchyUnchanged reports whether every changed file of the plan left its
 // hierarchy as it was.
 func (p DerivedInvalidationPlan) hierarchyUnchanged() bool {
-	if len(p.Files) == 0 || len(p.HierarchyUnchanged) < len(p.Files) {
+	files := p.changedFiles()
+	if len(files) == 0 || len(p.HierarchyUnchanged) < len(files) {
 		return false
 	}
 	unchanged := make(map[string]struct{}, len(p.HierarchyUnchanged))
 	for _, f := range p.HierarchyUnchanged {
 		unchanged[f] = struct{}{}
 	}
-	for _, f := range p.Files {
+	for _, f := range files {
 		if _, ok := unchanged[f]; !ok {
 			return false
 		}
@@ -89,9 +138,10 @@ func (p DerivedInvalidationPlan) hierarchyUnchanged() bool {
 // successive plans changed.
 func hierarchyUnchangedByBoth(first, second DerivedInvalidationPlan) []string {
 	var out []string
+	inFirst, inSecond := first.changedFiles(), second.changedFiles()
 	for _, f := range appendUniqueSorted(first.HierarchyUnchanged, second.HierarchyUnchanged...) {
-		if (slices.Contains(first.HierarchyUnchanged, f) || !slices.Contains(first.Files, f)) &&
-			(slices.Contains(second.HierarchyUnchanged, f) || !slices.Contains(second.Files, f)) {
+		if (slices.Contains(first.HierarchyUnchanged, f) || !slices.Contains(inFirst, f)) &&
+			(slices.Contains(second.HierarchyUnchanged, f) || !slices.Contains(inSecond, f)) {
 			out = append(out, f)
 		}
 	}
@@ -110,7 +160,7 @@ func (p DerivedInvalidationPlan) rederiveUncovered(g graph.Store, prior *capabil
 	if len(p.structuralFiles) == 0 {
 		return p
 	}
-	covered := prior.covers(p.Files)
+	covered := prior.covers(p.changedFiles())
 	if !covered {
 		p.Flags |= DerivedInvalidatesRuntime
 	}
@@ -119,14 +169,20 @@ func (p DerivedInvalidationPlan) rederiveUncovered(g graph.Store, prior *capabil
 	}
 	p.Flags |= DerivedInvalidatesDeclarations
 	var methods []string
+	var owners []string
 	for _, nodes := range g.GetFileNodesByPaths(p.structuralFiles) {
 		for _, node := range nodes {
-			if node != nil && node.Kind == graph.KindMethod {
+			if node == nil {
+				continue
+			}
+			if node.Kind == graph.KindMethod {
 				methods = append(methods, node.ID)
+			}
+			if owner := resolver.PartialParentOwner(node); owner != "" {
+				owners = append(owners, owner)
 			}
 		}
 	}
-	var owners []string
 	for _, edges := range g.GetOutEdgesByNodeIDs(methods) {
 		for _, edge := range edges {
 			if edge != nil && edge.Kind == graph.EdgeMemberOf && !graph.IsUnresolvedTarget(edge.To) {
@@ -156,9 +212,18 @@ func (p *DerivedInvalidationPlan) Merge(other DerivedInvalidationPlan) {
 	p.InertFiles += other.InertFiles
 	p.LegacyFallback = p.LegacyFallback || other.LegacyFallback
 	p.CSharpHierarchyChanged = p.CSharpHierarchyChanged || other.CSharpHierarchyChanged
-	p.Files = appendUniqueSorted(p.Files, other.Files...)
+	p.rustMount = p.rustMount || other.rustMount
+	files := appendUniqueSorted(p.Files, other.Files...)
+	if len(p.callerFiles)+len(other.callerFiles) > 0 {
+		// A file one of the plans names as changed is no mere caller.
+		p.callerFiles = filesExcept(files, append(slices.Clone(p.changedFiles()), other.changedFiles()...))
+	}
+	p.Files = files
 	p.structuralFiles = appendUniqueSorted(p.structuralFiles, other.structuralFiles...)
 	p.TypeIDs = appendUniqueSorted(p.TypeIDs, other.TypeIDs...)
+	if len(other.sqlPriorNames) > 0 {
+		p.sqlPriorNames = appendUniqueSorted(p.sqlPriorNames, other.sqlPriorNames...)
+	}
 	p.HierarchyUnchanged = appendUniqueSorted(p.HierarchyUnchanged, other.HierarchyUnchanged...)
 	p.ContractGroups = mergeContractGroups(p.ContractGroups, other.ContractGroups...)
 	p.ContractSymbolIDs = appendUniqueSorted(p.ContractSymbolIDs, other.ContractSymbolIDs...)
@@ -217,6 +282,12 @@ type derivedFingerprints struct {
 	// hierarchy read. A save that leaves it unchanged moves no type's
 	// hierarchy, whatever else it declares.
 	hierarchy string
+}
+
+// A Rust use tree, like a JS/TS import, can redirect an otherwise identical
+// call or value reference. Neither the old target nor a prior miss survives it.
+func importsAffectBinding(file string) bool {
+	return strings.HasSuffix(file, ".rs") || closureJSTSPath(file)
 }
 
 func importSurfaceChanged(prior, fresh derivedFingerprints) bool {
@@ -363,15 +434,33 @@ func derivedPlanForDelta(prior, fresh derivedFingerprints, semanticChanged bool,
 	if semanticChanged && looksLikeTestPath(graphPath) {
 		plan.Flags |= DerivedInvalidatesTests
 	}
-	if semanticChanged && plan.Flags == 0 {
-		plan.BodyOnlyFiles = 1
-	}
-	for _, nodes := range [][]*graph.Node{priorNodes, freshNodes} {
+	for side, nodes := range [][]*graph.Node{priorNodes, freshNodes} {
 		for _, node := range nodes {
-			if node != nil && isTypeFrontierNodeKind(node.Kind) {
+			if node == nil {
+				continue
+			}
+			if side == 0 && node.Language == "sql" && node.Kind == graph.KindFunction && plan.Flags.Has(DerivedInvalidatesDeclarations) {
+				plan.sqlPriorNames = append(plan.sqlPriorNames, node.Name)
+			}
+			if node.Meta["rust_module_path"] != nil || node.Kind == graph.KindFile && node.Meta["rust_test_mount_files"] != nil {
+				plan.rustMount = true
+			}
+			if isTypeFrontierNodeKind(node.Kind) {
 				plan.TypeIDs = append(plan.TypeIDs, node.ID)
+				if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID {
+					plan.TypeIDs = append(plan.TypeIDs, owner)
+				}
+				// A structural reparse evicts inline test metadata and edges
+				// even when only the manifest changed. The file name need
+				// not identify a test; use the same roles as the projection.
+				if node.Kind == graph.KindType && node.Meta["kind"] == "annotation" && AnnotationTestRole(node.Language, node.Name) != "" {
+					plan.Flags |= DerivedInvalidatesTests
+				}
 			}
 		}
+	}
+	if semanticChanged && plan.Flags == 0 {
+		plan.BodyOnlyFiles = 1
 	}
 	plan.TypeIDs = appendUniqueSorted(nil, plan.TypeIDs...)
 	if prior.complete() && fresh.complete() && prior.hierarchy != "" && prior.hierarchy == fresh.hierarchy {

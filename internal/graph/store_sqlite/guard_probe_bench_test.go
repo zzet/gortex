@@ -33,7 +33,7 @@ func BenchmarkGuardSiteProbes(b *testing.B) {
 	}
 	defer s.Close()
 
-	rows, err := s.db.Query(`SELECT from_id, line, kind FROM edges
+	rows, err := s.db.Query(`SELECT from_id, line, kind FROM edges_text
 WHERE kind IN ('calls','references') AND origin IN ('ast_inferred','speculative','')
 ORDER BY file_path, line LIMIT 120000`)
 	if err != nil {

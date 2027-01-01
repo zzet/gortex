@@ -521,3 +521,52 @@ func pyNodeIDs(nodes []*graph.Node) []string {
 	}
 	return out
 }
+
+func TestPyFunction_OverloadDecoratorMarked(t *testing.T) {
+	src := []byte(`import typing as t
+from typing import overload
+
+@t.overload
+def locate_app(a: str) -> int: ...
+
+@overload
+def locate_app(a: None) -> None: ...
+
+@my_overload
+def locate_app(a: str | None) -> int | None:
+    return 1 if a else None
+
+class Service:
+    @typing.overload
+    def parse(self, x: int) -> int: ...
+
+    def parse(self, x: int | str) -> int:
+        return int(x)
+`)
+	result, err := NewPythonExtractor().Extract("src/flask/cli.py", src)
+	require.NoError(t, err)
+
+	var fnOverloads, fnImpls int
+	for _, fn := range nodesOfKind(result.Nodes, graph.KindFunction) {
+		if v, _ := fn.Meta["py_overload"].(bool); v {
+			fnOverloads++
+		} else {
+			fnImpls++
+			assert.Equal(t, 11, fn.StartLine)
+		}
+	}
+	assert.Equal(t, 2, fnOverloads)
+	assert.Equal(t, 1, fnImpls)
+
+	var methodOverloads, methodImpls int
+	for _, m := range nodesOfKind(result.Nodes, graph.KindMethod) {
+		if v, _ := m.Meta["py_overload"].(bool); v {
+			methodOverloads++
+		} else {
+			methodImpls++
+			assert.Equal(t, 18, m.StartLine)
+		}
+	}
+	assert.Equal(t, 1, methodOverloads)
+	assert.Equal(t, 1, methodImpls)
+}

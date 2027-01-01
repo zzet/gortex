@@ -52,11 +52,14 @@ type NodesByKindsSequencer interface {
 }
 
 // NodeIDName is the minimal symbol-name projection used by lexical linkers.
-// Repo scoping is applied by the producer, so only the two columns consumed by
-// the name index cross a disk-store boundary.
+// Repo scoping is applied by the producer, so only the columns consumed by
+// the name index (identity, short name, qualified name for the owner type,
+// and declaring file for disambiguation) cross a disk-store boundary.
 type NodeIDName struct {
-	ID   string
-	Name string
+	ID       string
+	Name     string
+	QualName string
+	FilePath string
 }
 
 // NodeIDNamesByKindsSequencer streams ID/name pairs for an exact kind set.
@@ -153,7 +156,7 @@ func NodeIDNamesByKindsSeq(s Store, repoPrefix string, kinds ...NodeKind) iter.S
 			if node == nil || (repoPrefix != "" && node.RepoPrefix != repoPrefix) {
 				continue
 			}
-			if !yield(NodeIDName{ID: node.ID, Name: node.Name}) {
+			if !yield(NodeIDName{ID: node.ID, Name: node.Name, QualName: node.QualName, FilePath: node.FilePath}) {
 				return
 			}
 		}
@@ -238,14 +241,14 @@ func (g *Graph) NodesByKindsSeq(kinds ...NodeKind) iter.Seq[*Node] {
 }
 
 // NodeIDNamesByKindsSeq projects the already-resident in-memory nodes without
-// retaining another node slice. The SQLite sibling selects only id/name.
+// retaining another node slice. The SQLite sibling selects the same columns.
 func (g *Graph) NodeIDNamesByKindsSeq(repoPrefix string, kinds ...NodeKind) iter.Seq[NodeIDName] {
 	return func(yield func(NodeIDName) bool) {
 		for node := range g.NodesByKindsSeq(kinds...) {
 			if node == nil || (repoPrefix != "" && node.RepoPrefix != repoPrefix) {
 				continue
 			}
-			if !yield(NodeIDName{ID: node.ID, Name: node.Name}) {
+			if !yield(NodeIDName{ID: node.ID, Name: node.Name, QualName: node.QualName, FilePath: node.FilePath}) {
 				return
 			}
 		}

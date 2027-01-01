@@ -36,11 +36,14 @@ var (
 // `route({ method, url|path, handler })` and Express
 // `route('/path').get(h).post(h)`. Each expands to one provider contract per
 // HTTP method with the handler resolved.
-func (h *HTTPExtractor) extractObjectRouteProviders(filePath, text string, lines []string, fileNodes []*graph.Node, lang string, tree *parser.ParseTree) []Contract {
+func (h *HTTPExtractor) extractObjectRouteProviders(filePath, text string, lines []string, fileNodes []*graph.Node, lang string, tree *parser.ParseTree, syntax *jsSyntax) []Contract {
 	var out []Contract
 
 	// Fastify / Hapi: X.route({ method: ..., url|path: ..., handler: ... }).
 	for _, loc := range objectRouteCallRE.FindAllStringIndex(text, -1) {
+		if syntax.inComment(loc[0]) {
+			continue
+		}
 		braceStart := loc[1] - 1
 		obj, ok := balancedBraces(text, braceStart)
 		if !ok {
@@ -71,6 +74,9 @@ func (h *HTTPExtractor) extractObjectRouteProviders(filePath, text string, lines
 
 	// Express: app.route('/path').get(h).post(h).
 	for _, m := range expressRouteChainRE.FindAllStringSubmatchIndex(text, -1) {
+		if syntax.inComment(m[0]) {
+			continue
+		}
 		routePath := text[m[2]:m[3]]
 		chain := text[m[4]:m[5]]
 		lineNum := lineOfOffset(text, m[0])

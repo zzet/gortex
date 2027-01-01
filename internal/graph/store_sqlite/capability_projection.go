@@ -6,9 +6,9 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// edgeGenerationHighWaterSQL is one generation's highest edge id. With the
-// dense edges_by_generation (view_gen, id) index present it is pinned there
-// (INDEXED BY): a single seek to the end of the generation's range. Unpinned,
+// edgeGenerationHighWaterSQL is one generation's highest edge id. With
+// edges_by_generation present (view_gen, and the row id every index ends with)
+// it is pinned there: a single seek to the end of the generation's range. Unpinned,
 // a store whose sqlite_stat1 carries a row for edges_by_generation but none
 // for edges_by_to (what the open-time statistics repair leaves) answers the
 // MAX by a covering scan of edges_by_to's view_gen prefix — every edge of the
@@ -27,12 +27,6 @@ func edgeGenerationHighWaterSQL(indexed bool) string {
 // and recreated under an open store.
 func (s *Store) edgeGenerationIndexPresent() bool {
 	return s.indexPresent(edgesByGenerationIndexName)
-}
-
-// edgeKindIndexPresent reports whether edges_by_kind exists. It is
-// bulk-droppable, so like edges_by_generation it is probed per call.
-func (s *Store) edgeKindIndexPresent() bool {
-	return s.indexPresent(edgesByKindIndexName)
 }
 
 func (s *Store) indexPresent(name string) bool {
@@ -67,11 +61,11 @@ WITH requested_repos(repo_prefix) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
 SELECT e.id, n.repo_prefix,
-       e.from_id, e.to_id, e.kind, e.file_path, e.line
+       ` + qualifiedFromText + `, ` + qualifiedToText + `, e.kind, ` + qualifiedFileText + `, e.line
 FROM edges AS e NOT INDEXED
-JOIN nodes AS n ON n.id = e.from_id AND n.view_gen = e.view_gen
+CROSS JOIN nodes AS n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
 JOIN requested_repos AS r ON r.repo_prefix = n.repo_prefix
-LEFT JOIN nodes AS target ON target.id = e.to_id AND target.view_gen = e.view_gen
+LEFT JOIN nodes AS target ON target.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND target.view_gen = e.view_gen
 WHERE e.id > ? AND e.id <= ? AND e.view_gen = ?
   AND e.kind IN (?, ?, ?, ?)
   AND (e.kind NOT IN (?, ?) OR target.kind = ?)
@@ -79,10 +73,10 @@ ORDER BY e.id
 LIMIT ?`
 	const allQuery = `
 SELECT e.id, n.repo_prefix,
-       e.from_id, e.to_id, e.kind, e.file_path, e.line
+       ` + qualifiedFromText + `, ` + qualifiedToText + `, e.kind, ` + qualifiedFileText + `, e.line
 FROM edges AS e NOT INDEXED
-JOIN nodes AS n ON n.id = e.from_id AND n.view_gen = e.view_gen
-LEFT JOIN nodes AS target ON target.id = e.to_id AND target.view_gen = e.view_gen
+CROSS JOIN nodes AS n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
+LEFT JOIN nodes AS target ON target.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND target.view_gen = e.view_gen
 WHERE e.id > ? AND e.id <= ? AND e.view_gen = ?
   AND e.kind IN (?, ?, ?, ?)
   AND (e.kind NOT IN (?, ?) OR target.kind = ?)
@@ -95,11 +89,7 @@ LIMIT ?`
 	if viewGen > 0 {
 		// A sparse generation can sit behind millions of unrelated corpus
 		// rows in this shared table. Do not force a global row-id traversal.
-		// The explicit positive predicate proves eligibility for the existing
-		// partial edges_by_generation index; equality to a parameter does not.
-		// This is not INDEXED BY: an optional index being absent remains safe.
-		query = strings.Replace(query, "edges AS e NOT INDEXED", "edges AS e", 1)
-		query = strings.Replace(query, "e.view_gen = ?", "e.view_gen = ? AND e.view_gen > 0", 1)
+		query = strings.Replace(query, "NOT INDEXED", "INDEXED BY "+edgesByGenerationIndexName, 1)
 	}
 	return query
 }
@@ -139,7 +129,7 @@ func (s *Store) ScanRepoCapabilityEdges(
 		return
 	}
 
-	stmt, err := s.db.Prepare(capabilityProjectionPageQuery(s.viewGen, allRepos))
+	stmt, err := readIndexed(capabilityProjectionPageQuery(s.viewGen, allRepos), s.db.Prepare)
 	if err != nil {
 		panicOnFatal(err)
 		return

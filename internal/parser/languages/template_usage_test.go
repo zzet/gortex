@@ -1,10 +1,12 @@
 package languages
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
 )
 
 func TestTemplateUsage(t *testing.T) {
@@ -269,5 +271,118 @@ func TestTemplateMustacheSpans_MultiLine(t *testing.T) {
 	body := string(b[spans[0].start:spans[0].end])
 	if want := "posts.map((p) => (\n  fmt(p)\n))"; body != want {
 		t.Errorf("span body = %q (want %q)", body, want)
+	}
+}
+
+func TestTemplateExpr_ApostropheInText(t *testing.T) {
+	cases := []struct {
+		name string
+		ext  interface {
+			Extract(string, []byte) (*parser.ExtractionResult, error)
+		}
+		file, comp, src string
+		want            []string
+	}{
+		{
+			name: "svelte text", ext: NewSvelteExtractor(), file: "Cart.svelte", comp: "Cart.svelte::Cart",
+			src:  "<p>You don't have any items.</p>\n<b class=\"total {tone(sum)}\">{fmt(sum)}</b>\n",
+			want: []string{"tone", "fmt"},
+		},
+		{
+			name: "vue text", ext: NewVueExtractor(), file: "Cart.vue", comp: "Cart.vue::Cart",
+			src:  "<template>\n<p>You don't have any items.</p>\n<b>{{ fmt(sum) }}</b>\n</template>\n",
+			want: []string{"fmt"},
+		},
+		{
+			name: "astro text", ext: NewAstroExtractor(), file: "Cart.astro", comp: "Cart.astro::Cart",
+			src:  "<p>You don't have any items.</p>\n<b>{fmt(sum)}</b>\n",
+			want: []string{"fmt"},
+		},
+		{
+			name: "astro text inside a group", ext: NewAstroExtractor(), file: "Cart.astro", comp: "Cart.astro::Cart",
+			src:  "{empty(cart) && <p>You don't have any items.</p>}\n<b>{fmt(sum)}</b>\n",
+			want: []string{"empty", "fmt"},
+		},
+		{
+			name: "astro leading apostrophe inside a group", ext: NewAstroExtractor(), file: "Cart.astro", comp: "Cart.astro::Cart",
+			src:  "{old(cart) && (\n  <p>Music from the '90s</p>\n)}\n<b>{fmt(sum)}</b>\n",
+			want: []string{"old", "fmt"},
+		},
+		{
+			name: "astro leading apostrophe on the line of the brace", ext: NewAstroExtractor(), file: "Cart.astro", comp: "Cart.astro::Cart",
+			src:  "{old(cart) && <p>Music from the '90s</p>}<b>{fmt(sum)}</b>\n",
+			want: []string{"old", "fmt"},
+		},
+		{
+			name: "astro comment", ext: NewAstroExtractor(), file: "Cart.astro", comp: "Cart.astro::Cart",
+			src:  "{/* the '90s */ old(cart)}\n<b>{fmt(sum)}</b>\n",
+			want: []string{"old", "fmt"},
+		},
+		{
+			name: "svelte quote in a regex", ext: NewSvelteExtractor(), file: "Cart.svelte", comp: "Cart.svelte::Cart",
+			src:  "<h2>{label(cart).replace(/\"/g, \"\")}</h2>\n<b>{fmt(sum)}</b>\n",
+			want: []string{"label", "fmt"},
+		},
+		{
+			name: "vue quote in a regex", ext: NewVueExtractor(), file: "Cart.vue", comp: "Cart.vue::Cart",
+			src:  "<template>\n<h2>{{ label(cart).replace(/'/g, '') }}</h2>\n<b>{{ fmt(sum) }}</b>\n</template>\n",
+			want: []string{"label", "fmt"},
+		},
+		{
+			name: "brace in a string", ext: NewSvelteExtractor(), file: "Cart.svelte", comp: "Cart.svelte::Cart",
+			src:  "<p>Don't</p>\n{wrap('}', \"it's\")}{fmt(sum)}\n",
+			want: []string{"wrap", "fmt"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := tc.ext.Extract(tc.file, []byte(tc.src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range tc.want {
+				if templateExprCall(res.Edges, tc.comp, name) == nil {
+					t.Errorf("no template_expr call to %s", name)
+				}
+			}
+		})
+	}
+}
+
+// TestTemplateMustacheSpans_Script covers what can hide or fake a brace or quote
+// in the script part of a group, and what is only text in nested markup. Every
+// input ends with a second group, which is lost if the first one never closes.
+func TestTemplateMustacheSpans_Script(t *testing.T) {
+	for name, group := range map[string]string{
+		"word-initial apostrophe":     `a(x) && <p>the '90s</p>`,
+		"apostrophe after a child":    `a(x) && <p>the <b>real</b><br> '90s</p>`,
+		"apostrophe in a fragment":    `a(x) && <>rock 'n roll<Foo /> '90s</>`,
+		"string after markup":         `a(x) ? <p>the '90s</p> : '}'`,
+		"string in nested expression": `a(x) && <p>'90s {f('}')} '80s</p>`,
+		"returned markup":             `a(() => { return <p>the '90s</p> })`,
+		"slashes in text":             `a(x) && <p>// see /* docs</p>`,
+		"block comment":               `/* the '90s } */ a(x)`,
+		"line comment":                "// the '90s }\n a(x)",
+		"comment before markup":       "a(x) && // note\n <p>the '90s</p>",
+		"HTML comment":                `a(x) && <!-- the '90s } --><p>x</p>`,
+		"quote in a regex":            `a(x).replace(/"/g, "")`,
+		"slashes in a regex":          `a(x).replace(/^https?:\/\//, '')`,
+		"class in a regex":            `a(x).replace(/[/'}]/g, '')`,
+		"attribute over two lines":    "a(x) && <p class=\"b\n c\">{f(x)}</p>",
+		"backslash in an attribute":   `a(x) && <p title="C:\">y</p>`,
+		"division":                    `a(x) / 2 + '}' + b / 3`,
+		"comparison":                  `a <b ? '}' : c> d`,
+		"block end":                   `/if`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := []byte("<i>{" + group + "}</i><b>{fmt(sum)}</b>")
+			var got []string
+			for _, s := range templateMustacheSpans(b) {
+				got = append(got, string(b[s.start:s.end]))
+			}
+			if want := []string{group, "fmt(sum)"}; !slices.Equal(got, want) {
+				t.Errorf("groups = %q, want %q", got, want)
+			}
+		})
 	}
 }

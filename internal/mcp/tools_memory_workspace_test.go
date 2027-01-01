@@ -16,7 +16,7 @@ import (
 // another workspace is not found for update, edit, rename or supersede.
 func TestIDAddressedMemoryAndNoteWritesStayInWorkspace(t *testing.T) {
 	s := newHierarchyTestServer(t)
-	s.notes = newNotesManager("", "")
+	s.notes = newNotesManager("", "", nil)
 	memID, err := s.memories.Save(persistence.MemoryEntry{Body: "owned by a", WorkspaceID: "ws-a"})
 	require.NoError(t, err)
 	noteID, err := s.notes.Save(persistence.NoteEntry{Body: "note of a", WorkspaceID: "ws-a"})
@@ -125,7 +125,7 @@ func TestGlobalMemoryEditRestampsOrigin(t *testing.T) {
 // operator channel may update any.
 func TestUnboundSessionWritesOnlyItsOwnEntries(t *testing.T) {
 	s := newHierarchyTestServer(t)
-	s.notes = newNotesManager("", "")
+	s.notes = newNotesManager("", "", nil)
 	memID, err := s.memories.Save(persistence.MemoryEntry{Body: "owned by a", WorkspaceID: "ws-a"})
 	require.NoError(t, err)
 	noteID, err := s.notes.Save(persistence.NoteEntry{Body: "note of a", WorkspaceID: "ws-a", SessionID: "sess-a"})

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
@@ -15,6 +16,31 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
+
+// Deliver the first publication between the scope check and select, then
+// replace its generation before the reader runs. The poll interval is longer
+// than the read budget; only a correctly re-armed subscription can succeed.
+func TestImpactWaitRechecksPublicationBeforeNextPoll(t *testing.T) {
+	s, root := newRelationFixture(t)
+	id := targetID(t, s)
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(root, "caller.go")
+		wake := make(chan struct{})
+		w := &watchedTierFixture{paths: map[string]indexer.MutationTierState{path: {Generation: 1, RelationsChanged: wake}}}
+		s.SetWatcher(w)
+		s.freshnessWaitHook = func() {
+			s.freshnessWaitHook = nil
+			next := make(chan struct{})
+			w.paths[path] = indexer.MutationTierState{Generation: 2, RelationsChanged: next}
+			close(wake)
+			time.AfterFunc(5*time.Millisecond, func() { w.mu.Lock(); defer w.mu.Unlock(); delete(w.paths, path); close(next) })
+		}
+		start := time.Now()
+		label := s.awaitScopedFreshnessMode(t.Context(), "relations", []string{id}, nil, start.Add(15*time.Millisecond), true)
+		require.Empty(t, label.state, "the latest caller was published within the wait budget")
+		require.Equal(t, 5*time.Millisecond, time.Since(start), "the first signal was not evidence for the replacement edit")
+	})
+}
 
 func TestChangeToolsIgnorePendingReceiptOutsideScope(t *testing.T) {
 	s, root := newRelationFixture(t)
@@ -71,6 +97,38 @@ func TestChangeToolsUnresolvedIDDoesNotWidenBarrier(t *testing.T) {
 		map[string]any{"ids": "gone.go::Gone", "format": "json"}))
 	require.NotContains(t, payload, "graph_freshness")
 	require.Less(t, payload["barrier_wait_ms"], float64(100))
+}
+
+func TestImpactWaitNamesWorkspaceRelationsWithoutPendingFiles(t *testing.T) {
+	s := newViewStack(t).srv
+	impact := func(strict bool) *mcpgo.CallToolResult {
+		return callChangeTool(t, s.handleEnhancedChangeImpact, "explain_change_impact", map[string]any{
+			"ids": "repo/edit.go::Old", "format": "json", "require_fresh": strict,
+			"freshness_scope": "relations", "wait_deadline": time.Now().Add(50 * time.Millisecond).Format(time.RFC3339Nano),
+		})
+	}
+	checkPending := func() {
+		t.Helper()
+		partial := lifecycleResultPayload(t, impact(false))
+		require.Equal(t, false, partial["complete"])
+		require.Equal(t, "pending", partial["graph_freshness"])
+		require.Equal(t, float64(0), partial["pending_file_count"])
+		require.Equal(t, "workspace_relations_pending", partial["reason"])
+
+		res := impact(true)
+		require.True(t, res.IsError)
+		text := freshnessToolResultText(res)
+		require.Contains(t, text, "relations: pending (0 files)")
+		require.Contains(t, text, "waiting for workspace relations from startup or recovery")
+	}
+	checkPending()
+	s.multiIndexer.CompleteStartupRelations()
+	finish := s.multiIndexer.BeginRecoveryRelations()
+	checkPending()
+	finish()
+	published := lifecycleResultPayload(t, impact(true))
+	require.NotEqual(t, "pending", published["graph_freshness"])
+	require.NotEqual(t, "workspace_relations_pending", published["reason"])
 }
 
 func TestChangeToolsRequireFreshWaitsUntilWaitDeadline(t *testing.T) {

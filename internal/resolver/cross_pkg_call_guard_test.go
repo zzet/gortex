@@ -259,7 +259,7 @@ func TestCrossPackageGuard_RevertsUnreachableNameMatch(t *testing.T) {
 		// importedDir, when non-empty, adds an EdgeImports from the
 		// caller file to that directory.
 		importedDir string
-		// targetDir is the directory the only `helper` candidate lives in.
+		// targetDir is the directory the only `Helper` candidate lives in.
 		targetDir string
 		// wantResolved is the expected resolved To (empty → must stay
 		// unresolved).
@@ -268,13 +268,13 @@ func TestCrossPackageGuard_RevertsUnreachableNameMatch(t *testing.T) {
 		{
 			name:         "same-package candidate is kept",
 			targetDir:    "pkgA",
-			wantResolved: "pkgA/b.go::helper",
+			wantResolved: "pkgA/b.go::Helper",
 		},
 		{
 			name:         "imported-package candidate is kept",
 			importedDir:  "pkgB",
 			targetDir:    "pkgB",
-			wantResolved: "pkgB/b.go::helper",
+			wantResolved: "pkgB/b.go::Helper",
 		},
 		{
 			name:         "un-imported-package candidate is reverted",
@@ -290,11 +290,11 @@ func TestCrossPackageGuard_RevertsUnreachableNameMatch(t *testing.T) {
 			g.AddNode(&graph.Node{ID: "pkgA/a.go", Kind: graph.KindFile, FilePath: "pkgA/a.go", Language: "go", RepoPrefix: "r"})
 			g.AddNode(&graph.Node{ID: "pkgA/a.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "pkgA/a.go", Language: "go", RepoPrefix: "r"})
 
-			// The only `helper` candidate lives in targetDir.
+			// The only `Helper` candidate lives in targetDir.
 			targetFile := tc.targetDir + "/b.go"
-			targetID := targetFile + "::helper"
+			targetID := targetFile + "::Helper"
 			g.AddNode(&graph.Node{ID: targetFile, Kind: graph.KindFile, FilePath: targetFile, Language: "go", RepoPrefix: "r"})
-			g.AddNode(&graph.Node{ID: targetID, Kind: graph.KindFunction, Name: "helper", FilePath: targetFile, Language: "go", RepoPrefix: "r"})
+			g.AddNode(&graph.Node{ID: targetID, Kind: graph.KindFunction, Name: "Helper", FilePath: targetFile, Language: "go", RepoPrefix: "r"})
 
 			// A decoy file in the imported package so the import resolves
 			// to a real directory even when the candidate lives elsewhere.
@@ -310,7 +310,7 @@ func TestCrossPackageGuard_RevertsUnreachableNameMatch(t *testing.T) {
 			}
 
 			call := &graph.Edge{
-				From: "pkgA/a.go::Caller", To: "unresolved::helper",
+				From: "pkgA/a.go::Caller", To: "unresolved::Helper",
 				Kind: graph.EdgeCalls, FilePath: "pkgA/a.go", Line: 5,
 			}
 			g.AddEdge(call)
@@ -326,8 +326,8 @@ func TestCrossPackageGuard_RevertsUnreachableNameMatch(t *testing.T) {
 			}
 
 			if tc.wantResolved == "" {
-				if call.To != "unresolved::helper" {
-					t.Errorf("guard should have reverted the edge; To = %q, want unresolved::helper", call.To)
+				if call.To != "unresolved::Helper" {
+					t.Errorf("guard should have reverted the edge; To = %q, want unresolved::Helper", call.To)
 				}
 				// A reverted edge must carry no resolution provenance.
 				if call.Origin != "" {

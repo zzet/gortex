@@ -45,11 +45,7 @@ func (s *Server) handlePRRisk(ctx context.Context, req mcp.CallToolRequest) (*mc
 
 	switch {
 	case idsStr != "":
-		for _, id := range strings.Split(idsStr, ",") {
-			if id = strings.TrimSpace(id); id != "" {
-				in.SymbolIDs = append(in.SymbolIDs, id)
-			}
-		}
+		in.SymbolIDs = splitSymbolIDField(idsStr)
 	case base != "":
 		root, prefix := s.diffRepoScope(ctx, repo)
 		if root == "" {

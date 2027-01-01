@@ -5,13 +5,18 @@ package indexer
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 // runRestubStage drives the exact production sequence
@@ -343,4 +348,119 @@ func TestIncrementalBatchSignatureChangeRestubsIncoming(t *testing.T) {
 	fooID := fnNodeID(t, st, "def.go", "Foo")
 	assert.Equal(t, fooID, callTargetFrom(t, st, fnNodeID(t, st, "caller.go", "Bar")),
 		"the restubbed caller edge must be re-bound to the new definition")
+}
+
+func TestSavedSignatureChangeKeepsCallLinksOfAFreshIndex(t *testing.T) {
+	type source struct{ name, content string }
+	cases := []struct {
+		name    string
+		def     string
+		version func(params int) string
+		callers []source
+		links   int
+	}{
+		{
+			name: "typescript",
+			def:  "store.ts",
+			version: func(n int) string {
+				p := strings.Repeat(", extra?: string", min(n, 1)) + strings.Repeat(", more?: string", n/2) + strings.Repeat(", last?: string", n/3)
+				return "export class Store {\n  load(key: string" + p + ") { return key }\n}\n\nexport function make(key: string" + p + ") { return key }\n"
+			},
+			callers: []source{{"use.ts", "import { Store, make } from './store';\n\nexport function load(key: string) { return key }\n\nexport function open(store) {\n  make('b');\n  return store.load('a');\n}\n"}},
+			links:   2,
+		},
+		{
+			name: "python",
+			def:  "store.py",
+			version: func(n int) string {
+				p := strings.Repeat(", a=None", min(n, 1)) + strings.Repeat(", b=None", n/2) + strings.Repeat(", c=None", n/3)
+				return "class Store:\n    def load(self, key" + p + "):\n        return key\n\n\ndef make(key" + p + "):\n    return key\n"
+			},
+			callers: []source{{"use.py", "from store import Store, make\n\n\ndef load(key):\n    return key\n\n\ndef open_it(store):\n    make('b')\n    return store.load('a')\n"}},
+			links:   2,
+		},
+		{
+			name: "java",
+			def:  "Store.java",
+			version: func(n int) string {
+				p := strings.Repeat(", int a", min(n, 1)) + strings.Repeat(", int b", n/2) + strings.Repeat(", int c", n/3)
+				return "public class Store {\n  public void load(String key" + p + ") {}\n}\n"
+			},
+			callers: []source{{"Use.java", "public class Use {\n  public void open(Object store) {\n    store.load(\"a\");\n  }\n\n  private void load(int n) {}\n}\n"}},
+			links:   1,
+		},
+		{
+			name: "csharp extension",
+			def:  "Ext.cs",
+			version: func(n int) string {
+				p := strings.Repeat(", int a = 0", min(n, 1)) + strings.Repeat(", int b = 0", n/2) + strings.Repeat(", int c = 0", n/3)
+				return "namespace App {\n  public class Box {}\n  public static class Ext {\n    public static void Pack(this Box box" + p + ") {}\n  }\n}\n"
+			},
+			callers: []source{{"Use.cs", "namespace App {\n  public class Use {\n    public void Run(object box) {\n      box.Pack();\n    }\n\n    private void Pack(int n) {}\n  }\n}\n"}},
+			links:   1,
+		},
+	}
+
+	newIndexer := func(g graph.Store) *Indexer {
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewTypeScriptExtractor())
+		reg.Register(languages.NewPythonExtractor())
+		reg.Register(languages.NewJavaExtractor())
+		reg.Register(languages.NewCSharpExtractor())
+		cfg := config.Default().Index
+		cfg.Workers = 2
+		return New(g, reg, cfg, zap.NewNop())
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			index := func(dir string) (*Indexer, graph.Store) {
+				g := newSqliteGraph(t)
+				idx := newIndexer(g)
+				_, err := idx.Index(dir)
+				require.NoError(t, err)
+				idx.ResolveAll()
+				return idx, g
+			}
+			write := func(dir string, params int) {
+				writeFile(t, filepath.Join(dir, tc.def), tc.version(params))
+				for _, caller := range tc.callers {
+					writeFile(t, filepath.Join(dir, caller.name), caller.content)
+				}
+			}
+			links := func(g graph.Store) []string {
+				var out []string
+				for _, caller := range tc.callers {
+					for _, n := range g.GetFileNodes(caller.name) {
+						for _, e := range g.GetOutEdges(n.ID) {
+							if e.Kind == graph.EdgeCalls {
+								out = append(out, e.From+" -> "+e.To)
+							}
+						}
+					}
+				}
+				slices.Sort(out)
+				return out
+			}
+
+			dir := t.TempDir()
+			write(dir, 0)
+			idx, g := index(dir)
+			require.Len(t, links(g), tc.links)
+			for _, link := range links(g) {
+				require.NotContains(t, link, "unresolved::")
+			}
+
+			for params := 1; params <= 3; params++ {
+				bumpMtime(t, filepath.Join(dir, tc.def), tc.version(params))
+				_, err := idx.IncrementalReindexPaths(dir, []string{filepath.Join(dir, tc.def)})
+				require.NoError(t, err)
+
+				freshDir := t.TempDir()
+				write(freshDir, params)
+				_, fresh := index(freshDir)
+				require.Equal(t, links(fresh), links(g), "after save %d", params)
+			}
+		})
+	}
 }

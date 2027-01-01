@@ -27,7 +27,7 @@ import (
 func TestGlobalInstallRegistersTheMCPServer(t *testing.T) {
 	env, _ := globalEnv(t)
 
-	if _, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+	if _, err := adapterForVersion(1).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 
@@ -50,7 +50,7 @@ func TestGlobalInstallRegistersTheMCPServer(t *testing.T) {
 func TestGlobalInstallNeverShipsGuidanceWithoutTools(t *testing.T) {
 	env, _ := globalEnv(t)
 
-	if _, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+	if _, err := adapterForVersion(1).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 
@@ -82,7 +82,7 @@ func TestGlobalInstallPreservesAUserConfig(t *testing.T) {
 	env, _ := globalEnv(t)
 	writeOpenCodeFile(t, filepath.Join(globalConfigDir(env.Home), "opencode.json"), userGlobalOpenCodeConfig)
 
-	if _, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+	if _, err := adapterForVersion(1).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 
@@ -120,7 +120,7 @@ func TestGlobalInstallMergesIntoAJSONCConfig(t *testing.T) {
 	jsonc := filepath.Join(globalConfigDir(env.Home), "opencode.jsonc")
 	writeOpenCodeFile(t, jsonc, "{\n  // hand written\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n")
 
-	if _, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+	if _, err := adapterForVersion(1).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 

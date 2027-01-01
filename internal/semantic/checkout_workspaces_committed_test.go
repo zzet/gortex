@@ -280,3 +280,31 @@ func TestEditTakesBackTheSlotACommittedPassEvicted(t *testing.T) {
 		}
 	})
 }
+
+// CommittedRoom has to agree with the admission it predicts, and take nothing.
+func TestCommittedRoomPredictsTheAdmission(t *testing.T) {
+	w := NewCheckoutWorkspaces(2, zap.NewNop())
+	check := func(when string, want bool) {
+		t.Helper()
+		before := len(w.Live())
+		if got := w.CommittedRoom("go"); got != want {
+			t.Fatalf("%s: room = %t, want %t", when, got, want)
+		}
+		if got := len(w.Live()); got != before {
+			t.Fatalf("%s: the probe changed %d live pairs to %d", when, before, got)
+		}
+	}
+	check("empty", true)
+	first, _ := w.Acquire("go", famRoot("first"))
+	second, _ := w.Acquire("go", famRoot("second"))
+	check("every slot held", false)
+	first()
+	check("one idle", true)
+	release, ok := w.AcquireCommitted("go", famRoot("base"), func() {})
+	if !ok {
+		t.Fatal("the predicted admission was refused")
+	}
+	check("the slot went to another committed pass", false)
+	release()
+	second()
+}

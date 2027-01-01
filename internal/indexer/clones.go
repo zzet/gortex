@@ -797,16 +797,24 @@ func detectClonesAndEmitEdgesWithBaselineCtx(ctx context.Context, g graph.Store,
 	}
 
 	reporter.Report("clones: LSH + Jaccard filter", stats.Items, 0)
+	stop := context.Background()
+	if graph.CancellableScansRequested(ctx) {
+		stop = ctx // other callers go on after a cancel and need every pair
+	}
 	var detected []clones.Pair
 	var sb, sbi int
 	if baseline.complete && baseline.lsh != nil {
-		detected, sb, sbi = baseline.lsh.DetectPairsWithStats(threshold)
+		detected, sb, sbi = baseline.lsh.DetectPairsWithStats(stop, threshold)
 	} else {
 		detected, sb, sbi = clones.DetectPairsStratifiedWithStats(baseline.items, threshold)
 	}
 	stats.SkippedBuckets = sb
 	stats.SkippedBucketItems = sbi
 	stats.Pairs = len(detected)
+	if stop.Err() != nil {
+		baseline.complete = false
+		return stats, baseline
+	}
 	reporter.Report("clones: emit similarity edges", len(detected), 0)
 	if filter != nil && (len(detected) == 0 || !filter.prepare(ctx, g, repoPrefix)) {
 		filter = nil

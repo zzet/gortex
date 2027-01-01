@@ -66,6 +66,7 @@ func TestGenerateDurationsFromBatchAndJobLogs(t *testing.T) {
 	write("run1/a/logs/indexer-1-rerun-0.log", "--- PASS: TestSlow (99.00s)\n")
 	write("run1/a/logs/indexer-race-0.log", "--- PASS: TestWatchOnly (99.00s)\n")
 	write("run1/a/logs/mcp-0.log", batch(5, 0, 150))
+	write("run1/a/logs/store-0.log", batch(7, 0, 150))
 	write("run1/fixture/logs/indexer-0.log", "--- PASS: TestIndexer (0.00s)\n")
 	write("run2/b/logs/indexer-3.log", batch(3, 0, 120)+"--- PASS: TestSlow (20.00s)\n")
 	write("job.log", "test (ubuntu-24.04, indexer:2/2)\tTest\t2026-12-09T10:47:32.5205714Z      30.0s indexer:2/2 TestSlow\n"+
@@ -83,8 +84,8 @@ func TestGenerateDurationsFromBatchAndJobLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(table.Groups) != 1 {
-		t.Fatalf("unsharded groups measured by default: %v", table.Groups)
+	if _, ok := table.Groups["store"]; ok || len(table.Groups) != 2 || table.Groups["mcp"].Tests["TestCase000"] != 5 {
+		t.Fatalf("want the sharded groups, indexer and mcp, measured by default: %v", table.Groups)
 	}
 	g := table.Groups["indexer"]
 	if len(g.Tests) != 121 || g.Tests["TestSlow"] != 20 || g.Tests["TestCase000"] != 2 || g.Tests["TestCase119"] != 2 {
@@ -102,7 +103,7 @@ func TestGenerateDurationsFromBatchAndJobLogs(t *testing.T) {
 		t.Fatalf("missing summary: %s", stderr.String())
 	}
 	again := filepath.Join(root, "again.json")
-	if err := GenerateDurations([]string{"-o", again, "-groups", "indexer,mcp", root}, io.Discard, io.Discard); err != nil {
+	if err := GenerateDurations([]string{"-o", again, "-groups", "indexer,store", root}, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	second, err := os.ReadFile(again)
@@ -110,8 +111,8 @@ func TestGenerateDurationsFromBatchAndJobLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	table, err = decodeDurations(second)
-	if err != nil || table.Groups["mcp"].Tests["TestCase000"] != 5 || table.Groups["indexer"].DefaultSeconds != g.DefaultSeconds {
-		t.Fatalf("explicit groups: %v %+v", err, table.Groups["mcp"])
+	if err != nil || table.Groups["store"].Tests["TestCase000"] != 7 || table.Groups["indexer"].DefaultSeconds != g.DefaultSeconds {
+		t.Fatalf("explicit groups: %v %+v", err, table.Groups["store"])
 	}
 	if err := GenerateDurations([]string{"-groups", "nope", root}, io.Discard, io.Discard); err == nil {
 		t.Fatal("unknown group accepted")

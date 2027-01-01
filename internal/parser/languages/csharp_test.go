@@ -934,6 +934,29 @@ func TestCSharpEnumMembersConstsAndFlags(t *testing.T) {
 	assert.Equal(t, "App.Core", byName["FetchAsync"].Meta["scope_ns"])
 }
 
+// An enum member's value is what follows its `=`, never the attributes in
+// front of its name or a comment behind it.
+func TestCSharpEnumMemberValueSkipsAttributes(t *testing.T) {
+	src := []byte(`enum State {
+  [Obsolete] Old,
+  [Obsolete("use New"), Hidden] Older = 1,
+  Plain /* note */,
+  New = 1 << 2,
+  Latest = New,
+}
+`)
+	res, err := NewCSharpExtractor().Extract("a.cs", src)
+	require.NoError(t, err)
+
+	got := map[string]any{}
+	for _, n := range nodesOfKind(res.Nodes, graph.KindEnumMember) {
+		got[n.Name] = n.Meta["value"]
+	}
+	assert.Equal(t, map[string]any{
+		"Old": nil, "Older": "1", "Plain": nil, "New": "1 << 2", "Latest": "New",
+	}, got)
+}
+
 func TestCSharpTypeFlavor(t *testing.T) {
 	src := []byte(`namespace App;
 

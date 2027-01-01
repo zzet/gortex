@@ -2,14 +2,21 @@ package indexer
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
+	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/zzet/gortex/internal/contracts"
+	"github.com/zzet/gortex/internal/fixtures"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/modules"
+	"go.uber.org/zap"
 )
 
 // refreshContractsForFiles re-extracts only the exact changed-file frontier.
@@ -182,17 +189,44 @@ func (idx *Indexer) contractRowsPresent(list []contracts.Contract) bool {
 }
 
 func (idx *Indexer) isIncrementalContractManifest(absPath string) bool {
-	relPath, err := filepath.Rel(idx.rootPath, absPath)
-	if err != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+	relPath, ok := idx.repoRelSlash(absPath)
+	if !ok {
 		return false
 	}
-	relPath = filepath.ToSlash(relPath)
-	return relPath == "go.mod" || relPath == "go.work"
+	// A nested go.mod is a module of its own. Saving, deleting or restoring it
+	// has to relink its importers, the same as the one at the root (#3467).
+	// Keep go.work at the repository root to match committed_typecheck.go.
+	return path.Base(relPath) == "go.mod" || relPath == "go.work"
+}
+
+func (idx *Indexer) isParserlessIncrementalManifest(absPath string) bool {
+	if idx.isIncrementalContractManifest(absPath) {
+		return true
+	}
+	if !idx.isRootModuleManifest(absPath) {
+		return false
+	}
+	_, hasParser := idx.effectiveLanguage(absPath, nil)
+	return !hasParser
+}
+
+// coChangeLinks reads the links the git history gives a file, in both
+// directions. They are about its path and not about its content, so whoever
+// evicts the file to add it again has to put them back. Store.ReplaceFiles
+// leaves them in place, and a worktree's layer has them from the one below.
+func (idx *Indexer) coChangeLinks(graphPath string) []*graph.Edge {
+	store, ok := idx.graph.(*store_sqlite.Store)
+	if !ok {
+		return nil
+	}
+	return slices.DeleteFunc(append(store.GetOutEdges(graphPath), store.GetInEdges(graphPath)...), func(e *graph.Edge) bool {
+		return e == nil || e.Kind != graph.EdgeCoChange
+	})
 }
 
 func splitIncrementalContractManifests(idx *Indexer, files []string) (sources, manifests []string) {
 	for _, filePath := range files {
-		if idx.isIncrementalContractManifest(filePath) {
+		if idx.isParserlessIncrementalManifest(filePath) {
 			manifests = append(manifests, filePath)
 		} else {
 			sources = append(sources, filePath)
@@ -221,7 +255,7 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 			failed = append(failed, absPath)
 			continue
 		}
-		if journal := idx.contractCoreInputs; journal != nil {
+		if journal := idx.contractCoreInputs; journal != nil && idx.isIncrementalContractManifest(absPath) {
 			if err := journal.prepare(journal.ctx, idx, graphPath, "manifest", src, nil, false); err != nil {
 				idx.contractRestatementErr = err
 				idx.noteFileIndexFailure(absPath, err)
@@ -233,30 +267,560 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 				return plan, append(failed, absPath)
 			}
 		}
-		switch filepath.ToSlash(relPath) {
-		case "go.mod":
+		switch rel := filepath.ToSlash(relPath); {
+		case rel == "go.mod":
 			if idx.config.Coverage.IsEnabled("modules") {
 				dependencies := idx.storedGoModDependencies(graphPath)
+				coChange := idx.coChangeLinks(graphPath)
+				save := idx.priorManifestLinks(graphPath, idx.graph.GetFileNodes(graphPath))
 				idx.graph.EvictFile(graphPath)
-				idx.extractOneModuleManifestSource("go.mod", src, modules.ParseGoMod, readGoModModulePath)
+				idx.extractOneModuleManifestSource(relPath, src, modules.ParseGoMod, readGoModModulePath)
+				idx.graph.AddBatch(nil, coChange)
+				idx.restoreManifestLinks(save, nil)
 				plan.Files = append(plan.Files, idx.restoreGoModDependencies(graphPath, src, dependencies)...)
 			}
-		case "go.work":
+			plan.Flags |= DerivedInvalidatesImports | DerivedInvalidatesContracts
+		case path.Base(rel) == "go.mod":
+			// A fresh index only reads the root go.mod into module/contract nodes
+			// (rootManifests in indexer.go); nested go.mod files are resolved from
+			// disk via go_module_nested.go. Still record the receipt and invalidate
+			// imports/contracts so saving, deleting or restoring one relinks its
+			// importers (#3467) without inventing edges a fresh index omits.
+			plan.Flags |= DerivedInvalidatesImports | DerivedInvalidatesContracts
+		case rel == "go.work":
 			// The Go semantic loader consumes go.work from disk when an affected
 			// source frontier runs; no synthetic module-contract rows are emitted.
+			plan.Flags |= DerivedInvalidatesImports | DerivedInvalidatesContracts
 		default:
-			continue
+			spec, ok := rootManifestForRelPath(rel)
+			if !ok {
+				continue
+			}
+			if idx.config.Coverage.IsEnabled("modules") {
+				coChange := idx.coChangeLinks(graphPath)
+				save := idx.priorManifestLinks(graphPath, idx.graph.GetFileNodes(graphPath))
+				idx.graph.EvictFile(graphPath)
+				idx.extractOneModuleManifestSource(rel, src, spec.parse, spec.ownPathFromSrc)
+				idx.graph.AddBatch(nil, coChange)
+				idx.restoreManifestLinks(save, nil)
+			}
+			plan.Flags |= DerivedInvalidatesImports
 		}
 		receipts = append(receipts, fileReadReceipt{
 			absPath: absPath, mtimeKey: idx.relKey(absPath), readVersion: readVersion,
 		})
-		plan.Flags |= DerivedInvalidatesImports | DerivedInvalidatesContracts
 		plan.Files = append(plan.Files, graphPath)
 	}
 	_, stale := idx.recordFileReadVersionsBatched(receipts)
 	failed = append(failed, stale...)
 	plan.Files = appendUniqueSorted(nil, plan.Files...)
 	return plan, appendUniqueSorted(nil, failed...)
+}
+
+type manifestSave struct {
+	reused bool
+	specs  []modules.Spec
+	own    string
+	legacy []*graph.Edge
+	links  []*graph.Edge
+}
+
+// A manifest snapshot is usable only while the stored file receipt matches
+// the exact source used to build its declarations.
+type npmInput struct {
+	path, hash, own string
+	workspace       []string
+	specs           []modules.Spec
+	added           []modules.Spec
+	replace         string
+	moves           []graph.EdgeReindex
+}
+
+func npmSnapshot(path, hash string, src []byte, specs []modules.Spec) *npmInput {
+	n := &npmInput{path: path, hash: hash, specs: specs}
+	if path == "package.json" {
+		n.own = readPackageJSONOwnName(src)
+		n.workspace = modules.ParsePackageJSONWorkspaces(src)
+	}
+	return n
+}
+
+func npmManifest(rel string) bool {
+	return rel == "package.json" || rel == "package-lock.json" || rel == "pnpm-lock.yaml"
+}
+
+func (idx *Indexer) rememberNPM(rel string, src []byte, specs []modules.Spec) {
+	if !npmManifest(rel) {
+		return
+	}
+	idx.publishNPM(npmSnapshot(rel, contentHashForSource(src), src, specs))
+}
+
+func (idx *Indexer) publishNPM(n *npmInput) {
+	snapshot := *n
+	snapshot.added, snapshot.replace, snapshot.moves = nil, "", nil
+	idx.preparedMu.Lock()
+	defer idx.preparedMu.Unlock()
+	if idx.npmInputs == nil {
+		idx.npmInputs = make(map[string]*npmInput)
+	}
+	idx.npmInputs[n.path] = &snapshot
+}
+
+// Cargo's TOML extractor can emit identical keys for different versions or
+// workspace globs. Bind the extra inputs used by the module and membership
+// passes to the file row so the proof also survives a restart.
+const cargoManifestInputs = "cargo_manifest_inputs"
+
+func cargoManifestDigest(src []byte) string {
+	members, exclude := modules.ParseCargoWorkspace(src)
+	b, err := json.Marshal([]any{readCargoTomlOwnName(src), modules.ParseCargoToml(src), members, exclude})
+	if err != nil {
+		return ""
+	}
+	return contentHashForSource(b)
+}
+
+func (idx *Indexer) unchangedCargoManifest(filePath string, prior []*graph.Node) bool {
+	idx.preparedMu.Lock()
+	p := idx.prepared[filePath]
+	idx.preparedMu.Unlock()
+	if p == nil || p.relPath != "Cargo.toml" {
+		return false
+	}
+	for _, n := range prior {
+		if n != nil && n.Kind == graph.KindFile && n.ID == idx.prefixPath(p.relPath) {
+			old, _ := n.Meta[cargoManifestInputs].(string)
+			return old != "" && old == cargoManifestDigest(p.src)
+		}
+	}
+	return false
+}
+
+func (batch *reparsePendingEnrichmentBatch) keepManifest(rel string) {
+	if batch.manifests == nil {
+		batch.manifests = make(map[string]*manifestSave)
+	}
+	batch.manifests[rel] = &manifestSave{reused: true}
+}
+
+func (idx *Indexer) inertManifest(filePath, graphPath string) (*npmInput, bool) {
+	reader, ok := idx.graph.(graph.FileMetaPathReader)
+	if !ok {
+		return nil, false
+	}
+	rows, err := reader.FileMetasByPaths(idx.repoPrefix, []string{graphPath})
+	if err != nil {
+		return nil, false
+	}
+	idx.preparedMu.Lock()
+	p := idx.prepared[filePath]
+	old := idx.npmInputs[idx.relKey(filePath)]
+	idx.preparedMu.Unlock()
+	if p == nil {
+		return nil, false
+	}
+	hash := contentHashForSource(p.src)
+	prior := rows[graphPath].ContentHash
+	if prior == hash && (!npmManifest(p.relPath) || old != nil && old.hash == prior) {
+		return nil, true
+	}
+	if !npmManifest(p.relPath) || prior != hash && (old == nil || old.hash != prior) {
+		return nil, false
+	}
+	manifest, _ := rootManifestForRelPath(p.relPath)
+	next := npmSnapshot(p.relPath, hash, p.src, manifest.parse(p.src))
+	// The first identical read after restart can safely seed the next edit.
+	if prior == hash {
+		return next, true
+	}
+	if old.own != next.own || !slices.Equal(old.workspace, next.workspace) {
+		return nil, false
+	}
+	if slices.Equal(old.specs, next.specs) {
+		return next, true
+	}
+	if !idx.planNPMChange(old, next) {
+		return nil, false
+	}
+	return next, true
+}
+
+// Multisets matter: a pnpm lock can contain several versions of a package.
+// A version swap is local only if that path has one provider on both sides.
+// Removing a path, changing prefix precedence or sharing an ID still needs
+// the full link repair.
+func (idx *Indexer) planNPMChange(old, next *npmInput) bool {
+	if len(next.specs) < len(old.specs) {
+		return false
+	}
+	left := make(map[modules.Spec]int, len(old.specs))
+	for _, s := range old.specs {
+		left[s]++
+	}
+	for _, s := range next.specs {
+		if left[s] > 0 {
+			left[s]--
+			continue
+		}
+		next.added = append(next.added, s)
+	}
+	if len(next.added) == 0 {
+		return false
+	}
+	// Reordering two locked versions can change the first provider even
+	// when both versions are still present.
+	oldPaths := modules.SpecsByPath(old.specs)
+	if len(oldPaths) < len(old.specs) {
+		newPaths := modules.SpecsByPath(next.specs)
+		for p, first := range oldPaths {
+			if first != newPaths[p] && left[first] == 0 {
+				return false
+			}
+		}
+	}
+	if len(next.specs) == len(old.specs) {
+		if len(next.added) != 1 {
+			return false
+		}
+		for s, count := range left {
+			if count > 0 {
+				return idx.planModuleVersion(s, next)
+			}
+		}
+		return false
+	}
+	if len(next.specs)-len(old.specs) != len(next.added) {
+		return false
+	}
+	added := modules.SpecsByPath(next.added)
+	if len(added) != len(next.added) {
+		return false
+	}
+	for _, prev := range old.specs {
+		if modules.ImportProvider(prev.Path, added, "").Path != "" {
+			return false
+		}
+	}
+	for _, s := range next.added {
+		if modules.ImportProvider(s.Path, oldPaths, "").Path != "" || idx.graph.GetNode(idx.prefixPath(modules.ModuleNodeID(s.Ecosystem, s.Path, s.Version))) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (idx *Indexer) planModuleVersion(prev modules.Spec, next *npmInput) bool {
+	// Older prefixed stores may still target raw module IDs. Let full
+	// replacement reconcile both spellings in that case.
+	if _, ok := idx.graph.(*store_sqlite.Store); !ok || idx.repoPrefix != "" {
+		return false
+	}
+	fresh := next.added[0]
+	if prev.Path != fresh.Path || prev.Version == fresh.Version || prev.Ecosystem != fresh.Ecosystem || prev.Line != fresh.Line {
+		return false
+	}
+	matches := 0
+	for _, s := range next.specs {
+		if s.Path == fresh.Path {
+			matches++
+		}
+	}
+	if matches != 1 {
+		return false
+	}
+	oldID := idx.prefixPath(modules.ModuleNodeID(prev.Ecosystem, prev.Path, prev.Version))
+	newID := idx.prefixPath(modules.ModuleNodeID(fresh.Ecosystem, fresh.Path, fresh.Version))
+	owner := idx.prefixPath(next.path)
+	node := idx.graph.GetNode(oldID)
+	if node == nil || node.Kind != graph.KindModule || node.FilePath != owner || idx.graph.GetNode(newID) != nil || len(idx.graph.GetOutEdges(oldID)) != 0 {
+		return false
+	}
+	var declaration bool
+	for _, edge := range idx.graph.GetInEdges(oldID) {
+		if edge.Kind != graph.EdgeDependsOnModule {
+			return false
+		}
+		if edge.From == owner {
+			declaration = true
+		} else {
+			from := idx.graph.GetNode(edge.From)
+			if from == nil || from.Kind != graph.KindImport || from.RepoPrefix != idx.repoPrefix {
+				return false
+			}
+		}
+		moved := *edge
+		moved.To = newID
+		next.moves = append(next.moves, graph.EdgeReindex{Edge: &moved, OldFrom: edge.From, OldTo: oldID})
+	}
+	next.replace = oldID
+	return declaration
+}
+
+// Keep just candidate IDs, not nodes. A deletion cannot introduce a match:
+// re-read each candidate, including its path, before linking. Any import
+// upsert invalidates the projection, even when the ID stayed the same.
+type npmImportIndex struct {
+	db       *store_sqlite.Store
+	repo     string
+	revision uint64
+	byRoot   map[string][]string
+}
+
+func (idx *Indexer) manifestImports(rel string) []*graph.Node {
+	db, ok := idx.graph.(*store_sqlite.Store)
+	if !ok || !npmManifest(rel) {
+		return idx.repoImportNodes()
+	}
+	rev := db.ImportWriteRevision()
+	imports := idx.repoImportNodes()
+	cache := &npmImportIndex{db: db, repo: idx.repoPrefix, revision: rev, byRoot: map[string][]string{}}
+	for _, n := range imports {
+		p, _ := n.Meta["path"].(string)
+		if p != "" {
+			root, _, _ := strings.Cut(p, "/")
+			cache.byRoot[root] = append(cache.byRoot[root], n.ID)
+		}
+	}
+	idx.preparedMu.Lock()
+	idx.npmImportIndex = cache
+	idx.preparedMu.Unlock()
+	return imports
+}
+
+func (idx *Indexer) importsForAddedModules(n *npmInput) []*graph.Node {
+	idx.preparedMu.Lock()
+	cache := idx.npmImportIndex
+	idx.preparedMu.Unlock()
+	if cache == nil || cache.db != idx.graph || cache.repo != idx.repoPrefix || cache.revision != cache.db.ImportWriteRevision() {
+		return idx.manifestImports(n.path)
+	}
+	var ids []string
+	for _, s := range n.added {
+		root, _, _ := strings.Cut(s.Path, "/")
+		ids = append(ids, cache.byRoot[root]...)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var imports []*graph.Node
+	for _, node := range cache.db.GetNodesByIDs(ids) {
+		if node != nil && node.RepoPrefix == idx.repoPrefix {
+			imports = append(imports, node)
+		}
+	}
+	return imports
+}
+
+func (idx *Indexer) applyNPMChange(n *npmInput) error {
+	if len(n.added) > 0 {
+		nodes, edges := modules.BuildGraphArtifacts(n.path, n.added)
+		idx.applyRepoPrefix(nodes, edges)
+		if n.replace != "" {
+			if err := idx.graph.(*store_sqlite.Store).ReplaceModuleVersion(n.replace, nodes[0], n.moves); err != nil {
+				return err
+			}
+		} else {
+			imports := idx.importsForAddedModules(n)
+			idx.graph.AddBatch(nodes, edges)
+			modules.LinkImportsIn(idx.graph, imports, n.added, n.own)
+		}
+	}
+	idx.publishNPM(n)
+	return nil
+}
+
+func (idx *Indexer) captureManifest(batch *reparsePendingEnrichmentBatch, rel string, prior []*graph.Node) *manifestSave {
+	if !isRootModuleManifestRelPath(rel) || !idx.config.Coverage.IsEnabled("modules") {
+		return nil
+	}
+	if batch.manifests == nil {
+		batch.manifests = make(map[string]*manifestSave)
+	}
+	save := idx.priorManifestLinks(idx.prefixPath(rel), prior)
+	batch.manifests[rel] = &save
+	return &save
+}
+
+// A file replacement removes incoming edges too. Only the old owner's
+// modules need inspection. No sibling lockfile or repo-wide import scan.
+func (idx *Indexer) priorManifestLinks(path string, prior []*graph.Node) manifestSave {
+	var ids []string
+	for _, n := range prior {
+		if n != nil && n.Kind == graph.KindModule && n.FilePath == path {
+			ids = append(ids, n.ID)
+		}
+	}
+	var save manifestSave
+	if len(ids) == 0 {
+		return save
+	}
+	if idx.repoPrefix != "" {
+		// Older stores linked prefixed imports to raw module IDs. Limit
+		// cleanup to those precise IDs and this repo's import nodes.
+		raw := make([]string, 0, len(ids))
+		for _, id := range ids {
+			raw = append(raw, strings.TrimPrefix(id, idx.repoPrefix+"/"))
+		}
+		for _, list := range idx.graph.GetInEdgesByNodeIDs(raw) {
+			for _, e := range list {
+				if e.Kind == graph.EdgeDependsOnModule && strings.HasPrefix(e.From, idx.repoPrefix+"/") {
+					save.legacy = append(save.legacy, e)
+				}
+			}
+		}
+	}
+	for _, list := range idx.graph.GetInEdgesByNodeIDs(ids) {
+		for _, e := range list {
+			if e.Kind == graph.EdgeDependsOnModule && e.From != path {
+				save.links = append(save.links, e)
+			}
+		}
+	}
+	return save
+}
+
+// Restore independent writers only if the target still exists. When a
+// shared ID loses its owner, recover that ID from its surviving manifest.
+func (idx *Indexer) restoreManifestLinks(save manifestSave, changed map[string]*manifestSave) {
+	if len(save.links)+len(save.legacy) == 0 {
+		return
+	}
+	var ids, legacyImports []string
+	for _, e := range save.legacy {
+		legacyImports = append(legacyImports, e.From)
+		ids = append(ids, e.From, idx.prefixPath(e.To))
+	}
+	for _, e := range save.links {
+		ids = append(ids, e.From, e.To)
+	}
+	nodes := idx.graph.GetNodesByIDs(appendUniqueSorted(nil, ids...))
+	// An import is re-resolved from the new specs. A surviving sibling
+	// declaration can still supply a module removed by the saved file.
+	missing := make(map[string]map[string]bool)
+	for _, e := range save.links {
+		from := nodes[e.From]
+		if nodes[e.To] != nil || from == nil {
+			continue
+		}
+		rel, ok := idx.graphPathRelKey(from.FilePath)
+		if !ok || changed[rel] != nil {
+			continue
+		}
+		if (from.Kind == graph.KindFile && isRootModuleManifestRelPath(rel)) || from.Language == "mcp_config" {
+			if missing[rel] == nil {
+				missing[rel] = make(map[string]bool)
+			}
+			missing[rel][e.To] = true
+		}
+	}
+	var recovered []*graph.Node
+	for _, rel := range slices.Sorted(maps.Keys(missing)) {
+		src, err := idx.readModuleManifest(rel)
+		if err != nil || src == nil {
+			continue
+		}
+		var candidates []*graph.Node
+		if m, ok := rootManifestForRelPath(rel); ok {
+			candidates, _ = modules.BuildGraphArtifacts(rel, m.parse(src))
+		} else if ext, ok := idx.registry.GetByLanguage("mcp_config"); ok {
+			if result, err := ext.Extract(rel, src); err == nil && result != nil {
+				candidates = result.Nodes
+			}
+		}
+		idx.applyRepoPrefix(candidates, nil)
+		for _, n := range candidates {
+			if n.Kind == graph.KindModule && missing[rel][n.ID] && nodes[n.ID] == nil {
+				nodes[n.ID] = n
+				recovered = append(recovered, n)
+			}
+		}
+	}
+	var links []*graph.Edge
+	for _, e := range save.links {
+		from, target := nodes[e.From], nodes[e.To]
+		if from == nil || target == nil {
+			continue
+		}
+		rel, _ := idx.graphPathRelKey(from.FilePath)
+		if changed[rel] != nil {
+			continue
+		}
+		if from.Kind == graph.KindImport {
+			owner, _ := idx.graphPathRelKey(target.FilePath)
+			if !missing[owner][e.To] || target.Language == "mcp_config" {
+				continue
+			}
+		}
+		links = append(links, e)
+	}
+	if len(links) > 0 {
+		idx.graph.AddBatch(recovered, links)
+	}
+	if len(legacyImports) > 0 {
+		out := idx.graph.GetOutEdgesByNodeIDs(legacyImports)
+		var stale []*graph.Edge
+		for _, e := range save.legacy {
+			from := nodes[e.From]
+			if from == nil || from.Kind != graph.KindImport || from.RepoPrefix != idx.repoPrefix {
+				continue
+			}
+			target := idx.prefixPath(e.To)
+			if nodes[target] == nil || slices.ContainsFunc(out[e.From], func(dep *graph.Edge) bool { return dep.Kind == graph.EdgeDependsOnModule && dep.To == target }) {
+				stale = append(stale, e)
+			}
+		}
+		graph.RemoveEdgesExact(idx.graph, stale)
+	}
+}
+
+func (idx *Indexer) refreshParsedManifests(batch *reparsePendingEnrichmentBatch, reparsed, deleted []string, plan *DerivedInvalidationPlan) {
+	if !idx.config.Coverage.IsEnabled("modules") {
+		return
+	}
+	workspace := false
+	var saves []manifestSave
+	var imports []*graph.Node
+	for _, abs := range reparsed {
+		rel := idx.relKey(abs)
+		if save := batch.manifests[rel]; save != nil && save.reused {
+			continue
+		}
+		workspace = workspace || isWorkspaceManifestRelPath(rel)
+		if m, ok := rootManifestForRelPath(rel); ok {
+			save, ok := batch.manifests[rel]
+			if !ok {
+				src, err := idx.readModuleManifest(rel)
+				if err != nil || src == nil {
+					continue
+				}
+				idx.extractOneModuleManifestSource(rel, src, m.parse, m.ownPathFromSrc)
+				continue
+			}
+			if len(save.specs) > 0 {
+				if imports == nil {
+					imports = idx.repoImportNodes()
+				}
+				modules.LinkImportsIn(idx.graph, imports, save.specs, save.own)
+			}
+			saves = append(saves, *save)
+		}
+	}
+	for _, rel := range deleted {
+		workspace = workspace || isWorkspaceManifestRelPath(rel)
+		if save, ok := batch.manifests[rel]; ok {
+			saves = append(saves, *save)
+		}
+	}
+	for _, save := range saves {
+		idx.restoreManifestLinks(save, batch.manifests)
+	}
+	if workspace {
+		idx.extractPackageWorkspace(deleted...)
+	}
+	if workspace || len(saves) > 0 {
+		plan.Flags |= DerivedInvalidatesImports
+	}
 }
 
 type contractRegistryLoadPhases struct {
@@ -346,8 +910,15 @@ func contractSymbolOwners(store graph.Store, all []contracts.Contract) map[contr
 	return owners
 }
 
-// contractFileOwners queries only files of symbol-less records. An admitted
-// genuine KindFile node is required: do not fabricate source nodes or use a
+// contractFileNode reports whether node stands for a whole file: its KindFile
+// node, or the KindFixture node that a file of test data has in its place.
+// No other kind replaces a file's node.
+func contractFileNode(node *graph.Node) bool {
+	return node.Kind == graph.KindFile || (node.Kind == graph.KindFixture && node.ID == node.FilePath && fixtures.IsFixturePath(node.FilePath) && node.Meta["fixture"] == true)
+}
+
+// contractFileOwners queries only files of symbol-less records. The file's
+// admitted genuine node is required: do not fabricate source nodes or use a
 // contract canonical node as an ownership endpoint.
 func contractFileOwners(store graph.Store, all []contracts.Contract) map[contractFileOwnerKey]string {
 	files := make([]string, 0)
@@ -367,8 +938,8 @@ func contractFileOwners(store graph.Store, all []contracts.Contract) map[contrac
 	if len(files) == 0 {
 		return owners
 	}
-	for node := range graph.NodesInScopeSeq(store, nil, files, graph.KindFile) {
-		if node == nil || node.Kind != graph.KindFile || node.ID == "" {
+	for node := range graph.NodesInScopeSeq(store, nil, files, graph.KindFile, graph.KindFixture) {
+		if node == nil || node.ID == "" || !contractFileNode(node) {
 			continue
 		}
 		key := contractFileOwnerKey{node.RepoPrefix, node.FilePath}
@@ -389,10 +960,43 @@ func contractOwnerEndpoint(c contracts.Contract, files map[contractFileOwnerKey]
 	return files[contractFileOwnerKey{c.RepoPrefix, c.FilePath}]
 }
 
+// contractMissingOwnerNames is how many records without a source owner one
+// pass names in the log.
+const contractMissingOwnerNames = 10
+
+type contractMissingOwnerError string
+
+func (e contractMissingOwnerError) Error() string { return string(e) }
+
+func missingOwnerError(missing []contracts.Contract) error {
+	var reason strings.Builder
+	fmt.Fprintf(&reason, "contract followup: %d missing selected source owners", len(missing))
+	for _, c := range missing[:min(len(missing), 3)] {
+		fmt.Fprintf(&reason, "; %q in %q:%d", c.ID, c.FilePath, c.Line)
+	}
+	return contractMissingOwnerError(reason.String())
+}
+
+// contractMissingOwnerFields are the log fields for records whose source owner
+// the graph does not have: how many, and for the first ones the contract, its
+// place, and the node that is missing.
+func contractMissingOwnerFields(missing []contracts.Contract) []zap.Field {
+	names := make([]string, 0, contractMissingOwnerNames)
+	for _, c := range missing[:min(len(missing), contractMissingOwnerNames)] {
+		owner := c.SymbolID
+		if owner == "" {
+			owner = "file " + c.FilePath
+		}
+		names = append(names, fmt.Sprintf("%s in %s:%d, no node %s", c.ID, c.FilePath, c.Line, owner))
+	}
+	return []zap.Field{zap.Int("count", len(missing)), zap.Strings("first", names)}
+}
+
 // contractGraphRows is the common persistence emitter. Dependency identities
 // are seeded before resolution; completed cold and incremental passes both
 // persist their records and ownership here. No extraction work moves here.
-func contractGraphRows(store graph.Store, all []contracts.Contract, includeDependencies bool) (nodes []*graph.Node, edges []*graph.Edge, missingSourceOwners int) {
+// missing holds the records whose source owner store does not have.
+func contractGraphRows(store graph.Store, all []contracts.Contract, includeDependencies bool) (nodes []*graph.Node, edges []*graph.Edge, missing []contracts.Contract) {
 	if !includeDependencies {
 		eligible := make([]contracts.Contract, 0, len(all))
 		for _, c := range all {
@@ -419,7 +1023,7 @@ func contractGraphRows(store graph.Store, all []contracts.Contract, includeDepen
 	for i, c := range all {
 		ownerID := contractOwnerEndpoint(c, fileOwners, symbolOwners)
 		if ownerID == "" {
-			missingSourceOwners++
+			missing = append(missing, c)
 		}
 		// Only the ID's first record writes its node.
 		if i == 0 || all[i-1].ID != c.ID {
@@ -453,7 +1057,7 @@ func contractGraphRows(store graph.Store, all []contracts.Contract, includeDepen
 			})
 		}
 	}
-	return nodes, edges, missingSourceOwners
+	return nodes, edges, missing
 }
 
 // Cross-file constructs promote the existing contract-file dependency set.
@@ -745,8 +1349,13 @@ func (idx *Indexer) extractContractsForGraphFileFromBatch(
 }
 
 func contractSourceNeedsFullRefresh(graphPath, language string, src []byte) bool {
-	lowerPath := strings.ToLower(graphPath)
+	// A pnpm lock is not a Spring configuration source. Local YAML
+	// extraction still runs for changed contracts and explicit API specs.
 	lowerSource := strings.ToLower(string(src))
+	if path.Base(graphPath) == "pnpm-lock.yaml" && language == "yaml" && strings.Contains(lowerSource, "lockfileversion:") && !strings.Contains(lowerSource, "openapi") && !strings.Contains(lowerSource, "swagger") {
+		return false
+	}
+	lowerPath := strings.ToLower(graphPath)
 	// These constructs can rewrite contracts owned by sibling files. They are
 	// uncommon, so retain the full pass only when the changed bytes actually
 	// contain a cross-file mount or DI declaration.

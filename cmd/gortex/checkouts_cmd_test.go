@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // The verbs are wiring: they lower flags into one tool call and render what
@@ -71,6 +74,24 @@ func TestReposFamiliesRendersTheListing(t *testing.T) {
 	require.Contains(t, out, "removal:")
 	require.Contains(t, out, "evidence:")
 	require.Contains(t, out, "view   git_ref:refs/heads/main")
+}
+
+func TestReposFamiliesTellsAPrimaryElsewhereFromNone(t *testing.T) {
+	stubCheckoutsTool(t, func(string, string, map[string]any) (json.RawMessage, error) {
+		return json.RawMessage(`{"families":[
+			{"family_id":"family-1","state":"family_ready","primary_epoch":1,"primary_in_other_workspace":true},
+			{"family_id":"family-2","state":"family_ready","primary_epoch":0}]}`), nil
+	})
+
+	cmd, buf := newCheckoutsTestCmd(t)
+	require.NoError(t, runReposFamilies(cmd, nil))
+	require.Equal(t, `family family-1  family_ready  ()
+  primary: (in another workspace)  epoch 1
+  to see it, run `+"`gortex repos families --index <path of the primary checkout>`"+`
+
+family family-2  family_ready  ()
+  primary: (none)  epoch 0
+`, buf.String())
 }
 
 func TestReposFamiliesRendersTheHeadOfEachCheckout(t *testing.T) {
@@ -205,6 +226,37 @@ func TestReposSetPrimaryPreviewsUntilConfirmed(t *testing.T) {
 	require.Contains(t, out, "primary set: repo@wt is the base corpus of family family-1")
 	require.Contains(t, out, "rebuilt 1 checkouts")
 	require.Contains(t, out, "stale: checkout c2 kept its old route")
+}
+
+// The warning about a primary off the default branch prints set-primary with
+// an absolute path, in whatever directory the user ran track. The request
+// relays through that path, and so does the command that closes the preview.
+func TestReposSetPrimaryByPathWorksFromAnyDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "main")
+	var relay string
+	stubCheckoutsTool(t, func(repoPath string, _ string, _ map[string]any) (json.RawMessage, error) {
+		relay = repoPath
+		return json.RawMessage(`{"status":"preview","graph_id":"graph-2","ready":true}`), nil
+	})
+	run := func(target, index string) string {
+		cmd, buf := newCheckoutsTestCmd(t)
+		cmd.Flags().StringVar(&checkoutsIndex, "index", ".", "")
+		if index != "" {
+			require.NoError(t, cmd.Flags().Set("index", index))
+		}
+		require.NoError(t, runReposSetPrimary(cmd, []string{target}))
+		return buf.String()
+	}
+
+	require.Contains(t, run(path, ""), "run: gortex repos set-primary "+path+" --confirm")
+	require.Equal(t, path, relay)
+	spaced := filepath.Join(t.TempDir(), "my repo")
+	require.Contains(t, run(spaced, ""), "set-primary "+textsafe.ShellArg(spaced, "")+" --confirm")
+	require.Equal(t, spaced, relay)
+	run(path, "/r/other")
+	require.Equal(t, "/r/other", relay, "an explicit --index wins")
+	require.Contains(t, run("repo@wt", ""), "run: gortex repos set-primary graph-2 --confirm")
+	require.Equal(t, ".", relay, "a prefix or graph id names no directory to relay through")
 }
 
 func TestReposForgetPreviewsUntilConfirmed(t *testing.T) {
@@ -402,6 +454,7 @@ func TestUntrackReportsAPendingCleanup(t *testing.T) {
 	cmd, buf := newCheckoutsTestCmd(t)
 	require.NoError(t, untrackViaDaemon(cmd, buf, ".", "/repo"))
 	require.Contains(t, buf.String(), "untrack of /repo accepted (via daemon); cleanup still running")
+	require.Contains(t, buf.String(), "`gortex daemon status` shows it as removing")
 	require.NotContains(t, buf.String(), "[gortex] untracked /repo")
 }
 

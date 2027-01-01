@@ -23,6 +23,43 @@ func TestTSExtractor_Function(t *testing.T) {
 	assert.Equal(t, "greet", funcs[0].Name)
 }
 
+func TestTSExtractor_GeneratorDeclarations(t *testing.T) {
+	src := []byte(`function* values() {
+  yield 1;
+}
+
+export async function* withMaxDuration<T>(value: T) {
+  yield value;
+}
+`)
+	for _, path := range []string{"stream.ts", "stream.tsx"} {
+		t.Run(path, func(t *testing.T) {
+			e := NewTypeScriptExtractor()
+			result, err := e.Extract(path, src)
+			require.NoError(t, err)
+
+			funcs := nodesOfKind(result.Nodes, graph.KindFunction)
+			require.Len(t, funcs, 2)
+			byName := make(map[string]*graph.Node, len(funcs))
+			for _, fn := range funcs {
+				byName[fn.Name] = fn
+			}
+
+			syncGenerator := byName["values"]
+			require.NotNil(t, syncGenerator)
+			assert.Equal(t, VisibilityPrivate, syncGenerator.Meta["visibility"])
+			assert.Equal(t, "function* values()", syncGenerator.Meta["signature"])
+
+			asyncGenerator := byName["withMaxDuration"]
+			require.NotNil(t, asyncGenerator)
+			assert.Equal(t, path+"::withMaxDuration", asyncGenerator.ID)
+			assert.Equal(t, VisibilityPublic, asyncGenerator.Meta["visibility"])
+			assert.Equal(t, "async function* withMaxDuration<T>(value: T)", asyncGenerator.Meta["signature"])
+			assert.Equal(t, 1, asyncGenerator.Meta[graph.MetaParamCount])
+		})
+	}
+}
+
 func TestTSExtractor_ArrowFunction(t *testing.T) {
 	src := []byte(`const handler = () => {
   console.log("hello");
@@ -1195,14 +1232,14 @@ func TestTSExtractor_NamedFunctionExpression(t *testing.T) {
 			file:    "adapter.ts",
 			src:     "export default isHttpAdapterSupported && function httpAdapter(config: Config) {\n  return config;\n};\n",
 			want:    "httpAdapter",
-			wantSig: "function httpAdapter()",
+			wantSig: "function httpAdapter(config: Config)",
 		},
 		{
 			name:    "const initializer",
 			file:    "wrap.ts",
 			src:     "const wrapped = function inner(a: number) {\n  return a;\n};\n",
 			want:    "inner",
-			wantSig: "function inner()",
+			wantSig: "function inner(a: number)",
 		},
 		{
 			name:    "var initializer",
@@ -1223,7 +1260,7 @@ func TestTSExtractor_NamedFunctionExpression(t *testing.T) {
 			file:    "cjs.ts",
 			src:     "module.exports = function createServer(opts: Options) {\n  return opts;\n};\n",
 			want:    "createServer",
-			wantSig: "function createServer()",
+			wantSig: "function createServer(opts: Options)",
 		},
 		{
 			name:    "tsx grammar",
@@ -1268,4 +1305,27 @@ module.exports = function () {
 	result, err := e.Extract("anon.ts", src)
 	require.NoError(t, err)
 	assert.Empty(t, nodesOfKind(result.Nodes, graph.KindFunction))
+}
+
+func TestTSExtractor_BareDecoratorIsACall(t *testing.T) {
+	// `@name` calls the decorator with its target, the same call that
+	// `@name(...)` already records.
+	src := []byte(`function _sealed(c: any) { return c }
+
+@_sealed
+export class Box {
+  @_sealed
+  m() {}
+}
+`)
+	result, err := NewTypeScriptExtractor().Extract("box.ts", src)
+	require.NoError(t, err)
+
+	n := 0
+	for _, ed := range result.Edges {
+		if ed.Kind == graph.EdgeCalls && ed.From == "box.ts" && ed.To == "unresolved::_sealed" {
+			n++
+		}
+	}
+	assert.Equal(t, 2, n, "class and method decorators are both call sites")
 }

@@ -503,6 +503,7 @@ func TestGoModuleRetryDroppedBatch(t *testing.T) {
 		cr.ResolveMutationFrontiers(nil, []string{"a/test_test.go"}, nil)
 		assert.Equal(t, 1, g.scans, "the next mutation must not repeat the terminal sweep")
 		assert.True(t, state.complete, "a dropped batch must not invalidate the terminal sweep")
+		assert.Equal(t, pass == 0, state.NeedsPass(1), "only the dropped batch still needs a pass at this revision")
 		assert.Equal(t, 512, g.maxBatch)
 		if pass == 0 {
 			assert.Len(t, g.GetOutEdges("a/test_test.go::TestFn"), 514, "513 base calls and only one successful cross-repo materialization")
@@ -669,6 +670,36 @@ func TestGoModuleDeferredDroppedContinues(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 513, bound, "the next pass must recover every dropped pending edge")
+}
+
+// Binding lib.Get() in lib.Do(lib.Get()) replaces the source of the argument
+// edge into lib.Do. A batch that ends between the two must not lose that edge.
+func TestGoModuleDeferredNestedCallsAcrossBatches(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "a/main.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "a/main.go", RepoPrefix: "a", Language: "go"})
+	const do, get = "unresolved::extern::example.org/lib::Do", "unresolved::extern::example.org/lib::Get"
+	const lines = 2 * externalCallMutationChunk
+	for line := 1; line <= lines; line++ {
+		g.AddEdge(&graph.Edge{From: "a/main.go::Caller", To: do, Kind: graph.EdgeCalls, FilePath: "a/main.go", Line: line})
+		g.AddEdge(&graph.Edge{From: "a/main.go::Caller", To: get, Kind: graph.EdgeCalls, FilePath: "a/main.go", Line: line})
+		g.AddEdge(&graph.Edge{From: "a/" + get, To: do, Kind: graph.EdgeArgOf, FilePath: "a/main.go", Line: line})
+	}
+	modules := map[string]string{"b": "example.org/lib"}
+	r := New(g)
+	r.SetGoModules(modules)
+	r.SetDeferGoModuleMisses(true)
+	r.ResolveAll()
+	r.SetDeferGoModuleMisses(false)
+	g.AddNode(&graph.Node{ID: "b/lib.go::Do", Kind: graph.KindFunction, Name: "Do", FilePath: "b/lib.go", RepoPrefix: "b", Language: "go"})
+	g.AddNode(&graph.Node{ID: "b/lib.go::Get", Kind: graph.KindFunction, Name: "Get", FilePath: "b/lib.go", RepoPrefix: "b", Language: "go"})
+	cr := NewCrossRepo(g)
+	cr.SetGoModules(modules)
+	require.NoError(t, cr.ResolveDeferredGoModuleEdges(r.TakeDeferredGoModuleEdges()))
+	links := make(map[string]int)
+	for e := range g.EdgesByKind(graph.EdgeArgOf) {
+		links[e.From+" -> "+e.To]++
+	}
+	assert.Equal(t, map[string]int{"b/lib.go::Get -> b/lib.go::Do": lines}, links)
 }
 
 func TestGoModuleIncomingDroppedRetries(t *testing.T) {

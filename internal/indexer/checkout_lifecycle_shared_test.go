@@ -290,6 +290,15 @@ func (f *lifecycleFixture) familyOf(prefix string) store_sqlite.DedicatedGraph {
 	return row
 }
 
+// onlyFamilyOverview reads one family's overview entry.
+func (f *lifecycleFixture) onlyFamilyOverview(familyID string) FamilyOverview {
+	f.t.Helper()
+	overview, err := f.lc.FamiliesOverview(context.Background(), familyID)
+	require.NoError(f.t, err)
+	require.Len(f.t, overview.Families, 1)
+	return overview.Families[0]
+}
+
 func (f *lifecycleFixture) checkoutOf(prefix string) store_sqlite.Checkout {
 	f.t.Helper()
 	binding := f.familyOf(prefix)

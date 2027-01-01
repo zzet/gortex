@@ -50,7 +50,7 @@ func (idx *Indexer) captureColdManifest(census **coldManifestCensus, ctx context
 	manifest := &coldManifestRead{
 		source: src, err: err,
 		receipt:         fileReadReceipt{absPath: path, mtimeKey: key, readVersion: version},
-		modulesRequired: key == "go.mod" && idx.config.Coverage.IsEnabled("modules"),
+		modulesRequired: isRootModuleManifestRelPath(key) && idx.config.Coverage.IsEnabled("modules"),
 	}
 	if key == "go.work" {
 		manifest.source = nil // no cold byte consumer; keep only the version
@@ -77,17 +77,15 @@ func (idx *Indexer) extractExternalModulesForCensus(reg *contracts.Registry) {
 		return
 	}
 	b := idx.coldManifestsForRegistry(reg)
-	if b == nil {
-		idx.extractExternalModules()
-		return
-	}
 	for _, spec := range rootManifests() {
 		var manifest *coldManifestRead
 		if b != nil {
 			manifest = b.manifests[spec.path]
 		}
 		if manifest == nil {
-			idx.extractOneModuleManifest(spec.path, spec.parse, spec.ownPathFromSrc)
+			if err := idx.extractOneModuleManifest(spec.path, spec.parse, spec.ownPathFromSrc); err != nil {
+				idx.logger.Warn("indexer: skipping unreadable module manifest", zap.Error(err))
+			}
 		} else if manifest.err == nil {
 			idx.extractOneModuleManifestSource(spec.path, manifest.source, spec.parse, spec.ownPathFromSrc)
 			manifest.modulesDone = true
@@ -126,8 +124,7 @@ func (idx *Indexer) finishColdManifests(b *coldManifestCensus) {
 	var receipts []fileReadReceipt
 	var failedPaths []string
 	for path, manifest := range b.manifests {
-		if manifest.err == nil && path == "go.mod" &&
-			(!manifest.dependencyDone || (manifest.modulesRequired && !manifest.modulesDone)) {
+		if manifest.err == nil && ((path == "go.mod" && !manifest.dependencyDone) || (manifest.modulesRequired && !manifest.modulesDone)) {
 			manifest.err = errColdManifestIncomplete
 		}
 		if manifest.err != nil {

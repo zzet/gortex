@@ -558,7 +558,8 @@ func TestStaleIncarnationCannotAdvanceOrDelete(t *testing.T) {
 	// overwriting the winner. It sees the row's live incarnation, so to model
 	// the loser the row is re-keyed again between its read and its write.
 	loser, err := New(f.catalog, f.hooks, Default(),
-		WithInventory(f.git.inventory), WithPathSampler(f.git.sample), WithHEADSampler(f.git.head))
+		WithInventory(f.git.inventory), WithPathSampler(f.git.sample), WithHEADSampler(f.git.head),
+		WithLinkVerifier(func(string, string) error { return nil }))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

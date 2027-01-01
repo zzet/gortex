@@ -1022,6 +1022,7 @@ func dedicatedPublicationV21Fixture(t *testing.T) (*dedicatedPublicationFixture,
 	// Remove only the new companion from this disposable fixture to model a
 	// populated pre-protocol v21 store. Existing graph/payload pointers remain.
 	f.exec(t, `DROP TABLE dedicated_base_publications`)
+	useTextEdges(t, f.store.writerDB)
 	f.exec(t, `PRAGMA user_version=21`)
 	if err := f.store.Close(); err != nil {
 		t.Fatal(err)

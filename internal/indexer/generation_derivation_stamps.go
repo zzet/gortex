@@ -29,7 +29,7 @@ const (
 
 	// capabilityDerivationVersion is bumped when the capability pass derives
 	// different rows from the same input.
-	capabilityDerivationVersion = 1
+	capabilityDerivationVersion = 3 // accesses_field merges read and write into read,write
 	// fileFingerprintDerivationVersion is bumped when the derived
 	// fingerprints change meaning.
 	fileFingerprintDerivationVersion = 1

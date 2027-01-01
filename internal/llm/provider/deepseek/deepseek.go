@@ -89,7 +89,8 @@ type apiRequest struct {
 
 type apiResponse struct {
 	Choices []struct {
-		Message struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
@@ -121,7 +122,7 @@ func (p *Provider) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	}
 
 	text, err := httpx.Complete(ctx, "deepseek", func(ctx context.Context) httpx.Result {
-		return p.attempt(ctx, raw)
+		return p.attempt(ctx, raw, req.Shape != llm.ShapeFreeform)
 	})
 	if err != nil {
 		return llm.CompletionResponse{}, err
@@ -131,7 +132,9 @@ func (p *Provider) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 
 // attempt issues one Chat Completions request and extracts the reply.
 // A fresh body reader is built per call so httpx.Complete can retry.
-func (p *Provider) attempt(ctx context.Context, raw []byte) httpx.Result {
+// A structured or empty reply cut at the token limit is a terminal
+// error: the partial JSON is not an answer, and a retry ends the same way.
+func (p *Provider) attempt(ctx context.Context, raw []byte, structured bool) httpx.Result {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/chat/completions", bytes.NewReader(raw))
 	if err != nil {
 		return httpx.Result{Err: fmt.Errorf("deepseek: build request: %w", err)}
@@ -164,6 +167,9 @@ func (p *Provider) attempt(ctx context.Context, raw []byte) httpx.Result {
 		return httpx.Result{Hollow: true}
 	}
 	text := strings.TrimSpace(parsed.Choices[0].Message.Content)
+	if strings.EqualFold(strings.TrimSpace(parsed.Choices[0].FinishReason), "length") && (structured || text == "") {
+		return httpx.Result{Err: errors.New("deepseek: response truncated (finish_reason=length)")}
+	}
 	if text == "" {
 		return httpx.Result{Hollow: true}
 	}

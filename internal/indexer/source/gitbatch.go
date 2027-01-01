@@ -211,7 +211,7 @@ func startGitBatch(ctx context.Context, repoDir string) (*gitBatch, error) {
 // The caller must hold the owning source's lock: the pipe carries one
 // request and one response at a time.
 func (b *gitBatch) read(oid string) ([]byte, error) {
-	return b.readWithLimit(oid, -1)
+	return b.readWithLimit(oid, -1, 0, nil)
 }
 
 // readBounded checks the actual header before allocating any payload. Rejected
@@ -220,7 +220,7 @@ func (b *gitBatch) readBounded(oid string, maxBytes int64) ([]byte, error) {
 	if maxBytes < 0 || maxBytes > maxRegularReadBytes {
 		return nil, errors.New("git cat-file: invalid bounded read limit")
 	}
-	return b.readWithLimit(oid, maxBytes)
+	return b.readWithLimit(oid, maxBytes, 0, nil)
 }
 
 // Full SHA-256 OID, object type, decimal int64 size and delimiter fit this bound.
@@ -241,7 +241,7 @@ func (b *gitBatch) readBoundedHeader() (string, error) {
 	return "", fmt.Errorf("git cat-file: response header exceeds %d bytes", maxBoundedGitHeaderBytes)
 }
 
-func (b *gitBatch) readWithLimit(oid string, maxBytes int64) ([]byte, error) {
+func (b *gitBatch) readWithLimit(oid string, maxBytes, probeBytes int64, accept func([]byte) bool) ([]byte, error) {
 	if b.broken != nil {
 		return nil, b.broken
 	}
@@ -285,8 +285,21 @@ func (b *gitBatch) readWithLimit(oid string, maxBytes int64) ([]byte, error) {
 	if maxBytes >= 0 && (size > maxBytes || size > maxRegularReadBytes) {
 		return nil, b.fail(fmt.Errorf("git object %s size %d exceeds %d: %w", oid, size, maxBytes, ErrRegularFileTooLarge))
 	}
+	var prefix []byte
+	if accept != nil && size > probeBytes {
+		prefix = make([]byte, probeBytes)
+		if _, err := io.ReadFull(b.out, prefix); err != nil {
+			return nil, b.fail(fmt.Errorf("git cat-file: read prefix of %s: %w", oid, err))
+		}
+		if !accept(prefix) {
+			// A partial response cannot be reused. Stop this child instead of draining an unclaimed blob.
+			_ = b.cmd.Process.Kill()
+			return nil, b.fail(ErrPrefixRejected)
+		}
+	}
 	buf := make([]byte, size)
-	if _, err := io.ReadFull(b.out, buf); err != nil {
+	copy(buf, prefix)
+	if _, err := io.ReadFull(b.out, buf[len(prefix):]); err != nil {
 		return nil, b.fail(fmt.Errorf("git cat-file: read %d bytes of %s: %w%s", size, oid, err, b.stderrSuffix()))
 	}
 	trailer, err := b.out.ReadByte()

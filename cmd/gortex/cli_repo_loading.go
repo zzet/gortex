@@ -31,7 +31,7 @@ var loadingWait time.Duration
 
 func init() {
 	rootCmd.PersistentFlags().DurationVar(&loadingWait, "loading-wait", defaultLoadingWait,
-		"how long a graph query waits for a repository the daemon is still loading after a restart "+
+		"how long a graph query or track waits for a repository the daemon is still loading after a restart "+
 			"(default 30s when stdout is a terminal, 0 otherwise; 0 fails fast with exit code 75)")
 }
 

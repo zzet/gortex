@@ -20,6 +20,19 @@ import (
 // Preset names are deliberately not reserved: a user custom provider of
 // the same name (providers.json or inline `llm.custom`) always wins.
 var gatewayPresets = map[string]CustomProvider{
+	// AI API (https://docs.aiapi.network) serves models from several labs
+	// over the OpenAI Chat Completions API; model ids are bare (list: GET
+	// /v1/models, needs the key). The default model reasons by default, which
+	// can spend the whole 192-token expand budget before any JSON; "none"
+	// turns that off.
+	"aiapi-network": {
+		BaseURL:         "https://api.aiapi.network/v1",
+		Model:           "deepseek-v4.1-flash",
+		APIKeyEnv:       "AI_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// AIGROW (https://aigrow.gg/ai-api/guide) serves Claude, GPT, Gemini,
 	// Grok, Qwen and Kimi models over the OpenAI Chat Completions API with
 	// bare model ids (list with prices: GET /v1/models, no key needed). The
@@ -62,6 +75,18 @@ var gatewayPresets = map[string]CustomProvider{
 		APIKeyEnv:     "ATLARA_API_KEY",
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
+	},
+	// AtmoRouter (https://atmorouter.dev/docs) is a third-party, prepaid,
+	// pay-as-you-go OpenAI-compatible gateway. Model ids have a family prefix
+	// (e.g. ds/). GET /v1/models is public. Inference requires the key.
+	// "none" leaves more of the 192-token expand budget for JSON.
+	"atmorouter": {
+		BaseURL:         "https://atmorouter.dev/v1",
+		Model:           "ds/deepseek-flash",
+		APIKeyEnv:       "ATMOROUTER_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
 	},
 	// Brocoding (https://brocod.ing/models) is a pay-as-you-go gateway for
 	// Claude, GPT, Gemini, DeepSeek, GLM, Kimi and other models over the
@@ -107,6 +132,19 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Flatkey (https://docs.flatkey.ai/api-reference/overview) serves
+	// DeepSeek, GLM, Qwen, Kimi and Gemini models over the OpenAI Chat
+	// Completions API; model ids are bare (list: GET /v1/models, needs the
+	// key). The default model reasons by default, which can spend the whole
+	// 192-token expand budget before any JSON; "none" turns that off.
+	"flatkey": {
+		BaseURL:         "https://router.flatkey.ai/v1",
+		Model:           "deepseek-v4-1-flash-1214",
+		APIKeyEnv:       "FLATKEY_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// Fluence Inference (https://inference.fluence.cloud) is an
 	// OpenAI-compatible API; model ids are "vendor/model" (list: GET
 	// /v1/models, no key needed). The default model does not reason, so the
@@ -117,6 +155,18 @@ var gatewayPresets = map[string]CustomProvider{
 		APIKeyEnv:     "FLUENCE_API_KEY",
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
+	},
+	// HaryAI (https://haryai.com/en/docs/api) is a third-party
+	// OpenAI-compatible gateway; model ids are bare (list: GET /v1/models,
+	// needs the key). The default model reasons by default, which can spend
+	// the whole 192-token expand budget before any JSON; "none" turns that off.
+	"haryai": {
+		BaseURL:         "https://api.haryai.com/v1",
+		Model:           "gpt-6-luna",
+		APIKeyEnv:       "HARYAI_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
 	},
 	// Hopscotch (https://docs.hopscotchlabs.ai/integrations/overview) is an
 	// OpenAI-compatible LLM router; model ids are pinned "provider/model"
@@ -233,6 +283,19 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// QuickSilver Pro (https://quicksilverpro.io/docs) serves DeepSeek, Qwen,
+	// GLM, Kimi, GPT, Gemini and other models over the OpenAI Chat
+	// Completions API; model ids are bare (list: GET /v1/models, needs the
+	// key). The default model reasons by default, which can spend the whole
+	// 192-token expand budget before any JSON; "none" turns that off.
+	"quicksilverpro": {
+		BaseURL:         "https://api.quicksilverpro.io/v1",
+		Model:           "deepseek-v4.1-flash-1214",
+		APIKeyEnv:       "QUICKSILVERPRO_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// Requesty (https://docs.requesty.ai) fronts many vendors behind one
 	// key; model ids carry a vendor prefix. Regional routers:
 	// https://router.eu.requesty.ai/v1 (and .us / .ap).
@@ -284,6 +347,18 @@ var gatewayPresets = map[string]CustomProvider{
 		BaseURL:         "https://api.teamorouter.com/v1",
 		Model:           "deepseek-v4-flash",
 		APIKeyEnv:       "TEAMOROUTER_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
+	// Voight (https://docs.voight.xyz/gateway/quickstart) is an
+	// OpenAI-compatible API for Qwen, GLM, Gemini and gpt-oss models; model
+	// ids carry a vendor prefix (list with prices: GET /v1/models, no key
+	// needed). The default model reasons unless effort is "none".
+	"voight": {
+		BaseURL:         "https://gateway.voight.xyz/v1",
+		Model:           "qwen/qwen3.8-27b",
+		APIKeyEnv:       "VOIGHT_API_KEY",
 		SchemaMode:      "json_schema",
 		PromptProfile:   "frontier",
 		ReasoningEffort: "none",

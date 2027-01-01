@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -12,6 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/platform"
@@ -129,6 +132,175 @@ func TestEnrichRepoContextStopsTheToolAnEarlyLauncherLeft(t *testing.T) {
 	if platform.ProcessAlive(toolPID) {
 		_ = platform.KillProcess(toolPID)
 	}
+}
+
+// TestSCIPFallbackIndexerHelper stands in for a SCIP indexer that does not
+// write its --output path: it drops a fallback file in its working directory
+// instead, or, for "break-output", makes the output path unwritable. For
+// "index-readonly-dir" it also makes the directory read-only, so removing
+// the fallback after a successful copy fails.
+func TestSCIPFallbackIndexerHelper(t *testing.T) {
+	mode := os.Getenv("GORTEX_SCIP_FALLBACK_HELPER")
+	if mode == "" {
+		return
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		os.Exit(3)
+	}
+	switch mode {
+	case "index":
+		_ = os.WriteFile(filepath.Join(cwd, "index.scip"), []byte("fresh-index"), 0o644)
+	case "dump":
+		_ = os.WriteFile(filepath.Join(cwd, "dump.scip"), []byte("fresh-dump"), 0o644)
+	case "index-readonly-dir":
+		_ = os.WriteFile(filepath.Join(cwd, "index.scip"), []byte("fresh-index"), 0o644)
+		_ = os.Chmod(cwd, 0o555)
+	case "break-output":
+		_ = os.WriteFile(filepath.Join(cwd, "dump.scip"), []byte("fresh-dump"), 0o644)
+		// Replace the temp directory with a regular file so copies into
+		// SCIP_OUTPUT fail deterministically, even for a root-run test.
+		tmpDir := filepath.Dir(os.Getenv("SCIP_OUTPUT"))
+		if record := os.Getenv("GORTEX_SCIP_FALLBACK_TMPFILE"); record != "" {
+			_ = os.WriteFile(record, []byte(tmpDir), 0o644)
+		}
+		_ = os.RemoveAll(tmpDir)
+		_ = os.WriteFile(tmpDir, []byte("blocked"), 0o644)
+	}
+}
+
+func scipFallbackProvider(t *testing.T, mode string) *Provider {
+	t.Helper()
+	t.Setenv("GORTEX_SCIP_FALLBACK_HELPER", mode)
+	return NewProvider(os.Args[0], []string{"-test.run=^TestSCIPFallbackIndexerHelper$", "--"}, []string{"go"}, 30, zap.NewNop())
+}
+
+func TestRunIndexerContextIgnoresPreExistingFallbackFiles(t *testing.T) {
+	for _, name := range []string{"index.scip", "dump.scip"} {
+		t.Run(name, func(t *testing.T) {
+			repoRoot := t.TempDir()
+			userFile := filepath.Join(repoRoot, name)
+			require.NoError(t, os.WriteFile(userFile, []byte("user-owned index"), 0o644))
+
+			p := scipFallbackProvider(t, "none")
+			out, err := p.runIndexerContext(context.Background(), repoRoot)
+			require.ErrorContains(t, err, "scip output not found")
+			assert.Empty(t, out)
+
+			data, readErr := os.ReadFile(userFile)
+			require.NoError(t, readErr, "a fallback file that predates the run must be left as it was")
+			assert.Equal(t, "user-owned index", string(data))
+		})
+	}
+}
+
+func TestRunIndexerContextCopiesFreshFallbackFiles(t *testing.T) {
+	for _, tc := range []struct {
+		mode    string
+		file    string
+		content string
+	}{
+		{"index", "index.scip", "fresh-index"},
+		{"dump", "dump.scip", "fresh-dump"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			repoRoot := t.TempDir()
+			p := scipFallbackProvider(t, tc.mode)
+			out, err := p.runIndexerContext(context.Background(), repoRoot)
+			require.NoError(t, err)
+			defer func() { _ = os.RemoveAll(filepath.Dir(out)) }()
+
+			data, readErr := os.ReadFile(out)
+			require.NoError(t, readErr)
+			assert.Equal(t, tc.content, string(data))
+			assert.NoFileExists(t, filepath.Join(repoRoot, tc.file),
+				"the fallback original is removed only after a successful copy")
+		})
+	}
+}
+
+func TestRunIndexerContextCopiesRewrittenPreExistingFallbackFiles(t *testing.T) {
+	for _, tc := range []struct {
+		mode    string
+		file    string
+		content string
+	}{
+		{"index", "index.scip", "fresh-index"},
+		{"dump", "dump.scip", "fresh-dump"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			repoRoot := t.TempDir()
+			userFile := filepath.Join(repoRoot, tc.file)
+			// A different size than the helper writes, so the rewrite is
+			// detectable without relying on mtime resolution.
+			require.NoError(t, os.WriteFile(userFile, []byte("user-owned index"), 0o644))
+
+			p := scipFallbackProvider(t, tc.mode)
+			out, err := p.runIndexerContext(context.Background(), repoRoot)
+			require.NoError(t, err)
+			defer func() { _ = os.RemoveAll(filepath.Dir(out)) }()
+
+			data, readErr := os.ReadFile(out)
+			require.NoError(t, readErr)
+			assert.Equal(t, tc.content, string(data))
+
+			// The file predates the run, so it is the user's file: the fresh
+			// index is copied out of it and the file itself stays in place,
+			// holding the rewritten content.
+			data, readErr = os.ReadFile(userFile)
+			require.NoError(t, readErr, "a rewritten pre-existing fallback file must be left in place")
+			assert.Equal(t, tc.content, string(data))
+		})
+	}
+}
+
+func TestRunIndexerContextSucceedsWhenFallbackRemovalFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a read-only directory does not stop file removal on Windows")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("permission bits don't bind as root")
+	}
+	repoRoot := t.TempDir()
+	t.Cleanup(func() { _ = os.Chmod(repoRoot, 0o755) })
+
+	core, obs := observer.New(zapcore.WarnLevel)
+	t.Setenv("GORTEX_SCIP_FALLBACK_HELPER", "index-readonly-dir")
+	p := NewProvider(os.Args[0], []string{"-test.run=^TestSCIPFallbackIndexerHelper$", "--"}, []string{"go"}, 30, zap.New(core))
+
+	out, err := p.runIndexerContext(context.Background(), repoRoot)
+	require.NoError(t, err, "a failed removal after a successful copy must not fail a run that holds a valid index")
+	defer func() { _ = os.RemoveAll(filepath.Dir(out)) }()
+
+	data, readErr := os.ReadFile(out)
+	require.NoError(t, readErr)
+	assert.Equal(t, "fresh-index", string(data))
+
+	logs := obs.All()
+	require.Len(t, logs, 1, "the failed removal is reported as a warning")
+	assert.Equal(t, zapcore.WarnLevel, logs[0].Level)
+
+	assert.FileExists(t, filepath.Join(repoRoot, "index.scip"),
+		"the original could not be removed and is left in place")
+}
+
+func TestRunIndexerContextKeepsFallbackWhenCopyFails(t *testing.T) {
+	repoRoot := t.TempDir()
+	record := filepath.Join(t.TempDir(), "tmpdir-path")
+	t.Setenv("GORTEX_SCIP_FALLBACK_TMPFILE", record)
+	p := scipFallbackProvider(t, "break-output")
+
+	out, err := p.runIndexerContext(context.Background(), repoRoot)
+	require.ErrorContains(t, err, "copy scip fallback output")
+	assert.Empty(t, out)
+
+	data, readErr := os.ReadFile(filepath.Join(repoRoot, "dump.scip"))
+	require.NoError(t, readErr, "the fallback original must survive a failed copy")
+	assert.Equal(t, "fresh-dump", string(data))
+
+	rawRecord, readErr := os.ReadFile(record)
+	require.NoError(t, readErr)
+	assert.NoFileExists(t, string(rawRecord), "the run's temp directory is cleaned up on failure")
 }
 
 func TestSCIPProtobufRoundTrip(t *testing.T) {

@@ -131,8 +131,10 @@ func turnAttempt(t *testing.T, s *Store, db *sql.DB) (*walReclaimResult, error) 
 	return res, s.reclaimWALPressureReset(t.Context(), db, res)
 }
 
-// Reads that overlap without a gap, and writes that never pause. A turn resets
-// the log when each read is shorter than its hold, although two of them are not:
+// Reads that overlap without a gap, and writes that keep landing among them, at
+// the log rate of eight editors: a slow disk must still copy them faster than
+// they come, or the copy uses up the hold the reads need. A turn resets the log
+// when each read is shorter than its hold, although two of them are not:
 // a read older than the last write stops the copy, and one that began meanwhile
 // must not pin the log in its place. When each read is longer the turn fails,
 // and either way neither a write nor a read waits longer than the hold.
@@ -182,7 +184,10 @@ func TestWriterTurnOutlastsOneOfTheOverlappingReads(t *testing.T) {
 				})
 			}
 			for range 2 {
-				loop(0, func(k int) { _ = churnWriteOnce(s, k) })
+				loop(0, func(k int) {
+					_ = churnWriteOnce(s, k)
+					time.Sleep(80 * time.Millisecond) // about 24 MB/s of log
+				})
 			}
 			time.Sleep(tc.read + tc.read/2) // every reader has overlapped the writes
 

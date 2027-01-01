@@ -103,7 +103,7 @@ func TestPurgeRepoCancellationRollsBackSQLBeforeWriterRelease(t *testing.T) {
 		require.Positive(t, countByPrefix(t, s.db, table, "gone"), "canceled purge must restore %s", table)
 	}
 	var edges int
-	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE from_id = 'gone::a.go::X'`).Scan(&edges))
+	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM edges_text WHERE from_id = 'gone::a.go::X'`).Scan(&edges))
 	require.Equal(t, 1, edges)
 	// The edge pass's TEMP ID table rolls back with the transaction, so the
 	// same writer can purge again without a name clash or stale IDs.
