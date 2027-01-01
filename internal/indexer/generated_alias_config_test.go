@@ -142,6 +142,31 @@ func TestNuxtAliasesAndAutoImports(t *testing.T) {
 	require.Contains(t, inputs.generated.Files, ".nuxt/imports.d.ts")
 }
 
+// TestProjectReferenceDoesNotInheritLibraryAliases verifies that an ordinary
+// committed project reference does not leak the referenced library's paths into
+// the parent project, matching TypeScript.
+func TestProjectReferenceDoesNotInheritLibraryAliases(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	builderWriteTree(t, dir, map[string]string{
+		"tsconfig.json":       `{"references":[{"path":"./lib"}]}` + "\n",
+		"lib/tsconfig.json":   `{"compilerOptions":{"paths":{"@fixture/internal":["./src/internal.ts"]}}}` + "\n",
+		"lib/src/internal.ts": "export const internal = 1;\n",
+		"lib/use.ts":          "import { internal } from '@fixture/internal';\nexport const v = internal;\n",
+		"app/use.ts":          "import { internal } from '@fixture/internal';\nexport const v = internal;\n",
+	})
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-m", "project reference")
+
+	inputs := resolutionInputsForTree(sourceManifestTree{rootPath: dir, src: gitTreeOf(t, dir, headTree(t, dir))})
+	require.Empty(t, resolveTSPathAlias(inputs.aliases, "", "app/use.ts", "@fixture/internal"),
+		"ordinary project references must not expose library paths to the parent")
+	require.Equal(t, "lib/src/internal",
+		resolveTSPathAlias(inputs.aliases, "", "lib/use.ts", "@fixture/internal"),
+		"library paths still resolve inside the library")
+}
+
 // TestTrackedConfigMissingFromTheCommitIsNotRead plants a supported generated
 // config that is tracked in the Git index while absent from the commit being
 // inspected, and checks the build never reads it from disk.

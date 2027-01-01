@@ -33,9 +33,11 @@
 // tsconfig JSONC features the TypeScript tooling itself accepts — `//` and
 // `/* */` comments and trailing commas — are stripped before parsing, so a
 // commented config does not silently drop every alias for the repo. Relative
-// `extends` chains (including arrays) and relative project `references` are
-// followed with TypeScript option precedence; package specifiers are not
-// traversed. A committed tree that names a gitignored generated config
+// `extends` chains (including arrays) and relative project `references` to
+// generated framework configs (`.svelte-kit/tsconfig.json`,
+// `.nuxt/tsconfig*.json`) are followed with TypeScript option precedence;
+// ordinary project references and package specifiers are not traversed. A
+// committed tree that names a gitignored generated config
 // (SvelteKit's `.svelte-kit/tsconfig.json`, Nuxt's `.nuxt/tsconfig*.json`)
 // reads that one file from the main checkout, once, and hashes its path and
 // content — absence included — into the identity of the base and of the
@@ -868,14 +870,20 @@ func (r *configReader) inherit(rel string, depth int, visited map[string]int, ef
 }
 
 // namedParents lists the relative configs rel extends and the relative
-// projects it references, in the order inherit visits them: extends right to
-// left, then references right to left. A package specifier, an absolute path
-// and a path that leaves the repository are not followed. A reference names a
-// directory or a file; a directory stands for its tsconfig.json.
+// generated framework configs it references, in the order inherit visits them:
+// extends right to left, then generated references right to left. Ordinary
+// project references are not followed because TypeScript does not inherit a
+// referenced project's compilerOptions.paths or baseUrl into its parent. A
+// package specifier, an absolute path and a path that leaves the repository are
+// not followed. A reference names a directory or a file; a directory stands for
+// its tsconfig.json.
 func (r *configReader) namedParents(rel string, raw *configDocument) []string {
 	parents := relativeConfigPaths(raw.Extends, path.Dir(rel))
-	refs := referencePaths(raw.References, path.Dir(rel))
-	parents = append(parents, refs...)
+	for _, ref := range referencePaths(raw.References, path.Dir(rel)) {
+		if isGeneratedConfigPath(ref) {
+			parents = append(parents, ref)
+		}
+	}
 	resolved := make([]string, 0, len(parents))
 	for _, parent := range parents {
 		if !strings.HasSuffix(parent, ".json") && r.read(parent) == nil {
