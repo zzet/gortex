@@ -3253,14 +3253,17 @@ func evictFilesBatched(g graph.Store, paths []string) (int, int) {
 // file eviction leaves behind. The eviction takes every edge touching one of
 // the files' nodes; these touch none, so a re-parse used to keep them next to
 // the fresh extraction's rows: the old site's row survived an edit that moved
-// it to another line, which a whole index never shows. Two groups go:
+// it to another line, which a whole index never shows. Three groups go:
 //
 //   - dataflow edges (arg_of, value_flow, returns_to). Only the parser writes
 //     them, for the file they are recorded in, and later passes only move
 //     their ends, so a field of one file passed to a function of another
 //     leaves both ends outside the recording file;
 //   - edges whose source is no node: a call's placeholder, or the stdlib /
-//     dependency stub it was moved to.
+//     dependency stub it was moved to;
+//   - edges whose source is named under the recording file, such as the link
+//     of a type the file only extends. This runs after the eviction, so the
+//     file's own symbols are gone and such a source is no node.
 //
 // Every other kind stays. Another pass can own such a row (a co_change pair
 // of two other files, say), and the re-parse would not write it again.
@@ -3271,7 +3274,8 @@ func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
 	recorded, _ := graph.EdgesRecordedAt(g, paths)
 	var doomed []*graph.Edge
 	for _, edge := range recorded {
-		if edge != nil && (graph.IsDataflowKind(edge.Kind) || graph.DetachedEdgeSource(edge.From)) {
+		if edge != nil && (graph.IsDataflowKind(edge.Kind) || graph.DetachedEdgeSource(edge.From) ||
+			graph.SourceUnderRecordingFile(edge.From, edge.FilePath)) {
 			doomed = append(doomed, edge)
 		}
 	}

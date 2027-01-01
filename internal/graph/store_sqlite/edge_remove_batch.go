@@ -1,6 +1,7 @@
 package store_sqlite
 
 import (
+	"database/sql"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -106,6 +107,19 @@ func (s *Store) RemoveEdgesExact(edges []*graph.Edge) int {
 		}
 		removed += int(rows)
 	}
+	var exactFiles []string
+	exact := false
+	if removed > 0 && s.observesMutationReceiptsLocked() {
+		files, unproven, only := graph.SelfContainedRemovalFiles(edges)
+		if only && len(unproven) > 0 {
+			found, err := s.anyNodeTx(tx, unproven)
+			if err != nil {
+				panicOnFatal(err)
+			}
+			only = err == nil && !found
+		}
+		exactFiles, exact = files, only
+	}
 	if err := tx.Commit(); err != nil {
 		panicOnFatal(err)
 		return 0
@@ -114,9 +128,9 @@ func (s *Store) RemoveEdgesExact(edges []*graph.Edge) int {
 	changed := removed > 0
 	s.finishAnalysisMutationLocked(changed)
 	if changed {
-		if files, only := graph.SelfContainedRemovalFiles(edges); only {
+		if exact {
 			delta := newSQLiteMutationReceiptAccumulator()
-			for _, file := range files {
+			for _, file := range exactFiles {
 				delta.changedFiles[file] = struct{}{}
 			}
 			s.mergeMutationReceiptLocked(delta)
@@ -125,6 +139,22 @@ func (s *Store) RemoveEdgesExact(edges []*graph.Edge) int {
 		}
 	}
 	return removed
+}
+
+func (s *Store) anyNodeTx(tx *sql.Tx, ids []string) (bool, error) {
+	ids = dedupeNonEmpty(ids)
+	for start := 0; start < len(ids); start += lookupChunkSize {
+		chunk := ids[start:minInt(start+lookupChunkSize, len(ids))]
+		var found bool
+		query := `SELECT EXISTS (SELECT 1 FROM ` + nodesByIDSource + ` WHERE id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?)`
+		if err := tx.QueryRow(query, append(toAnyArgs(chunk), s.viewGen)...).Scan(&found); err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 var _ graph.ExactEdgeBatchRemover = (*Store)(nil)

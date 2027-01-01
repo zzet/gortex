@@ -110,6 +110,11 @@ func (dw *DeltaWriter) RemoveEdgesExact(edges []*Edge) int {
 		}
 	}
 	dw.claimSources(dw.claimRows(keys, true))
+	if dw.work.mutationReceipts.activeCount.Load() != 0 {
+		if _, unproven, _ := SelfContainedRemovalFiles(edges); len(unproven) > 0 && len(dw.view.GetNodesByIDs(unproven)) > 0 {
+			dw.work.markMutationReceiptsIncomplete()
+		}
+	}
 	return dw.work.RemoveEdgesExact(edges)
 }
 

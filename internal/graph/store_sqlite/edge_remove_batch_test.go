@@ -49,6 +49,8 @@ func TestRemoveEdgesExactReceipt(t *testing.T) {
 	detached := &graph.Edge{From: "unresolved::X", To: "repo/a.go::A", Kind: graph.EdgeValueFlow, FilePath: file, Line: 3}
 	stub := &graph.Edge{From: "stdlib::os::Getenv", To: "repo/a.go::A", Kind: graph.EdgeArgOf, FilePath: file, Line: 4}
 	owned := &graph.Edge{From: "repo/a.go::A", To: "repo/b.go::B", Kind: graph.EdgeCalls, FilePath: file, Line: 5}
+	extends := &graph.Edge{From: "repo/a.go::Int", To: "repo/b.go::B", Kind: graph.EdgeExtends, FilePath: file, Line: 6}
+	source := &graph.Node{ID: "repo/a.go::A", Kind: graph.KindFunction, Name: "A", FilePath: file}
 	for name, tc := range map[string]struct {
 		remove   []*graph.Edge
 		complete bool
@@ -56,6 +58,8 @@ func TestRemoveEdgesExactReceipt(t *testing.T) {
 		"detached": {[]*graph.Edge{detached, stub}, true},
 		"owned":    {[]*graph.Edge{owned}, false},
 		"mixed":    {[]*graph.Edge{detached, owned}, false},
+		"extended": {[]*graph.Edge{detached, extends}, true},
+		"beside":   {[]*graph.Edge{extends, owned}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "store.sqlite"))
@@ -63,7 +67,7 @@ func TestRemoveEdgesExactReceipt(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = store.Close() })
-			store.AddBatch(nil, []*graph.Edge{detached, stub, owned})
+			store.AddBatch([]*graph.Node{source}, []*graph.Edge{detached, stub, owned, extends})
 			token := store.BeginMutationReceipt()
 			if removed := store.RemoveEdgesExact(tc.remove); removed != len(tc.remove) {
 				t.Fatalf("removed %d, want %d", removed, len(tc.remove))

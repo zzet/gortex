@@ -168,8 +168,11 @@ func (r FileReplacement) returningFiles() []string {
 // whose source is no node of theirs: a dataflow edge that starts at a symbol of
 // another file, or at a call's placeholder or the stub it was moved to. The
 // eviction goes by node and so misses them. ownNodes selects the files' nodes;
-// what leaves those is replaceOutgoingEdgesTx's. Any other edge recorded here
-// can belong to a pass that would not write it again.
+// what leaves those is replaceOutgoingEdgesTx's. So a source named under the
+// recording file that reaches the filter here, such as a type the file only
+// extends, is a name the file declares no symbol for: the link is the file's
+// own, and the re-parse writes it again if the file still has it. Any other
+// edge recorded here can belong to a pass that would not write it again.
 func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, ownNodes string, ownArgs []any, next []*graph.Edge, kept *replacedRows) error {
 	pathsJSON, ok := projectionJSON(paths)
 	if !ok {
@@ -177,7 +180,8 @@ func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []
 	}
 	return s.replaceEdgesTx(ctx, tx, paths, detachedEdges(ownNodes),
 		append([]any{pathsJSON, s.viewGen}, ownArgs...), func(key sqliteReindexKey) bool {
-			return graph.IsDataflowKind(graph.EdgeKind(key.kind)) || graph.DetachedEdgeSource(key.fromID)
+			return graph.IsDataflowKind(graph.EdgeKind(key.kind)) || graph.DetachedEdgeSource(key.fromID) ||
+				graph.SourceUnderRecordingFile(key.fromID, key.filePath)
 		}, next, kept)
 }
 

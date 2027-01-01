@@ -169,6 +169,32 @@ func TestDeltaWriterProvenanceAndExactRemovalClaimRows(t *testing.T) {
 	requireSameEdges(t, "after a provenance update and an exact removal", dw, ref, f.ids())
 }
 
+func TestDeltaWriterExactRemovalReceiptSeesNodesBelow(t *testing.T) {
+	const file = "a.go"
+	symbol := &Node{ID: "a.go::Own", Kind: KindType, Name: "Own", FilePath: file}
+	for name, tc := range map[string]struct {
+		from     string
+		complete bool
+	}{
+		"no node":    {"a.go::Int", true},
+		"node below": {symbol.ID, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			below := New()
+			link := &Edge{From: tc.from, To: "b.go::P", Kind: EdgeExtends, FilePath: file, Line: 2}
+			below.AddBatch([]*Node{symbol}, []*Edge{link})
+			dw := NewDeltaWriter(below, nil)
+			token := dw.BeginMutationReceipt()
+			if n := dw.RemoveEdgesExact([]*Edge{cloneDeltaEdge(link)}); n != 1 {
+				t.Fatalf("removed %d rows; want 1", n)
+			}
+			if receipt := dw.EndMutationReceipt(token); receipt.Complete != tc.complete {
+				t.Fatalf("complete = %v (%s), want %v", receipt.Complete, receipt.IncompleteReason, tc.complete)
+			}
+		})
+	}
+}
+
 // TestDeltaWriterMoveBetweenSourcesClaimsRows: a dataflow row keyed from a
 // placeholder moves to the declaration the reference bound to (a refresh that
 // changes the row's source). Both sources keep their other rows below.

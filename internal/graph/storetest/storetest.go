@@ -5107,6 +5107,26 @@ func testMutationReceipts(t *testing.T, factory Factory) {
 		t.Fatalf("removing a call edge reported a complete receipt: %+v", removal)
 	}
 
+	extends := &graph.Edge{From: "src/c.go::Int", To: callee.ID, Kind: graph.EdgeExtends, FilePath: "src/c.go", Line: 4}
+	s.AddBatch(nil, []*graph.Edge{extends})
+	token = rs.BeginMutationReceipt()
+	if n := graph.RemoveEdgesExact(s, []*graph.Edge{extends}); n != 1 {
+		t.Fatalf("removed %d links of a source with no node, want 1", n)
+	}
+	removal = rs.EndMutationReceipt(token)
+	if !removal.Complete || removal.ResolutionRelevant || !slices.Equal(removal.ChangedFiles, []string{"src/c.go"}) {
+		t.Fatalf("sourceless removal: want a complete receipt naming src/c.go only, got %+v", removal)
+	}
+
+	symbol := mkRepoNode("src/c.go::Own", "Own", "src/c.go", "repo", graph.KindType)
+	owned := &graph.Edge{From: symbol.ID, To: callee.ID, Kind: graph.EdgeExtends, FilePath: "src/c.go", Line: 5}
+	s.AddBatch([]*graph.Node{symbol}, []*graph.Edge{owned})
+	token = rs.BeginMutationReceipt()
+	graph.RemoveEdgesExact(s, []*graph.Edge{owned})
+	if removal = rs.EndMutationReceipt(token); removal.Complete {
+		t.Fatalf("removing a link of a symbol of the file reported a complete receipt: %+v", removal)
+	}
+
 	// A token that was never issued (or was already closed) must fail closed:
 	// an empty delta and "nothing happened" have to be distinguishable.
 	if stale := rs.EndMutationReceipt(token); stale.Complete {
