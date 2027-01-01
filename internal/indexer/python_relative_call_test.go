@@ -61,10 +61,13 @@ func TestPythonRelativeImportCalls(t *testing.T) {
 				check("repo/pkg/decoy.py::helper")
 
 				// Only the target changes. The sibling still has a helper
-				// while the imported one is missing.
+				// while the imported one is missing, and the calls keep the
+				// module that they wait for, as in a whole index.
 				decoy := filepath.Join(root, "pkg", "decoy.py")
 				save(decoy, "def other(): pass\n")
-				check("unresolved::helper")
+				check("unresolved::extern::./pkg/decoy::helper")
+				whole, _ := indexPythonRepo(t, "memory", root)
+				require.Equal(t, pythonCallTargets(whole, "repo/pkg/app.py::direct"), pythonCallTargets(store, "repo/pkg/app.py::direct"))
 				save(decoy, helper)
 				check("repo/pkg/decoy.py::helper")
 			})

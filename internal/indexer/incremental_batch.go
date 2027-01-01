@@ -243,6 +243,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	defer func(prior map[string]struct{}) {
 		idx.forcedReparse, idx.addedFiles, idx.passMustRead = prior, nil, nil
 		idx.addedImporters, idx.addedNodes = nil, nil
+		idx.definitionImporters, idx.definitionFiles = nil, nil
 	}(idx.forcedReparse)
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
@@ -484,6 +485,7 @@ func (idx *Indexer) reindexIncrementalStalePass(
 			if len(cargoBefore) != 0 {
 				more = appendUniqueSorted(more, idx.cargoExampleImporters(cargoBefore)...)
 			}
+			more = appendUniqueSorted(more, idx.importersOfDefinitions()...)
 			files = append(files[:start:start], more...)
 		}
 		if start == len(files) {
@@ -1416,6 +1418,13 @@ func (idx *Indexer) commitIncrementalStages(
 	defer endFiles()
 	if len(structural) > 0 {
 		markerBatch.recordPriorParentBindings(structural, view)
+		for _, stage := range structural {
+			idx.noteDefinitionImporters(stage.graphPath, stage.priorNodes, extractionNodes(stage.result))
+		}
+		// These are read now, with the definitions in place.
+		for _, stage := range structural {
+			delete(idx.definitionImporters, stage.graphPath)
+		}
 		idx.commitStructuralIncrementalBatch(structural, view, markerBatch)
 		if idx.batchRefusal() != nil {
 			return plan

@@ -198,7 +198,9 @@ import (
 // file restores the member registration.
 // Saved worktree declarations rederive the importers that use them.
 // Introduced-name rebinding bounds the total incident call rows it reads.
-const ResolutionSemanticsVersion = 57
+// A Python class or function that goes and comes back gets the links of unchanged files again,
+// and a call on an untyped receiver finds the folder of a dotted import.
+const ResolutionSemanticsVersion = 59
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
