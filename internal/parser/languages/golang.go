@@ -955,7 +955,12 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
-			continue
+			// A call in a package-level var initializer has no enclosing
+			// function. Attribute it to the file so dead_code sees the usage.
+			if !goPackageLevelVarLine(root, c.line) {
+				continue
+			}
+			callerID = filePath
 		}
 		// gRPC client-stub call: `pkg.New<Service>Client(conn).Method(...)`
 		// (inline chain) or `stub.Method(...)` where `stub` came from a
@@ -1240,6 +1245,11 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		stampRecvType(edge, callerID, v.receiver)
 		result.Edges = append(result.Edges, edge)
 	}
+
+	// Bare identifiers in package-level var initializers (outside
+	// call arguments and identifier-keyed struct fields, which are
+	// already captured above).
+	valueIdents = append(valueIdents, collectGoPackageVarValueIdents(root, src)...)
 
 	// Bare identifier in arg position: funcName as a value.
 	for _, v := range valueIdents {
@@ -2808,6 +2818,124 @@ func buildFuncRanges(result *parser.ExtractionResult) []funcRange {
 		}
 	}
 	return ranges
+}
+
+// goPackageLevelVarLine reports whether 1-based line falls inside a
+// top-level var declaration.
+func goPackageLevelVarLine(root *sitter.Node, line int) bool {
+	if root == nil || line < 1 {
+		return false
+	}
+	target := line - 1
+	for i := 0; i < int(root.ChildCount()); i++ {
+		n := root.Child(i)
+		if n == nil || n.Type() != "var_declaration" {
+			continue
+		}
+		if target >= int(n.StartPoint().Row) && target <= int(n.EndPoint().Row) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectGoPackageVarValueIdents collects bare identifier values from
+// package-level var initializers (e.g. `var a = f`, `[]func() int{f}`,
+// `map[string]func() int{"x": f}`, `hooks{f}`) without duplicating
+// identifiers already captured by argument_list or identifier-keyed
+// keyed_element queries.
+func collectGoPackageVarValueIdents(root *sitter.Node, src []byte) []goDeferredValueIdent {
+	if root == nil {
+		return nil
+	}
+	var out []goDeferredValueIdent
+	var walkExpr func(n *sitter.Node)
+	walkExpr = func(n *sitter.Node) {
+		if n == nil {
+			return
+		}
+		switch n.Type() {
+		case "identifier":
+			out = append(out, goDeferredValueIdent{
+				name: n.Content(src),
+				line: int(n.StartPoint().Row) + 1,
+			})
+		case "composite_literal":
+			if body := n.ChildByFieldName("body"); body != nil {
+				walkExpr(body)
+			}
+		case "expression_list", "parenthesized_expression", "literal_value", "literal_element":
+			for i := 0; i < int(n.ChildCount()); i++ {
+				walkExpr(n.Child(i))
+			}
+		case "keyed_element":
+			var keyElem, valElem *sitter.Node
+			for i := 0; i < int(n.ChildCount()); i++ {
+				c := n.Child(i)
+				if c == nil || c.Type() == ":" {
+					continue
+				}
+				if keyElem == nil {
+					keyElem = c
+				} else {
+					valElem = c
+				}
+			}
+			if valElem == nil {
+				return
+			}
+			// Identifier-keyed identifier values are already captured by
+			// the keyed_element query into fieldValIdents.
+			if goLiteralElemIsIdentifier(keyElem) && goLiteralElemIsIdentifier(valElem) {
+				return
+			}
+			walkExpr(valElem)
+		}
+	}
+	walkSpec := func(spec *sitter.Node) {
+		if spec == nil || spec.Type() != "var_spec" {
+			return
+		}
+		if val := spec.ChildByFieldName("value"); val != nil {
+			walkExpr(val)
+		}
+	}
+	for i := 0; i < int(root.ChildCount()); i++ {
+		decl := root.Child(i)
+		if decl == nil || decl.Type() != "var_declaration" {
+			continue
+		}
+		for j := 0; j < int(decl.ChildCount()); j++ {
+			c := decl.Child(j)
+			if c == nil {
+				continue
+			}
+			switch c.Type() {
+			case "var_spec":
+				walkSpec(c)
+			case "var_spec_list":
+				for k := 0; k < int(c.ChildCount()); k++ {
+					walkSpec(c.Child(k))
+				}
+			}
+		}
+	}
+	return out
+}
+
+func goLiteralElemIsIdentifier(n *sitter.Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Type() == "identifier" {
+		return true
+	}
+	if n.Type() == "literal_element" && n.NamedChildCount() == 1 {
+		if c := n.NamedChild(0); c != nil && c.Type() == "identifier" {
+			return true
+		}
+	}
+	return false
 }
 
 // findEnclosingFunc returns the deepest declared function or method covering
