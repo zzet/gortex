@@ -55,8 +55,14 @@ func PlaceholderSource(ref *Edge) string {
 // reference, or a Go import that had no repository (`dep::`), was bound to. A
 // link that was parked with its repository (ParkReplacedTarget) can also become
 // a reference by name.
+//
+// A function value that was bound by its name is parked under the same spelling
+// as the field it may really be, so nothing follows it.
 func RepointedSource(r EdgeReindex) string {
 	if r.Edge == nil || !IsUnresolvedTarget(r.OldTo) && !strings.HasPrefix(r.OldTo, "dep::") {
+		return ""
+	}
+	if via, _ := r.Edge.Meta["via"].(string); via == "callback_registration" {
 		return ""
 	}
 	if !IsUnresolvedTarget(r.Edge.To) {
