@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -577,8 +578,87 @@ final class Types {
 	}
 }
 
-// Two anonymous classes of one type share the links that a save keeps. A call
-// that does not have the same target in both is open until the next analysis.
+// Of two anonymous classes of one type, only the first has a confirmed link.
+// Whatever line a save puts the second on, its call stays open.
+func TestJavaAnonymousClassDoesNotTakeTheLinkOfAnother(t *testing.T) {
+	const (
+		file    = "Readers.java"
+		next    = "Reader.java::Reader.next"
+		first   = "  Task a = new Task() {\n    public Object run(Reader in) { return in.next(); }\n  };\n"
+		second  = "  Task b = new Task() {\n    public Object run(Reader in) { return in.next(); }\n  };\n"
+		between = "  int between;\n"
+	)
+	class := func(body string) string { return "class Readers {\n" + body + "}\n" }
+	for _, tc := range []struct {
+		name, body string
+		want       map[int]bool // by the line of the call: whether it has the link
+	}{
+		{"a comment at the end", class(first+second) + "// saved\n", map[int]bool{3: true, 6: false}},
+		{"the second moved", class(first + between + second), map[int]bool{3: true, 7: false}},
+		{"both moved", class(between + first + second), map[int]bool{4: false, 7: false}},
+		{"the second where the first was", class(second), map[int]bool{3: false}},
+		{"the first where the second was", class(between + between + between + first + second), map[int]bool{6: false, 9: false}},
+	} {
+		for _, route := range []string{"IncrementalReindexPaths", "IndexFile"} {
+			t.Run(tc.name+"/"+route, func(t *testing.T) {
+				root := t.TempDir()
+				for name, body := range map[string]string{
+					"Reader.java":     "public class Reader {\n  public Object next() { return null; }\n}\n",
+					"PeekReader.java": "public class PeekReader extends Reader {\n  @Override public Object next() { return null; }\n}\n",
+					"Task.java":       "public interface Task {\n  Object run(Reader in);\n}\n",
+					file:              class(first + second),
+				} {
+					writeFileMk(t, filepath.Join(root, name), body)
+				}
+				idx, _ := newSQLiteIndexer(t)
+				mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+				mgr.RegisterProvider(tstypes.NewProvider(tstypes.JavaSpec(), zap.NewNop()))
+				idx.SetSemanticManager(mgr)
+				idx.SetRootPath(root)
+				_, err := idx.Index(root)
+				require.NoError(t, err)
+
+				calls := func() map[int]bool {
+					out := map[int]bool{}
+					for _, e := range idx.Graph().AllEdges() {
+						if e.Kind == graph.EdgeCalls && e.FilePath == file && e.Origin != graph.OriginSpeculative &&
+							(e.To == next || graph.IsUnresolvedTarget(e.To)) {
+							out[e.Line] = out[e.Line] || e.To == next
+						}
+					}
+					return out
+				}
+				require.Equal(t, map[int]bool{3: true, 6: true}, calls(), "fresh index")
+				for _, e := range idx.Graph().AllEdges() {
+					if e.Kind != graph.EdgeCalls || e.FilePath != file || e.Line != 6 {
+						continue
+					}
+					idx.Graph().RemoveEdge(e.From, e.To, e.Kind)
+					if e.To == next {
+						idx.Graph().AddEdge(&graph.Edge{
+							From: e.From, To: graph.UnresolvedMarker + "*.next", Kind: e.Kind, FilePath: file, Line: e.Line,
+							Meta: map[string]any{"java_receiver": "expr", "recorded_on_object": true, "return_usage": "returned"},
+						})
+					}
+				}
+				require.Equal(t, map[int]bool{3: true, 6: false}, calls(), "before the save")
+
+				path := filepath.Join(root, file)
+				writeFile(t, path, tc.body)
+				if route == "IndexFile" {
+					err = idx.IndexFile(path)
+				} else {
+					_, err = idx.IncrementalReindexPaths(root, []string{path})
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.want, calls())
+			})
+		}
+	}
+}
+
+// Anonymous classes of one type share a link that a save moves with them only if
+// all of them have it. Otherwise each class that stays where it is keeps its own.
 func TestAnonymousClassesShareReuseKeys(t *testing.T) {
 	for id, want := range map[string]string{
 		"a/B.java::B.read":                            "a/B.java::B.read",
@@ -589,18 +669,69 @@ func TestAnonymousClassesShareReuseKeys(t *testing.T) {
 		require.Equal(t, want, withoutAnonymousLines(id))
 	}
 
-	link := func(line int, to string) *graph.Edge {
-		return &graph.Edge{From: fmt.Sprintf("B.java::T$anon@%d.read", line), To: "R.java::" + to + ".next", Kind: graph.EdgeCalls, FilePath: "B.java", Line: line + 1}
+	const (
+		reader = "R.java::Reader.next"
+		other  = "R.java::Iterator.next"
+		open   = "unresolved::*.next"
+	)
+	type class struct {
+		line int
+		to   string
 	}
-	open := &graph.Edge{From: "B.java::T$anon@10.read", To: "unresolved::*.next", Kind: graph.EdgeCalls, FilePath: "B.java", Line: 11}
-	next := &graph.Node{Name: "next", Kind: graph.KindMethod}
-
-	reuse := map[reuseKey]*reuseVal{}
-	recordReuseEdge(reuse, link(8, "Reader"), next, false)
-	recordReuseEdge(reuse, link(20, "Reader"), next, false)
-	require.NotNil(t, lookupReuseVal(reuse, open))
-	require.Equal(t, "R.java::Reader.next", lookupReuseVal(reuse, open).to)
-
-	recordReuseEdge(reuse, link(30, "Iterator"), next, false)
-	require.Nil(t, lookupReuseVal(reuse, open))
+	for _, tc := range []struct {
+		name        string
+		prior, want []class
+	}{
+		{"one link in both, moved", []class{{8, reader}, {20, reader}}, []class{{10, reader}, {22, reader}}},
+		{"one link in both, one class more", []class{{8, reader}}, []class{{10, reader}, {22, reader}}},
+		{"open in the second, nothing moved", []class{{8, reader}, {20, open}}, []class{{8, reader}, {20, open}}},
+		{"open in the second, which moved", []class{{8, reader}, {20, open}}, []class{{8, reader}, {21, open}}},
+		{"open in the first, second moved", []class{{8, open}, {20, reader}}, []class{{8, open}, {21, open}}},
+		{"open in the second, both moved", []class{{8, reader}, {20, open}}, []class{{10, open}, {22, open}}},
+		{"open in the second, now on the line of the first", []class{{8, reader}, {20, open}}, []class{{8, open}}},
+		{"open in the first, now on the line of the second", []class{{8, open}, {9, reader}}, []class{{9, open}, {10, open}}},
+		{"two links, nothing moved", []class{{8, reader}, {20, other}}, []class{{8, reader}, {20, other}}},
+		{"two links, both moved", []class{{8, reader}, {20, other}}, []class{{10, open}, {22, open}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := func(classes []class) (nodes []*graph.Node, edges []*graph.Edge) {
+				for _, c := range classes {
+					id := fmt.Sprintf("B.java::T$anon@%d.read", c.line)
+					nodes = append(nodes, &graph.Node{ID: id, Name: "read", Kind: graph.KindMethod, FilePath: "B.java", StartLine: c.line + 1})
+					edges = append(edges, &graph.Edge{From: id, To: c.to, Kind: graph.EdgeCalls, FilePath: "B.java", Line: c.line + 2, Meta: map[string]any{"receiver_type": "Reader"}})
+				}
+				return nodes, edges
+			}
+			prior, priorEdges := state(tc.prior)
+			targets := []*graph.Node{
+				{ID: reader, Name: "next", Kind: graph.KindMethod, FilePath: "R.java"},
+				{ID: other, Name: "next", Kind: graph.KindMethod, FilePath: "R.java"},
+			}
+			all := append(slices.Clone(prior), targets...)
+			g := graph.New()
+			g.AddBatch(all, priorEdges)
+			byID, outByNode, existing := map[string]*graph.Node{}, map[string][]*graph.Edge{}, map[string]struct{}{}
+			for _, n := range all {
+				byID[n.ID], existing[n.ID] = n, struct{}{}
+			}
+			for _, e := range priorEdges {
+				outByNode[e.From] = append(outByNode[e.From], e)
+			}
+			check := func(path string, reuse map[reuseKey]*reuseVal, apply func([]*graph.Edge)) {
+				fresh, edges := state(tc.want)
+				for _, e := range edges {
+					e.To = open
+				}
+				dropMovedAnonymousReuse(reuse, prior, fresh)
+				apply(edges)
+				for i, e := range edges {
+					require.Equal(t, tc.want[i].to, e.To, "%s: class on line %d", path, tc.want[i].line)
+				}
+			}
+			stored, _, _ := captureIncrementalState(g, "B.java")
+			check("captureIncrementalState", stored, func(edges []*graph.Edge) { applyResolvedOutEdges(g, edges, stored, nil) })
+			staged, _ := captureIncrementalStateFromView(prior, outByNode, byID, nil)
+			check("captureIncrementalStateFromView", staged, func(edges []*graph.Edge) { applyResolvedOutEdgesFromView(edges, staged, existing, nil) })
+		})
+	}
 }

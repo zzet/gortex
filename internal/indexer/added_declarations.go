@@ -178,7 +178,7 @@ func (a *addedDeclarations) dropLineReuse(lines map[lineReuseKey]*reuseVal) {
 	}
 	for lineKey := range lines {
 		for _, key := range a.dropped {
-			if withoutAnonymousLines(lineKey.from) == key.from && lineKey.kind == key.kind && lineKey.name == key.name {
+			if withoutAnonymousLines(lineKey.from) == withoutAnonymousLines(key.from) && lineKey.kind == key.kind && lineKey.name == key.name {
 				delete(lines, lineKey)
 				break
 			}

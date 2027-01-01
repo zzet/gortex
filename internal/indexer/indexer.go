@@ -6288,6 +6288,7 @@ func (idx *Indexer) indexFile(
 				}
 			}
 		}
+		dropMovedAnonymousReuse(reuseIdx, priorNodes, result.Nodes)
 		added.dropReuse(reuseIdx)
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
