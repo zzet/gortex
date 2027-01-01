@@ -861,9 +861,9 @@ func TestCommitLayerPathAliasResolutionComesFromTheCommittedTree(t *testing.T) {
 
 // TestCommitLayerDeclaresAnIgnoredExtendedConfig builds a commit whose
 // tsconfig extends a generated config. When git ignores that file the build
-// cannot read it, the imports through its aliases stay unresolved, and the
-// layer says so on resolution and incoming edges. When the file is committed
-// the same alias resolves and nothing is marked.
+// reads it once from the main checkout, so the alias resolves the way the
+// working copy's does and the layer is not marked incomplete. When the file
+// is committed the same alias resolves from the tree itself.
 func TestCommitLayerDeclaresAnIgnoredExtendedConfig(t *testing.T) {
 	const generated = ".svelte-kit/tsconfig.json"
 	tree := func(marker string) map[string]string {
@@ -913,15 +913,9 @@ func TestCommitLayerDeclaresAnIgnoredExtendedConfig(t *testing.T) {
 				})
 			require.NoError(t, err)
 
-			wantState, wantReason := store_sqlite.ProducerStateComplete, ""
-			var wantMissing []tsalias.MissingParent
-			if ignored {
-				wantState, wantReason = store_sqlite.ProducerStateIncomplete, graphview.ReasonExtendedConfigMissing
-				wantMissing = []tsalias.MissingParent{{Config: "tsconfig.json", Parent: generated}}
-			} else {
-				require.Equal(t, builderRepoPrefix+"/src/a/x.ts", tsAliasImportEdge(t, builderComposed(t, store, generationID)))
-			}
-			assert.Equal(t, wantMissing, report.MissingExtendedConfigs)
+			require.Equal(t, builderRepoPrefix+"/src/a/x.ts", tsAliasImportEdge(t, builderComposed(t, store, generationID)),
+				"the alias resolves whether the generated config is committed or read from the main checkout")
+			assert.Empty(t, report.MissingExtendedConfigs)
 			handle := store.AtGeneration(generationID)
 			rows, err := handle.ProducerStates()
 			require.NoError(t, err)
@@ -930,8 +924,8 @@ func TestCommitLayerDeclaresAnIgnoredExtendedConfig(t *testing.T) {
 				switch row.Producer {
 				case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):
 					marked++
-					assert.Equal(t, wantState, row.State, row.Producer)
-					assert.Equal(t, wantReason, row.Reason, row.Producer)
+					assert.Equal(t, store_sqlite.ProducerStateComplete, row.State, row.Producer)
+					assert.Empty(t, row.Reason, row.Producer)
 				}
 			}
 			assert.Equal(t, 2, marked)

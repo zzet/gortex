@@ -1477,7 +1477,9 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 		results = append(results, result)
 
 		m.mu.Lock()
-		m.lastResults[provider.Name()] = result
+		last := *result
+		last.LinkedCalls = nil // for the caller only, and big
+		m.lastResults[provider.Name()] = &last
 		m.mu.Unlock()
 
 		state := EnrichStateCompleted

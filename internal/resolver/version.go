@@ -197,7 +197,9 @@ import (
 // Lua module calls follow require aliases and resolve again when a saved
 // file restores the member registration.
 // Saved worktree declarations rederive the importers that use them.
-const ResolutionSemanticsVersion = 56
+// Introduced-name rebinding bounds the total incident call rows it reads.
+// Rebind Go arguments to resolved methods and admit supported generated TypeScript configs.
+const ResolutionSemanticsVersion = 58
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
