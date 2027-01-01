@@ -1,0 +1,8 @@
+{
+  "name": "plugin-minimum-cli",
+  "private": true,
+  "description": "Hash-pinned Claude Code at the oldest version the plugin supports, for the skill-drift workflow.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.139"
+  }
+}

@@ -339,7 +339,11 @@ func ignoreEmbeddedTrustEnvironment(logger *zap.Logger) {
 
 func runMCP(cmd *cobra.Command, args []string) error {
 	warnLegacyMCPFlags(cmd)
-	mcpTools = withPluginToolPreset(mcpTools, os.Getenv(claudecode.PluginToolsEnv))
+	tools, warning := withPluginToolPreset(mcpTools, os.Getenv(claudecode.PluginToolsEnv))
+	if warning != "" {
+		fmt.Fprintln(os.Stderr, warning)
+	}
+	mcpTools = tools
 
 	// A boolean liveness check cannot distinguish an absent daemon from a
 	// permission or broken-socket failure. Preserve that distinction before

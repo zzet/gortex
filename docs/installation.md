@@ -108,7 +108,7 @@ claude plugin install gortex@gortex
 
 The plugin covers Claude Code's MCP server, workflow skills, sub-agents and hooks. While it is enabled, `gortex install` (enabled in your user settings) and `gortex init` (enabled in your user or project settings) leave those to it and write only what a plugin cannot: the permission rule for the plugin's read-only tools, the `CLAUDE.md` blocks and the per-repo community skills under `.claude/skills/generated/`. `gortex doctor` reports a setup that registers Gortex twice. If you remove the plugin, run `gortex install` again to restore the user-level setup.
 
-The plugin has two settings. `/plugin install` in a session asks for them; `claude plugin install` keeps the defaults. Change them later with `/plugin configure` or in `/config`, then run `/reload-plugins`:
+The plugin has two settings. Claude Code asks for them when you enable the plugin in a session; `claude plugin install` keeps the defaults. To change them, open `/plugin`, select the plugin and choose **Configure options**, then run `/reload-plugins`:
 
 | Option | Values | Overridden by |
 |--------|--------|---------------|
@@ -117,11 +117,9 @@ The plugin has two settings. `/plugin install` in a session asks for them; `clau
 
 With `default` the plugin asks for no preset, so your `mcp.tools` config or instruction profile applies, or else the compact 21-tool surface. The LLM provider and telemetry are not plugin options, because the shared daemon reads them: set them in the [Gortex config](llm.md) and with `gortex telemetry`.
 
-The environment variables win over the options, so a value you already export keeps working, for example in the `env` block of Claude Code's `settings.json`: `{ "env": { "GORTEX_HOOK_MODE": "enrich" } }`. An unrecognised posture is ignored with a warning and the default applies. Only the plugin reads `GORTEX_HOOK_MODE`: hooks written by `gortex install` keep the posture they were installed with. `deny` blocks a call only under [these conditions](agents.md#when-claude-codes-deny-posture-blocks-a-call).
+The environment variables win over the options, so a value you already export keeps working, for example in the `env` block of Claude Code's `settings.json`: `{ "env": { "GORTEX_HOOK_MODE": "enrich" } }`. Type an option as it is listed: a value that gortex does not recognise is ignored with a warning and the default applies. Only the plugin reads `GORTEX_HOOK_MODE`: hooks written by `gortex install` keep the posture they were installed with. `deny` blocks a call only under [these conditions](agents.md#when-claude-codes-deny-posture-blocks-a-call).
 
-The hooks start `gortex` directly rather than through a shell, so on Windows they don't need Git Bash. If `gortex` is not on `PATH`, Claude Code shows a hook error and carries on.
-
-The plugin needs Claude Code 2.1.271 or newer: older versions can't load a plugin whose settings have a fixed list of values. Update the plugin and the binary together: an older binary ignores the settings of a newer plugin.
+The hooks start `gortex` directly rather than through a shell, so on Windows they don't need Git Bash. This needs Claude Code 2.1.139 or newer: older versions run plain `gortex` instead of `gortex hook`, so the hooks do nothing and the help text ends up in the session. If `gortex` is not on `PATH`, Claude Code shows a hook error and carries on. Update the plugin and the binary together: an older binary ignores the settings of a newer plugin.
 
 The workflows appear as `/gortex:<name>`, for example `/gortex:explore`. The marketplace at [gortexhq/claude-plugin](https://github.com/gortexhq/claude-plugin) is generated from this repository by `gortex plugin emit` on each release.
 

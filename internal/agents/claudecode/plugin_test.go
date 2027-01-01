@@ -134,8 +134,9 @@ func TestEmitPluginBundle_MCPJSONShape(t *testing.T) {
 }
 
 // TestEmitPluginBundle_UserConfig checks the rules Claude Code loads a plugin
-// by: a field with options needs a default among them, and a reference to an
-// undeclared option is an error.
+// by. A reference to an undeclared option is an error. So is any field key that
+// the running version does not know, and "options" is newer than the oldest
+// version the plugin supports: with it, updating there breaks a working plugin.
 func TestEmitPluginBundle_UserConfig(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := EmitPluginBundle(PluginBundleSpec{TargetDir: dir, Version: "0.18.2"}); err != nil {
@@ -146,28 +147,32 @@ func TestEmitPluginBundle_UserConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var manifest struct {
-		UserConfig map[string]struct {
-			Type, Title, Description, Default string
-			Options                           []string
-		} `json:"userConfig"`
+		UserConfig map[string]map[string]string `json:"userConfig"`
 	}
 	if err := json.Unmarshal(body, &manifest); err != nil {
 		t.Fatal(err)
 	}
+	// The first value is the default.
 	want := map[string][]string{
-		"tools_preset": {PluginToolsDefault, "core", "full"},
+		"tools_preset": PluginToolsPresets,
 		"hook_mode":    {"deny", "enrich", "consult-unlock", "nudge"},
 	}
 	if len(manifest.UserConfig) != len(want) {
 		t.Errorf("userConfig = %v, want the options %v", manifest.UserConfig, want)
 	}
-	for key, options := range want {
+	for key, values := range want {
 		got := manifest.UserConfig[key]
-		if got.Type != "string" || got.Title == "" || got.Description == "" {
-			t.Errorf("userConfig.%s = %+v, want a string with a title and a description", key, got)
+		if keys := sortedKeys(got); !slices.Equal(keys, []string{"default", "description", "title", "type"}) {
+			t.Errorf("userConfig.%s has the keys %v", key, keys)
 		}
-		if !slices.Equal(got.Options, options) || got.Default != options[0] {
-			t.Errorf("userConfig.%s options = %v, default = %q; want %v, default %q", key, got.Options, got.Default, options, options[0])
+		if got["type"] != "string" || got["title"] == "" || got["default"] != values[0] {
+			t.Errorf("userConfig.%s = %v, want a titled string that defaults to %q", key, got, values[0])
+		}
+		// It is free text, so the description has to name every value.
+		for _, value := range values {
+			if !strings.Contains(got["description"], value+":") {
+				t.Errorf("userConfig.%s does not describe %q: %s", key, value, got["description"])
+			}
 		}
 	}
 

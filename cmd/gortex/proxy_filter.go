@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"slices"
 	"strconv"
@@ -34,19 +35,20 @@ func toolPolicyConfigFromFlags(flagTools, flagMode string) gortexmcp.ToolPolicyC
 }
 
 // withPluginToolPreset returns the --tools spec with the tools_preset option of
-// the Claude Code plugin filling in for a missing flag. Only the presets the
-// option offers count. Its default, or a value it does not offer, forwards
+// the Claude Code plugin filling in for a missing flag. Its default forwards
 // nothing, which leaves the choice to the operator's config, the instruction
-// profile and the client default.
-func withPluginToolPreset(flagTools, option string) string {
-	if strings.TrimSpace(flagTools) != "" {
-		return flagTools
+// profile and the client default. The option is free text, so a value that is
+// not one of its presets also forwards nothing, with a warning.
+func withPluginToolPreset(flagTools, option string) (spec, warning string) {
+	value := strings.ToLower(strings.TrimSpace(option))
+	if strings.TrimSpace(flagTools) != "" || value == "" || value == claudecode.PluginToolsDefault {
+		return flagTools, ""
 	}
-	option = strings.ToLower(strings.TrimSpace(option))
-	if option != claudecode.PluginToolsDefault && slices.Contains(claudecode.PluginToolsPresets, option) {
-		return option
+	if slices.Contains(claudecode.PluginToolsPresets, value) {
+		return value, ""
 	}
-	return flagTools
+	return flagTools, fmt.Sprintf("gortex mcp: ignoring the plugin option tools_preset=%q: expected %s; using the default",
+		option, strings.Join(claudecode.PluginToolsPresets, "|"))
 }
 
 // proxyToolSurface resolves the per-connection tool surface from the

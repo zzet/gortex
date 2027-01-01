@@ -90,21 +90,22 @@ var PluginToolsPresets = []string{PluginToolsDefault, "core", "full"}
 // provider and telemetry belong to the shared daemon, which keeps the
 // environment it was started with, so an option could not change them.
 //
-// Claude Code refuses a plugin whose options field has no default among them.
+// The values are listed in the descriptions rather than in an "options" key,
+// which would give a picker. Claude Code before 2.1.271 refuses a manifest with
+// that key, so updating the plugin there would stop it from loading. gortex
+// checks the values instead and falls back to the default.
 func pluginUserConfig() map[string]any {
 	return map[string]any{
 		"tools_preset": map[string]any{
 			"type":        "string",
 			"title":       "Tool preset",
-			"description": "MCP tools Claude sees. default: your Gortex config, or the compact 21-tool surface. core: the everyday development tools. full: every tool, at a higher token cost.",
-			"options":     PluginToolsPresets,
+			"description": "MCP tools Claude sees: default, core or full. default: your Gortex config, or the compact 21-tool surface. core: the everyday development tools. full: every tool, at a higher token cost.",
 			"default":     PluginToolsDefault,
 		},
 		"hook_mode": map[string]any{
 			"type":        "string",
 			"title":       "Hook posture",
-			"description": "How hooks steer Claude from file reads and searches to the graph. deny: block and redirect. enrich: never block, add graph context. consult-unlock: block until the graph has been used. nudge: block once after a run of them.",
-			"options":     []string{"deny", "enrich", "consult-unlock", "nudge"},
+			"description": "How hooks steer Claude from file reads and searches to the graph: deny, enrich, consult-unlock or nudge. deny: block and redirect. enrich: never block, add graph context. consult-unlock: block until the graph has been used. nudge: block once after a run of them.",
 			"default":     "deny",
 		},
 	}
@@ -243,18 +244,17 @@ read-only tools, the CLAUDE.md blocks and the per-repo community skills under
 Gortex twice.
 
 The hooks start ` + "`gortex`" + ` directly rather than through a shell, so on Windows they
-don't need Git Bash. If ` + "`gortex`" + ` is not on PATH, Claude Code shows a hook
-error and carries on.
-
-The plugin needs Claude Code 2.1.271 or newer: older versions can't load a plugin
-whose settings have a fixed list of values. Update the plugin and the binary
-together: an older binary ignores the settings of a newer plugin.
+don't need Git Bash. This needs Claude Code 2.1.139 or newer: older versions run
+plain ` + "`gortex`" + ` instead of ` + "`gortex hook`" + `, so the hooks do nothing and the help
+text ends up in the session. If ` + "`gortex`" + ` is not on PATH, Claude Code shows a hook
+error and carries on. Update the plugin and the binary together: an older binary
+ignores the settings of a newer plugin.
 
 ## Settings
 
-` + "`/plugin install`" + ` in a session asks for these; ` + "`claude plugin install`" + ` keeps the
-defaults. Change them later with
-` + "`/plugin configure`" + ` or in ` + "`/config`" + `, then run ` + "`/reload-plugins`" + `.
+Claude Code asks for these when you enable the plugin in a session;
+` + "`claude plugin install`" + ` keeps the defaults. To change them, open ` + "`/plugin`" + `, select
+the plugin and choose **Configure options**, then run ` + "`/reload-plugins`" + `.
 
 | Option | Values | Overridden by |
 |--------|--------|---------------|
@@ -264,8 +264,9 @@ defaults. Change them later with
 With ` + "`default`" + ` the plugin asks for no preset: your ` + "`mcp.tools`" + ` config or
 instruction profile applies, or else the compact 21-tool surface. The hook
 postures are those of ` + "`gortex install --hook-mode`" + `. The environment variables
-win, so a value you already export keeps working. An unrecognised hook posture is
-ignored with a warning and ` + "`deny`" + ` applies.
+win, so a value you already export keeps working. Type a value as it is listed:
+one that gortex does not recognise is ignored with a warning and the default
+applies.
 
 The LLM provider and telemetry are not plugin options, because the shared daemon
 reads them. Set them in the Gortex config and with ` + "`gortex telemetry`" + `.

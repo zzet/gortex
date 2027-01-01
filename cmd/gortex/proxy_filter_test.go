@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -136,13 +137,16 @@ func TestClientToolPreference(t *testing.T) {
 func TestPluginToolPreset(t *testing.T) {
 	cases := []struct {
 		name, flag, plugin, env, want string
+		wantWarning                   bool
 	}{
 		{name: "nothing set"},
+		{name: "blank option forwards nothing", plugin: "  "},
 		{name: "default forwards nothing", plugin: "default"},
 		{name: "option is forwarded", plugin: "full", want: "full"},
 		{name: "option is trimmed and case-folded", plugin: " Core ", want: "core"},
-		{name: "unsubstituted option forwards nothing", plugin: "${user_config.tools_preset}"},
-		{name: "unknown value forwards nothing", plugin: "ful"},
+		{name: "unsubstituted option forwards nothing", plugin: "${user_config.tools_preset}", wantWarning: true},
+		{name: "unknown value forwards nothing", plugin: "ful", wantWarning: true},
+		{name: "a preset the option does not list forwards nothing", plugin: "readonly", wantWarning: true},
 		{name: "flag wins over the option", flag: "nav", plugin: "full", want: "nav"},
 		{name: "GORTEX_TOOLS wins over the option", plugin: "full", env: "readonly", want: "readonly"},
 	}
@@ -153,7 +157,9 @@ func TestPluginToolPreset(t *testing.T) {
 			savedTools, savedMode := mcpTools, mcpToolsMode
 			t.Cleanup(func() { mcpTools, mcpToolsMode = savedTools, savedMode })
 			mcpToolsMode = ""
-			mcpTools = withPluginToolPreset(tc.flag, tc.plugin)
+			var warning string
+			mcpTools, warning = withPluginToolPreset(tc.flag, tc.plugin)
+			require.Equal(t, tc.wantWarning, strings.Contains(warning, "tools_preset"), "warning = %q", warning)
 
 			spec, _ := clientToolPreference()
 			require.Equal(t, tc.want, spec)
