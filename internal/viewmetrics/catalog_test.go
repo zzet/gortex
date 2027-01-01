@@ -118,10 +118,12 @@ func TestCheckoutByteHandoffSeriesAreDeclared(t *testing.T) {
 	r := viewmetrics.New()
 	r.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffInterrupted)
 	r.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffDemandDeferred)
+	r.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffTurn)
 	r.Count(viewmetrics.CheckoutByteHandoffTotal, "unexpected")
 	require.Equal(t, map[string]int64{
 		"views_checkout_byte_handoff_total{event=interrupted}":     1,
 		"views_checkout_byte_handoff_total{event=demand_deferred}": 1,
+		"views_checkout_byte_handoff_total{event=turn}":            1,
 		"views_checkout_byte_handoff_total{event=other}":           1,
 	}, r.Snapshot().Counters)
 }

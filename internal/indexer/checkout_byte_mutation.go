@@ -110,14 +110,11 @@ func (l *CheckoutLifecycle) beginCheckoutPhysicalMutation(ctx context.Context, c
 	demandHeld := !idle
 	cycleOwned := idle
 	defer func() {
-		var remaining int
-		if demandHeld {
-			remaining = c.decrementByteDemand()
-		}
+		wake := demandHeld && c.decrementByteDemand()
 		if cycleOwned {
 			c.cycleMu.Unlock()
 		}
-		if demandHeld && remaining == 0 {
+		if wake {
 			c.wakeAfterPhysicalDemand(false)
 		}
 	}()

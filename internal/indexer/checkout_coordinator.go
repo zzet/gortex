@@ -455,6 +455,9 @@ type CheckoutCycle struct {
 	// (a lost route flip), base_moved or head_moved. Empty for every other
 	// cycle, including one batch of a large working tree, which is routed.
 	rescheduledBy string
+	// turnRanOutIn is the build phase a turn between writers was interrupted in
+	// (checkout_byte_turn.go), empty for every other cycle.
+	turnRanOutIn string
 	// Deferred reports that the cycle never ran. Three causes share the field:
 	// daemon warmup has not opened the build lane, its bounded background queue
 	// was saturated, or the resolver-visible input cohort could not be
@@ -536,6 +539,14 @@ type CheckoutCoordinator struct {
 	byteMu           sync.Mutex
 	byteAttempt      *byteMutationAttempt
 	byteDemand       int
+	// The state of build turns between steady writers (checkout_byte_turn.go).
+	byteHeldSince time.Time
+	byteTurnPass  int
+	byteTurnFiles int
+	byteTurnsLost int
+	// declinedParentTree is the committed tree a turn could not build over a
+	// borrowed parent (pendingPrimaryCommit). Only the loop's cycles use it.
+	declinedParentTree string
 
 	// racyHeal tracks the start-time index refresh (checkout_racy_index.go).
 	racyHeal racyHealState
@@ -828,6 +839,8 @@ type CheckoutCoordinator struct {
 	// settledWithoutBuild and has no barrier.
 	cyclePreflight func(context.Context) (CheckoutCycle, bool)
 	cycleBarrier   func(context.Context)
+	// commitBuildBarrier runs right before a commit layer is built (tests only).
+	commitBuildBarrier func(context.Context)
 	// importPreambleBarrier delays the read-only pin/recomposition decisions
 	// in progress tests; production has no barrier.
 	importPreambleBarrier func(context.Context)
@@ -1808,6 +1821,8 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 	// (refuseStaleAdmission). What remains behind the lock is this checkout's
 	// own work. The wait itself is cancellable, so stop and shutdown still
 	// reach a loop parked here.
+	turn := byteTurnFrom(ctx)
+	c.holdWriters(turn)
 	if err := acquireCycleLock(preCtx, c); err != nil {
 		if steppedAside() {
 			return
@@ -1825,7 +1840,12 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		c.reportCheckoutCycle(ctx, through, out)
 		return
 	}
-	defer c.cycleMu.Unlock()
+	unlockCycle := sync.OnceFunc(c.cycleMu.Unlock)
+	defer unlockCycle()
+	if turn != nil {
+		c.limitTurn(turn)
+		ctx = context.WithValue(ctx, byteTurnUnlockKey{}, unlockCycle)
+	}
 	// A hint changes only read-only preparation admission; live reentry still
 	// confirms route, source and immutable ancestry before any payload mutation.
 	var earlyImport, save bool
@@ -1901,6 +1921,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		return
 	}
 	defer func() { release() }()
+	c.startTurnStep(ctx, turn)
 	admission := cycleAdmission{
 		Preflight: preflightDone.Sub(preflightStarted),
 		CycleLock: laneQueued.Sub(preflightDone),
@@ -3832,23 +3853,33 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	defer func() {
 		switch {
 		case repair != nil:
-		case err == nil:
+		case err == nil || errors.Is(err, errCommitBuiltBesideWriters):
 			c.commitStopped, c.commitPassInLane = false, false
 		case byteMutationOwnCancellation(ctx, err):
 			c.commitStopped = true
 		}
 	}()
-	if c.commitStopped && repair == nil {
-		release := holdCommitBuild(ctx)
-		defer func() {
-			// A build declined over a parent goes on over the base in the same
-			// cycle (reconcile). A mutation that waits must not stop it between
-			// the two, or a stream of saves would never let one finish.
-			if !errors.Is(err, errClosureTruncated) {
-				release()
-			}
-		}()
-		if err := ctx.Err(); err != nil {
+	releaseHold := func() {}
+	defer func() {
+		// A build declined over a parent goes on over the base in the same
+		// cycle (reconcile). A mutation that waits must not stop it between
+		// the two, or a stream of saves would never let one finish.
+		if !errors.Is(err, errClosureTruncated) {
+			releaseHold()
+		}
+	}()
+	holdSecond := func() error {
+		if !c.commitStopped || repair != nil {
+			return nil
+		}
+		releaseHold = holdCommitBuild(ctx)
+		return ctx.Err()
+	}
+	// A turn lets writers pass right before the build. Only one that cannot do
+	// that any more has to be held.
+	turn := byteTurnFrom(ctx) != nil
+	if !turn {
+		if err := holdSecond(); err != nil {
 			return 0, false, err
 		}
 	}
@@ -3954,6 +3985,17 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 			}
 		}
 	}
+	// Give up the cycle lock only after the last reuse check: a reused layer
+	// goes straight to the route, which still needs the lock.
+	passed := c.letWritersPass(ctx)
+	if turn && !passed {
+		if err := holdSecond(); err != nil {
+			return 0, false, err
+		}
+	}
+	if c.commitBuildBarrier != nil {
+		c.commitBuildBarrier(ctx)
+	}
 	// A refusal for want of log space throws the whole layer away, so one that a
 	// ticket waits for waits for the log as well. The layer for uncommitted
 	// changes keeps the short wait there: it is quick to build again.
@@ -3978,6 +4020,13 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	})
 	if !errors.Is(err, errClosureTruncated) {
 		viewmetrics.Observe(viewmetrics.CoordinatorBuildSeconds, time.Since(started), viewmetrics.SlotCommit)
+	}
+	if passed && errors.Is(err, errClosureTruncated) {
+		// The caller's fallback to the primary goes on to the route, and this
+		// cycle no longer holds the lock for that. The next one starts there.
+		c.declinedParentTree = targetTree
+		keepByteTurn(ctx)
+		return 0, false, errCommitParentDeclined
 	}
 	if err != nil {
 		if flight != nil && isBackgroundLaneYieldCancel(ctx) && c.lifetimeContext().Err() == nil {
@@ -4014,6 +4063,11 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 			zap.Int64("generation", generationID),
 		}, closureTruncationLogFields(report)...)
 		c.logger.Warn("checkout coordinator: commit layer closure truncated", fields...)
+	}
+	if passed {
+		c.retainCommit(ctx, generationIdentityKey(identity), generationID)
+		keepByteTurn(ctx)
+		return 0, false, errCommitBuiltBesideWriters
 	}
 	return generationID, false, nil
 }
@@ -4089,6 +4143,16 @@ func (c *CheckoutCoordinator) commitTargetCheck(targetTree string) func(context.
 // existing route and retry the current tree without a failure backoff. The
 // later HEAD guard remains necessary for moves after the last early check.
 func (c *CheckoutCoordinator) rescheduleObsoleteCommit(err error, out *CheckoutCycle) bool {
+	if errors.Is(err, errCommitBuiltBesideWriters) {
+		out.Rescheduled, out.CommitBuilt = true, true
+		c.SignalDemand("a commit layer built beside writers is ready to route")
+		return true
+	}
+	if errors.Is(err, errCommitParentDeclined) {
+		out.Rescheduled = true
+		c.SignalDemand("the commit layer needs the primary as its base")
+		return true
+	}
 	if !errors.Is(err, errCommitTargetMoved) {
 		return false
 	}
@@ -4836,6 +4900,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 	}
 	var stamped GenerationIdentity
 	var work *GenerationWorkCounters
+	stepFiles, stepCarries := byteTurnStep(ctx)
 	for attempt := 0; attempt < 2; attempt++ {
 		attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 		motion := &semanticMotionAttempt{ctx: attemptCtx, cancel: cancelAttempt}
@@ -4862,6 +4927,8 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// it carries, so a delta over a parent that covers the dirty set
 			// stays one delta.
 			importLarge:             true,
+			importStepFiles:         stepFiles,
+			importStep:              stepCarries,
 			priorPartialFingerprint: parent.partialFingerprint,
 			// Enrichment after publication (enrichment_followup.go).
 			deferEnrichment: c.defersEnrichment(),
@@ -5130,6 +5197,7 @@ func (c *CheckoutCoordinator) flip(
 	default:
 		noteRetirementReferenceReleased()
 	}
+	keepByteTurn(ctx)
 	return nil
 }
 
