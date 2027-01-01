@@ -1357,199 +1357,12 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// Fixed pages commit each genuinely new symbol together with its module link;
 	// remaining exact-identity pages repair links whose node survived an earlier
 	// canceled pass without creating an unbounded first mutex hold.
-	const projectedExternalApplyChunkSize = 512
-	for len(externals.pendingNodes) > 0 {
-		if err := resolveSlices.with(ctx, func() error {
-			nodes := externals.drainPendingNodes(projectedExternalApplyChunkSize)
-			edges := externals.drainPendingEdgesForNodes(nodes)
-			if len(nodes) > 0 || len(edges) > 0 {
-				addBatchStart := time.Now()
-				g.AddBatch(nodes, edges)
-				applyAddBatchDur += time.Since(addBatchStart)
-			}
-			return nil
-		}); err != nil {
-			return nil, err
-		}
+	if err := p.applyGoUsePlan(
+		ctx, g, repoPrefix, usePlan, externals, resolveSlices, result, false,
+		&applyAddBatchDur, &applyReindexDur, &applyConfirmDur,
+	); err != nil {
+		return nil, err
 	}
-	for len(externals.pendingEdges) > 0 {
-		if err := resolveSlices.with(ctx, func() error {
-			edges := externals.drainPendingEdges(projectedExternalApplyChunkSize)
-			if len(edges) > 0 {
-				addBatchStart := time.Now()
-				g.AddBatch(nil, edges)
-				applyAddBatchDur += time.Since(addBatchStart)
-			}
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-	}
-
-	// Phase 2: Apply the detached package plans. Candidate lookup and mutation
-	// remain bounded; unlike the former interleaved walk, no page can retain a
-	// types.Object, AST, or packages.Package.
-	applyStart := time.Now()
-	lastApplyLog := applyStart
-	for pkgIndex, resolvedUses := range usePlan.packages {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if p.logger != nil && time.Since(lastApplyLog) > 15*time.Second {
-			lastApplyLog = time.Now()
-			p.logger.Info("go-types: apply progress",
-				zap.String("repo_prefix", repoPrefix),
-				zap.Int("packages_done", pkgIndex),
-				zap.Int("packages_total", len(usePlan.packages)),
-				zap.Int("confirmed", result.EdgesConfirmed),
-				zap.Int("added", result.EdgesAdded),
-				zap.Duration("elapsed", time.Since(applyStart)))
-		}
-
-		// One site record per package: a pair's uses can span chunks.
-		useSites := newGoUseSites(resolvedUses)
-		const goUseApplyChunkSize = 512
-		for chunkStart := 0; chunkStart < len(resolvedUses); chunkStart += goUseApplyChunkSize {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			chunkEnd := min(chunkStart+goUseApplyChunkSize, len(resolvedUses))
-			chunk := resolvedUses[chunkStart:chunkEnd]
-			endpointSet := make(map[graph.EdgeEndpoint]struct{}, len(chunk))
-			siteSet := make(map[graph.EdgeSite]struct{})
-			for _, use := range chunk {
-				endpointSet[graph.EdgeEndpoint{From: use.callerID, To: use.targetNodeID}] = struct{}{}
-				if use.external == nil {
-					continue
-				}
-				for _, target := range use.external.stubTargets {
-					endpointSet[graph.EdgeEndpoint{From: use.callerID, To: target}] = struct{}{}
-				}
-				siteSet[graph.EdgeSite{
-					From: use.callerID,
-					Line: use.line,
-					Kind: use.kind,
-				}] = struct{}{}
-			}
-
-			endpoints := make([]graph.EdgeEndpoint, 0, len(endpointSet))
-			for key := range endpointSet {
-				endpoints = append(endpoints, key)
-			}
-			sites := make([]graph.EdgeSite, 0, len(siteSet))
-			for key := range siteSet {
-				sites = append(sites, key)
-			}
-
-			if err := resolveSlices.with(ctx, func() error {
-				lookupStarted := time.Now()
-				candidates := graph.LookupEdgeCandidates(g, endpoints, sites)
-				lookupElapsed := time.Since(lookupStarted)
-				// Slow-page records expose candidate reads that were previously
-				// included only in refs_walk and mutex_held. They deliberately
-				// exclude lock wait and do not claim to measure all lookup time.
-				if p.logger != nil && lookupElapsed >= time.Second {
-					p.logger.Info("go-types: slow candidate lookup",
-						zap.String("repo_prefix", repoPrefix),
-						zap.String("backend", fmt.Sprintf("%T", g)),
-						zap.Int("package_index", pkgIndex),
-						zap.Int("use_offset", chunkStart),
-						zap.Int("uses", len(chunk)),
-						zap.Int("endpoint_requests", len(endpoints)),
-						zap.Int("site_requests", len(sites)),
-						zap.Duration("elapsed", lookupElapsed))
-				}
-				externals.edgeCandidates = &candidates
-				useSites.bind(&candidates)
-				defer func() {
-					externals.edgeCandidates = nil
-					useSites.bind(nil)
-				}()
-
-				var confirmedEdges []*graph.Edge
-				var newEdges []*graph.Edge
-				for _, use := range chunk {
-					// External: claim a resolver-stub edge if one exists, else add
-					// a fresh edge. Internal: confirm or add as before.
-					if use.external != nil {
-						if upgraded := externals.claimAndUpgradeProjectedStub(use.external, use.site(), useSites); upgraded != nil {
-							useSites.added(upgraded)
-							result.EdgesConfirmed++
-							continue
-						}
-						existing := useSites.pick(use.site(), use.bucket())
-						if existing != nil {
-							if existing.Confidence < 1.0 {
-								semantic.ConfirmEdge(existing, p.Name())
-								confirmedEdges = append(confirmedEdges, existing)
-								result.EdgesConfirmed++
-							}
-							continue
-						}
-						if use.kind != "" {
-							edge := semantic.NewSemanticEdge(use.callerID, use.targetNodeID, use.kind,
-								use.graphPath, use.line, p.Name())
-							candidates.Add(edge)
-							useSites.added(edge)
-							newEdges = append(newEdges, edge)
-							result.EdgesAdded++
-						}
-						continue
-					}
-
-					existing := useSites.pick(use.site(), use.bucket())
-					if existing != nil {
-						if existing.Confidence < 1.0 {
-							semantic.ConfirmEdge(existing, p.Name())
-							confirmedEdges = append(confirmedEdges, existing)
-							result.EdgesConfirmed++
-						}
-					} else {
-						if use.kind != "" {
-							edge := semantic.NewSemanticEdge(use.callerID, use.targetNodeID, use.kind,
-								use.graphPath, use.line, p.Name())
-							candidates.Add(edge)
-							useSites.added(edge)
-							newEdges = append(newEdges, edge)
-							result.EdgesAdded++
-						}
-					}
-				}
-
-				externalNodes, externalEdges := externals.drainPendingAdds()
-				allNewEdges := make([]*graph.Edge, 0, len(externalEdges)+len(newEdges))
-				allNewEdges = append(allNewEdges, externalEdges...)
-				allNewEdges = append(allNewEdges, newEdges...)
-				if len(externalNodes) > 0 || len(allNewEdges) > 0 {
-					addBatchStart := time.Now()
-					g.AddBatch(externalNodes, allNewEdges)
-					applyAddBatchDur += time.Since(addBatchStart)
-				}
-				if reindexes := externals.drainPendingReindexes(); len(reindexes) > 0 {
-					reindexStart := time.Now()
-					g.ReindexEdges(reindexes)
-					applyReindexDur += time.Since(reindexStart)
-				}
-
-				confirmStart := time.Now()
-				persistConfirmedEdges(g, confirmedEdges)
-				applyConfirmDur += time.Since(confirmStart)
-				return nil
-			}); err != nil {
-				return nil, err
-			}
-		}
-		usePlan.packages[pkgIndex] = nil
-	}
-	result.LinkedCalls = usePlan.calls
-	usePlan.release()
-
-	// Stitch the externals counters into the standard result. NodesEnriched
-	// previously only incremented for in-repo type-meta enrichment; here
-	// we surface the synthetic external + module nodes the externals
-	// pass added so callers can see the full graph delta in one number.
-	result.EdgesAdded += externals.edgesAdded + externals.edgesUpgraded
-	result.NodesEnriched += externals.nodesAdded
 
 	applyRefsDur = time.Since(refsStart)
 
@@ -1728,6 +1541,488 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 		Language:   "go",
 		DurationMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+type nodesByFileDeclarationReader struct {
+	nodesByFile map[string][]*graph.Node
+}
+
+func (r nodesByFileDeclarationReader) GetFileNodesByPaths(filePaths []string) map[string][]*graph.Node {
+	out := make(map[string][]*graph.Node, len(filePaths))
+	for _, filePath := range filePaths {
+		if nodes := r.nodesByFile[filePath]; len(nodes) > 0 {
+			out[filePath] = nodes
+		}
+	}
+	return out
+}
+
+func (p *Provider) applyGoUsePlan(
+	ctx context.Context,
+	g graph.Store,
+	repoPrefix string,
+	usePlan *goUsePlan,
+	externals *externalsAttribution,
+	resolveSlices *resolveLockSlices,
+	result *semantic.EnrichResult,
+	admitApply bool,
+	applyAddBatchDur, applyReindexDur, applyConfirmDur *time.Duration,
+) error {
+	runApply := func(fn func()) error {
+		if !admitApply {
+			fn()
+			return nil
+		}
+		if !semantic.AdmitApply(ctx, fn) {
+			return semantic.ErrApplyWithdrawn
+		}
+		return nil
+	}
+	const projectedExternalApplyChunkSize = 512
+	for len(externals.pendingNodes) > 0 {
+		if err := resolveSlices.with(ctx, func() error {
+			nodes := externals.drainPendingNodes(projectedExternalApplyChunkSize)
+			edges := externals.drainPendingEdgesForNodes(nodes)
+			if len(nodes) > 0 || len(edges) > 0 {
+				addBatchStart := time.Now()
+				if err := runApply(func() { g.AddBatch(nodes, edges) }); err != nil {
+					return err
+				}
+				if applyAddBatchDur != nil {
+					*applyAddBatchDur += time.Since(addBatchStart)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	for len(externals.pendingEdges) > 0 {
+		if err := resolveSlices.with(ctx, func() error {
+			edges := externals.drainPendingEdges(projectedExternalApplyChunkSize)
+			if len(edges) > 0 {
+				addBatchStart := time.Now()
+				if err := runApply(func() { g.AddBatch(nil, edges) }); err != nil {
+					return err
+				}
+				if applyAddBatchDur != nil {
+					*applyAddBatchDur += time.Since(addBatchStart)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	// Phase 2: Apply the detached package plans. Candidate lookup and mutation
+	// remain bounded; unlike the former interleaved walk, no page can retain a
+	// types.Object, AST, or packages.Package.
+	applyStart := time.Now()
+	lastApplyLog := applyStart
+	for pkgIndex, resolvedUses := range usePlan.packages {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if p.logger != nil && time.Since(lastApplyLog) > 15*time.Second {
+			lastApplyLog = time.Now()
+			p.logger.Info("go-types: apply progress",
+				zap.String("repo_prefix", repoPrefix),
+				zap.Int("packages_done", pkgIndex),
+				zap.Int("packages_total", len(usePlan.packages)),
+				zap.Int("confirmed", result.EdgesConfirmed),
+				zap.Int("added", result.EdgesAdded),
+				zap.Duration("elapsed", time.Since(applyStart)))
+		}
+
+		// One site record per package: a pair's uses can span chunks.
+		useSites := newGoUseSites(resolvedUses)
+		const goUseApplyChunkSize = 512
+		for chunkStart := 0; chunkStart < len(resolvedUses); chunkStart += goUseApplyChunkSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			chunkEnd := min(chunkStart+goUseApplyChunkSize, len(resolvedUses))
+			chunk := resolvedUses[chunkStart:chunkEnd]
+			endpointSet := make(map[graph.EdgeEndpoint]struct{}, len(chunk))
+			siteSet := make(map[graph.EdgeSite]struct{})
+			for _, use := range chunk {
+				endpointSet[graph.EdgeEndpoint{From: use.callerID, To: use.targetNodeID}] = struct{}{}
+				if use.external == nil {
+					continue
+				}
+				for _, target := range use.external.stubTargets {
+					endpointSet[graph.EdgeEndpoint{From: use.callerID, To: target}] = struct{}{}
+				}
+				siteSet[graph.EdgeSite{
+					From: use.callerID,
+					Line: use.line,
+					Kind: use.kind,
+				}] = struct{}{}
+			}
+
+			endpoints := make([]graph.EdgeEndpoint, 0, len(endpointSet))
+			for key := range endpointSet {
+				endpoints = append(endpoints, key)
+			}
+			sites := make([]graph.EdgeSite, 0, len(siteSet))
+			for key := range siteSet {
+				sites = append(sites, key)
+			}
+
+			if err := resolveSlices.with(ctx, func() error {
+				lookupStarted := time.Now()
+				candidates := graph.LookupEdgeCandidates(g, endpoints, sites)
+				lookupElapsed := time.Since(lookupStarted)
+				// Slow-page records expose candidate reads that were previously
+				// included only in refs_walk and mutex_held. They deliberately
+				// exclude lock wait and do not claim to measure all lookup time.
+				if p.logger != nil && lookupElapsed >= time.Second {
+					p.logger.Info("go-types: slow candidate lookup",
+						zap.String("repo_prefix", repoPrefix),
+						zap.String("backend", fmt.Sprintf("%T", g)),
+						zap.Int("package_index", pkgIndex),
+						zap.Int("use_offset", chunkStart),
+						zap.Int("uses", len(chunk)),
+						zap.Int("endpoint_requests", len(endpoints)),
+						zap.Int("site_requests", len(sites)),
+						zap.Duration("elapsed", lookupElapsed))
+				}
+				externals.edgeCandidates = &candidates
+				useSites.bind(&candidates)
+				defer func() {
+					externals.edgeCandidates = nil
+					useSites.bind(nil)
+				}()
+
+				var confirmedEdges []*graph.Edge
+				var newEdges []*graph.Edge
+				for _, use := range chunk {
+					// External: claim a resolver-stub edge if one exists, else add
+					// a fresh edge. Internal: confirm or add as before.
+					if use.external != nil {
+						if upgraded := externals.claimAndUpgradeProjectedStub(use.external, use.site(), useSites); upgraded != nil {
+							useSites.added(upgraded)
+							result.EdgesConfirmed++
+							continue
+						}
+						existing := useSites.pick(use.site(), use.bucket())
+						if existing != nil {
+							if existing.Confidence < 1.0 {
+								semantic.ConfirmEdge(existing, p.Name())
+								confirmedEdges = append(confirmedEdges, existing)
+								result.EdgesConfirmed++
+							}
+							continue
+						}
+						if use.kind != "" {
+							edge := semantic.NewSemanticEdge(use.callerID, use.targetNodeID, use.kind,
+								use.graphPath, use.line, p.Name())
+							candidates.Add(edge)
+							useSites.added(edge)
+							newEdges = append(newEdges, edge)
+							result.EdgesAdded++
+						}
+						continue
+					}
+
+					existing := useSites.pick(use.site(), use.bucket())
+					if existing != nil {
+						if existing.Confidence < 1.0 {
+							semantic.ConfirmEdge(existing, p.Name())
+							confirmedEdges = append(confirmedEdges, existing)
+							result.EdgesConfirmed++
+						}
+					} else {
+						if use.kind != "" {
+							edge := semantic.NewSemanticEdge(use.callerID, use.targetNodeID, use.kind,
+								use.graphPath, use.line, p.Name())
+							candidates.Add(edge)
+							useSites.added(edge)
+							newEdges = append(newEdges, edge)
+							result.EdgesAdded++
+						}
+					}
+				}
+
+				externalNodes, externalEdges := externals.drainPendingAdds()
+				allNewEdges := make([]*graph.Edge, 0, len(externalEdges)+len(newEdges))
+				allNewEdges = append(allNewEdges, externalEdges...)
+				allNewEdges = append(allNewEdges, newEdges...)
+				if len(externalNodes) > 0 || len(allNewEdges) > 0 {
+					addBatchStart := time.Now()
+					if err := runApply(func() { g.AddBatch(externalNodes, allNewEdges) }); err != nil {
+						return err
+					}
+					if applyAddBatchDur != nil {
+						*applyAddBatchDur += time.Since(addBatchStart)
+					}
+				}
+				if reindexes := externals.drainPendingReindexes(); len(reindexes) > 0 {
+					reindexStart := time.Now()
+					if err := runApply(func() { g.ReindexEdges(reindexes) }); err != nil {
+						return err
+					}
+					if applyReindexDur != nil {
+						*applyReindexDur += time.Since(reindexStart)
+					}
+				}
+
+				confirmStart := time.Now()
+				if err := runApply(func() { persistConfirmedEdges(g, confirmedEdges) }); err != nil {
+					return err
+				}
+				if applyConfirmDur != nil {
+					*applyConfirmDur += time.Since(confirmStart)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		usePlan.packages[pkgIndex] = nil
+	}
+	result.LinkedCalls = usePlan.calls
+	usePlan.release()
+
+	// Stitch the externals counters into the standard result. NodesEnriched
+	// previously only incremented for in-repo type-meta enrichment; here
+	// we surface the synthetic external + module nodes the externals
+	// pass added so callers can see the full graph delta in one number.
+	result.EdgesAdded += externals.edgesAdded + externals.edgesUpgraded
+	result.NodesEnriched += externals.nodesAdded
+	return nil
+}
+
+// RefreshFileUsesContext refreshes compiler binding types and Use edges for a
+// scoped frontier of rebound Go caller files. Unlike EnrichFilesContext (which
+// keeps ordinary saves on the compact binding-only path), it projects and
+// applies compiler Use edges using the repository pass's rules while leaving
+// AST fallbacks and other files' semantic edges intact. Replacements are only
+// published when the compiler load succeeded and the request can still apply.
+func (p *Provider) RefreshFileUsesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot string, filePaths []string) (*semantic.EnrichResult, error) {
+	start := time.Now()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	release, err := p.acquireHeavy(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	var (
+		pkgs             []*packages.Package
+		fset             *token.FileSet
+		depIndex         map[string]*packages.Package
+		compilerReleased bool
+	)
+	releaseCompiler := func() {
+		if compilerReleased {
+			return
+		}
+		compilerReleased = true
+		clearGoPackageCompilerRoots(pkgs)
+		pkgs = nil
+		fset = nil
+		depIndex = nil
+		release()
+	}
+	defer releaseCompiler()
+
+	absRoot, requestedFiles, absFiles, fileLoadDir, err := partialLoadFiles(repoPrefix, repoRoot, filePaths)
+	if err != nil {
+		return nil, err
+	}
+	result := &semantic.EnrichResult{Provider: p.Name(), Language: "go"}
+	if len(requestedFiles) == 0 {
+		return result, nil
+	}
+	patterns := partialLoadPatterns(ctx, fileLoadDir, absFiles, p.includeTest)
+	if len(patterns) == 0 {
+		return result, nil
+	}
+	program, err := p.loadCompilerProgram(ctx, fileLoadDir, nil, patterns...)
+	if err != nil {
+		return nil, fmt.Errorf("load packages for %d rebound files: %w", len(requestedFiles), err)
+	}
+	pkgs, fset = program.pkgs, program.fset
+	program.raw = nil
+	if !goTypesNeedDepsClosure() {
+		var depErr error
+		depIndex, depErr = p.loadDepModuleIndex(ctx, fileLoadDir)
+		if depErr != nil && p.logger != nil {
+			p.logger.Warn("go-types: dependency metadata index failed; external classification degraded for rebound Use refresh",
+				zap.String("repo_prefix", repoPrefix),
+				zap.Error(depErr))
+		}
+	}
+
+	loadErrs := classifyLoadErrors(pkgs)
+	if len(pkgs) == 0 || loadErrs.hard > 0 {
+		if p.logger != nil {
+			p.logger.Warn("go-types: rebound Use refresh skipped after degraded package load",
+				zap.String("repo_prefix", repoPrefix),
+				zap.String("root", absRoot),
+				zap.Int("packages", len(pkgs)),
+				zap.Int("load_errors", loadErrs.hard),
+				zap.Strings("load_error_sample", loadErrs.sample))
+		}
+		if loadErrs.hard > 0 {
+			result.Degraded = true
+			result.DegradedReason = loadErrs.degradedReason(absRoot, fileLoadDir, filepath.Separator)
+		}
+		result.DurationMs = time.Since(start).Milliseconds()
+		return result, nil
+	}
+
+	passPaths := newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset)
+	rows := buildSemanticBindingTypesWithPaths(pkgs, fset, passPaths)
+	requestedSet := make(map[string]struct{}, len(requestedFiles))
+	loadedSet := make(map[string]struct{}, len(requestedFiles))
+	for _, filePath := range requestedFiles {
+		requestedSet[filePath] = struct{}{}
+		loadedSet[filePath] = struct{}{}
+	}
+	for _, pkg := range pkgs {
+		if pkg == nil {
+			continue
+		}
+		for _, syntax := range pkg.Syntax {
+			if syntax == nil {
+				continue
+			}
+			_, relPath := passPaths.relOfPos(fset, syntax.Pos())
+			if relPath == "" {
+				continue
+			}
+			loadedSet[normalizeRelPath(scopedGraphPath(repoPrefix, relPath))] = struct{}{}
+		}
+	}
+	loadedFiles := make([]string, 0, len(loadedSet))
+	for filePath := range loadedSet {
+		loadedFiles = append(loadedFiles, filePath)
+	}
+	sort.Strings(loadedFiles)
+
+	filtered := rows[:0]
+	for _, row := range rows {
+		if _, ok := loadedSet[normalizeRelPath(row.Site.FilePath)]; ok {
+			filtered = append(filtered, row)
+		}
+	}
+	rows = filtered
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := semantic.ApplyGateWait(ctx); err != nil {
+		return nil, err
+	}
+
+	resolveSlices := &resolveLockSlices{mu: g.ResolveMutex()}
+	var repoNodes []*graph.Node
+	if err := resolveSlices.with(ctx, func() error {
+		repoNodes = detachGoNodeProjection(repoGoNodes(g, repoPrefix))
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	nodesByFile := make(map[string][]*graph.Node)
+	for _, node := range repoNodes {
+		if node == nil || node.FilePath == "" {
+			continue
+		}
+		nodesByFile[node.FilePath] = append(nodesByFile[node.FilePath], node)
+	}
+	targetNodesByFile := make(map[string][]*graph.Node, len(requestedSet))
+	for filePath := range requestedSet {
+		if nodes := nodesByFile[filePath]; len(nodes) > 0 {
+			targetNodesByFile[filePath] = nodes
+		}
+	}
+	funcIndexByFile := buildFileFuncIndexes(targetNodesByFile)
+
+	objToNode := make(map[types.Object]string)
+	for _, pkg := range pkgs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if pkg == nil || pkg.TypesInfo == nil {
+			continue
+		}
+		definitionContexts := buildGoDefinitionContexts(graphVisibleSyntaxWithPaths(pkg.Syntax, fset, passPaths, nodesByFile))
+		for ident, obj := range pkg.TypesInfo.Defs {
+			if obj == nil || ident.Pos() == token.NoPos {
+				continue
+			}
+			pos, graphPath := passPaths.ofPos(fset, ident.Pos())
+			if graphPath == "" {
+				continue
+			}
+			fileNodes := nodesByFile[graphPath]
+			if len(fileNodes) == 0 {
+				continue
+			}
+			if node := matchRepoDefinitionNode(fileNodes, pos, ident.Name, obj, definitionContexts[ident]); node != nil {
+				objToNode[obj] = node.ID
+				result.SymbolsCovered++
+			}
+		}
+	}
+	nested := findNestedBuildModules(fileLoadDir, nil, nil)
+	mapCheckoutContextDeclarations(pkgs, nil, fset, passPaths, requestedSet, objToNode, nodesByFileDeclarationReader{nodesByFile: nodesByFile}, nested)
+
+	externals := newExternalsAttribution(g, pkgs, p.Name(), repoPrefix, absRoot, depIndex, fset)
+	externalNodeIDs := externals.existingNodeIDs(pkgs, objToNode, func(ident *ast.Ident) bool {
+		if ident == nil || !ident.Pos().IsValid() {
+			return false
+		}
+		_, graphPath := passPaths.ofPos(fset, ident.Pos())
+		_, ok := requestedSet[graphPath]
+		return ok
+	})
+	if err := resolveSlices.with(ctx, func() error {
+		externals.prefetchExistingNodeIDs(externalNodeIDs)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	usePlan, _, err := projectGoUsesForFilesAndReleaseCompilerStateWithPaths(
+		ctx, pkgs, fset, passPaths, funcIndexByFile, objToNode, externals, requestedSet,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer usePlan.release()
+	externalNodeIDs = nil
+
+	releaseCompiler()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	_, persistentBindings := g.(graph.SemanticBindingTypeStore)
+	if writer, ok := g.(graph.SemanticBindingTypeWriter); ok {
+		var bindErr error
+		if !semantic.AdmitApply(ctx, func() { bindErr = writer.ReplaceSemanticBindingTypesForFiles(repoPrefix, loadedFiles, rows) }) {
+			return nil, semantic.ErrApplyWithdrawn
+		}
+		if bindErr != nil {
+			return nil, fmt.Errorf("persist semantic binding types for %d rebound files: %w", len(loadedFiles), bindErr)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !persistentBindings {
+		p.replaceBindingIndex(absRoot, loadedFiles, rows)
+	}
+
+	if err := p.applyGoUsePlan(ctx, g, repoPrefix, usePlan, externals, resolveSlices, result, true, nil, nil, nil); err != nil {
+		return nil, err
+	}
+	result.LockWaitMs = resolveSlices.waited.Milliseconds()
+	result.DurationMs = time.Since(start).Milliseconds()
+	return result, nil
 }
 
 // partialLoadFiles normalizes a partial load's graph paths: it returns the
@@ -2667,6 +2962,21 @@ func projectGoUsesAndReleaseCompilerStateWithPaths(
 	objToNode map[types.Object]string,
 	externals *externalsAttribution,
 ) (*goUsePlan, goUseProjectionStats, error) {
+	return projectGoUsesForFilesAndReleaseCompilerStateWithPaths(
+		ctx, pkgs, fset, paths, funcIndex, objToNode, externals, nil,
+	)
+}
+
+func projectGoUsesForFilesAndReleaseCompilerStateWithPaths(
+	ctx context.Context,
+	pkgs []*packages.Package,
+	fset *token.FileSet,
+	paths *graphPaths,
+	funcIndex map[string]*fileFuncIndex,
+	objToNode map[types.Object]string,
+	externals *externalsAttribution,
+	targetFiles map[string]struct{},
+) (*goUsePlan, goUseProjectionStats, error) {
 	plan := newGoUsePlan(len(pkgs))
 	var stats goUseProjectionStats
 	for pkgIndex, pkg := range pkgs {
@@ -2679,7 +2989,7 @@ func projectGoUsesAndReleaseCompilerStateWithPaths(
 			continue
 		}
 		uses := len(pkg.TypesInfo.Uses)
-		if !packageMayContainGraphVisibleGoCallerWithPaths(pkg, fset, paths, funcIndex) {
+		if len(targetFiles) == 0 && !packageMayContainGraphVisibleGoCallerWithPaths(pkg, fset, paths, funcIndex) {
 			stats.packagesSkipped++
 			stats.identsSkipped += uses
 			plan.setPackage(pkgIndex, nil)
@@ -2697,9 +3007,15 @@ func projectGoUsesAndReleaseCompilerStateWithPaths(
 				site = sites[ident]
 			}
 			use, ok := resolveGoUseWithSite(ident, obj, fset, paths, funcIndex, objToNode, externals, site)
-			if ok {
-				packageUses = append(packageUses, use)
+			if !ok {
+				continue
 			}
+			if len(targetFiles) > 0 {
+				if _, wanted := targetFiles[use.graphPath]; !wanted {
+					continue
+				}
+			}
+			packageUses = append(packageUses, use)
 		}
 		sortResolvedGoUses(packageUses)
 		plan.setPackage(pkgIndex, packageUses)

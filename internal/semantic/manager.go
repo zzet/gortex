@@ -1589,7 +1589,31 @@ func (m *Manager) EnrichFilesWithin(parent context.Context, g graph.Store, repoP
 // callers that already own a tighter deadline can pass it here without it
 // being replaced by a Background root.
 func (m *Manager) EnrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
-	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, false)
+	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, false, false)
+}
+
+// RefreshFileUsesWithin is RefreshFileUsesContext under a caller's parent
+// context, applying the manager-level semantic timeout while preserving
+// cancellation and ApplyFence values.
+func (m *Manager) RefreshFileUsesWithin(parent context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx := parent
+	if m.config.TimeoutSeconds > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, time.Duration(m.config.TimeoutSeconds)*time.Second)
+		defer cancel()
+	}
+	return m.RefreshFileUsesContext(ctx, g, repoPrefix, repoRoot, language, filePaths)
+}
+
+// RefreshFileUsesContext refreshes compiler Use edges (in addition to binding
+// types) for a deduplicated, single-language frontier of rebound caller files.
+// Providers that do not implement ContextFileBatchUseRefresher fall back to
+// the ordinary file-batch enrichment path.
+func (m *Manager) RefreshFileUsesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
+	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, false, true)
 }
 
 // startupFileExportTimeout bounds the export-preparation stage of a startup
@@ -1607,10 +1631,10 @@ const startupFileExportTimeout = 480 * time.Second
 // wait for a preparation turn; it should carry no binding deadline of its own:
 // this method adds it.
 func (m *Manager) EnrichStartupFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string) (*EnrichResult, error) {
-	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, true)
+	return m.enrichFilesContext(ctx, g, repoPrefix, repoRoot, language, filePaths, true, false)
 }
 
-func (m *Manager) enrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string, startup bool) (*EnrichResult, error) {
+func (m *Manager) enrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot, language string, filePaths []string, startup, refreshUses bool) (*EnrichResult, error) {
 	if !m.config.Enabled || language == "" || len(filePaths) == 0 {
 		return nil, nil
 	}
@@ -1659,6 +1683,11 @@ func (m *Manager) enrichFilesContext(ctx context.Context, g graph.Store, repoPre
 	// Entry points without a context cannot observe a withdrawn fence, so
 	// they run inside it and a withdrawal waits for them.
 	run := func(provider Provider) (*EnrichResult, error) {
+		if refreshUses {
+			if refresher, ok := provider.(ContextFileBatchUseRefresher); ok {
+				return refresher.RefreshFileUsesContext(ctx, g, repoPrefix, repoRoot, files)
+			}
+		}
 		if batch, ok := provider.(ContextFileBatchEnricher); ok {
 			return batch.EnrichFilesContext(ctx, g, repoPrefix, repoRoot, files)
 		}

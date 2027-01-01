@@ -483,6 +483,51 @@ func (idx *Indexer) runIncrementalPointSemantic(graphPaths []string) []string {
 	return paths
 }
 
+func (idx *Indexer) refreshReboundGoUses(reboundFiles []string) []string {
+	if idx == nil || idx.semanticMgr == nil || !idx.semanticMgr.Enabled() ||
+		!idx.semanticMgr.HasProviders() || !idx.semanticMgr.EnrichesOnWatch() {
+		return nil
+	}
+	paths := appendUniqueSorted(nil, reboundFiles...)
+	if len(paths) == 0 {
+		return nil
+	}
+	fence := idx.deferredEnrichFence()
+	if fence.Withdrawn() {
+		return nil
+	}
+	idx.observeIncrementalCatchup("semantic", paths)
+	failed := false
+	if _, err := idx.semanticMgr.RefreshFileUsesWithin(fence.Context(), idx.graph, idx.repoPrefix, idx.rootPath, "go", paths); err != nil {
+		idx.logger.Debug("indexer: rebound Go semantic Use refresh failed",
+			zap.Strings("files", paths), zap.Error(err))
+		failed = true
+	}
+	pending := make(map[string]bool, len(paths))
+	for _, graphPath := range paths {
+		pending[graphPath] = failed
+	}
+	idx.setReparsePendingEnrichments(pending)
+	return paths
+}
+
+func excludeGraphPaths(paths, excluded []string) []string {
+	if len(paths) == 0 || len(excluded) == 0 {
+		return paths
+	}
+	drop := make(map[string]struct{}, len(excluded))
+	for _, p := range excluded {
+		drop[p] = struct{}{}
+	}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if _, ok := drop[p]; !ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // incrementalReindexWatcherPaths is the complete direct-Indexer coordinator used
 // outside a MultiIndexer. It performs one bounded parse/evict batch, one exact
 // resolver/reference-fact catch-up, semantic refresh, and the precise standalone
@@ -1150,25 +1195,28 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 					semanticTargets = result.DerivedInvalidation.Files
 				}
 				extraRebound := reboundGoFiles(caught.rebound)
-				if len(extraRebound) > 0 {
-					semanticTargets = appendUniqueSorted(semanticTargets, extraRebound...)
-				}
+				ordinaryTargets := excludeGraphPaths(semanticTargets, extraRebound)
 				if mode.exactPointSemantic {
-					idx.runIncrementalPointSemantic(semanticTargets)
+					idx.runIncrementalPointSemantic(ordinaryTargets)
+					if len(extraRebound) > 0 {
+						idx.refreshReboundGoUses(extraRebound)
+					}
 				} else {
 					if repairedAll {
-						if result != nil && len(result.DerivedInvalidation.Files) > 0 {
-							idx.markPendingEnrichFiles(result.DerivedInvalidation.Files)
-						} else {
+						if len(ordinaryTargets) > 0 {
+							idx.markPendingEnrichFiles(ordinaryTargets)
+						} else if len(extraRebound) == 0 {
 							idx.markPendingEnrichFull()
 						}
 					} else if len(repairedFiles) > 0 {
-						idx.markPendingEnrichFiles(repairedFiles)
+						idx.markPendingEnrichFiles(excludeGraphPaths(repairedFiles, extraRebound))
+					}
+					if len(ordinaryTargets) > 0 || len(extraRebound) == 0 {
+						idx.runIncrementalWatcherSemantic(ordinaryTargets)
 					}
 					if len(extraRebound) > 0 {
-						idx.markPendingEnrichFiles(extraRebound)
+						idx.refreshReboundGoUses(extraRebound)
 					}
-					idx.runIncrementalWatcherSemantic(semanticTargets)
 				}
 			}
 			batch.includeParentRebinds(&result.DerivedInvalidation)
@@ -1784,23 +1832,28 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		masterFailed := fenceFailed || (result != nil && result.resolutionErr != nil)
 		var semanticFiles []string
 		if !masterFailed && idx != nil && result != nil {
-			semanticTargets := appendUniqueSorted(result.DerivedInvalidation.Files, reboundSemanticFiles...)
+			ordinaryTargets := excludeGraphPaths(result.DerivedInvalidation.Files, reboundSemanticFiles)
 			if exactPointSemantic {
-				semanticFiles = idx.runIncrementalPointSemantic(semanticTargets)
+				semanticFiles = idx.runIncrementalPointSemantic(ordinaryTargets)
+				if len(reboundSemanticFiles) > 0 {
+					semanticFiles = appendUniqueSorted(semanticFiles, idx.refreshReboundGoUses(reboundSemanticFiles)...)
+				}
 			} else {
 				if carriedRetryFull || (hadCarriedRetry && fallbackWholeRepo) {
-					if len(result.DerivedInvalidation.Files) > 0 {
-						idx.markPendingEnrichFiles(result.DerivedInvalidation.Files)
-					} else {
+					if len(ordinaryTargets) > 0 {
+						idx.markPendingEnrichFiles(ordinaryTargets)
+					} else if len(reboundSemanticFiles) == 0 {
 						idx.markPendingEnrichFull()
 					}
 				} else if len(ownRetryFiles) > 0 {
-					idx.markPendingEnrichFiles(result.DerivedInvalidation.Files)
+					idx.markPendingEnrichFiles(ordinaryTargets)
+				}
+				if len(ordinaryTargets) > 0 || len(reboundSemanticFiles) == 0 {
+					semanticFiles = idx.runIncrementalWatcherSemantic(ordinaryTargets)
 				}
 				if len(reboundSemanticFiles) > 0 {
-					idx.markPendingEnrichFiles(reboundSemanticFiles)
+					semanticFiles = appendUniqueSorted(semanticFiles, idx.refreshReboundGoUses(reboundSemanticFiles)...)
 				}
-				semanticFiles = idx.runIncrementalWatcherSemantic(semanticTargets)
 			}
 			if len(semanticFiles) > 0 {
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, semanticFiles...)

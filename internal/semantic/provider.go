@@ -52,6 +52,15 @@ type ContextFileBatchEnricher interface {
 	EnrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot string, filePaths []string) (*EnrichResult, error)
 }
 
+// ContextFileBatchUseRefresher is an optional provider capability for rebound
+// caller files whose AST edges rebound to a restored or newly declared target.
+// Unlike ContextFileBatchEnricher (which refreshes compact binding types on
+// ordinary saves), it also refreshes compiler Use edges for the requested
+// files while leaving AST fallbacks and other files' semantic edges intact.
+type ContextFileBatchUseRefresher interface {
+	RefreshFileUsesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot string, filePaths []string) (*EnrichResult, error)
+}
+
 // FileBatchExportPreparer is an optional capability of a file-batch provider:
 // it compiles whatever the provider's later file load reads from a build cache
 // (for Go, the dependencies' export data) without loading types or writing any
