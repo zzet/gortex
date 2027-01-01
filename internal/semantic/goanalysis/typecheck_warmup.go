@@ -226,6 +226,17 @@ type warmupRegistry struct {
 	// module directory (see beginCompilerLoad).
 	loads    map[string]int
 	lastLoad map[string]time.Time
+	// demand holds the opportunistic listings by module directory, at most
+	// demandListingSlots of them running; demandTurn is closed when one ends or
+	// a kept result is gone. A slot is released by its owner after the Go
+	// command drains, not when preemption is requested.
+	demand     map[string]*demandListing
+	demandTurn chan struct{}
+	demandSeq  uint64
+	// kept holds the settled listings whose build has not started yet. They
+	// stay out of tcStates: its eviction drops checkouts no pass has touched
+	// first, which are the ones about to build.
+	kept map[string]*keptClosure
 	// relistCancel preempts the running export relist of a module
 	// directory (see typecheck_relist.go); relists tracks the running ones.
 	relistCancel map[string]context.CancelFunc
@@ -494,6 +505,9 @@ func (p *Provider) beginCompilerLoad(dir string) func() {
 		r.loads = map[string]int{}
 	}
 	r.loads[dir]++
+	if d := r.demand[dir]; d != nil {
+		d.cancel()
+	}
 	for _, e := range r.entries {
 		if e.cancel != nil && filepath.Clean(e.loadDir) == dir {
 			e.cancel()
@@ -530,7 +544,7 @@ func (p *Provider) beginCompilerLoad(dir string) func() {
 // holds r.mu.
 func (r *warmupRegistry) loadWaitLocked(dir string) time.Duration {
 	dir = filepath.Clean(dir)
-	if r.loads[dir] > 0 {
+	if r.loads[dir] > 0 || r.demand[dir] != nil {
 		return r.quietPeriod()
 	}
 	if since := time.Since(r.lastLoad[dir]); since < r.quietPeriod() {
@@ -1486,6 +1500,9 @@ func (p *Provider) stopWarmups() {
 	r.mu.Lock()
 	if r.ctx == nil {
 		r.ctx, r.stop = context.WithCancel(context.Background())
+	}
+	for _, d := range r.demand {
+		d.cancel()
 	}
 	stop := r.stop
 	r.mu.Unlock()

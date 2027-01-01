@@ -198,6 +198,21 @@ func TestTheCommitPassMakesRoomForABuildInTheLane(t *testing.T) {
 	require.Zero(t, memory.snapshot().used)
 }
 
+func TestTheCommitPassKeepsASelectionsInteractiveTurn(t *testing.T) {
+	_, c := offLaneFixture(t)
+	c.prioritizeSelection("selection")
+	interactive := false
+	c.builder.commitStageReached = func(_ context.Context, stage commitBuildStage) {
+		if stage == commitStagePassDone {
+			interactive = c.gate.heldInteractive()
+		}
+	}
+	out := runOneBackgroundCycle(t, c)
+	require.NoError(t, out.Err)
+	require.True(t, out.CommitBuilt)
+	require.True(t, interactive, "the selected build queued again as background work")
+}
+
 // With one compiler at a time an edit elsewhere would end the pass's type check.
 func TestTheCommitPassStaysInTheLaneWithOneCompiler(t *testing.T) {
 	_, c := offLaneFixtureWithCompilers(t, "1")

@@ -105,7 +105,7 @@ func TestEditOperationNestedOwnerAndServerIsolation(t *testing.T) {
 		}
 		return inner(ctx, req)
 	})
-	_, err := outer(t.Context(), editOperationRequest("batch_edit", ""))
+	_, err := outer(t.Context(), batchEditOperationRequest())
 	require.NoError(t, err)
 	require.EqualValues(t, 1, first.editOperations.completed.Load(), "nested handler borrows its owning Server witness")
 	require.EqualValues(t, 1, second.editOperations.completed.Load(), "another Server must not borrow or update the first's counter")
@@ -134,7 +134,7 @@ func TestEditOperationLateHandlerCompletionIsNotCallerReply(t *testing.T) {
 	})
 	replied := make(chan *mcp.CallToolResult, 1)
 	go func() {
-		result, _ := h(t.Context(), editOperationRequest("batch_edit", ""))
+		result, _ := h(t.Context(), batchEditOperationRequest())
 		replied <- result
 	}()
 	select {

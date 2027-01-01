@@ -133,7 +133,7 @@ func TestEditAcknowledgementCallerReadyPrecedesLatePhysicalHandler(t *testing.T)
 	}
 	got := make(chan reply, 1)
 	go func() {
-		result, err := h(ctx, editOperationRequest("batch_edit", ""))
+		result, err := h(ctx, batchEditOperationRequest())
 		got <- reply{result, err}
 	}()
 	var record *editAcknowledgement

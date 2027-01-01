@@ -7,6 +7,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 func TestCheckoutMutationSampledAdmissionNamesPublishedBaseMotion(t *testing.T) {
@@ -50,6 +52,32 @@ func TestCheckoutMutationHeldCycleNamesBaseMotion(t *testing.T) {
 	}
 	if !errors.Is(err, ErrCheckoutMutationRouteMoved) || !errors.Is(err, ErrCheckoutMutationStale) {
 		t.Fatalf("held-cycle base motion = %v, want retryable route motion", err)
+	}
+}
+
+// The pre-write check compares layers, not the route's epoch, so a route
+// rewritten with the same layers is first noticed by the withdrawal itself.
+func TestCheckoutMutationPrepareNamesRouteMotionAtWithdrawal(t *testing.T) {
+	f, c, l := newCheckoutMutationFixture(t)
+	route := f.route()
+	m, err := l.BeginCheckoutMutation(t.Context(), f.checkoutID, f.worktree, route.RouteEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := f.catalog.FlipCheckoutRouteSlot(t.Context(), store_sqlite.FlipCheckoutRouteSlotRequest{
+		CheckoutID: f.checkoutID, Slot: store_sqlite.RouteSlotDirty, GenerationID: route.DirtyGenerationID,
+		ExpectedRouteEpoch: route.RouteEpoch, State: store_sqlite.RouteActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	moved := f.route()
+	err = m.Prepare(t.Context())
+	if !errors.Is(err, ErrCheckoutMutationRouteMoved) || !errors.Is(err, errRouteMoved) {
+		t.Fatalf("route motion at withdrawal = %v, want retryable route motion", err)
+	}
+	if f.route() != moved || m.prepared || c.refreshReserved != 0 {
+		t.Fatal("refused withdrawal changed the route or kept its reservation")
 	}
 }
 

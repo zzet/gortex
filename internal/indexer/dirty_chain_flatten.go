@@ -30,7 +30,7 @@ import (
 //     otherwise rebuilds the whole working tree direct;
 //   - the fold of a large overlay (dirtyChainFoldPaths), so an overlay a
 //     long-lived branch or a large import grew stays one layer deep;
-//   - the file-by-file import of a large working-tree change, which folds its
+//   - the batched import of a large working-tree change, which folds its
 //     chain whenever it reaches the depth bound (checkout_import.go).
 
 // dirtyChainFoldPaths is the covered-path count past which a working-tree

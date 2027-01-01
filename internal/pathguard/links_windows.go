@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // IsNetworkOrDevicePath reports whether path names a UNC share
@@ -74,6 +76,9 @@ func isJunction(path string, info os.FileInfo) bool {
 }
 
 func evalLinks(path string) (string, error) {
+	if resolved, ok := pathkey.EvalSymlinksPlain(path); ok {
+		return resolved, nil
+	}
 	// filepath.EvalSymlinks fails on a junction partway along a path, so a
 	// success leaves only the last component to check.
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
