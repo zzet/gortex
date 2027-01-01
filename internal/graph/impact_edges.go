@@ -18,6 +18,11 @@ type ImpactEdgeQuery struct {
 	ScanLimit int
 	WithMeta  bool
 
+	// Unordered permits storage order inside each anchor, including an
+	// arbitrary prefix on overflow. Only for callers that discard partial
+	// batches and do not rely on encounter order for membership.
+	Unordered bool
+
 	visible func(context.Context, []*Edge) ([]*Edge, error)
 }
 

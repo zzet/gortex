@@ -10,10 +10,10 @@ import (
 )
 
 // ReadImpactEdges spends both budgets on incoming anchors in ascending ID
-// order, and on outgoing anchors in the caller's order. Incoming rows of one
-// anchor come back in (kind, caller, file, line) order, and an anchor that a
-// limit cuts keeps the first of them. That anchor is read twice, and Scanned
-// counts its second read in place of the first. Outgoing rows keep the generation index's
+// order, and on outgoing anchors in the caller's order. Unless Unordered is
+// set, incoming rows come back in (kind, caller, file, line) order. An anchor
+// cut by a limit keeps the first of them. It is read twice, and Scanned
+// counts its second read in place of the first. Outgoing rows keep the index's
 // (kind, rowid) order. A visibility mask may need another SQLite query, so the
 // cursor closes between candidate pages.
 func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
@@ -40,6 +40,7 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 	}
 	var afterID int64
 	var afterKind graph.EdgeKind
+	orderIncoming := !q.Outgoing && !q.Unordered
 	var spans []impactAnchorSpan
 	var yielded, lastValid int
 	batch, err := q.Collect(ctx, func(remaining int, yield func(*graph.Edge) bool) (bool, error) {
@@ -90,7 +91,7 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 				return false, scanErr
 			}
 			yielded++
-			if !q.Outgoing && edge != nil {
+			if orderIncoming && edge != nil {
 				if len(spans) == 0 || spans[len(spans)-1].id != edge.To {
 					spans = append(spans, impactAnchorSpan{id: edge.To, start: lastValid})
 				}
@@ -121,7 +122,7 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 		afterID = 0
 		return len(ids) != 0, rows.Close()
 	})
-	if err != nil || q.Outgoing {
+	if err != nil || !orderIncoming {
 		return batch, err
 	}
 	admitted, cut := 0, ""
