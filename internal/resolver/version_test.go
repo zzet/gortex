@@ -23,7 +23,7 @@ import (
 // and say which in the commit message. A diff that changes this line and
 // nothing else in internal/resolver is the signal that something re-keyed
 // every cached generation by accident.
-const resolverVersionGolden = "resolver-57:9ba65e336a3e75e0e39b5644f3faef8e"
+const resolverVersionGolden = "resolver-58:adcf08fba8367f11cf2778bb2af3e1dc"
 
 func TestResolverVersionIsPinned(t *testing.T) {
 	if got := Version(); got != resolverVersionGolden {
