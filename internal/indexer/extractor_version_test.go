@@ -361,10 +361,10 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
 		}
-		if got, want := merkleSaltFor("script.lua"), policySalt+"|lua@2"; got != want {
+		if got, want := merkleSaltFor("script.lua"), policySalt+"|lua@3"; got != want {
 			t.Errorf("Lua extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("script.luau"), policySalt+"|luau@2"; got != want {
+		if got, want := merkleSaltFor("script.luau"), policySalt+"|luau@3"; got != want {
 			t.Errorf("Luau extractor salt = %q, want %q", got, want)
 		}
 		// Stores from before the two had a version of their own.

@@ -7105,9 +7105,14 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		// The fresh parse is not yet repository-prefixed; node IDs are.
 		fresh = newJSFreshImportIndex(extractionNodes(result), idx.prefixPath)
 	}
-	typeOwners := newGoTypeOwners(idx.graph, evicted, nodes, idx.prefixedTypes(extractionNodes(result)))
+	freshOwners := idx.prefixedTypes(extractionNodes(result))
+	typeOwners := newGoTypeOwners(idx.graph, evicted, nodes, freshOwners)
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
 	batch = append(batch, typeOwners.membersOfNamesakes()...)
+	batch = append(batch, luaCallsOfNamesakes(idx.graph, evicted, nodes, freshOwners, func(edge *graph.Edge) bool {
+		_, sourceEvicted := evicted[edge.From]
+		return !sourceEvicted && edge.FilePath != graphPath
+	})...)
 	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
 	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {

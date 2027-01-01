@@ -447,7 +447,8 @@ type BuildReport struct {
 	// set and its dependents resolve (the manifests and the files they bind
 	// into); the generation withholds it without comparison.
 	// ClosureDependentPaths is the rest: the files whose own payload the change
-	// can move, re-derived and compared with the layer below.
+	// can move, re-derived and compared with the layer below. A delta, which
+	// walks no closure, lists the ones it derived again (editDeltaDependents).
 	ClosureDeclaredPaths  []string
 	ClosureDependentPaths []string
 
@@ -482,6 +483,10 @@ type BuildReport struct {
 	// stayed unresolved where a clean index would bind them.
 	LayerFieldLookupCapHit bool
 
+	// DependentsCut reports that a delta left out, for its cap, files that are
+	// known to use what the change moved. Local resolution and incoming edges
+	// are then declared incomplete (graphview.ReasonDependentsCut).
+	DependentsCut bool
 	// MissingExtendedConfigs are the configs the build's tree lacks although
 	// the tsconfig or jsconfig its JS/TS files use extends them. Aliases they
 	// declare did not resolve, so local resolution and incoming edges are
@@ -3826,6 +3831,9 @@ func (b *SparseGenerationBuilder) declareProducers(
 	}
 	if len(report.MissingExtendedConfigs) > 0 {
 		narrowResolution(rows, graphview.ReasonExtendedConfigMissing)
+	}
+	if report.DependentsCut {
+		narrowResolution(rows, graphview.ReasonDependentsCut)
 	}
 	if report.ClosureTruncated {
 		// The syntax and resolution the generation carries are whole only when
