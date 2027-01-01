@@ -471,6 +471,7 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 		return nil, err
 	}
 	maps.Copy(dependents, reboundFiles)
+	report.goLeft = rebound.left
 	clock.lap("closure_dependents")
 	// A changed file's clone counterparts are dependents: a body edit can make
 	// or break a near-duplicate pair whose other half is recorded in the
@@ -487,7 +488,7 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	// offer every importer of every requirement beside them.
 	admittedDependents := walk.admitAll(reboundFiles, closureDependent)
 	admittedDependents = append(admittedDependents, walk.admitAll(dependents, closureDependent)...)
-	if err := walk.placeRebound(rebound, declared); err != nil {
+	if err := walk.placeRebound(rebound.folders, declared); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {

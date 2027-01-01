@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"maps"
 	"path"
 	"reflect"
 	"slices"
@@ -172,12 +173,12 @@ func (b *goBindings) providers(file, importPath string) goBindingProviders {
 }
 
 // moved reports whether the files a Go file's imports are bound to in the layer
-// below are other than the target's manifests say, and the folders its imports
-// bind to in the target.
+// below are other than the target's manifests say, the folders its imports bind
+// to in the target, and the folders they no longer bind to.
 //
 // The stored bindings are compared, not the manifests' two contents: a layer is
 // right when its links are the target's, whatever moved them.
-func (b *goBindings) moved(file string, importPaths []string, stored []*graph.Edge) (folders map[string]struct{}, moved bool) {
+func (b *goBindings) moved(file string, importPaths []string, stored []*graph.Edge) (folders map[string]struct{}, left []string, moved bool) {
 	bound := make(map[string]struct{}) // the folders bound to
 	for _, edge := range stored {
 		if edge == nil || edge.Kind != graph.EdgeImports {
@@ -205,31 +206,82 @@ func (b *goBindings) moved(file string, importPaths []string, stored []*graph.Ed
 	}
 	for dir := range bound {
 		if _, provides := folders[dir]; !provides {
+			left = append(left, dir)
 			moved = true
 		}
 	}
-	return folders, moved
+	return folders, left, moved
+}
+
+// goReboundFiles is what a change set's go.mod and go.work edits move.
+type goReboundFiles struct {
+	// folders holds, per moved file, the folders (graph paths) it binds to now.
+	folders map[string]map[string]struct{}
+	// left holds the folders, with the ones below them, that an import moved
+	// away from: the whole module that provided the package, since its other
+	// packages come along with it.
+	left goLeftFolders
+}
+
+// goLeftFolders are folders (graph paths) whose packages some importer got
+// before a go.mod or go.work edit and no longer gets.
+type goLeftFolders map[string]struct{}
+
+// holding returns the left folder that a file is in or below.
+func (l goLeftFolders) holding(file string) (string, bool) {
+	for dir := path.Dir(file); len(l) > 0 && dir != "." && dir != "/"; dir = path.Dir(dir) {
+		if _, left := l[dir]; left {
+			return dir, true
+		}
+	}
+	return "", false
+}
+
+// staleFrom reports whether an edge that a compiler recorded in the layer below
+// leads from a file into a left folder that the file has no import into now.
+// Only the compiler knows such a target when the file reached it through a
+// package in between, so nothing the pass derives contradicts it.
+func (l goLeftFolders) staleFrom(edge *graph.Edge, edgesNow []*graph.Edge) bool {
+	if edge == nil {
+		return false
+	}
+	target, _, _ := strings.Cut(edge.To, "::")
+	folder, left := l.holding(target)
+	if !left || strings.HasPrefix(edge.FilePath, folder+"/") {
+		return false
+	}
+	return !importsInto(folder, edgesNow)
+}
+
+// importsInto reports whether one of a file's edges imports from a folder or
+// one below it.
+func importsInto(folder string, edges []*graph.Edge) bool {
+	return slices.ContainsFunc(edges, func(edge *graph.Edge) bool {
+		return edge != nil && edge.Kind == graph.EdgeImports && strings.HasPrefix(edge.To, folder+"/")
+	})
 }
 
 // collectRebound finds the Go files with an import that the change set's go.mod
-// and go.work edits bind to another folder. It adds the unchanged ones to
-// dependents and returns, for all of them, the folders (graph paths) their
-// imports bind to now.
-func (w *closureWalk) collectRebound(dependents map[string]struct{}) (map[string]map[string]struct{}, error) {
+// and go.work edits bind to another folder, and the ones that reach a package
+// of the module left behind without importing it. It adds the unchanged ones to
+// dependents.
+func (w *closureWalk) collectRebound(dependents map[string]struct{}) (goReboundFiles, error) {
+	var none goReboundFiles
 	if moved, err := goBindingManifestsMoved(w.ctx, w.req); err != nil || !moved {
-		return nil, err
+		return none, err
 	}
 	bindings, err := w.newGoBindings()
 	if err != nil || bindings.owner == nil {
-		return nil, err
+		return none, err
 	}
+	manifests := newGoManifests(w.req.Target)
 	// The scoped read collectGoModDependents makes, for the same reason: every
 	// repository of the corpus has import nodes.
 	scoped := graph.NewDeltaWriter(w.req.Base, nil)
 	importPaths := make(map[string][]string)
 	for node := range scoped.NodesInScopeSeq([]string{w.req.RepoPrefix}, nil, graph.KindImport) {
 		if err := w.ctx.Err(); err != nil {
-			return nil, err
+			return none, err
 		}
 		if _, here := bindings.files[node.FilePath]; !here || !strings.HasSuffix(node.FilePath, ".go") {
 			continue
@@ -245,22 +297,134 @@ func (w *closureWalk) collectRebound(dependents map[string]struct{}) (map[string
 		files = append(files, file)
 	}
 	sort.Strings(files)
-	rebound := make(map[string]map[string]struct{})
+	rebound := goReboundFiles{folders: make(map[string]map[string]struct{}), left: make(goLeftFolders)}
+	gained := make(map[string]map[string]struct{}) // per left folder, what its importers got instead
 	for batch := range slices.Chunk(files, goBindingReadBatch) {
 		if err := w.ctx.Err(); err != nil {
-			return nil, err
+			return none, err
 		}
 		stored := w.req.Base.GetOutEdgesByNodeIDs(batch)
 		for _, file := range batch {
-			if folders, moved := bindings.moved(file, importPaths[file], stored[file]); moved {
-				rebound[file] = folders
+			folders, left, moved := bindings.moved(file, importPaths[file], stored[file])
+			if !moved {
+				continue
+			}
+			rebound.folders[file] = folders
+			if _, seed := w.seeds[file]; !seed {
+				dependents[file] = struct{}{}
+			}
+			for _, dir := range left {
+				module, whole, err := w.goModuleFolder(manifests, dir, file)
+				if err != nil {
+					return none, err
+				}
+				if whole {
+					dir = module
+				}
+				rebound.left[dir] = struct{}{}
+				if gained[dir] == nil {
+					gained[dir] = make(map[string]struct{})
+				}
+				maps.Copy(gained[dir], folders)
+			}
+		}
+	}
+	if err := w.collectReachingLeft(bindings, rebound, gained, dependents); err != nil {
+		return none, err
+	}
+	return rebound, w.ctx.Err()
+}
+
+// goModuleFolder returns the folder (graph path) of the module that dir belongs
+// to. ok is false when that module is the importing file's own, or not in a
+// folder of its own.
+func (w *closureWalk) goModuleFolder(manifests *goManifests, dir, importer string) (folder string, ok bool, err error) {
+	rel, owned := builderRelPath(w.req.RepoPrefix, dir)
+	if !owned {
+		return "", false, nil
+	}
+	module, _, err := manifests.owner(w.ctx, rel)
+	if err != nil || module == "" {
+		return "", false, err
+	}
+	folder = builderGraphPath(w.req.RepoPrefix, module)
+	return folder, !strings.HasPrefix(importer, folder+"/"), nil
+}
+
+// collectReachingLeft adds the Go files that the layer below links into a left
+// folder without an import of it: they use the package's types through another
+// one, whose own import moved.
+func (w *closureWalk) collectReachingLeft(
+	bindings *goBindings, rebound goReboundFiles, gained map[string]map[string]struct{}, dependents map[string]struct{},
+) error {
+	var files []string
+	for file := range bindings.files {
+		if _, left := rebound.left.holding(file); left {
+			files = append(files, file)
+		}
+	}
+	sort.Strings(files)
+	reaching := make(map[string]map[string]struct{}) // the left folders per file
+	for batch := range slices.Chunk(files, closureReadChunk) {
+		if err := w.ctx.Err(); err != nil {
+			return err
+		}
+		var ids []string
+		for _, nodes := range w.req.Base.GetFileNodesByPaths(batch) {
+			for _, node := range nodes {
+				if node != nil {
+					ids = append(ids, node.ID)
+				}
+			}
+		}
+		for chunk := range slices.Chunk(ids, goBindingReadBatch) {
+			if err := w.ctx.Err(); err != nil {
+				return err
+			}
+			for id, edges := range w.req.Base.GetInEdgesByNodeIDs(chunk) {
+				target, _, _ := strings.Cut(id, "::")
+				folder, left := rebound.left.holding(target)
+				if !left {
+					continue
+				}
+				for _, edge := range edges {
+					if edge == nil || strings.HasPrefix(edge.FilePath, folder+"/") || !strings.HasSuffix(edge.FilePath, ".go") {
+						continue
+					}
+					_, here := bindings.files[edge.FilePath]
+					if _, known := rebound.folders[edge.FilePath]; !here || known {
+						continue
+					}
+					if reaching[edge.FilePath] == nil {
+						reaching[edge.FilePath] = make(map[string]struct{})
+					}
+					reaching[edge.FilePath][folder] = struct{}{}
+				}
+			}
+		}
+	}
+	callers := slices.Sorted(maps.Keys(reaching))
+	for batch := range slices.Chunk(callers, goBindingReadBatch) {
+		if err := w.ctx.Err(); err != nil {
+			return err
+		}
+		stored := w.req.Base.GetOutEdgesByNodeIDs(batch)
+		for _, file := range batch {
+			for folder := range reaching[file] {
+				if importsInto(folder, stored[file]) {
+					continue // its own import still provides the package
+				}
+				if rebound.folders[file] == nil {
+					rebound.folders[file] = make(map[string]struct{})
+				}
+				maps.Copy(rebound.folders[file], gained[folder])
 				if _, seed := w.seeds[file]; !seed {
 					dependents[file] = struct{}{}
 				}
 			}
 		}
 	}
-	return rebound, w.ctx.Err()
+	return nil
 }
 
 // placeRebound offers what the files collectRebound found bind to in the

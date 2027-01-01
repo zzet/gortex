@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -229,4 +230,105 @@ func TestTheCapServesReboundImportersFirst(t *testing.T) {
 	_, _, report := goBindingDirtyLayer(t, 2, tree(require1+goBindingFork), tree(require1+goBindingOther))
 	require.True(t, report.ClosureDependentsTruncated)
 	require.Equal(t, []string{"main.go", "via/via.go"}, report.ClosureDependentPaths)
+}
+
+// TestAGoBindingEditReplacesCompilerLinks pins, over an index that the Go
+// compiler confirmed, that a replace which moves an unchanged importer leaves no
+// link into the old folder, for every kind of layer and in both directions. Two
+// calls of one name share a line in main.go, and both it and indirect/use.go,
+// which doesn't import the module, call a method of a type from core, which lib
+// itself doesn't import.
+func TestAGoBindingEditReplacesCompilerLinks(t *testing.T) {
+	builderIsolateGit(t)
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
+	tree := func(folder string) map[string]string {
+		files := map[string]string{
+			"go.mod": "module example.test/app\n\ngo 1.23\n\nrequire example.test/lib v0.0.0\n\nreplace example.test/lib => ./forks/" + folder + "/lib\n",
+			"main.go": "package main\n\nimport \"example.test/lib\"\n\ntype name struct{}\n\nfunc (name) String() string { return \"\" }\n\n" +
+				"func named() (int, name) { return 0, name{} }\n\n" +
+				"func main() {\n\t_, n := named()\n\tlib.String(n.String())\n\tlib.Load().Apply()\n\tlib.Load().Box().Open().Ping()\n}\n",
+			"via/via.go":      "package via\n\nimport \"example.test/lib\"\n\nfunc Open() *lib.Settings { return lib.Load() }\n",
+			"indirect/use.go": "package indirect\n\nimport \"example.test/app/via\"\n\nfunc Use() int { return via.Open().Apply() + via.Open().Box().Open().Ping() }\n",
+			"plain/plain.go":  "package plain\n\ntype Job struct{}\n\nfunc (Job) Apply() int { return 1 }\n\nfunc (Job) Ping() int { return 1 }\n\nfunc (Job) String() string { return \"\" }\n",
+		}
+		for _, fork := range []string{"forks/a/lib/", "forks/b/lib/"} {
+			files[fork+"go.mod"] = "module example.test/lib\n\ngo 1.23\n"
+			files[fork+"lib.go"] = "package lib\n\nimport \"example.test/lib/inner\"\n\ntype Settings struct{}\n\nfunc (*Settings) Apply() int { return 1 }\n\n" +
+				"func (*Settings) Box() *inner.Box { return nil }\n\nfunc Load() *Settings { return &Settings{} }\n\nfunc String(s string) string { return s }\n"
+			files[fork+"inner/inner.go"] = "package inner\n\nimport \"example.test/lib/core\"\n\ntype Box struct{}\n\nfunc (*Box) Open() *core.Item { return nil }\n"
+			files[fork+"core/core.go"] = "package core\n\ntype Item struct{}\n\nfunc (*Item) Ping() int { return 1 }\n"
+		}
+		return files
+	}
+	mgr := goTypesManager(t)
+	index := semanticIndexOver(mgr, builderGoRegistry)
+	// calls renders the calls of the application, with who confirmed them or
+	// without.
+	calls := func(r graph.Reader, confirmed bool) []string {
+		var out []string
+		for _, e := range r.AllEdges() {
+			if e.Kind != graph.EdgeCalls || graph.IsUnresolvedTarget(e.To) {
+				continue
+			}
+			if confirmed {
+				out = append(out, semanticRenderEdge(e))
+			} else {
+				out = append(out, fmt.Sprintf("%s:%d -> %s", e.From, e.Line, e.To))
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	for _, move := range [][2]string{{"a", "b"}, {"b", "a"}} {
+		dir := builderTempDir(t, "repo")
+		builderGit(t, dir, "init", "--initial-branch=main")
+		builderWriteTree(t, dir, tree(move[0]))
+		builderGit(t, dir, "add", "-A")
+		builderGit(t, dir, "commit", "-m", "A")
+		baseTree := builderGit(t, dir, "rev-parse", "HEAD^{tree}")
+		store := builderOpenStore(t, "base")
+		index(t, store, dir)
+		builderWriteTree(t, dir, tree(move[1]))
+		clean := builderOpenStore(t, "clean")
+		index(t, clean, dir)
+		builder := builderNewBuilderOver(store, builderGoRegistry)
+		builder.Semantic = mgr
+		oldCalls := calls(store, false)
+		require.Contains(t, oldCalls, fmt.Sprintf("repo/indirect/use.go::Use:5 -> repo/forks/%s/lib/core/core.go::Item.Ping", move[0]))
+
+		for _, compiler := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s to %s, uncommitted, compiler=%t", move[0], move[1], compiler), func(t *testing.T) {
+				identity := builderDirtyIdentity()
+				identity.LayerID = fmt.Sprintf("dirty-%t", compiler)
+				generation, report, err := builder.BuildDirtyLayer(t.Context(), DirtyLayerRequest{
+					Identity: identity, Base: store, CheckoutRoot: dir, deferEnrichment: !compiler,
+					RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+				})
+				require.NoError(t, err)
+				require.Subset(t, report.ClosureDependentPaths, []string{"main.go", "via/via.go", "indirect/use.go"})
+				view := builderComposed(t, store, generation)
+				if compiler {
+					require.Equal(t, []string{"go"}, report.Enrichment.Ran)
+					builderSameStrings(t, "calls", calls(view, true), calls(clean, true))
+					return
+				}
+				// Nobody confirms a call here, so some are missing. None may be wrong.
+				got := calls(view, false)
+				require.Subset(t, calls(clean, false), got)
+				require.Contains(t, got, fmt.Sprintf("repo/main.go::main:13 -> repo/forks/%s/lib/lib.go::String", move[1]))
+			})
+		}
+		builderGit(t, dir, "add", "-A")
+		builderGit(t, dir, "commit", "-m", "B")
+		t.Run(fmt.Sprintf("%s to %s, committed", move[0], move[1]), func(t *testing.T) {
+			generation, report, err := builder.BuildCommitLayer(t.Context(), CommitLayerRequest{
+				Identity: builderDirtyIdentity(), Base: store, RepoDir: dir,
+				BaseTreeOID: baseTree, TargetTreeOID: builderGit(t, dir, "rev-parse", "HEAD^{tree}"),
+				RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+			})
+			require.NoError(t, err)
+			require.True(t, report.CommittedTypecheck.Ran)
+			builderSameStrings(t, "calls", calls(builderComposed(t, store, generation), true), calls(clean, true))
+		})
+	}
 }

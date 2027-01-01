@@ -1268,11 +1268,10 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// The reader is the layer below, not the handle, so no handle lock slice
 	// is taken for it; coverage stays the handle's own.
 	if checkoutPass && checkoutScope.Declarations != nil {
-		var nested nestedBuildModules
-		if useHandleRoots {
-			// A whole-module load holds the replace targets as roots.
-			nested = findNestedBuildModules(loadDir, nil, nil)
-		}
+		// Also for a whole-module load, which an edit of go.mod or go.work
+		// forces: it holds the replace targets as roots, but the handle has
+		// nodes only for the files its generation carries.
+		nested := findNestedBuildModules(loadDir, nil, nil)
 		mapCheckoutContextDeclarations(pkgs, closure, fset, passPaths, handleFiles, objToNode, checkoutScope.Declarations, nested)
 	}
 
