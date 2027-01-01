@@ -346,6 +346,11 @@ type EditDeltaReport struct {
 	// Dependents are the unchanged files the delta re-derived because the
 	// change can move their own rows (editDeltaDependents).
 	Dependents []string
+	// ImportersRead is how many times the plan of the dependents read a file
+	// to see whether it spells a name the change moved.
+	ImportersRead int
+	// DependentsTruncated reports that the cap left dependents out.
+	DependentsTruncated bool
 	// EnrichmentRestated counts edges the enrichment stage wrote outside the
 	// delta's ownership that restated a row the view below serves, removed
 	// before publication (edit_delta_enrich.go).
@@ -997,10 +1002,11 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	if key, ok := editDeltaBaseCacheKey(keyBase, b.Store); ok {
 		installEditDeltaProvides(idx, cacheBase, key, append(append([]string(nil), plan.indexed...), plan.deleted...))
 	}
+	var goOwnership *editDeltaGoOwnership
 	// The stack's Go file inventory behind package ownership, kept the same
 	// way (edit_delta_go_ownership.go); read before the delta writes.
 	if key, ok := editDeltaContractCacheKey(keyBase, b.Store, req.RepoPrefix, "", ""); ok {
-		if primeEditDeltaGoOwnership(idx, key, append(append([]string(nil), plan.indexed...), plan.deleted...)) != nil {
+		if goOwnership = primeEditDeltaGoOwnership(idx, key, append(append([]string(nil), plan.indexed...), plan.deleted...)); goOwnership != nil {
 			lap("go_ownership_inventory")
 		}
 	}
@@ -1138,17 +1144,23 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		lap("shared_rows_plan")
 		passPrefix = "dependents"
 	}
-	dependents, walked, err := b.editDeltaDependents(ctx, req, plan, dw)
+	dependents, err := b.editDeltaDependents(ctx, req, plan, dw, func(dir string) []string {
+		return goPackageFilesOf(goOwnership, idx, dir)
+	})
 	if err != nil {
 		return nil, err
 	}
-	out.DependentsWalked = walked
+	out.DependentsWalked = dependents.walked
+	out.ImportersRead = dependents.importersRead
+	out.DependentsTruncated = dependents.truncated
+	report.DependentsCut = dependents.incomplete
 	lap("dependents_plan")
-	if len(dependents) > 0 {
-		if err := rederive("dependent", dependents); err != nil {
+	if len(dependents.files) > 0 {
+		if err := rederive("dependent", dependents.files); err != nil {
 			return nil, err
 		}
-		out.Dependents = dependents
+		out.Dependents = dependents.files
+		report.ClosureDependentPaths = dependents.files
 		endPass("")
 	}
 	idx.incrementalCatchupHook = nil
@@ -1373,6 +1385,8 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			zap.Any("layer_rows_by_read", out.LayerRowsByRead),
 			zap.Int("below_rows_served", out.BelowRowsServed),
 			zap.Strings("dependents", out.Dependents),
+			zap.Int("importers_read", out.ImportersRead),
+			zap.Bool("dependents_truncated", out.DependentsTruncated),
 			zap.Int("resolve_frontier", out.ResolveFrontier),
 			zap.Float64("resolve_ms", float64(out.ResolveDuration.Microseconds())/1000),
 			zap.Int64("resolve_major_faults", out.ResolveFaults),

@@ -200,6 +200,80 @@ func (w *goFlowWalker) emitArgOf(source, callee string, position, line int) {
 	w.result.Edges = append(w.result.Edges, edge)
 }
 
+// goMethodCallLines records the method calls of a file by line and method.
+type goMethodCallLines map[goMethodCallLine]*goMethodCallsOnLine
+
+type goMethodCallLine struct {
+	line   int
+	target string
+}
+
+type goMethodCallsOnLine struct {
+	first   goDeferredCall
+	several bool // another call is made on a different receiver
+}
+
+func (l goMethodCallLines) add(c goDeferredCall, target string, src []byte) {
+	key := goMethodCallLine{line: c.line, target: target}
+	if seen := l[key]; seen == nil {
+		l[key] = &goMethodCallsOnLine{first: c}
+	} else if !seen.several {
+		seen.several = goReceiverIdentity(seen.first, src) != goReceiverIdentity(c, src)
+	}
+}
+
+// goReceiverIdentity tells the receivers of two calls in a file apart. For a
+// parameter it is the type as written, package included, since receiver_type
+// has only the last part of the name. Any other receiver is its own text: the
+// types known for those are guesses.
+func goReceiverIdentity(c goDeferredCall, src []byte) string {
+	for n := c.callNode; n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "func_literal", "function_declaration", "method_declaration":
+			for _, field := range []string{"parameters", "receiver"} {
+				if written := goWrittenParamType(n.ChildByFieldName(field), c.receiver, src); written != "" {
+					return strings.TrimPrefix(written, "*")
+				}
+			}
+		}
+	}
+	return "(" + c.receiver + ")" // no type has this spelling
+}
+
+// goWrittenParamType returns the type of the parameter name as the source has it.
+func goWrittenParamType(params *sitter.Node, name string, src []byte) string {
+	if params == nil {
+		return ""
+	}
+	for i := 0; i < int(params.NamedChildCount()); i++ {
+		decl := params.NamedChild(i)
+		typeNode := decl.ChildByFieldName("type")
+		if typeNode == nil {
+			continue
+		}
+		for j := 0; j < int(decl.NamedChildCount()); j++ {
+			if c := decl.NamedChild(j); c.Type() == "identifier" && c.Content(src) == name {
+				return typeNode.Content(src)
+			}
+		}
+	}
+	return ""
+}
+
+// markArguments marks the arguments whose line has calls of the same method on
+// different receivers (graph.MetaArgSharedLine). The graph keeps such calls of
+// one function as one edge, so this is the last place that can tell.
+func (l goMethodCallLines) markArguments(edges []*graph.Edge) {
+	for _, edge := range edges {
+		if edge.Kind != graph.EdgeArgOf {
+			continue
+		}
+		if calls := l[goMethodCallLine{line: edge.Line, target: edge.To}]; calls != nil && calls.several {
+			edge.Meta[graph.MetaArgSharedLine] = true
+		}
+	}
+}
+
 func (w *goFlowWalker) walk(n *sitter.Node) {
 	if n == nil {
 		return

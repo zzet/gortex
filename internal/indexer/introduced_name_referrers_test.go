@@ -153,6 +153,198 @@ func TestIntroducedNameReferrersCapKeepsWholeNames(t *testing.T) {
 	assert.Empty(t, cut)
 }
 
+// Under the row budget the file cap takes the names in name order, as without
+// the budget: the order by declaration count decides only what is read.
+// alpha has three declarations and zeta one; with room for two files, alpha's
+// two callers fit first and zeta's two then don't.
+func TestIntroducedNameReferrersCapTakesNamesInNameOrder(t *testing.T) {
+	g := graph.New()
+	var added []declarationKey
+	for name, decls := range map[string][]string{"alpha": {"A", "B", "C"}, "zeta": {"Z"}} {
+		for i, recv := range decls {
+			target := "repo/svc/" + strings.ToLower(recv) + ".py::" + recv + "." + name
+			g.AddNode(introducedNameMethod(target, "repo/svc/"+strings.ToLower(recv)+".py", name, "python"))
+			callers := map[string][]string{"alpha": {"p", "q", "p"}, "zeta": {"r", "s"}}[name]
+			if name == "zeta" {
+				for _, f := range callers {
+					g.AddEdge(introducedNameCallEdge(g, "repo/"+f+".py::f", name, target))
+				}
+			} else {
+				g.AddEdge(introducedNameCallEdge(g, "repo/"+callers[i]+".py::f", name, target))
+			}
+		}
+		added = append(added, declarationKey{kind: graph.KindMethod, receiver: "Other", name: name, language: "python"})
+	}
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	idx.SetRepoPrefix("repo")
+	kept, cut := idx.introducedNameReferrers(added, nil, nil, 2)
+	require.Len(t, kept, 1)
+	assert.Equal(t, "alpha", kept[0].name)
+	assert.Equal(t, []string{"repo/p.py", "repo/q.py"}, kept[0].files)
+	require.Len(t, cut, 1)
+	assert.Equal(t, "zeta", cut[0].name)
+	assert.False(t, cut[0].unread, "zeta was read; the files cap left it alone")
+}
+
+// Once the file cap is full, a name the cap can't take stops being read at its
+// first chunk, so the rows stay under the budget and a later name that adds no
+// files is still kept: a has the cap's ten files, b's 192 declarations call
+// from another file, and c's one call is from a file a already holds.
+func TestIntroducedNameReferrersCapStopsReadingUnderTheBudget(t *testing.T) {
+	g := graph.New()
+	add := func(name string, i int) string {
+		target := fmt.Sprintf("repo/svc/d%d.py::R%d.%s", i%7, i, name)
+		g.AddNode(introducedNameMethod(target, fmt.Sprintf("repo/svc/d%d.py", i%7), name, "python"))
+		return target
+	}
+	a := add("a", 0)
+	for f := 1; f <= 10; f++ {
+		g.AddEdge(introducedNameCallEdge(g, fmt.Sprintf("repo/f%d.py::a%d", f, f), "a", a))
+	}
+	for i := 0; i < 3*introducedNameReadChunk; i++ {
+		g.AddEdge(introducedNameCallEdge(g, fmt.Sprintf("repo/f11.py::b%d", i), "b", add("b", i)))
+	}
+	for i := 0; i < 3*introducedNameReadChunk; i++ {
+		c := add("c", i)
+		if i == 0 {
+			g.AddEdge(introducedNameCallEdge(g, "repo/f1.py::c0", "c", c))
+		}
+	}
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	idx.SetRepoPrefix("repo")
+	var added []declarationKey
+	for _, name := range []string{"a", "b", "c"} {
+		added = append(added, declarationKey{kind: graph.KindMethod, receiver: "Other", name: name, language: "python"})
+	}
+	kept, cut := idx.introducedNameReferrers(added, nil, nil, 10)
+	require.Len(t, kept, 2)
+	assert.Equal(t, "a", kept[0].name)
+	assert.Equal(t, "c", kept[1].name)
+	require.Len(t, cut, 1)
+	assert.Equal(t, "b", cut[0].name)
+	assert.False(t, cut[0].unread)
+	assert.Equal(t, []string{"repo/f11.py"}, cut[0].files)
+}
+
+// The calls the filters drop add no files, so the lookup also counts the rows
+// it reads against a budget set from the cap: a name with declarations left
+// unread past it is left alone whole, and so is every name after it.
+func TestIntroducedNameReferrersRowBudgetCountsDroppedCalls(t *testing.T) {
+	// common has the given number of declarations, each with one call typed as
+	// its own class, so nothing of it is decided again. busy has one
+	// declaration and busyCalls typed calls, plus one untyped call from each
+	// of busyFiles. rare has one declaration and one untyped call, from a.py.
+	build := func(common, busyCalls int, busyFiles ...string) (*Indexer, []declarationKey) {
+		g := graph.New()
+		for i := range common {
+			target := fmt.Sprintf("repo/svc/alpha.py::S%d.common", i)
+			g.AddNode(introducedNameMethod(target, "repo/svc/alpha.py", "common", "python"))
+			typed := introducedNameCallEdge(g, fmt.Sprintf("repo/t%d.py::f", i), "common", target)
+			typed.Meta["receiver_type"] = fmt.Sprintf("S%d", i)
+			g.AddEdge(typed)
+		}
+		added := []declarationKey{
+			{kind: graph.KindMethod, receiver: "Other", name: "common", language: "python"},
+			{kind: graph.KindMethod, receiver: "Other", name: "rare", language: "python"},
+		}
+		if busyCalls > 0 || len(busyFiles) > 0 {
+			g.AddNode(introducedNameMethod("repo/svc/alpha.py::Busy.busy", "repo/svc/alpha.py", "busy", "python"))
+			for i := range busyCalls {
+				typed := introducedNameCallEdge(g, fmt.Sprintf("repo/b%d.py::f", i), "busy", "repo/svc/alpha.py::Busy.busy")
+				typed.Meta["receiver_type"] = "Busy"
+				g.AddEdge(typed)
+			}
+			for _, f := range busyFiles {
+				g.AddEdge(introducedNameCallEdge(g, "repo/"+f+"::f", "busy", "repo/svc/alpha.py::Busy.busy"))
+			}
+			added = append(added, declarationKey{kind: graph.KindMethod, receiver: "Other", name: "busy", language: "python"})
+		}
+		g.AddNode(introducedNameMethod("repo/svc/alpha.py::State.rare", "repo/svc/alpha.py", "rare", "python"))
+		g.AddEdge(introducedNameCallEdge(g, "repo/a.py::f", "rare", "repo/svc/alpha.py::State.rare"))
+		idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+		idx.SetRepoPrefix("repo")
+		return idx, added
+	}
+	names := func(groups []introducedName) (out []string) {
+		for _, g := range groups {
+			assert.Empty(t, g.edges, "a name left alone is never parked")
+			out = append(out, g.name)
+		}
+		return out
+	}
+	keptNames := func(groups []introducedName) (out []string) {
+		for _, g := range groups {
+			out = append(out, g.name)
+		}
+		return out
+	}
+	taken := map[string]struct{}{"repo/a.py": {}} // rare adds no file to the cap
+	budget := introducedNameRowBudget(1)
+	require.Less(t, budget, introducedNameReadChunk)
+
+	// rare has fewer declarations than common, so it is read first and
+	// decided, although it sorts after common; common's first chunk then
+	// passes the budget with a chunk left, and common is left alone.
+	idx, added := build(introducedNameReadChunk+1, 0)
+	kept, cut := idx.introducedNameReferrers(added, nil, taken, 1)
+	assert.Equal(t, []string{"rare"}, keptNames(kept))
+	assert.Equal(t, []string{"common"}, names(cut))
+
+	// common is read to its end and has nothing to decide.
+	idx, added = build(introducedNameReadChunk, 0)
+	kept, cut = idx.introducedNameReferrers(added, nil, taken, 1)
+	assert.Equal(t, []string{"rare"}, keptNames(kept))
+	assert.Empty(t, cut)
+
+	// busy has as few declarations as rare and sorts first: its calls spend
+	// the budget, it is read to its end, and rare finds the budget spent.
+	idx, added = build(0, budget)
+	kept, cut = idx.introducedNameReferrers(added, nil, taken, 1)
+	assert.Empty(t, kept)
+	assert.Equal(t, []string{"rare"}, names(cut))
+
+	// Below the budget, rare is decided after busy.
+	idx, added = build(0, budget-2)
+	kept, cut = idx.introducedNameReferrers(added, nil, taken, 1)
+	assert.Equal(t, []string{"rare"}, keptNames(kept))
+	assert.Empty(t, cut)
+
+	// No cap: everything is read.
+	idx, added = build(introducedNameReadChunk+1, budget)
+	kept, cut = idx.introducedNameReferrers(added, nil, taken, 0)
+	assert.Equal(t, []string{"rare"}, keptNames(kept))
+	assert.Empty(t, cut)
+
+	// A name the budget leaves unread names no file, but the cut still marks the
+	// derived fan-out incomplete: rare's caller a.py keeps its old link.
+	idx, added = build(0, budget)
+	kept, cut = idx.introducedNameReferrers(added, nil, nil, 1)
+	require.Equal(t, []string{"rare"}, names(cut))
+	observation := beginDerivedFanoutObservation(idx)
+	idx.reportIntroducedNamesCut(kept, cut, nil, 1)
+	fanout := observation.close()
+	assert.True(t, fanout.Observed)
+	assert.False(t, fanout.Complete)
+	assert.Equal(t, 1, fanout.Dropped)
+	assert.Equal(t, []string{affectedByFanoutPass}, fanout.Passes)
+
+	// Mixed: busy is over the file cap and names its two files, and rare is
+	// left unread with none. The verdict reads incomplete, and Dropped counts
+	// the named files only, a lower bound (affectedByTruncation.Unnamed).
+	idx, added = build(0, budget, "c.py", "d.py")
+	kept, cut = idx.introducedNameReferrers(added, nil, taken, 1)
+	assert.Empty(t, kept)
+	require.Equal(t, []string{"busy", "rare"}, names(cut))
+	assert.Equal(t, []string{"repo/c.py", "repo/d.py"}, cut[0].files)
+	assert.True(t, cut[1].unread)
+	observation = beginDerivedFanoutObservation(idx)
+	idx.reportIntroducedNamesCut(kept, cut, taken, 1)
+	fanout = observation.close()
+	assert.True(t, fanout.Observed)
+	assert.False(t, fanout.Complete)
+	assert.Equal(t, 2, fanout.Dropped)
+}
+
 // A save that adds a method other files' calls could bind to must leave those
 // files as a fresh index of the same tree does, once the catch-up has run; and
 // again after the method is removed (#2948).

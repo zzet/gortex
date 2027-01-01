@@ -322,8 +322,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 			if viewErr != nil {
 				control := checkoutControlFromContext(ctx)
-				if controlOperation != "detect_changes" && controlOperation != changeToolName || control == nil || !control.CheckoutScoped {
-					return mcp.NewToolResultError(viewErr.Error()), nil
+				allowFileOnly := !requireExactView && (controlOperation == "detect_changes" || controlOperation == changeToolName)
+				if !allowFileOnly || control == nil || !control.CheckoutScoped {
+					return freshnessRefusalResult(viewErr), nil
 				}
 				// A pending graph cannot certify symbol impact. The detect and
 				// change handlers can still report this checkout's Git file

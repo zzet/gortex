@@ -337,6 +337,9 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if kotlinImportedCall(e) {
 		return nil // the import may be new, and the captured link made without it
 	}
+	if methodArgument(e) {
+		return nil // it goes where its call goes now
+	}
 	ambient := e.Meta[graph.JSAmbientShadowMeta]
 	if ambient != nil && ambient != graph.JSShadowModule {
 		return nil
@@ -531,7 +534,7 @@ func lineReuseName(e *graph.Edge, target *graph.Node) string {
 }
 
 func lookupLineReuse(lines map[lineReuseKey]*reuseVal, e *graph.Edge) *reuseVal {
-	if len(lines) == 0 || e == nil || e.Line <= 0 || !graph.IsUnresolvedTarget(e.To) {
+	if len(lines) == 0 || e == nil || e.Line <= 0 || !graph.IsUnresolvedTarget(e.To) || methodArgument(e) {
 		return nil
 	}
 	name := lineReuseName(e, nil)
@@ -1169,6 +1172,12 @@ func rustImportedCall(e *graph.Edge) bool {
 // import decides its target, and an edit can change the import alone.
 func kotlinImportedCall(e *graph.Edge) bool {
 	return e.Meta["kotlin_import"] != nil
+}
+
+// methodArgument reports an argument of a method call. Its link names the
+// argument and the method, but not the receiver, which an edit can change alone.
+func methodArgument(e *graph.Edge) bool {
+	return e.Kind == graph.EdgeArgOf && strings.HasPrefix(graph.UnresolvedName(e.To), "*.")
 }
 
 func reusableResolvedEdge(e *graph.Edge) bool {

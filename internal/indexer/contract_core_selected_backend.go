@@ -62,8 +62,10 @@ func selectedContractCoreStorageBackend(ctx context.Context, target *store_sqlit
 		return nil, fmt.Errorf("contract core: selected physical ancestry unavailable")
 	}
 	actors := make(map[int64]string)
-	var cumulative *graph.ContractInputState
-	var cumulativeGeneration int64
+	// Carry the topmost selected input, but guard the nearest input for the
+	// target checkout. They can differ when a dedicated delta covers a copied root.
+	var cumulative, checkoutInput *graph.ContractInputState
+	var checkoutGeneration int64
 	for _, source := range sources {
 		if source.Handle == nil {
 			return nil, graph.ErrContractInputVector
@@ -81,10 +83,11 @@ func selectedContractCoreStorageBackend(ctx context.Context, target *store_sqlit
 			return nil, graph.ErrContractInputVector
 		}
 		if len(states) == 1 {
-			copyState := states[0]
-			cumulative = &copyState
-			cumulativeGeneration = generation
-			actors[generation] = copyState.CheckoutID
+			cumulative = &states[0]
+			actors[generation] = cumulative.CheckoutID
+			if cumulative.CheckoutID == checkout {
+				checkoutInput, checkoutGeneration = cumulative, generation
+			}
 		} else {
 			actors[generation] = source.CheckoutID
 		}
@@ -167,21 +170,20 @@ func selectedContractCoreStorageBackend(ctx context.Context, target *store_sqlit
 	carried.CheckoutID = checkout
 	carried.Accepted = true
 	var inherited *graph.ContractInputState
-	if cumulativeGeneration > 0 && cumulative.CheckoutID == checkout {
+	if checkoutGeneration > 0 {
 		generation := target.ViewGeneration()
-		for steps := 0; generation > cumulativeGeneration && steps < maxDedicatedBaseActiveAncestryWalk; steps++ {
+		for steps := 0; generation > checkoutGeneration && steps < maxDedicatedBaseActiveAncestryWalk; steps++ {
 			row, found, err := target.Catalog().GetViewGeneration(ctx, generation)
 			if err != nil {
 				return nil, err
 			}
-			if !found || row.BaseGenerationID < cumulativeGeneration || row.BaseGenerationID >= generation {
+			if !found || row.BaseGenerationID < checkoutGeneration || row.BaseGenerationID >= generation {
 				break
 			}
-			if row.BaseGenerationID == cumulativeGeneration {
-				// The storage CAS follows explicit ancestry past missing physical
-				// headers too. Expect only this exact selected ancestor, never an
-				// actor's latest row or a merely equal unrelated generation.
-				inherited = cumulative
+			if row.BaseGenerationID == checkoutGeneration {
+				// The storage CAS follows explicit ancestry past other checkouts
+				// and missing headers. Only expect a selected ancestor on this chain.
+				inherited = checkoutInput
 				break
 			}
 			generation = row.BaseGenerationID

@@ -10,6 +10,7 @@ import (
 
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 )
 
 // CommitLayerGenerationKind is the generation kind a commit layer carries. It
@@ -47,6 +48,10 @@ type CommitLayerRequest struct {
 	// allowAdoptGen names a pre-pass WAL-refused reservation retained by the
 	// same coordinator in this process (#2135).
 	allowAdoptGen int64
+	// generatedConfigs is the build-scoped snapshot of gitignored generated
+	// configs captured when computing Identity.ConfigHash. When nil, the build
+	// reads them once from the checkout for this build alone.
+	generatedConfigs *tsalias.GeneratedInputs
 
 	// Identity names the generation. GenerationKind and TreeOID are stamped by
 	// the builder from the request's own fields, so a caller cannot name one
@@ -115,6 +120,7 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 		resumeSlot:             req.resumeSlot,
 		offLane:                req.offLane,
 		allowAdoptGen:          req.allowAdoptGen,
+		generatedConfigs:       req.generatedConfigs,
 		closureBudgetChanges:   req.closureBudgetChanges,
 		rejectTruncatedClosure: req.rejectTruncatedClosure,
 		Identity:               identity,
