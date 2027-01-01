@@ -1195,10 +1195,17 @@ func (p *InitialBasePublisher) observe(ctx context.Context, graphID, repoPrefix 
 	if l.now != nil {
 		now = l.now
 	}
+	configHash := checkoutConfigHash(fingerprint, sections)
+	if generated := generatedConfigIdentity(ctx, checkout.RootPath, target.TreeOID); generated != "" {
+		// The same widening the commit layer applies, so a base and the
+		// layers over it take a new identity together when a generated
+		// config changes. Empty leaves the digest untouched.
+		configHash = checkoutConfigHashWithGenerated(fingerprint, sections, generated)
+	}
 	return dedicatedBaseObservation{
 		Identity: store_sqlite.DedicatedBaseIdentity{
 			TreeOID:            target.TreeOID,
-			ConfigHash:         checkoutConfigHash(fingerprint, sections),
+			ConfigHash:         configHash,
 			ExtractorVersions:  builder.extractorVersionsFingerprint(),
 			ResolverVersion:    resolverVersionFingerprint(),
 			DependencyRevision: revision,

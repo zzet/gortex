@@ -296,6 +296,11 @@ func parseTreeInventory(out []byte, keepNonContent bool) ([]string, map[string]*
 // directory and the resolved tree object id.
 func (s *GitTreeSource) Identity() string { return "git:" + s.repoDir + "@" + s.treeOID }
 
+// RepoDir is the checkout the tree was opened from. A committed build reads a
+// gitignored generated config from that checkout's main worktree, never from
+// another repository.
+func (s *GitTreeSource) RepoDir() string { return s.repoDir }
+
 // Close terminates the batch child, if one was ever spawned. It is
 // idempotent, and a closed source refuses further reads.
 func (s *GitTreeSource) Close() error {

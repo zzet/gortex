@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search/trigram"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -595,12 +596,13 @@ type CheckoutCoordinator struct {
 	// loop carries the claim to the gate's wake instead of dropping it.
 	admissionDeferred atomic.Bool
 
-	quiet           time.Duration
-	poll            time.Duration
-	retain          int
-	configHash      string
-	extractors      string
-	resolverVersion string
+	quiet             time.Duration
+	poll              time.Duration
+	retain            int
+	configHash        string
+	configFingerprint string
+	extractors        string
+	resolverVersion   string
 
 	// config is the FROZEN index configuration this coordinator's generations
 	// are built under — the deep snapshot, not the ConfigManager's shallow
@@ -1104,6 +1106,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		config:                    frozen,
 		configSections:            slices.Clone(cfg.ConfigSections),
 		configHash:                checkoutConfigHash(configFingerprint, cfg.ConfigSections),
+		configFingerprint:         configFingerprint,
 		extractors:                cfg.Builder.extractorVersionsFingerprint(),
 		resolverVersion:           resolverVersionFingerprint(),
 
@@ -3843,6 +3846,8 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		}
 	}
 	identity := c.commitIdentity(base, targetTree)
+	var generatedConfigs *tsalias.GeneratedInputs
+	identity.ConfigHash, generatedConfigs = c.configHashForTree(ctx, targetTree)
 	requireComplete := base.pinAnchor > 0
 	// A repair looks for a layer that has what the routed one lacks.
 	onlyWhole := requireComplete || repair != nil
@@ -3951,6 +3956,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		resumeSlot:             &flight,
 		offLane:                offLane,
 		allowAdoptGen:          allowAdoptGen,
+		generatedConfigs:       generatedConfigs,
 		closureBudgetChanges:   budgetChanges,
 		rejectTruncatedClosure: requireComplete,
 		Identity:               identity,
@@ -6028,6 +6034,48 @@ func (c *CheckoutCoordinator) commitIdentity(base primaryBase, targetTree string
 	}
 }
 
+// configHashForTree widens the checkout's configuration digest with the
+// gitignored generated configs a committed build of targetTree reads from the
+// main checkout, and returns the exact snapshot it read so the build resolves
+// against those same bytes. A tree that names none keeps c.configHash exactly,
+// so a project whose configs are all committed is not rebuilt by an upgrade.
+// The same digest is what the dedicated base of this checkout carries, so a
+// base and the layers over it agree on when the generated files changed.
+func (c *CheckoutCoordinator) configHashForTree(ctx context.Context, targetTree string) (string, *tsalias.GeneratedInputs) {
+	generated := readGeneratedConfigInputs(ctx, c.root, targetTree)
+	if generated == nil || generated.Identity() == "" {
+		return c.configHash, generated
+	}
+	return checkoutConfigHashWithGenerated(c.configFingerprint, c.configSections, generated.Identity()), generated
+}
+
+// readGeneratedConfigInputs reads the gitignored generated configs a committed
+// build of treeOID reads from repoDir's main checkout. The tree's static list
+// of candidate paths is cached per immutable treeOID so trees with no
+// candidates return immediately, while candidate paths still recheck current
+// git ignore status and live bytes in the supplying checkout. Nil when the tree
+// cannot be opened or the arguments are invalid.
+func readGeneratedConfigInputs(ctx context.Context, repoDir, treeOID string) *tsalias.GeneratedInputs {
+	spec, ok := generatedInputSpec(ctx, repoDir, treeOID)
+	if !ok {
+		return nil
+	}
+	inputs := spec.Read()
+	return &inputs
+}
+
+// generatedConfigIdentity is the path-and-content identity of the gitignored
+// generated configs a committed build of treeOID reads from repoDir's main
+// checkout. Empty when the tree names no such file or the tree cannot be
+// opened, which leaves the caller's configuration digest untouched.
+func generatedConfigIdentity(ctx context.Context, repoDir, treeOID string) string {
+	inputs := readGeneratedConfigInputs(ctx, repoDir, treeOID)
+	if inputs == nil {
+		return ""
+	}
+	return inputs.Identity()
+}
+
 // dirtyIdentity is the catalog identity of the working-tree layer. The three
 // fields that identify WHICH working-tree state it describes — the tree, the
 // commit and the content fingerprint — are stamped by BuildDirtyLayer from its
@@ -6489,6 +6537,18 @@ func indexConfigHash(cfg config.IndexConfig) string {
 // The unencodable-configuration fail-safe is preserved by the caller: it hands
 // a unique fingerprint in, and a unique fingerprint makes a unique digest.
 func checkoutConfigHash(fingerprint string, sections []DependencyRevisionConfigSection) string {
+	return checkoutConfigHashWithGenerated(fingerprint, sections, "")
+}
+
+// checkoutConfigHashWithGenerated is checkoutConfigHash plus the identity of
+// the gitignored generated configs a committed build of this checkout reads
+// from the main worktree. generated is empty when the tree names no such
+// file, and the digest is then exactly checkoutConfigHash, so an upgrade does
+// not rebuild a project whose configs are all committed. A generated file
+// that changes, appears or disappears changes the digest, and the next build
+// of the base and of every layer over it takes a new identity instead of
+// reusing edges resolved against the old bytes.
+func checkoutConfigHashWithGenerated(fingerprint string, sections []DependencyRevisionConfigSection, generated string) string {
 	ordered := slices.Clone(sections)
 	slices.SortFunc(ordered, func(a, b DependencyRevisionConfigSection) int {
 		if a.Name != b.Name {
@@ -6508,6 +6568,12 @@ func checkoutConfigHash(fingerprint string, sections []DependencyRevisionConfigS
 	field("domain", checkoutConfigDigestDomain)
 	field("index", fingerprint)
 	field("sections", strconv.Itoa(len(ordered)))
+	if generated != "" {
+		// The path-and-content identity of the gitignored generated configs a
+		// committed build reads from the main checkout. Empty is omitted, so
+		// a project whose configs are all committed keeps its identity.
+		field("generated-configs", generated)
+	}
 	for _, section := range ordered {
 		field("section.name", section.Name)
 		field("section.digest", section.Digest)
