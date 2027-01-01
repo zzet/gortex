@@ -68,6 +68,18 @@ func Interface(x any, first, second int) {
 	x.(putter).Put(first); x.(*sink.Drain).Put(second)
 }
 
+func Separate(x, y any, first, second int) {
+	x.(putter).Put(first); y.(*sink.Drain).Put(second)
+}
+
+func Constant(x putter, y any, first int) {
+	x.Put(first); y.(*sink.Drain).Put(1)
+}
+
+func Same(x, y any, first, second int) {
+	x.(*sink.Sink).Put(first); y.(*sink.Sink).Put(second)
+}
+
 func Field(h hook, first int) {
 	h.Put(first)
 }
@@ -115,6 +127,11 @@ func TestArgumentFollowsLinkedCall(t *testing.T) {
 		"Both#param:second":      "unresolved::*.Put",
 		"Interface#param:first":  "unresolved::*.Put",
 		"Interface#param:second": "unresolved::*.Put",
+		"Separate#param:first":   "unresolved::*.Put",
+		"Separate#param:second":  "unresolved::*.Put",
+		"Constant#param:first":   "unresolved::*.Put",
+		"Same#param:first":       put,
+		"Same#param:second":      put,
 		"Field#param:first":      "unresolved::*.Put",
 		"Expression#param:s":     "unresolved::*.Put",
 		"Expression#param:count": "unresolved::*.Put",
@@ -135,25 +152,31 @@ func TestArgumentFollowsLinkedCall(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, argumentTargets(store))
 
-			// A save keeps the compiler's links, so it has to end up at the same place.
-			moved := strings.Replace(linkedCallsUse, "type putter", "// A line more.\ntype putter", 1)
-			require.NoError(t, os.WriteFile(filepath.Join(repo, "use.go"), []byte(moved), 0o644))
-			_, err = idx.IncrementalReindexPaths(repo, []string{"use.go"})
-			require.NoError(t, err)
-			same := func(saved string) {
+			follows := func(saved string, also ...string) {
 				t.Helper()
 				got := argumentTargets(store)
-				for _, from := range []string{"Outside#param:body", "Own#param:count", "Chain#param:count", "Again#param:count", "Named#param:count", "Both#param:first", "Field#param:first"} {
+				for _, from := range append(also, "Outside#param:body", "Own#param:count", "Chain#param:count", "Again#param:count", "Named#param:count",
+					"Both#param:first", "Both#param:second", "Interface#param:first", "Interface#param:second",
+					"Separate#param:first", "Separate#param:second", "Constant#param:first", "Field#param:first") {
 					require.Equal(t, want[from], got[from], "%s after a save of %s", from, saved)
 				}
 			}
-			same("use.go")
-
+			save := func(file, text string) {
+				t.Helper()
+				require.NoError(t, os.WriteFile(filepath.Join(repo, file), []byte(text), 0o644))
+				_, err := idx.IncrementalReindexPaths(repo, []string{file})
+				require.NoError(t, err)
+			}
 			// The links wait while the file of the methods is replaced.
-			require.NoError(t, os.WriteFile(filepath.Join(repo, "sink/sink.go"), []byte(linkedCallsSink+"\nfunc added() {}\n"), 0o644))
-			_, err = idx.IncrementalReindexPaths(repo, []string{"sink/sink.go"})
-			require.NoError(t, err)
-			same("sink.go")
+			save("sink/sink.go", linkedCallsSink+"\nfunc added() {}\n")
+			follows("sink.go", "Same#param:first", "Same#param:second")
+
+			// A save keeps the compiler's links, so it has to end up at the same place.
+			save("use.go", strings.Replace(linkedCallsUse, "type putter", "// A line more.\ntype putter", 1))
+			follows("use.go")
+
+			save("sink/sink.go", linkedCallsSink)
+			follows("sink.go again")
 		})
 	}
 }

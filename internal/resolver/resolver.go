@@ -5760,7 +5760,11 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 		former := len(graph.FormerTargets(edge)) > 0
 		oldTo, changed := r.resolveEdge(edge, stats)
 		if calls != nil {
-			if open := bindDataflowCalleeEdge(edge, calls); open != "" {
+			open := bindDataflowCalleeEdge(edge, calls)
+			if open == "" && stashed {
+				open = rebindSharedLineArgument(edge, prevTo, calls)
+			}
+			if open != "" {
 				oldTo, changed = open, true
 				stats.Unresolved--
 				stats.Resolved++

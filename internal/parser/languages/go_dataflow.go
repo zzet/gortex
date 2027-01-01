@@ -200,6 +200,47 @@ func (w *goFlowWalker) emitArgOf(source, callee string, position, line int) {
 	w.result.Edges = append(w.result.Edges, edge)
 }
 
+// goMethodCallLines records what the method calls of a file are made on, by line
+// and method.
+type goMethodCallLines map[goMethodCallLine]*goMethodCallReceivers
+
+type goMethodCallLine struct {
+	line   int
+	target string
+}
+
+type goMethodCallReceivers struct {
+	first   string
+	several bool
+}
+
+func (l goMethodCallLines) add(c goDeferredCall, edge *graph.Edge) {
+	receiver, _ := edge.Meta["receiver_type"].(string)
+	if receiver == "" {
+		receiver = "(" + c.receiver + ")" // no type has this spelling
+	}
+	key := goMethodCallLine{line: edge.Line, target: edge.To}
+	if seen := l[key]; seen == nil {
+		l[key] = &goMethodCallReceivers{first: receiver}
+	} else if seen.first != receiver {
+		seen.several = true
+	}
+}
+
+// markArguments marks the arguments whose line has calls of the same method on
+// different receivers (graph.MetaArgSharedLine). The graph keeps such calls of
+// one function as one edge, so this is the last place that can tell.
+func (l goMethodCallLines) markArguments(edges []*graph.Edge) {
+	for _, edge := range edges {
+		if edge.Kind != graph.EdgeArgOf {
+			continue
+		}
+		if calls := l[goMethodCallLine{line: edge.Line, target: edge.To}]; calls != nil && calls.several {
+			edge.Meta[graph.MetaArgSharedLine] = true
+		}
+	}
+}
+
 func (w *goFlowWalker) walk(n *sitter.Node) {
 	if n == nil {
 		return
