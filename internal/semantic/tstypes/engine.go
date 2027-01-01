@@ -379,6 +379,20 @@ func adjacencyOutKinds(spec *LangSpec) []graph.EdgeKind {
 // still read.
 var adjacencyCallKinds = []graph.EdgeKind{graph.EdgeCalls}
 
+// speculativeJavaOverrideCallLines loads only the changed file's callers,
+// through the same separately loaded call kind used by the applier.
+func speculativeJavaOverrideCallLines(g graph.Store, ids []string, filePath string) map[int]bool {
+	lines := make(map[int]bool)
+	for _, edges := range graph.OutEdgesByNodeIDsOfKinds(g, ids, adjacencyCallKinds) {
+		for _, e := range edges {
+			if e.FilePath == filePath && e.Origin == graph.OriginSpeculative && e.Meta["dispatch"] == "override" {
+				lines[e.Line] = true
+			}
+		}
+	}
+	return lines
+}
+
 // edgeKindLoaded reports whether the preload loads kind for a direction
 // whose loaded set is kinds; nil means every kind.
 func edgeKindLoaded(kinds []graph.EdgeKind, kind graph.EdgeKind) bool {

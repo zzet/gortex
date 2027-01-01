@@ -352,14 +352,7 @@ func (p *Provider) ConfirmJavaOverrideCalls(g graph.Store, repoRoot, filePath st
 	if file == nil || file.Language != "java" {
 		return nil
 	}
-	lines := make(map[int]bool)
-	for _, edges := range graph.OutEdgesByNodeIDsOfKinds(g, ids, []graph.EdgeKind{graph.EdgeCalls}) {
-		for _, e := range edges {
-			if e.FilePath == filePath && e.Origin == graph.OriginSpeculative && e.Meta["dispatch"] == "override" {
-				lines[e.Line] = true
-			}
-		}
-	}
+	lines := speculativeJavaOverrideCallLines(g, ids, filePath)
 	if len(lines) == 0 {
 		return nil
 	}

@@ -1258,3 +1258,31 @@ func TestHotCacheDropsAdjacencyMutatedByEarlierPage(t *testing.T) {
 		}
 	}
 }
+
+// The incremental Java confirmation read must neither widen the structural
+// preload nor read call rows from another file's caller.
+func TestJavaOverrideConfirmationReadsOnlyScopedCallerCalls(t *testing.T) {
+	g := graph.New()
+	const file = "Use.java"
+	nodes := []*graph.Node{
+		{ID: "use", Kind: graph.KindMethod, FilePath: file},
+		{ID: "other", Kind: graph.KindMethod, FilePath: "Other.java"},
+		{ID: "target", Kind: graph.KindMethod, FilePath: "Base.java"},
+	}
+	override := map[string]any{"dispatch": "override"}
+	g.AddBatch(nodes, []*graph.Edge{
+		{From: "use", To: "target", Kind: graph.EdgeCalls, FilePath: file, Line: 1, Origin: graph.OriginSpeculative, Meta: override},
+		{From: "use", To: "target", Kind: graph.EdgeCalls, FilePath: file, Line: 2, Origin: graph.OriginASTResolved, Meta: override},
+		{From: "use", To: "target", Kind: graph.EdgeCalls, FilePath: file, Line: 3, Origin: graph.OriginSpeculative},
+		{From: "use", To: "target", Kind: graph.EdgeReferences, FilePath: file, Line: 4, Origin: graph.OriginSpeculative, Meta: override},
+		{From: "other", To: "target", Kind: graph.EdgeCalls, FilePath: "Other.java", Line: 5, Origin: graph.OriginSpeculative, Meta: override},
+	})
+	s := &adjacencyLoadStore{Store: g, kinds: make(map[graph.EdgeKind]int)}
+	lines := speculativeJavaOverrideCallLines(s, []string{"use"}, file)
+	if len(lines) != 1 || !lines[1] {
+		t.Fatalf("expected only speculative override on changed file, got %v", lines)
+	}
+	if s.callQueries != 1 || len(s.callIDs) != 1 || s.callIDs["use"] != 1 || len(s.kinds) != 1 || s.kinds[graph.EdgeCalls] != 3 {
+		t.Fatalf("unexpected read: %d queries, IDs %v, kinds %v", s.callQueries, s.callIDs, s.kinds)
+	}
+}
