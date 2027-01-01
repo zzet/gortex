@@ -18,12 +18,17 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// linksOutOf lists every link that the given files record, whatever its kind.
-func linksOutOf(g graph.Reader, files []string) []string {
+// linksOutOf lists every link that the given files record, whatever its kind, and for those into
+// the saved files also how sure it is and what is noted on it.
+func linksOutOf(g graph.Reader, files, saved []string) []string {
 	var out []string
 	for _, e := range g.AllEdges() {
 		if slices.Contains(files, strings.TrimPrefix(e.FilePath, builderRepoPrefix+"/")) {
-			out = append(out, fmt.Sprintf("%s:%d %s %s -> %s", e.FilePath, e.Line, e.Kind, e.From, e.To))
+			link := fmt.Sprintf("%s:%d %s %s -> %s", e.FilePath, e.Line, e.Kind, e.From, e.To)
+			if file, _, _ := strings.Cut(e.To, "::"); slices.Contains(saved, strings.TrimPrefix(file, builderRepoPrefix+"/")) {
+				link += fmt.Sprintf(" %s %v %s", e.Origin, e.Confidence, slices.Sorted(maps.Keys(e.Meta)))
+			}
+			out = append(out, link)
 		}
 	}
 	slices.Sort(out)
@@ -90,6 +95,13 @@ func TestLinksFollowADefinitionThatGoesAndComesBack(t *testing.T) {
 			{"app/options.py": class, "web/two.py": "from app.options import Options" + use + "\n\ndef b():\n    return 2\n"}}},
 		{"a function", with(files{"web/two.py": "from app.options import rest\n\n\ndef run():\n    return rest(1)\n"}), []files{
 			{"app/options.py": strings.TrimPrefix(class, rest)}, back}},
+		{"a function, by its module", with(files{"web/one.py": "import app.options\n\n\ndef run():\n    return app.options.rest(1)\n"}), []files{
+			{"app/options.py": strings.TrimPrefix(class, rest)}, back}},
+		{"first written after its import, by its module", with(files{"app/options.py": rest, "web/one.py": module, "web/two.py": aliased}), []files{back, gone, back}},
+		{"another name of the module waits too", with(files{"app/options.py": rest, "web/one.py": module + "\n\ndef more():\n    return app.options.missing()\n"}), []files{back, gone, back}},
+		{"through the package by its module, renamed", with(files{"app/__init__.py": "from .options import Options as Opts\n", "web/one.py": "import app\n\n\ndef make():\n    o = app.Opts()\n    return o\n"}), []files{gone, back}},
+		{"a use as a value", with(files{"web/one.py": "from app.options import Options\n\n\ndef make(o):\n    return isinstance(o, Options)\n"}), []files{gone, back, gone, back}},
+		{"an edit in place, then gone", with(nil), []files{{"app/options.py": class + "        # more\n"}, gone, back}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -98,12 +110,17 @@ func TestLinksFollowADefinitionThatGoesAndComesBack(t *testing.T) {
 	}
 	for name, files := range map[string]files{
 		"one class": with(nil), "another class has the method": with(files{"lib/other.py": other}),
+		"by its module":       with(files{"web/one.py": module, "web/two.py": aliased}),
 		"through the package": with(files{"app/__init__.py": "from .options import Options\n", "web/one.py": "from app import Options" + use}),
 	} {
 		t.Run(name+", one file at a time", func(t *testing.T) {
 			t.Parallel()
 			checkLinksAfterSaves(t, files, []map[string]string{gone, back}, func(idx *Indexer, dir string, saved []string) error {
-				return idx.IndexFile(filepath.Join(dir, filepath.FromSlash(saved[0])))
+				file := filepath.Join(dir, filepath.FromSlash(saved[0]))
+				if err := idx.IndexFile(file); err != nil {
+					return err
+				}
+				return idx.IndexFile(file) // and once more without a change
 			})
 		})
 		t.Run(name+", by the watcher", func(t *testing.T) {
@@ -114,6 +131,18 @@ func TestLinksFollowADefinitionThatGoesAndComesBack(t *testing.T) {
 			})
 		})
 	}
+}
+
+// More files use the class than the pass over the files that a change affects takes.
+func TestLinksOfManyFilesFollowAClassThatGoesAndComesBack(t *testing.T) {
+	t.Parallel()
+	const rest = "def rest(x):\n    return x\n"
+	const class = rest + "\n\nclass Options:\n    def insert(self, a):\n        return a\n"
+	files := map[string]string{"app/__init__.py": "", "app/options.py": class}
+	for i := range defaultAffectedByMax + 5 {
+		files[fmt.Sprintf("web/m%d.py", i)] = "from app.options import Options\n\n\ndef make():\n    o = Options()\n    o.insert('a')\n    return o\n"
+	}
+	checkLinksAfterSaves(t, files, []map[string]string{{"app/options.py": rest}, {"app/options.py": class}}, saveInABatch)
 }
 
 // JavaScript and TypeScript files that import the class by its path or by the name of its package,
@@ -167,7 +196,10 @@ func checkLinksAfterSaves(t *testing.T, files map[string]string, steps []map[str
 	}
 	store := builderOpenStore(t, "saves")
 	idx := newIndex(store)
-	var unchanged []string
+	var unchanged, definitions []string
+	for _, step := range steps {
+		definitions = append(definitions, slices.Collect(maps.Keys(step))...)
+	}
 	for name := range files {
 		if !slices.ContainsFunc(steps, func(step map[string]string) bool { _, saved := step[name]; return saved }) {
 			unchanged = append(unchanged, name)
@@ -182,7 +214,7 @@ func checkLinksAfterSaves(t *testing.T, files map[string]string, steps []map[str
 		require.NoError(t, save(idx, dir, slices.Sorted(maps.Keys(step))))
 		clean := graph.New()
 		newIndex(clean)
-		got, want := linksOutOf(store, unchanged), linksOutOf(clean, unchanged)
+		got, want := linksOutOf(store, unchanged, definitions), linksOutOf(clean, unchanged, definitions)
 		for _, link := range got {
 			if !slices.Contains(want, link) {
 				t.Errorf("step %d has    %s", i+1, link)

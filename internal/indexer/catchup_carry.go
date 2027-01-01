@@ -538,6 +538,7 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.deletedNames = from.deletedNames
 	b.deferredResolverFiles = from.deferredResolverFiles
 	b.deferredAffectedFiles = from.deferredAffectedFiles
+	b.openedImports, b.openedImportFiles = from.openedImports, from.openedImportFiles
 	b.deferredAddedDeclarations = from.deferredAddedDeclarations
 	b.npmConsumerFiles = from.npmConsumerFiles
 	b.bindingCallers = from.bindingCallers
@@ -733,6 +734,7 @@ func (work *catchupWork) touchedFiles() []string {
 	files = appendUniqueSorted(files, work.result.DerivedInvalidation.Files...)
 	files = appendUniqueSorted(files, work.batch.npmConsumerFiles...)
 	files = appendUniqueSorted(files, work.batch.bindingCallers...)
+	files = appendUniqueSorted(files, work.batch.openedImportFiles...)
 	files = appendUniqueSorted(files, work.batch.renamedRequireCallers...)
 	return appendUniqueSorted(files, work.batch.deferredAffectedUnion().files...)
 }

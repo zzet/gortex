@@ -386,6 +386,8 @@ type reparsePendingEnrichmentBatch struct {
 	byFile                map[string]bool
 	deferResolverCatchup  bool
 	deferredAffectedFiles map[string]struct{}
+	openedImportFiles     []string
+	openedImports         []string // (definition_importers.go)
 	// deferredAddedDeclarations are what this mutation's saves declared anew,
 	// for the catch-up to look up the references they may take over
 	// (rebindIntroducedNames).

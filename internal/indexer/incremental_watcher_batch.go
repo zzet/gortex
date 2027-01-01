@@ -347,6 +347,10 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 			record(idx.executeAffectedByPlan(affected))
 		})
 	}
+	if batch != nil && len(batch.openedImports) > 0 {
+		opened := batch.openedImports
+		affectedStep(func() { idx.settleOpenedImports(opened) })
+	}
 	if len(added) > 0 {
 		// After the affected set, in a step of its own: the references are
 		// parked and decided again in it, so no reader sees them open.

@@ -5996,6 +5996,7 @@ func (idx *Indexer) indexFile(
 	defer func() { endReplace() }()
 	endFileReplace := func() {}
 	defer func() { endFileReplace() }()
+	var openedImports []string // (definition_importers.go)
 	prepareEviction := func(result *parser.ExtractionResult) error {
 		endReplace()
 		replaced := []string{graphPath}
@@ -6010,7 +6011,7 @@ func (idx *Indexer) indexFile(
 		var npmConsumers, batchRenamed []string
 		var err error
 		if len(legacyIDs) == 0 {
-			legacyCarried, npmConsumers, batchRenamed, err = idx.restubIncomingRefsForReplacement(graphPath, result, !parseSkipped(extractionNodes(result)), &bindingCallers, &sharedNodes, markerBatch)
+			legacyCarried, npmConsumers, batchRenamed, err = idx.restubIncomingRefsForReplacement(graphPath, result, !parseSkipped(extractionNodes(result)), &bindingCallers, &sharedNodes, &openedImports, markerBatch)
 		} else {
 			// Extraction is still unprefixed here. Build only the identity surface
 			// needed by the same incoming frontier used by the structural batch.
@@ -6378,8 +6379,6 @@ func (idx *Indexer) indexFile(
 			}
 		}
 	}
-	idx.noteDefinitionImporters(graphPath, priorNodes, result.Nodes)
-	delete(idx.definitionImporters, graphPath)
 	// Restub from the raw extraction. The later FTS deletion decision
 	// uses the final, prefixed nodes, including any coverage artifacts.
 	if err := prepareEviction(result); err != nil {
@@ -6535,6 +6534,7 @@ func (idx *Indexer) indexFile(
 		// re-runs the candidate cascade on thousands of stdlib/external calls.
 		idx.resolver.SetIncrementalSkip(priorUnresolved)
 		idx.resolver.SetPriorCSharpPartials(priorPartials)
+		priorDeclarations = withOpenedImports(priorDeclarations, openedImports)
 		if priorDeclarations != nil {
 			idx.resolver.SetPriorDeclarations(map[string]resolver.DeclarationSurface{graphPath: priorDeclarations})
 		}
@@ -6618,6 +6618,7 @@ func (idx *Indexer) indexFile(
 			// signature delta so a body-only edit fans out to nothing.
 			affectedStarted := time.Now()
 			markerBatch.recordDropped(idx.reresolveAffectedBy(graphPath, abSnap, result.Nodes))
+			idx.settleOpenedImports(openedImports)
 			markerBatch.recordResolveStats(idx.rebindIntroducedNamesNow(addedKeys, []string{graphPath}, markerBatch))
 			affectedDuration = time.Since(affectedStarted)
 
@@ -6672,7 +6673,7 @@ func (idx *Indexer) indexFile(
 		markerBatch.recordAddedDeclarations(addedKeys)
 		// Nothing has tried the references of this body yet. A body that joins
 		// this catch-up must not take them for ones that had stayed unresolved.
-		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), []string{graphPath}, nil, nil)
+		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), []string{graphPath}, openedImportsOf(graphPath, openedImports), nil)
 		// Stamped in the fact write above when the file has a type tier.
 		if !ledgerStamped && markerBatch.add(graphPath, false) {
 			idx.flushReparsePendingEnrichment(markerBatch)
@@ -7051,12 +7052,12 @@ func (idx *Indexer) reresolveFileScopedRaw(filePath string) error {
 // resolver uses, so this behaves identically on the in-memory and disk
 // stores.
 func (idx *Indexer) restubIncomingRefs(graphPath string) ([]string, error) {
-	_, npmConsumers, _, err := idx.restubIncomingRefsForReplacement(graphPath, nil, true, nil, nil, nil)
+	_, npmConsumers, _, err := idx.restubIncomingRefsForReplacement(graphPath, nil, true, nil, nil, nil, nil)
 	return npmConsumers, err
 }
 
 // jsBindings is false for a skipped parse, which says nothing about exports.
-func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *parser.ExtractionResult, jsBindings bool, bindingCallers *[]string, sharedNodes *[]*graph.Node, markerBatch *reparsePendingEnrichmentBatch) ([]*graph.Edge, []string, []string, error) {
+func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *parser.ExtractionResult, jsBindings bool, bindingCallers *[]string, sharedNodes *[]*graph.Node, openedImports *[]string, markerBatch *reparsePendingEnrichmentBatch) ([]*graph.Edge, []string, []string, error) {
 	nodes := idx.graph.GetFileNodes(graphPath)
 	if len(nodes) == 0 {
 		return nil, nil, nil, nil
@@ -7203,6 +7204,19 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				}
 				continue
 			}
+			if target := pythonImportTarget(e, n); target != "" && e.Kind == graph.EdgeImports && result != nil && e.To == n.ID {
+				if _, survives := survivingIDs[n.ID]; survives {
+					if _, dup := carriedSeen[e]; !dup {
+						carriedSeen[e] = struct{}{}
+						carried = append(carried, e)
+					}
+					continue
+				}
+				graph.StashRestubProvenance(e)
+				e.To = target
+				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: n.ID})
+				continue
+			}
 			if graph.EdgeKeptByOtherFile(e.Kind) {
 				if _, survives := survivingIDs[n.ID]; survives && !typeOwners.movedInFile(e, n) {
 					if _, dup := carriedSeen[e]; !dup {
@@ -7234,6 +7248,9 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				continue
 			}
 			edgeStub, isRenamed := restubStubForEdge(e, n, defaultStub)
+			if target := pythonImportTarget(e, n); target != "" && result != nil {
+				edgeStub = target
+			}
 			if isRenamed {
 				e.To = edgeStub
 				e.CrossRepo = false
@@ -7254,7 +7271,9 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				// rebinds to the same target (idempotent re-parse); a deleted or
 				// moved target leaves the stub honestly unresolved.
 				graph.StashRestubProvenance(e)
-				if !survivingIDs.keeps(n) {
+				if result != nil && pythonImportTellsName(e, n) {
+					graph.MarkRestub(e, "", n.FilePath)
+				} else if !survivingIDs.keeps(n) {
 					marks.Note(e, n)
 					rustMoves.Park(e, n)
 				} else if marks.Shifted(n) {
@@ -7269,6 +7288,13 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			}
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
+	}
+	if openedImports != nil && result != nil {
+		opened, targets := idx.reopenPythonLinks(graphPath, nodes, extractionNodes(result))
+		batch = append(batch, opened...)
+		*openedImports = append(targets, openedPythonImports(batch)...)
+		markerBatch.noteOpenedImports(*openedImports, batch)
+		delete(idx.definitionImporters, graphPath)
 	}
 	markerBatch.recordMethodOwners(batch)
 	markerBatch.recordDropped(idx.applyParkingReindexes(batch))

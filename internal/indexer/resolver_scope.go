@@ -26,9 +26,29 @@ func stagePriorDeclarations(stages []*incrementalBatchStage) map[string]resolver
 		if len(stage.priorNodes) > 0 && csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
 			continue
 		}
-		prior[stage.graphPath] = resolver.DeclarationSurfaceOf(stage.priorNodes)
+		prior[stage.graphPath] = withOpenedImports(resolver.DeclarationSurfaceOf(stage.priorNodes), stage.openedImports)
 	}
 	return prior
+}
+
+// withOpenedImports adds open import targets to the evidence of a file. No file declares such a
+// name, so the incoming leg takes them for names that are gone and looks up what waits there.
+func withOpenedImports(surface resolver.DeclarationSurface, targets []string) resolver.DeclarationSurface {
+	if surface == nil && len(targets) > 0 {
+		surface = make(resolver.DeclarationSurface, len(targets))
+	}
+	for _, target := range targets {
+		surface[target] = ""
+	}
+	return surface
+}
+
+// openedImportsOf is withOpenedImports for a file without other evidence.
+func openedImportsOf(file string, targets []string) map[string]resolver.DeclarationSurface {
+	if len(targets) == 0 {
+		return nil
+	}
+	return map[string]resolver.DeclarationSurface{file: withOpenedImports(nil, targets)}
 }
 
 // recordDeferredResolverEvidence files one structural chunk's pre-eviction
@@ -68,6 +88,11 @@ func (b *reparsePendingEnrichmentBatch) recordDeferredResolverEvidence(
 	}
 	for path, surface := range prior {
 		if _, recorded := b.deferredResolverFiles[path]; recorded {
+			for key := range surface {
+				if strings.HasPrefix(graph.UnresolvedName(key), "extern::") {
+					b.deferredPriorDeclarations[path] = withOpenedImports(b.deferredPriorDeclarations[path], []string{key})
+				}
+			}
 			continue
 		}
 		if _, recorded := b.deferredPriorDeclarations[path]; !recorded {

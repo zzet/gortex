@@ -60,6 +60,7 @@ type incrementalBatchStage struct {
 	keepCargoMember        bool
 	priorRawEdgesCompleted bool
 	edgeRefreshes          []graph.EdgeReindex
+	openedImports          []string // targets to look up besides the names of the file (definition_importers.go)
 	abSnap                 *affectedBySnapshot
 	deletedReuseKeys       map[reuseKey]struct{}
 	importsAdded           bool // read again because it imports an added file (added_importers.go)
@@ -1418,13 +1419,6 @@ func (idx *Indexer) commitIncrementalStages(
 	defer endFiles()
 	if len(structural) > 0 {
 		markerBatch.recordPriorParentBindings(structural, view)
-		for _, stage := range structural {
-			idx.noteDefinitionImporters(stage.graphPath, stage.priorNodes, extractionNodes(stage.result))
-		}
-		// These are read now, with the definitions in place.
-		for _, stage := range structural {
-			delete(idx.definitionImporters, stage.graphPath)
-		}
 		idx.commitStructuralIncrementalBatch(structural, view, markerBatch)
 		if idx.batchRefusal() != nil {
 			return plan
@@ -1913,6 +1907,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.bindingWriteErr = err
 		return
 	}
+	moves = idx.reopenPythonLinksOfStages(stages, moves, markerBatch)
 	var priorPartials []resolver.PriorCSharpPartial
 	for _, stage := range stages {
 		nodes = append(nodes, stage.sharedNodes...)
@@ -2104,6 +2099,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.persistRefFactsForFiles(factFiles)
 		if !idx.deferGlobalPasses.Load() {
 			markerBatch.recordResolveStats(idx.reresolveAffectedByStages(stages))
+			idx.settleOpenedImports(openedPythonImports(moves))
 			added, saved := stageAddedDeclarations(stages)
 			markerBatch.recordResolveStats(idx.rebindIntroducedNamesNow(added, saved, markerBatch))
 		}
@@ -2970,6 +2966,12 @@ func planIncomingRestub(
 						}
 						continue
 					}
+					if target := pythonImportTarget(edge, node); target != "" && stage.result != nil && edge.To == node.ID {
+						graph.StashRestubProvenance(edge)
+						edge.To = target
+						reindexes = append(reindexes, graph.EdgeReindex{Edge: edge, OldTo: node.ID})
+						continue
+					}
 					switch kept := carriedJSImport(frontier, stage.graphPath, node, edge); {
 					case kept == nil:
 					case kept != edge:
@@ -3089,6 +3091,9 @@ func planIncomingRestub(
 					continue
 				}
 				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)
+				if target := pythonImportTarget(edge, node); target != "" && stage.result != nil {
+					edgeStub = target
+				}
 				if isRenamed {
 					edge.To = edgeStub
 					edge.CrossRepo = false
@@ -3104,7 +3109,9 @@ func planIncomingRestub(
 					}
 				} else {
 					graph.StashRestubProvenance(edge)
-					if !frontier.survivingIDs.keeps(node) {
+					if stage.result != nil && pythonImportTellsName(edge, node) {
+						graph.MarkRestub(edge, "", node.FilePath)
+					} else if !frontier.survivingIDs.keeps(node) {
 						marks.Note(edge, node)
 						rustMoves.Park(edge, node)
 					} else if marks.Shifted(node) {
