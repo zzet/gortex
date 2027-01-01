@@ -337,7 +337,9 @@ func TestAGoBindingEditReplacesCompilerLinks(t *testing.T) {
 // compiler confirmed, the links of files that a replace moves between two copies
 // of a module, each holding a nested module of its own. main.go also imports the
 // nested one, whose import stays where it was. The types of in and alias
-// implement an interface of the module that no file of the application names.
+// implement an interface of the module that no file of the application names. The
+// writers in pack come from the standard library, and only their type's name
+// equals the one in zapio.
 func TestAGoBindingEditMovesCallersOfANestedModule(t *testing.T) {
 	builderIsolateGit(t)
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
@@ -349,10 +351,15 @@ func TestAGoBindingEditMovesCallersOfANestedModule(t *testing.T) {
 			"app/go.mod": "module example.test/app\n\ngo 1.23\n\nrequire example.test/lib v0.0.0\n",
 			"app/main.go": "package main\n\nimport (\n\t\"example.test/lib\"\n\t\"example.test/lib/exp/slog\"\n)\n\n" +
 				fmt.Sprintf(use, "main") + "\nfunc log() { slog.New() }\n",
-			"app/other.go":       "package main\n\nimport \"example.test/lib\"\n\n" + fmt.Sprintf(use, "other"),
-			"app/in/in.go":       "package in\n\nimport \"example.test/lib/core\"\n\ntype Head struct{}\n\nfunc (Head) MarshalIt(core.Encoder) error { return nil }\n",
+			"app/other.go": "package main\n\nimport \"example.test/lib\"\n\n" + fmt.Sprintf(use, "other"),
+			"app/in/in.go": "package in\n\nimport \"example.test/lib/core\"\n\ntype Head struct{}\n\nfunc (Head) MarshalIt(core.Encoder) error { return nil }\n" +
+				"\ntype File struct{}\n\nfunc (File) Write([]byte) (int, error) { return 0, nil }\n\nfunc (File) Close() error { return nil }\n" +
+				"\ntype Pipe struct{}\n\nfunc (Pipe) Write([]byte) (int, error) { return 0, nil }\n\nfunc (Pipe) Close() error { return nil }\n",
 			"app/alias/alias.go": "package alias\n\nimport (\n\t\"example.test/app/in\"\n\t\"example.test/lib/core\"\n)\n\ntype Head = in.Head\n\nfunc Use(e core.Encoder) { _ = Head{}.MarshalIt(e) }\n",
 			"app/plain/plain.go": "package plain\n\ntype Job struct{}\n\nfunc (Job) Apply() int { return 1 }\n\nfunc (Job) String() string { return \"\" }\n",
+			"app/pack/pack.go": "package pack\n\nimport (\n\t\"archive/tar\"\n\t\"io\"\n\t\"mime/multipart\"\n\n\t\"example.test/lib\"\n)\n\n" +
+				"func Pack(f io.Writer, v []byte) {\n\tlib.String(\"a\")\n\ttw := tar.NewWriter(f)\n\t_, _ = tw.Write(v)\n\t_ = tw.Close()\n" +
+				"\tform := multipart.NewWriter(f)\n\t_ = form.Close()\n\t_, _ = f.Write(v)\n}\n",
 		}
 		if workspace {
 			files["go.work"] += "\nreplace example.test/lib => ./copies/" + copied + "/lib\n"
@@ -363,6 +370,7 @@ func TestAGoBindingEditMovesCallersOfANestedModule(t *testing.T) {
 			files[dir+"go.mod"] = "module example.test/lib\n\ngo 1.23\n"
 			files[dir+"lib.go"] = "package lib\n\ntype Settings struct{}\n\nfunc (*Settings) Apply() int { return 1 }\n\nfunc Load() *Settings { return &Settings{} }\n\nfunc String(s string) string { return s }\n"
 			files[dir+"core/core.go"] = "package core\n\ntype Encoder interface{ Add(string) }\n\ntype Marshaler interface{ MarshalIt(Encoder) error }\n"
+			files[dir+"zapio/writer.go"] = "package zapio\n\nimport \"example.test/lib\"\n\ntype Writer struct{ Log lib.Settings }\n\nfunc (w *Writer) Write(bs []byte) (n int, err error) { return 0, nil }\n\nfunc (w *Writer) Close() error { return nil }\n"
 			files[dir+"exp/go.mod"] = "module example.test/lib/exp\n\ngo 1.23\n"
 			files[dir+"exp/slog/slog.go"] = "package slog\n\nfunc New() int { return 1 }\n"
 		}

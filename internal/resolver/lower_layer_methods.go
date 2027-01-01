@@ -45,9 +45,10 @@ func (r *Resolver) methodsBelow(name string) []*graph.Node {
 }
 
 // withMethodsBelow adds the layer below's candidates of a name when the pass
-// has read exactly one method that the caller can reach, so that the choice
-// falls as in an index of the whole tree. Every other call keeps its
-// candidates and asks nothing.
+// has read exactly one method that the caller can reach, or one on a type named
+// like the receiver's, which wins among any number of methods. So the choice
+// falls as in an index of the whole tree. Every other call keeps its candidates
+// and asks nothing.
 func (r *Resolver) withMethodsBelow(e *graph.Edge, name string, candidates []*graph.Node) []*graph.Node {
 	if r.lowerLayerMethods == nil {
 		return candidates
@@ -59,7 +60,12 @@ func (r *Resolver) withMethodsBelow(e *graph.Edge, name string, candidates []*gr
 		}
 	}
 	if methods != 1 {
-		return candidates
+		receiver := r.receiverTypeOf(e)
+		if receiver == "" || !slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+			return c.Kind == graph.KindMethod && nodeReceiverType(c) == receiver
+		}) {
+			return candidates
+		}
 	}
 	_, languages := r.resolverNameScopeForEdge(e, r.callerRepoPrefix(e))
 	all := slices.Clone(candidates)

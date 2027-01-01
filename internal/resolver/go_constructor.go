@@ -6,6 +6,15 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+// receiverTypeOf returns the name of the type that a call's receiver has, or ""
+// if it isn't known.
+func (r *Resolver) receiverTypeOf(e *graph.Edge) string {
+	if constructed := r.goConstructedType(e); constructed != "" {
+		return constructed
+	}
+	return edgeReceiverType(e)
+}
+
 // goConstructedType returns the type that the constructor behind a Go call's
 // receiver returns. The extractor can only guess it from the name, and
 // `NewCrossRepo()` may return a *CrossRepoResolver. It returns "" when the
