@@ -6041,6 +6041,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// pass, which needs the whole graph plus InferImplements — the
 		// per-edge resolver can't see that. Leave the edge untouched.
 		return oldTo, false
+	case e.Meta["rust_macro"] == true:
+		// A Rust macro invocation cannot call a same-named function or
+		// method. Calls inside the macro arguments have separate edges.
+		stats.Unresolved++
+		return oldTo, false
 	case strings.HasPrefix(target, graph.RustOpaqueMacroSelectorPrefix):
 		// The macro token scan saw a method, but not a receiver type.
 		// Do not award test credit on the strength of the name alone.

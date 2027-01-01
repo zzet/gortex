@@ -369,6 +369,78 @@ func TestRustModuleImportCustomBinary(t *testing.T) {
 	check()
 }
 
+// Deleting a module causes its importers to be read again. A method on
+// the result of get still needs both re-exports of Arg outside the save.
+func TestRustModuleRestoreKeepsReceiverChain(t *testing.T) {
+	const command = "app/src/command.rs"
+	const caller = "app/src/parse.rs"
+	files := unrelatedRustFiles()
+	files["app/src/lib.rs"] = "mod command; mod parse; mod parser;\n"
+	files[command] = "pub struct Command;\n"
+	files["app/src/parser/mod.rs"] = "mod matcher; mod matches;\npub use self::matcher::Matcher;\npub use self::matches::Arg;\n"
+	files["app/src/parser/matcher.rs"] = `use crate::parser::Arg;
+pub struct Matcher;
+impl Matcher {
+    pub fn get(&self) -> Option<&Arg> { None }
+}
+`
+	files["app/src/parser/matches/mod.rs"] = "mod arg;\npub use self::arg::Arg;\n"
+	files["app/src/parser/matches/arg.rs"] = "pub struct Arg;\nimpl Arg { pub fn values(&self) {} }\n"
+	files[caller] = `use crate::command::Command;
+use crate::parser::Matcher;
+fn parse(_cmd: &Command, matcher: &Matcher) {
+    if let Some(a) = matcher.get() {
+        a.values();
+    }
+}
+`
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	check := func() {
+		t.Helper()
+		var targets []string
+		for _, e := range w.store.GetOutEdges(caller + "::parse") {
+			if e.Kind == graph.EdgeCalls && e.Line == 5 {
+				targets = append(targets, e.To)
+			}
+		}
+		require.Equal(t, []string{"app/src/parser/matches/arg.rs::Arg.values"}, targets)
+	}
+	check()
+	body := files[command]
+	files = w.saveRustSteps(t, files, []map[string]string{{command: ""}}, "together")
+	check()
+	w.saveRustSteps(t, files, []map[string]string{{command: body}}, "together")
+	check()
+	w.startAgain(func() {}, nil)
+	check()
+}
+
+func TestRustMacroDoesNotCallMethodOnRestore(t *testing.T) {
+	const file = "app/src/command.rs"
+	files := unrelatedRustFiles()
+	files["app/src/lib.rs"] = "mod command;\n"
+	files[file] = `struct Error;
+impl Error { fn format(&self) {} }
+fn name() -> String { format!("cmd") }
+`
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	check := func() {
+		t.Helper()
+		var targets []string
+		for _, e := range w.store.GetOutEdges(file + "::name") {
+			if e.Kind == graph.EdgeCalls && e.Meta["rust_macro"] == true {
+				targets = append(targets, e.To)
+			}
+		}
+		require.Equal(t, []string{graph.UnresolvedMarker + "format"}, targets)
+	}
+	check()
+	body := files[file]
+	files = w.saveRustSteps(t, files, []map[string]string{{file: ""}}, "together")
+	w.saveRustSteps(t, files, []map[string]string{{file: body}}, "together")
+	check()
+}
+
 func TestRustModuleImportOnSave(t *testing.T) {
 	const caller = "app/src/lib.rs"
 	files := unrelatedRustFiles()
