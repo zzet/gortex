@@ -33,10 +33,10 @@ var facadeDescriptions = map[string]string{
 	"trace":           "Trace graph/data flow.",
 	"analyze":         "Analyze the code graph.",
 	"ask":             "Ask the research agent.",
-	"change":          "Assess changes.",
+	"change":          "Assess changes. source.scope, options.base_ref.",
 	"edit":            `Guarded edits. batch changes:[{op:"edit_file",path,old_string,new_string}].`,
 	"refactor":        "Semantic refactors.",
-	"review":          "Review code or patches.",
+	"review":          "Review patches. source.scope, options.base_ref.",
 	"publish_review":  "Publish a forge review.",
 	"pr":              "Inspect PRs.",
 	"recall":          "Read notes/memories.",
@@ -190,29 +190,11 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 	case "change":
 		opts = []mcpgo.ToolOption{
 			operation, target,
-			mcpgo.WithObject("source",
-				mcpgo.Description("Diff/working-tree source: scope, file/ranges, changes, steps, workspace_edit."),
-				mcpgo.AdditionalProperties(true),
-			),
-			mcpgo.WithObject("options",
-				mcpgo.Description("detect: base_ref (compare scope)."),
-				mcpgo.AdditionalProperties(true),
-			),
-			output,
+			freeObject("source", "Diff, working tree, ranges, symbols, or other change source."),
+			options, output,
 		}
 	case "review":
-		opts = []mcpgo.ToolOption{
-			operation,
-			mcpgo.WithObject("source",
-				mcpgo.Description("Diff/working-tree source: scope, base/head, diff, symbols."),
-				mcpgo.AdditionalProperties(true),
-			),
-			mcpgo.WithObject("options",
-				mcpgo.Description("base_ref (compare scope), paths, context_lines, cursor."),
-				mcpgo.AdditionalProperties(true),
-			),
-			output,
-		}
+		opts = []mcpgo.ToolOption{operation, freeObject("source", "Diff, working tree, ranges, symbols, or review source."), options, output}
 	case "edit":
 		opts = []mcpgo.ToolOption{
 			operation, target, mcpgo.WithString("match"), mcpgo.WithString("replacement"),
