@@ -754,10 +754,10 @@ func freshnessWaitRetryable(err error) bool {
 // caller gets when the bound expired. It names the deadline, because the one
 // thing the caller must decide is whether to extend it.
 func freshnessDeadlineRefusal(deadline time.Time, waited time.Duration) error {
-	return graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
+	return &freshnessRefusalError{reason: freshReasonDeadlineExceeded, waitDeadline: deadline, waited: waited, err: graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
 		"the selected checkout view did not reach the current working copy before wait_deadline %s "+
 			"(waited %dms); require_exact refused the stale route and no fallback was served",
-		deadline.UTC().Format(time.RFC3339), waited.Milliseconds()))
+		deadline.UTC().Format(time.RFC3339), waited.Milliseconds()))}
 }
 
 // freshnessExactRefusal is the typed refusal for every OTHER way a
@@ -788,7 +788,7 @@ func freshnessExactRefusal(reason string, waited time.Duration) error {
 		reason = freshReasonRouteWithdrawn
 	}
 	if reason == freshReasonCommittedBaseAdvance {
-		return graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
+		return &freshnessRefusalError{reason: reason, waited: waited, err: graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
 			"the selected graph cannot certify this read from its committed base (fresh_reason %q); "+
 				"a later wait_deadline cannot help. "+
 				"On a watched primary or dedicated checkout, remove require_exact and keep require_fresh and wait_deadline: "+
@@ -796,13 +796,58 @@ func freshnessExactRefusal(reason string, waited time.Duration) error {
 				"For a ref or commit view, or to read the indexed graph as it is, remove require_fresh and wait_deadline "+
 				"(view.kind:base with a graph_id selects a dedicated graph). "+
 				"For strict relations use a watched dedicated checkout's CWD or base, or an automatic checkout; no fallback was served",
-			reason))
+			reason))}
 	}
-	return graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
+	return &freshnessRefusalError{reason: reason, waited: waited, err: graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
 		"the selected checkout view is not current (fresh_reason %q after %dms); "+
 			"require_fresh asked for the working copy and require_exact refused the stale route, "+
 			"so no fallback was served",
-		reason, waited.Milliseconds()))
+		reason, waited.Milliseconds()))}
+}
+
+// freshnessRefusalError carries the fresh_reason of a strict
+// require_exact + require_fresh refusal beside its view error, so the
+// result builder can attach additive freshness evidence for the two
+// outcomes a `--require-fresh` CLI maps to exit 4. The wrapped view error
+// is untouched: same public code, same message, same unwrap chain.
+type freshnessRefusalError struct {
+	reason       string
+	waitDeadline time.Time
+	waited       time.Duration
+	err          error
+}
+
+func (e *freshnessRefusalError) Error() string { return e.err.Error() }
+func (e *freshnessRefusalError) Unwrap() error { return e.err }
+
+// freshnessRefusalResult renders a strict refusal as a tool result with
+// its public text unchanged — first content block, error code prefix and
+// all. The deadline-exceeded and publication-failed outcomes additionally
+// carry additive _meta.freshness evidence (graph_freshness, fresh_reason,
+// and the wait's own deadline/elapsed when known) so a client on a
+// transport that preserves _meta can classify on fields instead of
+// prose; every other error keeps exactly the plain result it had.
+func freshnessRefusalResult(err error) *mcp.CallToolResult {
+	res := mcp.NewToolResultError(err.Error())
+	var refusal *freshnessRefusalError
+	if !errors.As(err, &refusal) {
+		return res
+	}
+	fields := map[string]any{"waited_ms": refusal.waited.Milliseconds()}
+	switch refusal.reason {
+	case freshReasonDeadlineExceeded:
+		fields["graph_freshness"] = "pending"
+		fields["fresh_reason"] = refusal.reason
+		if !refusal.waitDeadline.IsZero() {
+			fields["wait_deadline"] = refusal.waitDeadline.UTC().Format(time.RFC3339)
+		}
+	case freshReasonPublicationFailed:
+		fields["graph_freshness"] = "failed"
+		fields["fresh_reason"] = refusal.reason
+	default:
+		return res
+	}
+	return mergeFreshnessResultMeta(res, fields)
 }
 
 // exactnessWithdrawnRefusal is the typed refusal for the third way a

@@ -179,13 +179,37 @@ func extractToolResult(resp []byte) (json.RawMessage, error) {
 			Text string `json:"text"`
 		} `json:"content"`
 		IsError bool `json:"isError"`
+		// The ModeMCP reply is the MCP server's HandleMessage frame
+		// marshalled verbatim, so an additive _meta.freshness block on an
+		// error result survives to here (other transports may drop it;
+		// absence is the ordinary plain-error path below).
+		Meta *struct {
+			Freshness *struct {
+				GraphFreshness string `json:"graph_freshness"`
+				FreshReason    string `json:"fresh_reason"`
+				WaitDeadline   string `json:"wait_deadline"`
+				WaitedMs       *int64 `json:"waited_ms"`
+			} `json:"freshness"`
+		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(rpc.Result, &res); err != nil || len(res.Content) == 0 {
 		return rpc.Result, nil
 	}
 	payload := json.RawMessage(res.Content[0].Text)
 	if res.IsError {
-		return nil, errors.New(toolErrorText(res.Content[0].Text))
+		text := toolErrorText(res.Content[0].Text)
+		if res.Meta != nil && res.Meta.Freshness != nil &&
+			(res.Meta.Freshness.GraphFreshness != "" || res.Meta.Freshness.FreshReason != "") {
+			f := res.Meta.Freshness
+			return nil, &strictFreshnessError{
+				msg:            text,
+				graphFreshness: f.GraphFreshness,
+				freshReason:    f.FreshReason,
+				waitDeadline:   f.WaitDeadline,
+				waitedMs:       f.WaitedMs,
+			}
+		}
+		return nil, errors.New(text)
 	}
 	return payload, nil
 }
