@@ -517,6 +517,10 @@ type Resolver struct {
 	// or while the guard checks one batch of calls.
 	cppIncludeMemo sync.Map // file path -> cppIncludeSet
 	cppFileMemo    sync.Map // file path -> bool
+	// foreignFolders holds the folders of other repositories that imports of
+	// this pass can mean (loadForeignFolders). Nil while dirIndex lists every
+	// repository.
+	foreignFolders *foreignFolders
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
@@ -3681,6 +3685,7 @@ func (r *Resolver) buildDirIndexes() {
 func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
+	r.foreignFolders = nil
 	r.pythonInitMemo = nil
 	r.luaByBase = nil
 	r.buildPendingDirIndex = nil
@@ -6712,6 +6717,11 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 				}
 			}
 		}
+		if !sameRepoFound && r.foreignFolders != nil {
+			for _, file := range r.loadForeignFolders(bareMod, callerRepo, goImport) {
+				consider(file)
+			}
+		}
 	} else {
 		for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 			dir := filePathDir(file.FilePath)
@@ -6760,7 +6770,7 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if goImport != nil {
 		// The module path finds a package the folder name cannot: one in the
 		// root folder, or in a repository tracked under another name.
-		if file, ok := goImport.file(r.dirIndex, callerWorkspace, r.crossWorkspaceLookup); ok {
+		if file, ok := goImport.file(r.folderFiles, callerWorkspace, r.crossWorkspaceLookup); ok {
 			crossRepoFile, crossRepoFound = file, true
 		}
 	}

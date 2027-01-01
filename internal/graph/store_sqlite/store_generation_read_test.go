@@ -2359,6 +2359,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.FileMtimeReplacer)(nil), skip: skipSidecar},
 		{iface: (*graph.FileMtimeWriter)(nil), skip: skipSidecar},
 		{iface: (*graph.FileNodeIdentitySequencer)(nil), probe: "NodesInScopeSeq"},
+		{iface: (*graph.FolderFileIdentitySequencer)(nil), probe: "NodesInScopeSeq"},
 		{iface: (*graph.FileReceiptPager)(nil), skip: skipSidecar},
 		{iface: (*graph.FileSubGraphCountReader)(nil), probe: "GetFileSubGraphCounts"},
 		{iface: (*graph.FileSubGraphReader)(nil), probe: "GetFileSubGraph"},
