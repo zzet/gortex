@@ -1348,7 +1348,7 @@ func (b *SparseGenerationBuilder) runPass(
 	}
 	methodsBelow := layerMethodLookupBelow(ctx, req, plan)
 	if methodsBelow != nil {
-		idx.resolver.SetLowerLayerMethodLookup(methodsBelow.find)
+		idx.resolver.SetLowerLayerMethodLookup(methodsBelow.declared, methodsBelow.read)
 	}
 	if b.Embedder != nil {
 		idx.SetEmbedder(b.Embedder)

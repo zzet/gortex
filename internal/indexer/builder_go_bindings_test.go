@@ -361,6 +361,12 @@ func TestAGoBindingEditMovesCallersOfANestedModule(t *testing.T) {
 				"func Pack(f io.Writer, v []byte) {\n\tlib.String(\"a\")\n\ttw := tar.NewWriter(f)\n\t_, _ = tw.Write(v)\n\t_ = tw.Close()\n" +
 				"\tform := multipart.NewWriter(f)\n\t_ = form.Close()\n\t_, _ = f.Write(v)\n}\n",
 		}
+		// More methods of these names than a layer reads in full, ahead of zapio's.
+		crowd := "package aaa\n"
+		for i := range 260 {
+			crowd += fmt.Sprintf("\ntype T%[1]d struct{}\n\nfunc (T%[1]d) Write([]byte) (int, error) { return 0, nil }\n\nfunc (T%[1]d) Close() error { return nil }\n", i)
+		}
+		files["app/aaa/crowd.go"] = crowd
 		if workspace {
 			files["go.work"] += "\nreplace example.test/lib => ./copies/" + copied + "/lib\n"
 		} else {
