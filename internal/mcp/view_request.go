@@ -2800,6 +2800,46 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
 	applyProvenFreshness(res, fields)
+	// Handler-stage tier evidence merged into _meta during the read (a
+	// pending/unknown consumer proof, in any wire format) is later than
+	// the selection-time route outcome in fields. Preserve the real tier,
+	// reason and duration instead of letting the selection values
+	// (fresh:true, or committed_base_advance_unimplemented with the
+	// selection wait) overwrite them.
+	if res != nil && res.Meta != nil {
+		if prior, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {
+			// Only actual tier verdicts (complete:false) are preserved:
+			// a source-only file/text rider reporting a pending graph
+			// must not be treated as relations-tier evidence.
+			priorVerdict := false
+			if complete, ok := prior["complete"].(bool); ok && !complete {
+				priorVerdict = true
+			}
+			if state, _ := prior["graph_freshness"].(string); priorVerdict && state != "" && state != "fresh" {
+				fields["graph_freshness"] = state
+				if fresh, hasFresh := fields["fresh"].(bool); hasFresh {
+					fields["fresh"] = false
+					// A proof carrying its own reason wins; bare tier
+					// evidence only replaces a fresh claim, never a
+					// specific non-fresh outcome reason.
+					if reason, _ := prior["fresh_reason"].(string); reason != "" {
+						fields["fresh_reason"] = reason
+					} else if fresh {
+						fields["fresh_reason"] = "graph_" + state
+					}
+				}
+				if waited, ok := prior["waited_ms"]; ok {
+					fields["waited_ms"] = waited
+				}
+				if count, ok := prior["pending_file_count"]; ok {
+					fields["pending_file_count"] = count
+				}
+				if files, ok := prior["pending_files"]; ok {
+					fields["pending_files"] = files
+				}
+			}
+		}
+	}
 	res = mergeFreshnessResultMeta(res, fields)
 	if res != nil && res.Meta != nil {
 		if combined, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {
@@ -2836,6 +2876,13 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 		}
 		for name, value := range fields {
 			rider[name] = value
+		}
+		// The body's top-level complete is the sibling this rider must be
+		// reconciled against; the body is already parsed here.
+		if complete, ok := asObj["complete"].(bool); ok && !complete {
+			if fresh, ok := rider["fresh"].(bool); ok && fresh {
+				rider["complete"] = false
+			}
 		}
 		reconcileFreshnessConsistency(rider)
 		res = syncReconciledFreshnessMeta(res, rider)
