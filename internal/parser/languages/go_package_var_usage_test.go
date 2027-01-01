@@ -97,3 +97,61 @@ func TestGoPackageVarInitializerUsage(t *testing.T) {
 		assert.Equal(t, "pkg/foo.go", from, "%s is attributed to the file", name)
 	}
 }
+
+// A function declared on the same line as a package-level initializer covers
+// that line, so a line range attributes the initializer to the function. The
+// initializer's own syntax span does not.
+func TestGoPackageVarSameLineDeclarationOrder(t *testing.T) {
+	const src = `package fn
+
+func target() int { return 1 }
+
+var x = target(); func anotherFunction() {}
+var y = target()
+
+func firstDeclaration() {}; var z = target()
+`
+	fix := runGoExtract(t, src)
+	file := "pkg/foo.go"
+
+	fromOf := func(kind graph.EdgeKind, name string, line int) []string {
+		t.Helper()
+		var from []string
+		for _, e := range fix.edgesByKind[kind] {
+			if e.To == "unresolved::"+name && e.Line == line {
+				from = append(from, e.From)
+			}
+		}
+		return from
+	}
+
+	assert.Equal(t, []string{file}, fromOf(graph.EdgeCalls, "target", 5),
+		"var before the function on the same line belongs to the file")
+	assert.Equal(t, []string{file}, fromOf(graph.EdgeCalls, "target", 6),
+		"an initializer on its own line belongs to the file")
+	assert.Equal(t, []string{file}, fromOf(graph.EdgeCalls, "target", 8),
+		"var after the function on the same line belongs to the file")
+	assert.NotContains(t, fromOf(graph.EdgeCalls, "target", 5), file+"::anotherFunction")
+	assert.NotContains(t, fromOf(graph.EdgeCalls, "target", 8), file+"::firstDeclaration")
+
+	const values = `package fn
+
+func value() int { return 1 }
+
+var held = value; func later() {}
+func earlier() {}; var also = value
+`
+	held := runGoExtract(t, values)
+	var owners []string
+	for _, e := range held.edgesByKind[graph.EdgeReads] {
+		if e.To == "unresolved::value" {
+			owners = append(owners, e.From)
+		}
+	}
+	assert.Equal(t, []string{file, file}, owners,
+		"both declaration orders attribute the function value to the file")
+	for _, n := range held.nodesByKind[graph.KindFunction] {
+		assert.NotContains(t, n.Meta, "go_decl_start_byte")
+		assert.NotContains(t, n.Meta, "go_decl_end_byte")
+	}
+}

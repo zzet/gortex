@@ -234,6 +234,7 @@ type goDeferredCall struct {
 	method     string // selector call method name
 	receiver   string // selector call receiver text
 	line       int    // 1-based line of call_expression
+	at         uint32 // start byte of the call, for syntax-scope ownership
 	isSelector bool
 	// genericInst marks a call whose callee spelled explicit type
 	// arguments. Go writes those exactly like indexing a func-valued
@@ -367,12 +368,14 @@ type goDeferredValueSel struct {
 	field    string
 	receiver string
 	line     int
+	at       uint32 // start byte of the value, for syntax-scope ownership
 	kind     graph.EdgeKind
 }
 
 type goDeferredValueIdent struct {
 	name string
 	line int
+	at   uint32 // start byte of the identifier, for syntax-scope ownership
 }
 
 func (e *GoExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
@@ -503,6 +506,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			dc := goDeferredCall{
 				callName:    callName,
 				line:        expr.StartLine + 1,
+				at:          expr.Node.StartByte(),
 				spawn:       isGoroutineSpawn(expr.Node),
 				returnUsage: classifyReturnUsage(expr.Node, src, goReturnUsageSpec),
 				callNode:    expr.Node,
@@ -522,6 +526,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			calls = append(calls, goDeferredCall{
 				callName:    m.Captures["callg.name"].Text,
 				line:        expr.StartLine + 1,
+				at:          expr.Node.StartByte(),
 				spawn:       isGoroutineSpawn(expr.Node),
 				returnUsage: classifyReturnUsage(expr.Node, src, goReturnUsageSpec),
 				callNode:    expr.Node,
@@ -534,6 +539,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				method:      m.Captures["callmg.method"].Text,
 				receiver:    m.Captures["callmg.receiver"].Text,
 				line:        expr.StartLine + 1,
+				at:          expr.Node.StartByte(),
 				isSelector:  true,
 				spawn:       isGoroutineSpawn(expr.Node),
 				returnUsage: classifyReturnUsage(expr.Node, src, goReturnUsageSpec),
@@ -549,6 +555,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				method:      method,
 				receiver:    receiver,
 				line:        expr.StartLine + 1,
+				at:          expr.Node.StartByte(),
 				isSelector:  true,
 				spawn:       isGoroutineSpawn(expr.Node),
 				returnUsage: classifyReturnUsage(expr.Node, src, goReturnUsageSpec),
@@ -800,6 +807,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["selarg.field"].Text,
 				receiver: m.Captures["selarg.receiver"].Text,
 				line:     list.StartLine + 1,
+				at:       list.Node.StartByte(),
 				kind:     graph.EdgeReads,
 			})
 
@@ -808,6 +816,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			valueIdents = append(valueIdents, goDeferredValueIdent{
 				name: m.Captures["identarg.name"].Text,
 				line: list.StartLine + 1,
+				at:   list.Node.StartByte(),
 			})
 
 		case m.Captures["fieldval.elem"] != nil:
@@ -815,6 +824,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			fieldValIdents = append(fieldValIdents, goDeferredValueIdent{
 				name: m.Captures["fieldval.value"].Text,
 				line: elem.StartLine + 1,
+				at:   elem.Node.StartByte(),
 			})
 
 		case m.Captures["fieldstr.elem"] != nil:
@@ -838,6 +848,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["assign.field"].Text,
 				receiver: m.Captures["assign.receiver"].Text,
 				line:     def.StartLine + 1,
+				at:       def.Node.StartByte(),
 				kind:     graph.EdgeWrites,
 			})
 
@@ -847,6 +858,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["incsel.field"].Text,
 				receiver: m.Captures["incsel.receiver"].Text,
 				line:     def.StartLine + 1,
+				at:       def.Node.StartByte(),
 				kind:     graph.EdgeWrites,
 			})
 
@@ -856,6 +868,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["decsel.field"].Text,
 				receiver: m.Captures["decsel.receiver"].Text,
 				line:     def.StartLine + 1,
+				at:       def.Node.StartByte(),
 				kind:     graph.EdgeWrites,
 			})
 
@@ -865,6 +878,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["fieldsel.method"].Text,
 				receiver: m.Captures["fieldsel.receiver"].Text,
 				line:     elem.StartLine + 1,
+				at:       elem.Node.StartByte(),
 				kind:     graph.EdgeReads,
 			})
 
@@ -874,6 +888,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["retsel.field"].Text,
 				receiver: m.Captures["retsel.receiver"].Text,
 				line:     list.StartLine + 1,
+				at:       list.Node.StartByte(),
 				kind:     graph.EdgeReads,
 			})
 
@@ -882,13 +897,14 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			valueIdents = append(valueIdents, goDeferredValueIdent{
 				name: m.Captures["retident.name"].Text,
 				line: list.StartLine + 1,
+				at:   list.Node.StartByte(),
 			})
 		}
 	})
 
 	// All function/method nodes have been emitted; now map call sites to
 	// their enclosing definition.
-	funcRanges := buildFuncRanges(result)
+	funcRanges := buildGoFuncRanges(result)
 
 	// lookupRecvType resolves a receiver-expression name first against
 	// the enclosing function's parameter scope, then the file-wide tenv.
@@ -953,7 +969,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// --- Calls ---
 	methodCalls := make(goMethodCallLines)
 	for _, c := range calls {
-		callerID := findEnclosingFunc(funcRanges, c.line)
+		callerID := goOwnerAt(funcRanges, c.at, c.line)
 		if callerID == "" {
 			// A call in a package-level var initializer has no enclosing
 			// function. Attribute it to the file so dead_code sees the usage.
@@ -1234,7 +1250,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// --- Function/method values passed as arguments ---
 	// Selector expression in arg position: h.handleHealth
 	for _, v := range valueSels {
-		callerID := findEnclosingFunc(funcRanges, v.line)
+		callerID := goOwnerAt(funcRanges, v.at, v.line)
 		if callerID == "" {
 			callerID = filePath
 		}
@@ -1256,7 +1272,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		if isGoBuiltinOrKeyword(v.name) {
 			continue
 		}
-		callerID := findEnclosingFunc(funcRanges, v.line)
+		callerID := goOwnerAt(funcRanges, v.at, v.line)
 		if callerID == "" {
 			callerID = filePath
 		}
@@ -1271,7 +1287,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		if isGoBuiltinOrKeyword(v.name) {
 			continue
 		}
-		callerID := findEnclosingFunc(funcRanges, v.line)
+		callerID := goOwnerAt(funcRanges, v.at, v.line)
 		if callerID == "" {
 			callerID = filePath
 		}
@@ -1283,7 +1299,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 	// Selector as struct field value: {Handler: h.handleHealth}
 	for _, v := range fieldValSels {
-		callerID := findEnclosingFunc(funcRanges, v.line)
+		callerID := goOwnerAt(funcRanges, v.at, v.line)
 		if callerID == "" {
 			callerID = filePath
 		}
@@ -1326,7 +1342,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// node when we know the receiver's type, otherwise the edge stays
 	// unresolved::*.field for downstream cleanup.
 	for _, v := range writes {
-		callerID := findEnclosingFunc(funcRanges, v.line)
+		callerID := goOwnerAt(funcRanges, v.at, v.line)
 		if callerID == "" {
 			callerID = filePath
 		}
@@ -1453,6 +1469,8 @@ func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string
 		node.Meta["doc"] = doc
 	}
 	node.Meta["visibility"] = VisibilityByCase(name)
+	node.Meta[goDeclStartByte] = def.Node.StartByte()
+	node.Meta[goDeclEndByte] = def.Node.EndByte()
 	var bodyPlan *goBodyCapturePlan
 	if body := goFuncBody(def.Node); body != nil {
 		bodyPlan = collectGoBodyCapturePlan(node, body, src)
@@ -1571,6 +1589,8 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 		node.Meta["doc"] = doc
 	}
 	node.Meta["visibility"] = VisibilityByCase(name)
+	node.Meta[goDeclStartByte] = def.Node.StartByte()
+	node.Meta[goDeclEndByte] = def.Node.EndByte()
 	var bodyPlan *goBodyCapturePlan
 	if body := goFuncBody(def.Node); body != nil {
 		bodyPlan = collectGoBodyCapturePlan(node, body, src)
@@ -2785,6 +2805,11 @@ type funcRange struct {
 	id        string
 	startLine int
 	endLine   int
+	// startByte and endByte are the declaration's syntax span. A line range
+	// cannot tell a package-level initializer from a function declared on the
+	// same line; the byte span can.
+	startByte uint32
+	endByte   uint32
 }
 
 // metaDeclarationLine and metaDeclarationEndLine hold the 1-based lines of the
@@ -2796,6 +2821,11 @@ const (
 	metaDeclarationLine    = "declaration_line"
 	metaDeclarationEndLine = "declaration_end_line"
 	metaOverloadRanges     = "overload_ranges"
+	// goDeclStartByte and goDeclEndByte carry a Go declaration's byte span
+	// from emission until buildGoFuncRanges copies it onto the func range.
+	// They are removed there and never persisted.
+	goDeclStartByte = "go_decl_start_byte"
+	goDeclEndByte   = "go_decl_end_byte"
 )
 
 func buildFuncRanges(result *parser.ExtractionResult) []funcRange {
@@ -2818,6 +2848,68 @@ func buildFuncRanges(result *parser.ExtractionResult) []funcRange {
 		}
 	}
 	return ranges
+}
+
+// buildGoFuncRanges is buildFuncRanges plus each Go function and method's
+// declaration byte span. The span is not stored on the node: it exists only
+// so a use can be attributed by syntax scope during this extraction.
+func buildGoFuncRanges(result *parser.ExtractionResult) []funcRange {
+	ranges := buildFuncRanges(result)
+	byID := make(map[string]*graph.Node, len(result.Nodes))
+	for _, n := range result.Nodes {
+		byID[n.ID] = n
+	}
+	for i := range ranges {
+		n := byID[ranges[i].id]
+		if n == nil || n.Meta == nil {
+			continue
+		}
+		start, startOK := n.Meta[goDeclStartByte].(uint32)
+		end, endOK := n.Meta[goDeclEndByte].(uint32)
+		if !startOK || !endOK {
+			continue
+		}
+		ranges[i].startByte = start
+		ranges[i].endByte = end
+		delete(n.Meta, goDeclStartByte)
+		delete(n.Meta, goDeclEndByte)
+	}
+	return ranges
+}
+
+// goOwnerAt reports the function or method whose syntax span contains at.
+// When any declaration recorded a byte span and at > 0, no containing span
+// means the use is outside every function/method (e.g., a package-level var
+// initializer sharing a line with a function), so return "" instead of falling
+// back to the line range. When several spans contain the byte, the innermost wins.
+func goOwnerAt(ranges []funcRange, at uint32, line int) string {
+	if at == 0 {
+		return findEnclosingFunc(ranges, line)
+	}
+	hasSpans := false
+	bestID := ""
+	bestSpan := uint32(^uint32(0))
+	for _, r := range ranges {
+		if r.endByte <= r.startByte {
+			continue
+		}
+		hasSpans = true
+		if at < r.startByte || at >= r.endByte {
+			continue
+		}
+		span := r.endByte - r.startByte
+		if bestID == "" || span < bestSpan || (span == bestSpan && r.id < bestID) {
+			bestID = r.id
+			bestSpan = span
+		}
+	}
+	if bestID != "" {
+		return bestID
+	}
+	if hasSpans {
+		return ""
+	}
+	return findEnclosingFunc(ranges, line)
 }
 
 // goPackageLevelVarLine reports whether 1-based line falls inside a
@@ -2859,6 +2951,7 @@ func collectGoPackageVarValueIdents(root *sitter.Node, src []byte) []goDeferredV
 			out = append(out, goDeferredValueIdent{
 				name: n.Content(src),
 				line: int(n.StartPoint().Row) + 1,
+				at:   n.StartByte(),
 			})
 		case "composite_literal":
 			if body := n.ChildByFieldName("body"); body != nil {

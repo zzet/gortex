@@ -424,6 +424,9 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"go": 13})); !reflect.DeepEqual(got, []string{"go"}) {
 			t.Errorf("stored doubled method receivers must restage only Go: %v", got)
 		}
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"go": 25})); !reflect.DeepEqual(got, []string{"go"}) {
+			t.Errorf("a store extracted before syntax-scope ownership must restage only Go: %v", got)
+		}
 		if got, want := merkleSaltFor("model.go"), policySalt+"|go@"+strconv.Itoa(extractorVersions["go"]); got != want {
 			t.Errorf("Go extractor salt = %q, want %q", got, want)
 		}
