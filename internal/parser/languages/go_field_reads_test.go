@@ -105,3 +105,49 @@ func TestGoFieldReadOfParameterNamedLikeAPackage(t *testing.T) {
 		return e.Kind == graph.EdgeReads && e.To == "unresolved::*.Size" && e.Meta["receiver_type"] == "Box"
 	}))
 }
+
+// A local hides an import of its name, from its declaration to the end of its
+// scope. Before, after and outside of it the name is the package.
+func TestGoFieldReadOfLocalNamedLikeAPackage(t *testing.T) {
+	for body, want := range map[string][]string{
+		"_ = http.Pkg == need; http := b; _ = http.Size > 0":                                {"reads Size"},
+		"http := b; _ = http.Size > 0; _ = http.Name == yaml.Pkg":                           {"reads Name", "reads Size"},
+		"http := &Box{}; _ = http.Size > 0":                                                 {"reads Size Box"},
+		"var http *Box; _ = http.Size > 0":                                                  {"reads Size Box"},
+		"var http = b; _ = http.Size > 0":                                                   {"reads Size"},
+		"var (\n\t\thttp = http.Pkg\n\t\tn = http.Size + 1\n\t)\n\t_ = n":                   {"reads Size"},
+		"const http = 1; _ = http.Size > 0":                                                 {"reads Size"},
+		"need, http := 1, b; _ = http.Size > need":                                          {"reads Size"},
+		"yaml := b; _ = yaml.Size > 0":                                                      {"reads Size"},
+		"http := http.Pkg; _ = http":                                                        nil,
+		"{ http := b; _ = http.Size > 0 }; _ = http.Pkg == need":                            {"reads Size"},
+		"if http := b; http.Size > 0 { _ = http.Name } else { _ = http.In }; x := http.Pkg": {"reads In", "reads Name", "reads Size"},
+		"for http := b; http.Size > 0; http.Name++ {}; x := http.Pkg":                       {"reads Size", "writes Name"},
+		"for _, http := range http.Pkg { _ = http.Size > 0 }; x := http.Pkg":                {"reads Size"},
+		"switch http := b; http.Size { case http.In: }; x := http.Pkg":                      {"reads In", "reads Size"},
+		"switch need { case 1: http := b; _ = http.Size > 0; case 2: _ = http.Pkg > 0 }":    {"reads Size"},
+		"switch http := http.Pkg.(type) { case *Box: _ = http.Size > 0 }; x := http.Pkg":    {"reads Size"},
+		"select { case http := <-ch: _ = http.Size > 0; default: _ = http.Pkg > 0 }":        {"reads Size"},
+		"f := func(http *Box) bool { return http.Size > 0 }; x := http.Pkg":                 {"reads Size"},
+		"f := func() (http *Box) { _ = http.Size > 0; return }; x := http.Pkg":              {"reads Size"},
+		"http := b; f := func() bool { return http.Size > 0 }":                              {"reads Size"},
+		"f := func() { http := b; _ = http.Size > 0 }; x := http.Pkg":                       {"reads Size"},
+	} {
+		t.Run(body, func(t *testing.T) { require.Equal(t, want, goFieldEdges(t, body)) })
+	}
+}
+
+// A named result hides an import of its name as well.
+func TestGoFieldReadOfResultNamedLikeAPackage(t *testing.T) {
+	src := "package p\n\nimport \"net/http\"\n\nfunc use() (http *Box) { _ = http.Size > 0; return }\n\n" +
+		"func (b *Box) own() (n int, http *Box) { _ = http.Size > 0; return }\n\nfunc pkg() bool { return http.Size > 0 }\n"
+	result, err := NewGoExtractor().Extract("p.go", []byte(src))
+	require.NoError(t, err)
+	var from []string
+	for _, e := range result.Edges {
+		if e.Kind == graph.EdgeReads && e.To == "unresolved::*.Size" {
+			from = append(from, e.From)
+		}
+	}
+	require.ElementsMatch(t, []string{"p.go::use", "p.go::Box.own"}, from)
+}

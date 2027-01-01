@@ -221,6 +221,34 @@ const qGoAll = `
       (selector_expression
         field: (field_identifier) @target.field)))
 
+  ; The names that no other pattern binds: they hide an import of that name
+  ; from the end of @bind.def on. var.def, const.def and svar.def do as well.
+  (var_spec_list
+    (var_spec
+      name: (identifier) @bind.name) @bind.def)
+
+  (range_clause
+    left: (expression_list (identifier) @bind.name)) @bind.def
+
+  (receive_statement
+    left: (expression_list (identifier) @bind.name)) @bind.def
+
+  (type_switch_statement
+    alias: (expression_list (identifier) @bind.name)
+    value: (_) @bind.def)
+
+  (func_literal
+    (parameter_list
+      (_ name: (identifier) @bind.name)) @bind.def)
+
+  (function_declaration
+    result: (parameter_list
+      (_ name: (identifier) @bind.name)) @bind.def)
+
+  (method_declaration
+    result: (parameter_list
+      (_ name: (identifier) @bind.name)) @bind.def)
+
   ; Every selector. Those that no pattern above has taken are reads:
   ; x := s.port, if s.port > 0, a[s.port], &s.port and so on.
   (selector_expression
@@ -397,6 +425,13 @@ type goSelectorRead struct {
 	plain           bool   // the receiver is a single name, so it may be a package
 }
 
+// goHiddenImport is the part of the source where a local hides an import of its
+// name: from the end of its declaration to the end of the scope it is in.
+type goHiddenImport struct {
+	name       string
+	start, end uint32
+}
+
 type goDeferredValueIdent struct {
 	name string
 	line int
@@ -509,6 +544,19 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// guessedPkgs are the names a package may have if the last element of its
 	// import path is no identifier: yaml for gopkg.in/yaml.v3.
 	guessedPkgs := map[string]struct{}{}
+	isPackage := func(name string) bool {
+		_, guessed := guessedPkgs[name]
+		return guessed || imports[name] != ""
+	}
+	var hiddenImports []goHiddenImport
+	hide := func(name, def *parser.CapturedNode) {
+		if !isPackage(name.Text) {
+			return
+		}
+		if scope := goScopeOf(def.Node); scope != nil {
+			hiddenImports = append(hiddenImports, goHiddenImport{name.Text, def.Node.EndByte(), scope.EndByte()})
+		}
+	}
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
@@ -525,6 +573,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				fieldStart: field.Node.StartByte(),
 				plain:      receiver.Node.Type() == "identifier",
 			})
+
+		case m.Captures["bind.name"] != nil:
+			hide(m.Captures["bind.name"], m.Captures["bind.def"])
 
 		case m.Captures["target.field"] != nil:
 			take(m.Captures["target.field"])
@@ -778,12 +829,15 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			}
 
 		case m.Captures["var.def"] != nil:
+			hide(m.Captures["var.name"], m.Captures["var.def"])
 			e.emitVar(m, filePath, fileID, result, tenv, ctorByVar)
 
 		case m.Captures["const.def"] != nil:
+			hide(m.Captures["const.name"], m.Captures["const.def"])
 			e.emitConst(m, filePath, fileID, src, result)
 
 		case m.Captures["svar.def"] != nil:
+			hide(m.Captures["svar.name"], m.Captures["svar.def"])
 			e.recordShortVarType(m, src, tenv, ctorByVar, imports)
 			recordGoGRPCStubVar(m, src, grpcStubVars)
 
@@ -1353,12 +1407,14 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			continue
 		}
 		callerID := findEnclosingFunc(funcRanges, v.line)
-		if v.plain && !paramNamesByFunc[callerID][v.receiver] && recvNameByID[callerID] != v.receiver {
-			// http.StatusOK names something in a package. A parameter or
-			// receiver hides an import of the same name, as for calls.
-			if _, guessed := guessedPkgs[v.receiver]; guessed || imports[v.receiver] != "" {
-				continue
-			}
+		// http.StatusOK names something in a package, unless a parameter, the
+		// receiver or a local hides the import.
+		if v.plain && isPackage(v.receiver) &&
+			!paramNamesByFunc[callerID][v.receiver] && recvNameByID[callerID] != v.receiver &&
+			!slices.ContainsFunc(hiddenImports, func(h goHiddenImport) bool {
+				return h.name == v.receiver && h.start <= v.fieldStart && v.fieldStart < h.end
+			}) {
+			continue
 		}
 		if callerID == "" {
 			callerID = filePath
@@ -2300,6 +2356,19 @@ func goNameBeforeMajorVersion(importPath string) string {
 		name = name[:end]
 	}
 	return name
+}
+
+// goScopeOf returns the scope that the declaration n is in, or nil at package
+// level, where no name can be that of an import.
+func goScopeOf(n *sitter.Node) *sitter.Node {
+	for n = n.Parent(); n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "block", "statement_list", "if_statement", "for_statement", "expression_switch_statement",
+			"type_switch_statement", "communication_case", "func_literal", "function_declaration", "method_declaration":
+			return n
+		}
+	}
+	return nil
 }
 
 // goGuessedPackageNames returns the names that the package of an import may
