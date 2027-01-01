@@ -121,6 +121,7 @@ func (b *SparseGenerationBuilder) runCommittedTypecheck(ctx context.Context, req
 		Root:       req.RootPath,
 		Compiler:   scope,
 	})
+	followLinkedCalls(ctx, handle, req.Base, pass.LinkedCalls)
 	out.Compiler = pass.Compiler
 	out.Starved = ranLanguage(pass.Starved, "go")
 	out.Disabled = pass.Disabled

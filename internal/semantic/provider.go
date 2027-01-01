@@ -148,6 +148,31 @@ type ReadinessProber interface {
 // best-effort and the pass proceeds.
 var ErrWorkspaceNotReady = errors.New("semantic: workspace did not become ready within the readiness budget")
 
+// LinkedCalls maps a file's `x.F(...)` calls to the functions they are linked to.
+type LinkedCalls map[string]map[CallSite]string
+
+// CallSite is the line a call starts on and the name it calls.
+type CallSite struct {
+	Line int
+	Name string
+}
+
+// Add records a call and the node it is linked to, "" when it has none. Calls
+// that share a site and not a target leave the site at "": an argument there
+// can belong to either.
+func (c LinkedCalls) Add(file string, line int, name, target string) {
+	sites := c[file]
+	if sites == nil {
+		sites = make(map[CallSite]string)
+		c[file] = sites
+	}
+	site := CallSite{Line: line, Name: name}
+	if known, ok := sites[site]; ok && known != target {
+		target = ""
+	}
+	sites[site] = target
+}
+
 // EnrichResult contains statistics from an enrichment pass.
 type EnrichResult struct {
 	Provider       string `json:"provider"`
@@ -213,6 +238,9 @@ type EnrichResult struct {
 	// Unresponsive reports that the language server did not work for this
 	// workspace (see EnrichmentStatus.Unresponsive).
 	Unresponsive bool `json:"unresponsive,omitempty"`
+	// LinkedCalls is what the pass linked each `x.F(...)` call to. The resolver has
+	// already placed the calls' arguments, so those it left open have to follow.
+	LinkedCalls LinkedCalls `json:"-"`
 	// Compiler is the compiler-context work of a go/packages-backed pass:
 	// loads, type-checked packages and compiled files, and the load scope.
 	// nil when the provider reports none.

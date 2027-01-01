@@ -263,6 +263,11 @@ func bindDataflowCalleeEdge(e *graph.Edge, idx *calleeIndex) string {
 	return oldTo
 }
 
+// isMethodArgument reports an open argument of a method call.
+func isMethodArgument(e *graph.Edge) bool {
+	return e.Kind == graph.EdgeArgOf && strings.HasPrefix(graph.UnresolvedName(e.To), "*.")
+}
+
 // dataflowCalleeTargetShape is the edge-only admission predicate shared by
 // the light census and the authoritative binder. It deliberately excludes
 // every shape bindDataflowCalleeEdge would reject before consulting an index,
