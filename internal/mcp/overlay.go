@@ -309,14 +309,6 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		ctx = byteCtx
 		defer releaseByte()
 		view := byteView
-		// checkoutFallbackErr is the selection failure a detect/change
-		// checkout-scoped fallback view was built from. It is kept so the
-		// require_exact gate below can refuse with that failure's own
-		// structured code and cause (a wait_deadline expiry, a failed
-		// publication, ...) instead of a generic "retry after publication"
-		// that sends the caller to extend a deadline that was never the
-		// problem, or to wait for a publication that already happened.
-		var checkoutFallbackErr error
 		if !viewless && view == nil {
 			var viewErr error
 			view, viewErr = s.resolveSourceRequestView(ctx, selector, &req, legacyName, freshness, capabilities)
@@ -330,7 +322,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 			if viewErr != nil {
 				control := checkoutControlFromContext(ctx)
-				if controlOperation != "detect_changes" && controlOperation != changeToolName || control == nil || !control.CheckoutScoped {
+				allowFileOnly := !requireExactView && (controlOperation == "detect_changes" || controlOperation == changeToolName)
+				if !allowFileOnly || control == nil || !control.CheckoutScoped {
 					return mcp.NewToolResultError(viewErr.Error()), nil
 				}
 				// A pending graph cannot certify symbol impact. The detect and
@@ -338,7 +331,6 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				// changes, explicitly incomplete, without substituting the
 				// primary's working tree.
 				view, _ = viewFallback(false, graphview.NewViewRider(control.Selector), viewErr)
-				checkoutFallbackErr = viewErr
 				view.rider.CheckoutID = control.Checkout.CheckoutID
 				view.rider.GraphID = control.GraphID
 			}
@@ -383,9 +375,6 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		}
 		ctx = projectedReadBudgetAfterFreshness(ctx)
 		if requireExactView && view != nil && view.rider != nil && !view.rider.Exact {
-			if checkoutFallbackErr != nil {
-				return mcp.NewToolResultError(checkoutFallbackErr.Error()), nil
-			}
 			return mcp.NewToolResultError(graphview.NewViewError(graphview.CodeViewBuilding,
 				"the requested exact checkout view is unavailable; retry after publication; no fallback was served").Error()), nil
 		}
