@@ -820,36 +820,6 @@ type freshnessRefusalError struct {
 func (e *freshnessRefusalError) Error() string { return e.err.Error() }
 func (e *freshnessRefusalError) Unwrap() error { return e.err }
 
-// freshnessRefusalResult renders a strict refusal as a tool result with
-// its public text unchanged — first content block, error code prefix and
-// all. The deadline-exceeded and publication-failed outcomes additionally
-// carry additive _meta.freshness evidence (graph_freshness, fresh_reason,
-// and the wait's own deadline/elapsed when known) so a client on a
-// transport that preserves _meta can classify on fields instead of
-// prose; every other error keeps exactly the plain result it had.
-func freshnessRefusalResult(err error) *mcp.CallToolResult {
-	res := mcp.NewToolResultError(err.Error())
-	var refusal *freshnessRefusalError
-	if !errors.As(err, &refusal) {
-		return res
-	}
-	fields := map[string]any{"waited_ms": refusal.waited.Milliseconds()}
-	switch refusal.reason {
-	case freshReasonDeadlineExceeded:
-		fields["graph_freshness"] = "pending"
-		fields["fresh_reason"] = refusal.reason
-		if !refusal.waitDeadline.IsZero() {
-			fields["wait_deadline"] = refusal.waitDeadline.UTC().Format(time.RFC3339)
-		}
-	case freshReasonPublicationFailed:
-		fields["graph_freshness"] = "failed"
-		fields["fresh_reason"] = refusal.reason
-	default:
-		return res
-	}
-	return mergeFreshnessResultMeta(res, fields)
-}
-
 // exactnessWithdrawnRefusal is the typed refusal for the third way a
 // require_exact call can end without the view it asked for: selection served
 // the named view exactly, and the answer stopped being exact while it was
