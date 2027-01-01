@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -140,6 +141,43 @@ func TestGoExternalTestPackageEmbeddedHierarchy(t *testing.T) {
 			r.save(map[string]string{"gopkg/top_test.go": qualified})
 			check(appParent, appParent, "repo/gopkg/app.go::BaseIface")
 			r.save(map[string]string{"gopkg/top_test.go": tree["gopkg/top_test.go"]})
+			check(parent, parent, interfaceParent)
+			if sameFile {
+				return
+			}
+			targets := func(from string, kind graph.EdgeKind) []string {
+				t.Helper()
+				var got []string
+				for _, e := range r.store.GetOutEdgesByNodeIDs([]string{from})[from] {
+					if e.Kind == kind {
+						got = append(got, e.To)
+					}
+				}
+				return got
+			}
+			r.save(map[string]string{parentFile: ""})
+			for _, pair := range []struct {
+				from string
+				kind graph.EdgeKind
+				to   []string
+			}{
+				{topFile + "Top", graph.EdgeComposes, []string{"unresolved::Base"}},
+				{topFile + "Top.Run", graph.EdgeOverrides, nil},
+				{topFile + "Local", graph.EdgeExtends, []string{"unresolved::Base"}},
+				{topFile + "LocalIface", graph.EdgeComposes, []string{"unresolved::BaseIface"}},
+				{topFile + "Qualified", graph.EdgeExtends, []string{appParent}},
+				{topFile + "QualifiedEmbed", graph.EdgeComposes, []string{appParent}},
+			} {
+				require.Equalf(t, pair.to, targets(pair.from, pair.kind), "absent parent: %s %s", pair.from, pair.kind)
+			}
+			r.save(map[string]string{parentFile: tree[parentFile]})
+			check(parent, parent, interfaceParent)
+			storePath := r.store.Path()
+			require.NoError(t, r.store.Close())
+			reopened, err := store_sqlite.Open(storePath)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			r.store = reopened
 			check(parent, parent, interfaceParent)
 		})
 	}

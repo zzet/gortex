@@ -7596,21 +7596,32 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		return
 	}
 
-	// A bare Go parent is looked up in the caller's own package first.
-	// In particular, p and p_test may share a directory, but the latter
-	// cannot refer to p's type without a qualifier.
+	// A bare Go parent can only name a type of the caller's package (or one
+	// exported by a dot-imported package). In particular, p and p_test may
+	// share a directory, but the latter cannot refer to p's type without a
+	// qualifier; leave the edge open when that declaration is absent.
 	if e.Meta[graph.GoBareParentMeta] == true && strings.HasSuffix(e.FilePath, ".go") {
 		if callerPkg := r.goPackageForEdge(e); callerPkg != "" {
-			var local []*graph.Node
+			var visible []*graph.Node
 			for _, c := range candidates {
-				if (c.Kind == graph.KindType || c.Kind == graph.KindInterface) &&
-					r.dirFor(c.FilePath) == callerDir && r.goPackageForNode(c) == callerPkg {
-					local = append(local, c)
+				if c.Kind != graph.KindType && c.Kind != graph.KindInterface {
+					continue
+				}
+				targetDir, targetPkg := r.dirFor(c.FilePath), r.goPackageForNode(c)
+				if targetDir == callerDir && !goPackagesConflict(callerPkg, targetPkg) {
+					visible = append(visible, c)
+					continue
+				}
+				if isExportedGoName(name) && !goExternalTestPackage(c.FilePath, targetPkg) &&
+					r.goFileDotImportsDir(e.FilePath, targetDir) {
+					visible = append(visible, c)
 				}
 			}
-			if len(local) > 0 {
-				candidates = local
+			if len(visible) == 0 {
+				stats.Unresolved++
+				return
 			}
+			candidates = visible
 		}
 	}
 
