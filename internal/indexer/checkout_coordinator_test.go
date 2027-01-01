@@ -776,6 +776,89 @@ func Sneaked() {
 	}
 }
 
+// A save that tears the first attempt must not make an interactive waiter
+// sit through a second build. Background work alone does not cost a retry.
+func TestCoordinatorSharesLaneAfterTornBuild(t *testing.T) {
+	t.Setenv(prepublishFullResampleEnv, "1")
+	for _, tc := range []struct {
+		name     string
+		priority ViewBuildPriority
+		ticket   bool
+	}{
+		{"refresh with interactive waiter", ViewBuildInteractive, true},
+		{"save with interactive waiter", ViewBuildInteractive, false},
+		{"refresh with background waiter", ViewBuildBackground, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c, lifecycle := newCheckoutMutationFixture(t)
+			before := f.route()
+			builderWriteFile(t, f.worktree, "helper.go", "package fixture\nfunc FirstSave() {}\n")
+			var ticket *CheckoutRefreshTicket
+			if tc.ticket {
+				var err error
+				ticket, err = lifecycle.RequestBoundCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Promote the save so the normal background preemption does not
+				// cancel it before it reaches the publication fence.
+				c.PrioritizeSelection()
+				c.motion.mu.Lock()
+				c.motion.movedAborts = 1
+				c.motion.mu.Unlock()
+			}
+			quiet, capBefore := c.backgroundAdmissionBounds()
+			var waiter *promotionTestAcquisition
+			c.dirtyBarrier = func() {
+				if waiter == nil {
+					waiter = queuePromotionTestAcquisition(t, c.gate, tc.priority, nil)
+					waitPromotionTestQueued(t, c.gate, 1)
+					builderWriteFile(t, f.worktree, "helper.go", "package fixture\nfunc SecondSave() {}\n")
+				}
+			}
+			var out CheckoutCycle
+			c.cycleDone = func(result CheckoutCycle) { out = result }
+			c.cycle(t.Context())
+			if waiter == nil || out.Err != nil {
+				t.Fatalf("first cycle: %+v", out)
+			}
+			release := waiter.admitted(t)
+			if tc.priority == ViewBuildInteractive {
+				if !out.Rescheduled || out.rescheduledBy != stallReasonTornByMotion || out.DirtyBuilt {
+					t.Fatalf("expected the torn build to give up its turn: %+v", out)
+				}
+				if route := f.route(); route.RouteEpoch != before.RouteEpoch || route.DirtyGenerationID != before.DirtyGenerationID {
+					t.Fatalf("route changed before the waiter ran: %+v", route)
+				}
+				if ticket != nil {
+					assertCheckoutRefreshPending(t, ticket)
+				}
+				if q, limit := c.backgroundAdmissionBounds(); q != quiet || limit != capBefore {
+					t.Fatalf("motion backoff changed from %s/%s to %s/%s", quiet, capBefore, q, limit)
+				}
+				release()
+				c.cycle(t.Context())
+			} else {
+				release()
+			}
+			if out.Err != nil || !out.DirtyBuilt || out.Rescheduled {
+				t.Fatalf("retry did not publish: %+v", out)
+			}
+			if ticket != nil {
+				if result := awaitCheckoutRefresh(t, ticket); result.Err != nil || !result.Reindexed {
+					t.Fatalf("refresh did not complete on publication: %+v", result)
+				}
+			}
+			route := f.route()
+			view := coordinatorComposedReader(t, f, route.CommitGenerationID, route.DirtyGenerationID)
+			if view.GetNode(builderRepoPrefix+"/helper.go::SecondSave") == nil {
+				t.Fatal("the route does not describe the second save")
+			}
+		})
+	}
+}
+
 // TestCoordinatorKeepsThePreviousRouteWhenEveryBuildIsTorn pins the refusal: a
 // checkout under a stream of edits keeps the last coherent view it had, and
 // the coordinator asks for another window rather than spinning.

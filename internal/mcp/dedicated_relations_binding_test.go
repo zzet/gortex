@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -149,4 +150,34 @@ func TestDedicatedFreshDirectLookupReplacement(t *testing.T) {
 	require.NoError(t, writeErr)
 	assertToolError(t, overlapped, "reindex_in_flight")
 	require.NotContains(t, resultText(overlapped), string(ErrCodeSymbolNotFound))
+}
+
+// A strict dedicated impact over a lower bound (51 distinct callers over
+// the per-tier cap) is current but incomplete: graph freshness stays
+// "fresh" while the final fresh bool is false in body and _meta.
+func TestDedicatedFreshImpactLowerBoundIsNeverFresh(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	stack, _ := dedicatedRelationFixture(t)
+	for i := range 51 {
+		name := fmt.Sprintf("caller%02d.go", i)
+		body := fmt.Sprintf("package repo\n\nfunc Caller%02d() { Old() }\n", i)
+		require.NoError(t, os.WriteFile(filepath.Join(stack.repoRoot, name), []byte(body), 0o644))
+	}
+	ctx := WithSessionCWD(t.Context(), stack.repoRoot)
+	args := map[string]any{
+		"operation": "impact", "target": map[string]any{"symbol": "repo/edit.go::Old"},
+		"options": strictRelationArgs(5 * time.Second), "output": map[string]any{"format": "json"},
+	}
+	res, err := stack.srv.mcpServer.GetTool("change").Handler(ctx, makeReq("change", args))
+	require.NoError(t, err)
+	require.False(t, res.IsError, resultText(res))
+	payload := resultJSON(t, res)
+	require.Equal(t, false, payload["complete"], resultText(res))
+	require.Equal(t, true, payload["lower_bound"], resultText(res))
+	freshness, _ := payload["freshness"].(map[string]any)
+	require.Equal(t, false, freshness["fresh"], "%v", freshness)
+	require.Equal(t, "fresh", freshness["graph_freshness"], "%v", freshness)
+	meta, _ := res.Meta.AdditionalFields["freshness"].(map[string]any)
+	require.NotNil(t, meta, resultText(res))
+	require.Equal(t, false, meta["fresh"], "%v", meta)
 }

@@ -79,6 +79,20 @@ func requestedIDNote(requested, canonical string) string {
 
 // full, when set, is the id the answer tells the caller to use instead.
 func symbolLookupMiss(requested, id, full string) *mcp.CallToolResult {
+	return symbolLookupMissWithTools(requested, id, full, []string{"search_symbols", "find_usages", "search_text"}, "")
+}
+
+// facadeSymbolNotFoundGuidance is symbolLookupMiss for a compact-facade
+// caller: the same recoverable guidance, but the suggested tools name public
+// operations and the message reminds the caller to keep its view and
+// freshness controls with a qualified symbol id on the retry.
+func facadeSymbolNotFoundGuidance(id string, spec facadeOperationSpec) *mcp.CallToolResult {
+	retry := fmt.Sprintf("%s(operation:%q, target:{symbol:\"<qualified-symbol-id>\"})", spec.Facade, spec.Operation)
+	return symbolLookupMissWithTools(id, id, "", []string{retry, "search(operation:\"symbols\")", "search(operation:\"text\")"},
+		" Re-call "+retry+" with a qualified symbol id, keeping the same view and freshness controls.")
+}
+
+func symbolLookupMissWithTools(requested, id, full string, suggestedTools []string, suffix string) *mcp.CallToolResult {
 	data := map[string]any{"id": id}
 	if requested != id {
 		data["requested_id"] = requested
@@ -88,10 +102,11 @@ func symbolLookupMiss(requested, id, full string) *mcp.CallToolResult {
 		data["did_you_mean"] = []string{full}
 		message += " " + useFullID(full)
 	}
+	message += suffix
 	return newRecoverableResult(RecoverableGuidance{
 		Condition:      ErrCodeSymbolNotFound,
 		Message:        message,
-		SuggestedTools: []string{"search_symbols", "find_usages", "search_text"},
+		SuggestedTools: suggestedTools,
 		Data:           data,
 	})
 }
