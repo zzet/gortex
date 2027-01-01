@@ -147,3 +147,26 @@ func TestReplacedRepositoryParksLinksWhenTheirMoveIsRefused(t *testing.T) {
 	require.Len(t, links, 1)
 	require.Equal(t, "unresolved::lib/a.java::A", links[0].To)
 }
+
+type failedParking struct{ refusedReindexes }
+
+func (failedParking) AddBatchChecked([]*graph.Node, []*graph.Edge) error {
+	return errors.New("store is closing")
+}
+
+// Links that could not be parked at all keep the repository where it is.
+func TestReplacedRepositoryStaysWhenItsLinksCannotBeParked(t *testing.T) {
+	db, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	target := &graph.Node{ID: "lib/a.java::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "lib", FilePath: "lib/a.java", Language: "java"}
+	caller := &graph.Node{ID: "app/b.java::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "app", FilePath: "app/b.java", Language: "java"}
+	db.AddBatch([]*graph.Node{target, caller}, []*graph.Edge{{From: caller.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: caller.FilePath, Line: 1}})
+
+	_, _, err = evictRepoCurrentGeneration(failedParking{refusedReindexes{db}}, "lib")
+	require.ErrorContains(t, err, "store is closing")
+	require.NotNil(t, db.GetNode(target.ID))
+	links := db.GetOutEdges(caller.ID)
+	require.Len(t, links, 1)
+	require.Equal(t, target.ID, links[0].To)
+}
