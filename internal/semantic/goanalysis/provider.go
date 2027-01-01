@@ -749,30 +749,14 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}
 	}
 
-	// Metadata-only dependency index for the externals classification, loaded
-	// OFF the heavy gate (it is a `go list` walk, not a typecheck). Only the
-	// export-data mode needs it — the closure mode's Imports walk already
-	// carries every dep. A failed index falls back to nil: resolveSymbol then
-	// skips classification per object (counted as missingPkgInfo) instead of
-	// mislabeling anything. A handle-rooted load obtains its index after the
-	// load instead (scopedDepIndex), from the paths the roots actually use.
+	// depIndex classifies the packages a handle-rooted load's roots use
+	// (scopedDepIndex). A whole-module load leaves it nil: the import graph
+	// it returns already carries the module of every package in its closure
+	// (newExternalsAttribution), so it needs no `go list` walk of its own.
 	var depIndex map[string]*packages.Package
-	if !goTypesNeedDepsClosure() && !useHandleRoots {
-		depIndexStart := time.Now()
-		var depErr error
-		depIndex, depErr = p.loadDepModuleIndex(ctx, loadDir)
-		if depErr != nil && p.logger != nil {
-			p.logger.Warn("go-types: dependency metadata index failed; external classification degraded for this pass",
-				zap.String("repo_prefix", repoPrefix),
-				zap.Error(depErr))
-		}
-		if depErr == nil && p.logger != nil {
-			p.logger.Info("go-types: dependency metadata index loaded",
-				zap.String("repo_prefix", repoPrefix),
-				zap.Int("packages", len(depIndex)),
-				zap.Duration("elapsed", time.Since(depIndexStart)))
-		}
-		compiler.IndexMs = time.Since(depIndexStart).Milliseconds()
+
+	if !useHandleRoots {
+		compiler.ReadAheadMs = p.readAheadModuleSources(ctx, repoPrefix, loadDir).Milliseconds()
 	}
 
 	gateWaitStart := time.Now()
@@ -962,19 +946,12 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			useHandleRoots = false
 			compiler.Scope = semantic.CompilerScopeFull
 			compiler.ScopeReason = semantic.CompilerScopeReasonScopedThenFull
+			// The admission is already held here. On a cold tree reading ahead
+			// still shortens the hold: the load would open the same files
+			// nearly one at a time.
+			compiler.ReadAheadMs = p.readAheadModuleSources(ctx, repoPrefix, loadDir).Milliseconds()
 			program, err = p.loadCompilerProgram(ctx, loadDir, nil, wholeModulePatterns(ctx, loadDir)...)
 			compiler.Loads++
-			if err == nil && !goTypesNeedDepsClosure() {
-				depIndexStart := time.Now()
-				var depErr error
-				depIndex, depErr = p.loadDepModuleIndex(ctx, loadDir)
-				if depErr != nil && p.logger != nil {
-					p.logger.Warn("go-types: dependency metadata index failed; external classification degraded for this pass",
-						zap.String("repo_prefix", repoPrefix),
-						zap.Error(depErr))
-				}
-				compiler.IndexMs += time.Since(depIndexStart).Milliseconds()
-			}
 		}
 	}
 	compiler.LoadMs = time.Since(loadStart).Milliseconds()
@@ -1013,6 +990,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			zap.String("scope_reason", compiler.ScopeReason),
 			zap.Bool("index_cached", compiler.IndexCached),
 			zap.Int64("index_ms", compiler.IndexMs),
+			zap.Int64("read_ahead_ms", compiler.ReadAheadMs),
 			zap.Int("soft_type_errors", loadErrs.soft),
 			zap.Duration("elapsed", time.Since(loadStart)),
 		}
@@ -2187,56 +2165,6 @@ func (p *Provider) loadPackages(dir string) ([]*packages.Package, *token.FileSet
 	return p.loadPackagesContext(context.Background(), dir, "./...")
 }
 
-// loadDepModuleIndex enumerates the repository's full import closure in
-// metadata-only mode (one `go list -deps`-class invocation — no compile, no
-// typecheck, no syntax) and returns every transitively imported package
-// indexed by import path, each carrying its Module classification. Under the
-// default export-data load the main pass sees only ROOT packages, so this
-// index is what lets the externals pass classify a dependency object as
-// stdlib / module-cache / main exactly as the old full-closure load did.
-// Runs OFF the heavy admission gate: it is memory-light and its cost is the
-// `go list` walk the toolchain performs anyway.
-func (p *Provider) loadDepModuleIndex(ctx context.Context, dir string) (map[string]*packages.Package, error) {
-	cfg := &packages.Config{
-		Context: ctx,
-		Mode: packages.NeedName |
-			packages.NeedImports |
-			packages.NeedDeps |
-			packages.NeedModule,
-		Dir:        dir,
-		Tests:      p.includeTest,
-		Overlay:    committedOverlay(ctx),
-		Env:        committedEnv(ctx),
-		BuildFlags: noVCSStamping(nil),
-	}
-	load := p.packagesLoad
-	if load == nil {
-		load = packages.Load
-	}
-	roots, err := load(cfg, wholeModulePatterns(ctx, dir)...)
-	if err != nil {
-		return nil, err
-	}
-	index := make(map[string]*packages.Package)
-	var visit func(pkg *packages.Package)
-	visit = func(pkg *packages.Package) {
-		if pkg == nil || pkg.PkgPath == "" {
-			return
-		}
-		if _, seen := index[pkg.PkgPath]; seen {
-			return
-		}
-		index[pkg.PkgPath] = pkg
-		for _, imp := range pkg.Imports {
-			visit(imp)
-		}
-	}
-	for _, root := range roots {
-		visit(root)
-	}
-	return index, nil
-}
-
 // goTypesNeedDepsClosure reports whether the full-closure source typecheck is
 // forced (GORTEX_GOTYPES_NEEDDEPS=1). Default OFF: root packages are
 // type-checked from syntax while every dependency is imported from compiled
@@ -2291,10 +2219,15 @@ func (p *Provider) loadCompilerProgram(ctx context.Context, dir string, parseFil
 		// classify imports as stdlib (Module == nil), module_cache
 		// (Module != nil && !Main), or main (Module.Main). Without
 		// it the loader returns nil for every Module field and we
-		// can't tell stdlib calls from internal-package calls. Under
-		// the default export-data mode it reaches only the ROOT
-		// packages; dependency classification comes from the separate
-		// metadata index (loadDepModuleIndex).
+		// can't tell stdlib calls from internal-package calls.
+		// Together with NeedImports it covers every package of the
+		// import closure, not only the roots, under the default
+		// export-data mode too: that mode lists the closure anyway, and
+		// go/packages links each import to its listed package. This is what
+		// the x/tools version in go.mod does, not what it promises: the
+		// NeedImports documentation speaks of placeholder packages with only
+		// an ID when NeedDeps is not set. An upgrade that made that true
+		// fails TestCompilerLoadCarriesTheModuleOfEveryDependency.
 		packages.NeedModule
 	if goTypesNeedDepsClosure() {
 		mode |= packages.NeedDeps

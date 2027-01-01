@@ -14,8 +14,8 @@ import (
 // (GORTEX_GOTYPES_NEEDDEPS=1) must produce the same graph delta — same
 // confirmations, same additions, same external/module classification. The
 // fixture exercises the risky seam: a stdlib call, which the closure mode
-// classifies from the walked dependency package and the split mode from the
-// metadata index.
+// classifies from the source-checked dependency package and the split mode from
+// the metadata of a package it only imported as export data.
 func TestSplitLoadParityWithClosureLoad(t *testing.T) {
 	run := func(t *testing.T, needDeps string) (int, int, int, []string) {
 		t.Setenv("GORTEX_GOTYPES_NEEDDEPS", needDeps)

@@ -65,10 +65,15 @@ type CompilerLoadStats struct {
 	ScopeReason string `json:"scope_reason,omitempty"`
 	// LoadMs is the wall time of the type-checking loads.
 	LoadMs int64 `json:"load_ms"`
-	// IndexMs is the wall time spent obtaining the dependency metadata index,
-	// and IndexCached reports that no `go list` ran for it.
+	// IndexMs is the wall time a handle-rooted load spent obtaining its
+	// dependency metadata index, and IndexCached reports that no `go list` ran
+	// for it. A whole-module load needs no index and leaves both zero.
 	IndexMs     int64 `json:"index_ms"`
 	IndexCached bool  `json:"index_cached,omitempty"`
+	// ReadAheadMs is the wall time a whole-module load's sources took to read
+	// ahead of it. LoadMs includes it only when a handle-rooted load fell back
+	// to the whole module.
+	ReadAheadMs int64 `json:"read_ahead_ms,omitempty"`
 	// Cache is the per-checkout closure and type-check state's work for this
 	// pass; nil when the pass did not use it.
 	Cache *CompilerCacheStats `json:"cache,omitempty"`
@@ -257,6 +262,7 @@ func (s *CompilerLoadStats) Add(o *CompilerLoadStats) {
 	s.LoadMs += o.LoadMs
 	s.IndexMs += o.IndexMs
 	s.IndexCached = s.IndexCached || o.IndexCached
+	s.ReadAheadMs += o.ReadAheadMs
 	if o.Cache != nil {
 		if s.Cache == nil {
 			s.Cache = &CompilerCacheStats{}
