@@ -598,3 +598,11 @@ func TestCaveatEnrichmentHoldsThePinBetweenItsReads(t *testing.T) {
 		"the enrichment walk did not fill the caveat in")
 	require.Equal(t, 1, body.Caveats[0].FanIn)
 }
+
+// cycles ignores limit, and the report about that would end up next to the JSON
+// these pages parse (#636).
+func TestCaveatAnalyzeArgsSendLimitOnlyWhereNeeded(t *testing.T) {
+	require.Equal(t, map[string]any{"kind": "dead_code", "limit": 20}, caveatAnalyzeArgs("dead_code"))
+	require.Equal(t, map[string]any{"kind": "hotspots"}, caveatAnalyzeArgs("hotspots"))
+	require.Equal(t, map[string]any{"kind": "cycles"}, caveatAnalyzeArgs("cycles"))
+}

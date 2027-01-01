@@ -224,9 +224,9 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 	runtime := s.contractAnalysisRuntime
 	actor := indexer.NewContractActor(checkout, repos)
 	var arrivalSeq uint64
-	fallback := func(cause error, retry time.Duration) (*contractAnalysisContext, *mcp.CallToolResult) {
+	fallback := func(cause error, waited indexer.ContractActorStatus) (*contractAnalysisContext, *mcp.CallToolResult) {
 		if ctx.Err() != nil {
-			return nil, contractWaitRefusal(ctx.Err(), retry)
+			return nil, contractWaitRefusal(ctx.Err(), waited)
 		}
 		if status.allowServed && runtime.AcquireLastPublishedCohort != nil {
 			binding, proof, openErr := s.openServedPredecessorBinding(ctx, selected, checkout, repos, actor, arrivalSeq)
@@ -245,7 +245,7 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 				return binding, nil
 			}
 		}
-		return nil, contractWaitRefusal(cause, retry)
+		return nil, contractWaitRefusal(cause, waited)
 	}
 	// scheduled holds the input epoch each key was last scheduled at: a key
 	// is asked for at most once per epoch, so a promise that resolved
@@ -254,7 +254,7 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 	scheduled := make(map[graph.ContractAttachmentKey]uint64)
 	for {
 		if err := waitCtx.Err(); err != nil {
-			return fallback(err, 0)
+			return fallback(err, indexer.ContractActorStatus{})
 		}
 		// Sampled before the capture: an accept landing after it moves the
 		// epoch past this sample.
@@ -269,7 +269,7 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 				if waitErr := s.waitContractSourceEdit(waitCtx, edit); waitErr != nil {
 					if ctx.Err() != nil || !status.allowServed {
 						binding.close()
-						return nil, contractWaitRefusal(waitErr, 0)
+						return nil, contractWaitRefusal(waitErr, indexer.ContractActorStatus{})
 					}
 					// Out of time: serve the pre-edit analysis, marked not fresh.
 					status.state, status.reason, status.fresh = graphview.StateBuilding, "source_edit_pending", false
@@ -291,7 +291,7 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 			return binding, nil
 		}
 		if waitCtx.Err() != nil {
-			return fallback(waitCtx.Err(), 0)
+			return fallback(waitCtx.Err(), indexer.ContractActorStatus{})
 		}
 		if pending == nil {
 			return nil, mcp.NewToolResultError(err.Error())
@@ -302,12 +302,12 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 			// Superseded inputs are captured again once they move; never
 			// schedule the stale vector, nor one vector twice per epoch.
 			if err := s.waitContractInputs(waitCtx, epoch); err != nil {
-				return fallback(err, 0)
+				return fallback(err, indexer.ContractActorStatus{})
 			}
 			continue
 		}
 		scheduled[pending.key] = epoch
-		result, retry, err := s.scheduleAndWaitContractAnalysis(waitCtx, actor, selected, pending, epoch, siblings)
+		result, err := s.scheduleAndWaitContractAnalysis(waitCtx, actor, selected, pending, epoch, siblings)
 		if arrivalSeq == 0 {
 			arrivalSeq = pending.arrivalSeq
 		}
@@ -318,11 +318,11 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 			// The selected view's handoff could not be taken any more.
 			delete(scheduled, pending.key)
 			if err := s.waitContractInputs(waitCtx, epoch); err != nil {
-				return fallback(err, 0)
+				return fallback(err, indexer.ContractActorStatus{})
 			}
 			continue
 		case err != nil:
-			return fallback(err, retry)
+			return fallback(err, result)
 		}
 		if status.allowServed && arrivalSeq > 0 && runtime.AcquireLastPublishedCohort != nil {
 			binding, proof, openErr := s.openContractPredecessorBinding(ctx, selected, checkout, repos, actor)
@@ -343,13 +343,13 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 			if result.FailureReason != "" {
 				message += ": " + result.FailureReason
 			}
-			return fallback(errors.New(message), result.RetryAfter)
+			return fallback(errors.New(message), result)
 		case indexer.ContractActorInputsStale:
 			// The request's capture can no longer be taken: capture the
 			// inputs again once they moved, and ask for them again.
 			delete(scheduled, pending.key)
 			if err := s.waitContractInputs(waitCtx, epoch); err != nil {
-				return fallback(err, 0)
+				return fallback(err, indexer.ContractActorStatus{})
 			}
 		}
 		// Published, found published, or replaced by newer inputs: open the
@@ -362,14 +362,14 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 // queue-full immediately for predecessor selection; legacy runtimes wait for capacity. A waiting contract RPC cannot be foreground demand that
 // parks its own producer: the counter balances cancellation, error and
 // callback panics.
-func (s *Server) scheduleAndWaitContractAnalysis(ctx context.Context, actor indexer.ContractActor, selected *graphview.RepoView, pending *pendingContractBinding, epoch uint64, siblings []indexer.ContractActor) (indexer.ContractActorStatus, time.Duration, error) {
+func (s *Server) scheduleAndWaitContractAnalysis(ctx context.Context, actor indexer.ContractActor, selected *graphview.RepoView, pending *pendingContractBinding, epoch uint64, siblings []indexer.ContractActor) (indexer.ContractActorStatus, error) {
 	defer s.enterContractWait(ctx)()
 	runtime := s.contractAnalysisRuntime
 	for {
 		capacity := runtime.CapacityEpoch()
 		source, err := indexer.PrepareContractCaptureSource(selected)
 		if err != nil {
-			return indexer.ContractActorStatus{}, 0, err
+			return indexer.ContractActorStatus{}, err
 		}
 		// Strict: this caller waits on the promise, so no linked policy may
 		// hold its job back, targeted or not.
@@ -377,23 +377,21 @@ func (s *Server) scheduleAndWaitContractAnalysis(ctx context.Context, actor inde
 		var full *indexer.ContractQueueFullError
 		if errors.As(err, &full) {
 			if runtime.AcquireLastPublishedCohort != nil {
-				return indexer.ContractActorStatus{}, full.RetryAfter, err
+				return indexer.ContractActorStatus{RetryAfter: full.RetryAfter}, err
 			}
 			if waitErr := runtime.WaitCapacity(ctx, capacity); waitErr != nil {
-				return indexer.ContractActorStatus{}, full.RetryAfter, fmt.Errorf("%w: %w", err, waitErr)
+				return indexer.ContractActorStatus{RetryAfter: full.RetryAfter}, fmt.Errorf("%w: %w", err, waitErr)
 			}
 			continue
 		}
 		if err != nil {
-			return indexer.ContractActorStatus{}, 0, err
+			return indexer.ContractActorStatus{}, err
 		}
 		pending.arrivalSeq = scheduled.ArrivalSeq
 		if pending.targetOnly && runtime.WaitTarget != nil {
-			status, err := runtime.WaitTarget(ctx, scheduled.Actor, scheduled.ArrivalSeq, pending.key)
-			return status, status.RetryAfter, err
+			return runtime.WaitTarget(ctx, scheduled.Actor, scheduled.ArrivalSeq, pending.key)
 		}
-		status, err := runtime.WaitActor(ctx, scheduled.Actor, scheduled.ArrivalSeq)
-		return status, status.RetryAfter, err
+		return runtime.WaitActor(ctx, scheduled.Actor, scheduled.ArrivalSeq)
 	}
 }
 
@@ -571,11 +569,17 @@ func (s *Server) openContractConsumerTargets(ctx context.Context, selected *grap
 }
 
 // contractWaitRefusal refuses a strict call whose contract analysis did not
-// complete in time, with a retry hint when the scheduler gave one.
-func contractWaitRefusal(err error, retryAfter time.Duration) *mcp.CallToolResult {
+// complete in time, with how far a build from scratch is, or else a retry
+// hint when the scheduler gave one.
+func contractWaitRefusal(err error, waited indexer.ContractActorStatus) *mcp.CallToolResult {
 	message := "graph.contracts did not become complete within this request: " + err.Error()
-	if retryAfter > 0 {
-		message += fmt.Sprintf("; retry after %s", retryAfter.Round(time.Second))
+	if build := waited.Build; build != nil && build.Total == 0 {
+		message += fmt.Sprintf("; contracts have been building in the background for %s, retry once that is done", build.Elapsed.Round(time.Second))
+	} else if build != nil {
+		message += fmt.Sprintf("; contracts are being built from scratch in the background: %d of %d files read after %s, retry once that is done",
+			build.Done, build.Total, build.Elapsed.Round(time.Second))
+	} else if waited.RetryAfter > 0 {
+		message += fmt.Sprintf("; retry after %s", waited.RetryAfter.Round(time.Second))
 	}
 	return mcp.NewToolResultError(graphview.NewViewError(graphview.CodeRequiredCapabilityIncomplete, message).Error())
 }
@@ -602,6 +606,50 @@ func decorateContractConsumerResult(ctx context.Context, result *mcp.CallToolRes
 			}
 		}
 	}
+	fields := contractConsumerFields(status, fresh)
+	result = mergeResultMeta(result, map[string]any{"contract_analysis": fields})
+	text, ok := singleTextContent(result)
+	if !ok {
+		return result
+	}
+	object = nil
+	if json.Unmarshal([]byte(text), &object) == nil && object != nil {
+		object["contract_analysis"] = fields
+		if body, err := json.Marshal(object); err == nil {
+			return rebuildTextResult(result, string(body))
+		}
+	}
+	if status.state != graphview.StateComplete {
+		return rebuildTextResult(result, text+contractRebuildingNote)
+	}
+	return result
+}
+
+// contractRebuildingNote ends a text answer read while its analysis is not complete.
+const contractRebuildingNote = "\n\nContract analysis is rebuilding; the served attachment is not certified current."
+
+// contractConsumerReserve is the most bytes decorateContractConsumerResult will
+// add to the answer of this request, for a page that must fit a byte budget.
+func contractConsumerReserve(ctx context.Context, asJSON bool) int {
+	status := contractConsumerStatusFromContext(ctx)
+	if status == nil || (status.mode == contractConsumerOptional && !status.consulted) {
+		return 0
+	}
+	if !asJSON {
+		if status.state == graphview.StateComplete {
+			return 0
+		}
+		return len(contractRebuildingNote)
+	}
+	// "false" is the longer of the two values the answer may still get.
+	encoded, err := json.Marshal(contractConsumerFields(status, false))
+	if err != nil {
+		return 0
+	}
+	return len(`,"contract_analysis":`) + len(encoded)
+}
+
+func contractConsumerFields(status *contractConsumerStatus, fresh bool) map[string]any {
 	fields := map[string]any{"capability": graphview.CapContracts, "state": status.state, "fresh": fresh}
 	if len(status.targetRepos) > 0 {
 		fields["scope"] = "repository"
@@ -616,20 +664,5 @@ func decorateContractConsumerResult(ctx context.Context, result *mcp.CallToolRes
 	if status.retryAfter > 0 {
 		fields["retry_after"] = int64((status.retryAfter + time.Second - 1) / time.Second)
 	}
-	result = mergeResultMeta(result, map[string]any{"contract_analysis": fields})
-	text, ok := singleTextContent(result)
-	if !ok {
-		return result
-	}
-	object = nil
-	if json.Unmarshal([]byte(text), &object) == nil && object != nil {
-		object["contract_analysis"] = fields
-		if body, err := json.Marshal(object); err == nil {
-			return rebuildTextResult(result, string(body))
-		}
-	}
-	if status.state != graphview.StateComplete {
-		return rebuildTextResult(result, text+"\n\nContract analysis is rebuilding; the served attachment is not certified current.")
-	}
-	return result
+	return fields
 }

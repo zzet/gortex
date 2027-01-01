@@ -6958,9 +6958,6 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		r.resolveCppQualifiedCall(e, candidates, stats)
 		return
 	}
-	if r.resolveCppTemporaryCall(e, candidates, stats) {
-		return
-	}
 
 	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
@@ -7791,6 +7788,9 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
+	if r.resolveLuaModuleCall(e, methodName, stats) {
+		return
+	}
 	if pythonBuiltinReceiverCall(e) {
 		if !r.applyBuiltinIfKnown(e, methodName, stats) {
 			stats.Unresolved++

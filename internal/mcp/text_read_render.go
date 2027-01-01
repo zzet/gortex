@@ -107,10 +107,15 @@ func (s *Server) withClientDefaultBudget(ctx context.Context, req mcp.CallToolRe
 	return withMaxBytes(req, antigravityTextMaxBytes)
 }
 
+// cloneToolArguments gives read handlers a private map for rewriting arguments.
+func cloneToolArguments(req mcp.CallToolRequest) map[string]any {
+	return maps.Clone(req.GetArguments())
+}
+
 // withMaxBytes returns req with max_bytes set to n on a copy of its arguments,
 // so the caller's map is never mutated.
 func withMaxBytes(req mcp.CallToolRequest, n int) mcp.CallToolRequest {
-	args := maps.Clone(req.GetArguments())
+	args := cloneToolArguments(req)
 	if args == nil {
 		args = make(map[string]any)
 	}

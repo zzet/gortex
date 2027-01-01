@@ -2678,6 +2678,9 @@ func (c *contractConvergence) setUnit(unit *contractUnit) {
 	c.unindex(c.units[unit.path])
 	c.units[unit.path] = unit
 	c.declarers.add(unit)
+	if c.req.delta != nil {
+		c.req.delta.countBuilt(len(c.units))
+	}
 }
 
 func (c *contractConvergence) unindex(unit *contractUnit) {
@@ -3206,6 +3209,12 @@ func (c *contractConvergence) run() error {
 			c.report.RebuildReason = ContractFollowupChangedBoundary
 		} else {
 			c.report.RebuildReason = ContractFollowupColdBaseline
+		}
+		if plan.mode != viewmetrics.ContractModeDelta {
+			session.countBuilt(len(c.units))
+			if session.build != nil {
+				session.build.total.Store(int64(len(c.live) + len(c.excluded)))
+			}
 		}
 		if session.cache != nil {
 			session.cache.continuation.resume(c, session.cache)

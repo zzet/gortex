@@ -3464,6 +3464,42 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		zap.Int("edges", extCalls),
 		zap.Bool("scoped", scope != nil),
 		zap.Duration("elapsed", time.Since(extStart)))
+	// Content->code why-links: mint EdgeMotivates from content documents
+	// (pdf / office / text chunks tagged data_class=content) to the code
+	// symbols their text names. Per-repository like clone detection: each
+	// indexer scans only its own content chunks, narrowed to the changed
+	// repos under an armed batch scope (an unchanged repo's links are
+	// already on disk). Runs before DetectCrossRepoEdges so a cross-repo
+	// motivates edge picks up its cross_repo_motivates parallel. Re-running
+	// is safe: AddBatch dedupes on the edge key.
+	reporter.Report("content-code linking (global)", 0, 0)
+	passStart("content_code_linking")
+	contentStart := time.Now()
+	// One lazy name-index holder per workspace, scoped to that workspace's
+	// repositories: each workspace's index is built at most once, and only
+	// if some repository in it actually has content. A document must never
+	// link to a same-named symbol in a foreign workspace.
+	namesByWorkspace := make(map[string]*lazySymbolNameIndex)
+	for _, idx := range cloneIdx {
+		if !fullCoverage && !inCloneScope(idx.repoPrefix) {
+			continue
+		}
+		ws := idx.WorkspaceID()
+		if ws == "" {
+			ws = idx.repoPrefix
+		}
+		names, ok := namesByWorkspace[ws]
+		if !ok {
+			repos := mi.ReposInWorkspace(ws)
+			repos[idx.repoPrefix] = true // never empty: an empty set means all repositories
+			names = &lazySymbolNameIndex{repoPrefixes: repos}
+			namesByWorkspace[ws] = names
+		}
+		idx.linkContentToCodeIndexed(g, names)
+	}
+	mi.logger.Info("global pass: content->code linking",
+		zap.Bool("scoped", scope != nil),
+		zap.Duration("elapsed", time.Since(contentStart)))
 	// Cross-repo edge layer. Runs after InferImplements / InferOverrides
 	// so the implements / extends edges they materialise across repo
 	// boundaries pick up their parallel cross_repo_* edges.

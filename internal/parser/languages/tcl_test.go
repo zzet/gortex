@@ -95,6 +95,25 @@ namespace eval app {
 	}
 }
 
+func TestTclExtractor_PackageRequireExact(t *testing.T) {
+	src := []byte(`package require -exact Tk 8.6
+  package require   -exact   msgcat::mc 1.6; puts hi
+package require -exact http 2.9` + "\r\n" + `package require Tcl 8.6
+package require -exact $name 1.0
+package require -exact
+`)
+	res, err := NewTclExtractor().Extract("p.tcl", src)
+	require.NoError(t, err)
+
+	var got []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeImports {
+			got = append(got, strings.TrimPrefix(ed.To, "unresolved::import::"))
+		}
+	}
+	assert.Equal(t, []string{"Tk", "msgcat::mc", "http", "Tcl"}, got)
+}
+
 func TestTclExtractor_SourceTargets(t *testing.T) {
 	src := []byte(`source utils.tcl
 source plain.tcl; # trailing comment

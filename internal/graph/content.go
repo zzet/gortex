@@ -40,6 +40,30 @@ type ContentNodeReader interface {
 	GetRepoContentNodes(repoPrefix string) []*Node
 }
 
+// ContentBodyReader is an optional point-read capability over stored
+// content bodies: full section text by node ID, without streaming a
+// repository's whole content index (ScanContent). IDs with no stored
+// body are absent from the result. The in-memory Graph answers from the
+// section_text kept on the node; the SQLite store joins the FTS rows.
+type ContentBodyReader interface {
+	ContentBodies(nodeIDs []string) (map[string]string, error)
+}
+
+// ContentBodies implements ContentBodyReader for the in-memory Graph.
+func (g *Graph) ContentBodies(nodeIDs []string) (map[string]string, error) {
+	out := make(map[string]string, len(nodeIDs))
+	for _, id := range nodeIDs {
+		n := g.GetNode(id)
+		if n == nil || n.Meta == nil {
+			continue
+		}
+		if text, _ := n.Meta["section_text"].(string); text != "" {
+			out[id] = text
+		}
+	}
+	return out, nil
+}
+
 // GetRepoNonContentNodes implements NonContentNodeReader without allocating a
 // graph-wide snapshot. Empty prefix is a WILDCARD — it keeps the historical
 // "all repos" semantics used by global code/search passes — while non-empty
