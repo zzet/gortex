@@ -361,6 +361,8 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 			rebound, stats := idx.rebindIntroducedNames(added, files, taken, batch)
 			// The retry, if any, resolves these files' open references.
 			out.factFiles = appendUniqueSorted(out.factFiles, rebound...)
+			out.rebound = appendUniqueSorted(out.rebound, rebound...)
+			out.rebound = appendUniqueSorted(out.rebound, idx.reboundFactFiles(stats)...)
 			record(stats)
 		})
 	}
@@ -1707,6 +1709,9 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			syncBatchErr()
 			if len(caught.factFiles) > 0 {
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, caught.factFiles...)
+			}
+			if extra := reboundGoFiles(caught.rebound); len(extra) > 0 {
+				reboundSemanticFiles = appendUniqueSorted(reboundSemanticFiles, extra...)
 			}
 		}
 	} else if needed && !fallbackWholeRepo && len(files) > 0 {
