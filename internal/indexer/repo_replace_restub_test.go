@@ -126,3 +126,24 @@ func TestReplacedRepositoryStaysWhenItsIncomingLinksCannotBeRead(t *testing.T) {
 	require.NotNil(t, db.GetNode(target.ID))
 	require.Len(t, db.GetInEdges(target.ID), 1)
 }
+
+type refusedReindexes struct{ *store_sqlite.Store }
+
+func (refusedReindexes) ReindexEdgesApplied([]graph.EdgeReindex) bool { return false }
+
+// A store that is too busy to move the links must not fail the replacement.
+func TestReplacedRepositoryParksLinksWhenTheirMoveIsRefused(t *testing.T) {
+	db, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	target := &graph.Node{ID: "lib/a.java::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "lib", FilePath: "lib/a.java", Language: "java"}
+	caller := &graph.Node{ID: "app/b.java::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "app", FilePath: "app/b.java", Language: "java"}
+	db.AddBatch([]*graph.Node{target, caller}, []*graph.Edge{{From: caller.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: caller.FilePath, Line: 1}})
+
+	_, _, err = evictRepoCurrentGeneration(refusedReindexes{db}, "lib")
+	require.NoError(t, err)
+	require.Nil(t, db.GetNode(target.ID))
+	links := db.GetOutEdges(caller.ID)
+	require.Len(t, links, 1)
+	require.Equal(t, "unresolved::lib/a.java::A", links[0].To)
+}

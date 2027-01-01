@@ -10,7 +10,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/zzet/gortex/internal/resolver"
 )
 
 // repositoryPayloadSQLite keeps the checked projections and atomic writes on
@@ -156,7 +155,13 @@ func (r *repositoryUntrackRestubs) ReindexEdges(batch []graph.EdgeReindex) {
 	}); !ok {
 		r.target.ReindexEdges(batch)
 	} else if !store.ReindexEdgesApplied(batch) {
-		r.err = resolver.ErrReindexWriteRefused
+		// Another writer held the store for too long. AddBatch waits for it, and
+		// the eviction that follows deletes the rows that still name the target.
+		edges := make([]*graph.Edge, 0, len(batch))
+		for _, moved := range batch {
+			edges = append(edges, moved.Edge)
+		}
+		r.target.AddBatch(nil, edges)
 	}
 }
 
