@@ -1822,6 +1822,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		return
 	}
 	defer c.cycleMu.Unlock()
+	defer c.holdFollowups()()
 	// A hint changes only read-only preparation admission; live reentry still
 	// confirms route, source and immutable ancestry before any payload mutation.
 	var earlyImport, save bool
@@ -4753,10 +4754,14 @@ type dirtyLayerBuild struct {
 	// contractDemandDeferred is set only by the current attempt's verified
 	// owned translation. A caller never infers this authority from an error.
 	contractDemandDeferred bool
-	GenerationID           int64
-	Key                    string
-	Reason                 string
-	Work                   *GenerationWorkCounters
+	// treeMoved is set when an enrichment follow-up's build was refused
+	// because the working tree moved under it; the worker decides about the
+	// next attempt (followupTreeMoved).
+	treeMoved    bool
+	GenerationID int64
+	Key          string
+	Reason       string
+	Work         *GenerationWorkCounters
 	// Remaining is BuildReport.BatchRemaining: > 0 when the build carried one
 	// batch of a larger change set.
 	Remaining int
@@ -4773,7 +4778,9 @@ type dirtyLayerBuild struct {
 // leased for the whole build, and it is the new row's BaseGenerationID), and a
 // zero selection builds direct over the commit generation. first, when set, is
 // the cycle's own sample and is the first attempt's change set; a second
-// attempt samples afresh.
+// attempt samples afresh. An enrichment follow-up gets no second attempt
+// here when the working tree moved: a change that brings a cycle is published by
+// that cycle, over the same parent, and the follow-up belongs on top of it.
 //
 // A chained attempt the builder refuses returns the reason with no error and
 // no generation, before anything was written; the caller then builds direct.
@@ -4935,6 +4942,9 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 		// before the fence; it is owed the same retirement as a torn one.
 		if errors.Is(err, errContractInputsChanged) || errors.Is(err, errFileVersionChanged) {
 			c.deferFailedGeneration(ctx, generationID)
+		}
+		if len(req.followupPaths) > 0 && !errors.Is(err, errContractInputsChanged) {
+			return dirtyLayerBuild{Work: work, treeMoved: true}, nil
 		}
 		if errors.Is(err, errContractInputsChanged) && attempt+1 < 2 {
 			// A source correction invalidated construction-time layer masks.
