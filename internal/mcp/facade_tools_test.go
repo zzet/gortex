@@ -116,7 +116,11 @@ func TestCompactToolsListIsStaticAndBudgeted(t *testing.T) {
 	// properties (#2601, +400 bytes) so strict host tool-call serializers
 	// (such as Antigravity/Gemini) do not drop batch item objects to null.
 	// Measured cost: 15325 bytes (~75 bytes of slack, matching prior headroom).
-	const ceiling = 15_400
+	// Re-based 15400 → 15700 when change/review source and options gained
+	// descriptions advertising the canonical envelope placement the compact
+	// schema previously did not show: scope under source, base_ref under
+	// options. Measured cost: 15344 → 15635 bytes (+291, ~65 bytes of slack).
+	const ceiling = 15_700
 	headroom := ceiling - len(raw)
 	t.Logf("compact tools/list: headroom=%d bytes=%d  (ceiling %d)", headroom, len(raw), ceiling)
 	serialized := strings.ToLower(string(raw))
@@ -264,6 +268,25 @@ func TestFacadeChangeSchemaAdvertisesSymbolTargets(t *testing.T) {
 	targetProperties := target["properties"].(map[string]any)
 	require.Contains(t, targetProperties, "symbol")
 	require.Contains(t, targetProperties, "symbols")
+}
+
+// The compact tools/list schema is what a client sees before any
+// capabilities round-trip, so it must show the envelope placement the
+// capabilities schema specifies: scope lives under source, base_ref
+// under options.
+func TestFacadeChangeSchemaAdvertisesSourceScopeAndOptionsBaseRef(t *testing.T) {
+	for _, name := range []string{"change", "review"} {
+		tool := facadeToolDefinition(name)
+		raw, err := json.Marshal(tool.InputSchema)
+		require.NoError(t, err)
+		var schema map[string]any
+		require.NoError(t, json.Unmarshal(raw, &schema))
+		properties := schema["properties"].(map[string]any)
+		source := properties["source"].(map[string]any)
+		require.Contains(t, source["description"], "scope", name)
+		options := properties["options"].(map[string]any)
+		require.Contains(t, options["description"], "base_ref", name)
+	}
 }
 
 func TestIdentifiedClientsShareDefaultSurface(t *testing.T) {

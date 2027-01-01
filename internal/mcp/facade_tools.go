@@ -190,11 +190,29 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 	case "change":
 		opts = []mcpgo.ToolOption{
 			operation, target,
-			freeObject("source", "Diff, working tree, ranges, symbols, or other change source."),
-			options, output,
+			mcpgo.WithObject("source",
+				mcpgo.Description("Diff/working-tree source: scope, file/ranges, changes, steps, workspace_edit."),
+				mcpgo.AdditionalProperties(true),
+			),
+			mcpgo.WithObject("options",
+				mcpgo.Description("detect: base_ref (compare scope)."),
+				mcpgo.AdditionalProperties(true),
+			),
+			output,
 		}
 	case "review":
-		opts = []mcpgo.ToolOption{operation, freeObject("source", "Diff, working tree, ranges, symbols, or review source."), options, output}
+		opts = []mcpgo.ToolOption{
+			operation,
+			mcpgo.WithObject("source",
+				mcpgo.Description("Diff/working-tree source: scope, base/head, diff, symbols."),
+				mcpgo.AdditionalProperties(true),
+			),
+			mcpgo.WithObject("options",
+				mcpgo.Description("base_ref (compare scope), paths, context_lines, cursor."),
+				mcpgo.AdditionalProperties(true),
+			),
+			output,
+		}
 	case "edit":
 		opts = []mcpgo.ToolOption{
 			operation, target, mcpgo.WithString("match"), mcpgo.WithString("replacement"),
