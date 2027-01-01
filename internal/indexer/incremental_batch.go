@@ -806,6 +806,13 @@ func (idx *Indexer) reindexIncrementalChunk(
 		zap.Int("inert_files", plan.InertFiles), zap.Int("read_failed_files", len(readFailed)),
 		zap.Int("fallback_files", len(fallbacks)), zap.Int("nodes", nodeCount), zap.Int("edges", edgeCount),
 		zap.Duration("prior_fingerprints", priorFingerprintTime))
+	var publication *reconcilePublication
+	if markerBatch != nil {
+		publication = markerBatch.reconcilePublication
+	}
+	if publication != nil {
+		publication.captureChunk(graphPaths[:consumed], stages, inertMeta, fallbacks)
+	}
 	if len(stages) > 0 {
 		plan.Merge(idx.commitIncrementalStages(stages, markerBatch))
 		if refused := idx.batchRefusal(); refused != nil {
@@ -863,6 +870,12 @@ func (idx *Indexer) reindexIncrementalChunk(
 	freshSet := make(map[string]struct{}, len(freshPaths))
 	for _, filePath := range freshPaths {
 		freshSet[filePath] = struct{}{}
+		if publication != nil {
+			if change := publication.files[filePath]; change != nil {
+				change.applied = true
+				_, change.inert = inertMeta[filePath]
+			}
+		}
 	}
 	if markerBatch != nil && (markerBatch.readRepair != nil || markerBatch.sourceEditReads != nil) {
 		for _, receipt := range receipts {
@@ -920,6 +933,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 			continue
 		}
 		idx.noteFileIndexFailure(fallback.filePath, nil)
+		if publication != nil {
+			publication.applied(fallback.filePath)
+		}
 		reparsed = append(reparsed, fallback.filePath)
 	}
 	if fallbackTiming != nil {
@@ -929,6 +945,10 @@ func (idx *Indexer) reindexIncrementalChunk(
 	for _, stage := range stages {
 		if _, fresh := freshSet[stage.absPath]; fresh && !stage.metadataOnly {
 			reparsed = append(reparsed, stage.absPath)
+		} else if fresh && publication != nil {
+			if change := publication.files[stage.absPath]; change != nil {
+				change.metadataOnly = true
+			}
 		}
 	}
 	return consumed, plan, reparsed, failed, versionChanged
@@ -4164,6 +4184,9 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 	// A failure envelope evicts stale graph rows, not the file's diagnostics.
 	// Only a deletion or a later successful save clears the failure.
 	if reason == evictForDeletion {
+		if markerBatch != nil && markerBatch.reconcilePublication != nil {
+			markerBatch.reconcilePublication.captureDeletions(deleted)
+		}
 		for _, path := range deleted {
 			idx.noteFileIndexFailure(filepath.Join(idx.rootPath, filepath.FromSlash(path)), nil)
 		}
@@ -4304,6 +4327,11 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 		// accepted inventory. Establish the graph tombstone before sidecar
 		// cleanup so constant ownership cannot restore a live file receipt.
 		idx.deleteIncrementalSidecars(graphPaths)
+		if reason == evictForDeletion && markerBatch != nil && markerBatch.reconcilePublication != nil {
+			for _, rel := range relPaths {
+				markerBatch.reconcilePublication.applied(filepath.Join(idx.rootPath, filepath.FromSlash(rel)))
+			}
+		}
 		nodesRemoved += nodes
 		edgesRemoved += edges
 	}

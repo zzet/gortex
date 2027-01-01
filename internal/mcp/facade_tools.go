@@ -1472,6 +1472,14 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
 	}
 	for {
+		if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil {
+			// The entire reader settled before the replacement guard. Bind
+			// this expansion once; a later publication voids the whole read.
+			if guidance, err := s.bindDedicatedRelations(ctx, view.dedicatedRead, &forwarded); guidance != nil || err != nil {
+				return guidance, err
+			}
+			break
+		}
 		if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
 			return refusal, nil
 		}

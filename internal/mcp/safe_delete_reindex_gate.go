@@ -73,6 +73,7 @@ type reindexSnapshot struct {
 
 type repositoryReindexer interface {
 	RepositoryReindexState() (uint64, []string)
+	BaseReindexState(*indexer.BaseReplaceScope) (uint64, bool)
 }
 
 // unchanged reports whether no window and no whole-repository re-index began

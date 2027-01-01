@@ -600,6 +600,24 @@ func (l *RawRepositoryMutationLease) CompleteUnchanged(fingerprint string) (bool
 	return false, nil
 }
 
+// AcceptedBaseTransition returns the exact observations either side of one
+// published mutation while it still owns the source gate. A missing prior,
+// an abandoned mutation or a replacement owner cannot extend a prior proof.
+func (l *RawRepositoryMutationLease) AcceptedBaseTransition() (BaseSourceStamp, BaseSourceStamp, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.released || !l.priorAvailable || len(l.owner.states) != 1 {
+		return BaseSourceStamp{}, BaseSourceStamp{}, false
+	}
+	now := l.data.observe()
+	if !now.available || now.revision != l.revision {
+		return BaseSourceStamp{}, BaseSourceStamp{}, false
+	}
+	owner := l.owner.states[0]
+	before := rawSourceObservation{present: true, available: true, revision: l.priorRevision, fingerprint: l.priorFingerprint}
+	return BaseSourceStamp{owner: owner, witness: before}, BaseSourceStamp{owner: owner, witness: now}, true
+}
+
 func (l *RawRepositoryMutationLease) Release() {
 	if l == nil {
 		return

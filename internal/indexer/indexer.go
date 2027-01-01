@@ -5738,7 +5738,8 @@ type repoCountSnapshot struct{ nodes, edges int }
 // while the pass itself is O(changed files), so a scoped pass reuses the last
 // whole-repository count and reports cached=true. The count was never exact
 // for a save anyway: it is taken before the resolver catch-up and the derived
-// passes that follow it. Whole-repository passes and `daemon status --exact`
+// passes that follow it. Relation-only refreshes also need only advisory
+// counts. Ordinary whole-repository passes and `daemon status --exact`
 // still count. The first scoped pass of an Indexer with no prior count reads
 // the store's persisted per-repository counters, and counts once only when the
 // store has none.
@@ -8274,15 +8275,18 @@ func (idx *Indexer) IncrementalReindexPaths(root string, paths []string) (*Index
 	return idx.coordinateRepositoryReindex(context.Background(), canonical)
 }
 
-// incrementalPathMode keeps forced point semantics private to the caller that
-// owns an explicit filesystem receipt. Reconcile, storm, and discovery callers
-// retain their historical mtime/Merkle filtering.
+// Explicit point receipts and relation repairs can bypass mtime/Merkle
+// filtering. A coalesced relation request forces only its own files.
 type incrementalPathMode struct {
 	traceDerivedWAL           bool
 	pointPreparation          *watcherPointPreparation // single-use checked built-in parse, never a mutation authority
 	detectDeletions           bool
 	explicitDeletes           repositoryMutationScope // explicit paths coalesced into a full walk
 	forceExplicitFiles        bool
+	forceOnly                 map[string]bool // canonical relation paths, even when the scope widened to full
+	forceWalk                 bool            // explicit relation path set exceeded the coordinator cap
+	reconcilePublication      *reconcilePublication
+	relationsOnly             bool
 	surfaceFirstVersionChange bool
 	exactPointSemantic        bool
 	returnResolutionRefusal   bool
@@ -8414,6 +8418,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	mode incrementalPathMode,
 	markerBatches ...*reparsePendingEnrichmentBatch,
 ) (_ *IndexResult, retErr error) {
+	if mode.discoveryStopped() {
+		return nil, errRelationDiscoveryStopped
+	}
 	idx.incrementalUnchangedContracts = make(map[string]*unchangedFileContracts)
 	idx.contractDependenciesChanged = false
 	idx.contractSharedInputsChanged = false
@@ -8477,6 +8484,12 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		if retErr == nil && markerBatch.deferResolverCatchup {
 			return
 		}
+		if retErr == errRelationDiscoveryStopped && !idx.hasUncertifiedInputChange() && !idx.warmupPending() {
+			// No bindings were touched. Preserve any previous retry rather
+			// than manufacture a new failed pass on a clean cancellation.
+			idx.unpinResolution()
+			return
+		}
 		if err := idx.finishResolutionPass(*completion); err != nil {
 			retErr = err
 		}
@@ -8538,6 +8551,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		requested bool
 	}{{paths, true}, {extra, false}} {
 		for _, p := range discovery.paths {
+			if mode.discoveryStopped() {
+				return nil, errRelationDiscoveryStopped
+			}
 			absPath := p
 			if !filepath.IsAbs(absPath) {
 				absPath = filepath.Join(absRoot, filepath.FromSlash(p))
@@ -8553,17 +8569,19 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			}
 			// Canonical key (slash + NFC) so scopeRels matches fileMtimes
 			// keys when deletion detection intersects the two below.
+			relPath := idx.relKey(absPath)
 			if discovery.requested {
-				scopeRels[idx.relKey(absPath)] = true
+				scopeRels[relPath] = true
 			}
+			force := mode.forceExplicitFiles && (mode.forceOnly == nil || mode.forceOnly[relPath])
 
 			// A file, or a directory above it, replaced by a link out of the
 			// repository after indexing is gone as far as the repository is
 			// concerned: never read through it, and let deletion detection
 			// purge its rows like a removed path's.
 			if pathEscapesRoot(absPath, absRoot) {
-				if discovery.requested && mode.forceExplicitFiles && idx.incrementalPathOwned(absPath) {
-					forcedDeletedFiles = append(forcedDeletedFiles, idx.relKey(absPath))
+				if discovery.requested && force && idx.incrementalPathOwned(absPath) {
+					forcedDeletedFiles = append(forcedDeletedFiles, relPath)
 				} else if !discovery.requested && !relPathInScope(idx.relKey(absPath), scopeRels) && idx.incrementalPathOwned(absPath) {
 					// The old rows still exist. Only an owning deletion request can certify them gone.
 					missingRetry = append(missingRetry, absPath)
@@ -8597,6 +8615,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 
 			if info.IsDir() {
 				walkErr := idx.walkDisk(absRoot, absPath, func(path string, d os.DirEntry, err error) error {
+					if mode.discoveryStopped() {
+						return errRelationDiscoveryStopped
+					}
 					if err != nil {
 						if !os.IsNotExist(err) && !idx.shouldExclude(path, absRoot, d != nil && d.IsDir()) {
 							idx.noteIndexFailure(path, err, true)
@@ -8620,7 +8641,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					// consistently with fileMtimes for non-ASCII names.
 					relPath := idx.relKey(path)
 					diskFiles[relPath] = true
-					if !merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath)) {
+					if mode.forceOnly[relPath] || (!merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath))) ||
+						(mode.forceWalk && !idx.indexedFileReceiptMatches(path)) {
 						staleFiles = append(staleFiles, path)
 					}
 					return nil
@@ -8636,13 +8658,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			if !idx.admitScopedWalkFile(absRoot, absPath) {
 				continue
 			}
-			// relKey (slash + NFC) — same canonical key the graph and
-			// fileMtimes use, so a non-ASCII path passed in here matches
-			// regardless of the Unicode form the caller supplied.
-			relPath := idx.relKey(absPath)
 			diskFiles[relPath] = true
-			if mode.forceExplicitFiles ||
-				(!merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath))) {
+			if force || (!merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath))) {
 				staleFiles = append(staleFiles, absPath)
 			}
 		}
@@ -8652,6 +8669,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		markerBatches[0].requestedFullRoot = fullRoot
 	}
 
+	if mode.discoveryStopped() {
+		return nil, errRelationDiscoveryStopped
+	}
 	staleFiles = append(staleFiles, idx.legacyFileCandidates(diskFiles)...)
 
 	projectionCandidates := make([]string, 0, 1)
@@ -8667,6 +8687,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// In Merkle mode the per-file mtime check is skipped; the stale set
 	// comes from a content-addressed tree diff over the whole repo,
 	// then intersected back down to the requested scope.
+	if mode.discoveryStopped() {
+		return nil, errRelationDiscoveryStopped
+	}
 	if merkleMode {
 		var merkleChanges []string
 		if fullRoot {
@@ -8745,6 +8768,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// disk set covers only the requested subtree and would read the rest of
 		// the repo as deleted.
 		if fullRoot {
+			if !merkleMode && mode.discoveryStopped() {
+				return nil, errRelationDiscoveryStopped
+			}
 			for _, relPath := range idx.indexedFilesAbsentFromDisk(diskFiles) {
 				candidateSet[relPath] = struct{}{}
 			}
@@ -8774,6 +8800,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		sort.Strings(candidates)
 
 		for _, relPath := range candidates {
+			if !merkleMode && mode.discoveryStopped() {
+				return nil, errRelationDiscoveryStopped
+			}
 			absPath := filepath.Join(absRoot, filepath.FromSlash(relPath))
 			info, statErr := os.Stat(absPath)
 			// A build that proves its reads records the answer: a candidate
@@ -8801,6 +8830,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					zap.String("rel", relPath), zap.Error(statErr))
 			}
 		}
+	}
+	if !merkleMode && mode.discoveryStopped() {
+		return nil, errRelationDiscoveryStopped
 	}
 	deletedFiles = appendUniqueSorted(nil, deletedFiles...)
 	discoveryTiming.complete(nil, zap.Int("detected_files", len(diskFiles)),
@@ -8919,7 +8951,21 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	finalizeTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "contracts_and_metadata",
 		zap.Int("manifest_files", len(manifestFiles)), zap.Int("reparsed_files", len(reparsedFiles)))
 	defer finalizeTiming.abort()
+	if p := mode.reconcilePublication; p != nil {
+		for _, path := range manifestFiles {
+			if idx.IsStale(idx.relKey(path)) {
+				p.capture(path, ChangeModified)
+			}
+		}
+	}
 	manifestPlan, manifestFailed := idx.refreshIncrementalContractManifests(manifestFiles)
+	if p := mode.reconcilePublication; p != nil {
+		for _, path := range manifestFiles {
+			if _, failed := slices.BinarySearch(manifestFailed, path); !failed {
+				p.applied(path)
+			}
+		}
+	}
 	invalidation.Merge(manifestPlan)
 	failedFiles = appendUniqueSorted(failedFiles, manifestFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, discoveryFailed...)
@@ -8992,7 +9038,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 
 	var nodes, edges int
 	countsCached := false
-	if fullRoot {
+	if fullRoot && !mode.relationsOnly {
 		nodes, edges = idx.repoNodeEdgeCount()
 	} else {
 		nodes, edges, countsCached = idx.scopedPassRepoCounts()

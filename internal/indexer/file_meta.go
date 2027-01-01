@@ -343,6 +343,7 @@ type reparsePendingEnrichmentBatch struct {
 
 	pointPublicationTarget    string
 	pointPublicationCommitted bool
+	reconcilePublication      *reconcilePublication
 
 	pointPreparation   *watcherPointPreparation
 	publication        *PublicationStamps // optional local canonical attempt; never a live record

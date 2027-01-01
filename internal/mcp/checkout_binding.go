@@ -65,7 +65,7 @@ var requestFreshnessPropertySchemas = map[string]map[string]any{
 	},
 	requireFreshArgName: {
 		"type":        "boolean",
-		"description": "Wait for the selected worktree route to reflect current filesystem state.",
+		"description": "Wait for the selected view to reflect the working copy where supported.",
 	},
 	waitDeadlineArgName: {
 		"type":        "string",
@@ -349,8 +349,8 @@ const (
 	freshReasonCheckoutRefreshStopped = "checkout_refresh_stopped"
 	// freshReasonCommittedBaseAdvance: the view that answered reads a
 	// committed base — the shared corpus, a labelled base graph, a ref view,
-	// or a dedicated/primary checkout. Advancing a committed base on demand is
-	// not implemented; require_fresh waits for a routed working copy only.
+	// or a dedicated checkout without an applicable watched relation proof.
+	// No request advances the immutable committed generation on demand.
 	//
 	// It is a statement ABOUT THE VIEW, so it is emitted only when the request
 	// really did resolve to a committed base. A wait that could not start for
@@ -789,13 +789,13 @@ func freshnessExactRefusal(reason string, waited time.Duration) error {
 	}
 	if reason == freshReasonCommittedBaseAdvance {
 		return graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
-			"the selected graph cannot advance its committed base (fresh_reason %q), "+
-				"so require_exact together with require_fresh is always refused here and a later wait_deadline cannot help. "+
+			"the selected graph cannot certify this read from its committed base (fresh_reason %q); "+
+				"a later wait_deadline cannot help. "+
 				"On a watched primary or dedicated checkout, remove require_exact and keep require_fresh and wait_deadline: "+
 				"callers, usages, impact and symbol search then wait for pending edits. "+
 				"For a ref or commit view, or to read the indexed graph as it is, remove require_fresh and wait_deadline "+
 				"(view.kind:base with a graph_id selects a dedicated graph). "+
-				"Only an automatic checkout can serve both; no fallback was served",
+				"For strict relations use a watched dedicated checkout's CWD or base, or an automatic checkout; no fallback was served",
 			reason))
 	}
 	return graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
