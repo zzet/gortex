@@ -31,9 +31,13 @@ type resolutionInputs struct {
 	aliases  *tsalias.Collection
 	// missingParents are the extended configs the tree does not hold.
 	missingParents []tsalias.MissingParent
-	nuxt           *nuxtimports.Collection
-	reads          map[string]string
-	digest         string
+	// generated is the gitignored generated configs a committed build read
+	// from the main checkout. Nil for a working-copy build and for a tree
+	// that names no such file.
+	generated *tsalias.GeneratedInputs
+	nuxt      *nuxtimports.Collection
+	reads     map[string]string
+	digest    string
 	// stats lets a save skip rereading an input whose size and mtime have not
 	// moved since it was read. Each stat is taken before its read, so a
 	// rewrite after the stat only costs a reread. Shared snapshots are
@@ -938,6 +942,7 @@ func (idx *Indexer) missingParentsOf(plan buildPlan) []tsalias.MissingParent {
 // treeLacksExtendedConfig reports whether an index of the whole committed tree
 // would be marked with graphview.ReasonExtendedConfigMissing: whether one of its
 // JS/TS files looks its aliases up in a config whose parent the tree lacks.
+// A gitignored generated parent the main checkout holds is not lacking.
 func treeLacksExtendedConfig(ctx context.Context, repoDir, treeOID string) (bool, error) {
 	src, err := source.NewGitTreeSource(ctx, repoDir, treeOID)
 	if err != nil {
@@ -945,7 +950,7 @@ func treeLacksExtendedConfig(ctx context.Context, repoDir, treeOID string) (bool
 	}
 	defer src.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
 	tree := sourceManifestTree{rootPath: repoDir, src: src}
-	aliases, missing := tsalias.LoadTreeMissing(tree)
+	aliases, missing := tsalias.LoadTreeMissing(committedAliasTree(tree).tree)
 	lacks := false
 	tree.Files(func(rel string) {
 		lacks = lacks || closureJSTSPath(rel) && slices.ContainsFunc(missing, func(parent tsalias.MissingParent) bool {
@@ -957,9 +962,11 @@ func treeLacksExtendedConfig(ctx context.Context, repoDir, treeOID string) (bool
 
 func resolutionInputsForTree(tree manifestTree) *resolutionInputs {
 	if tree.sourced() {
-		src, _ := tree.(tsalias.Tree)
-		aliases, missing := tsalias.LoadTreeMissing(src)
-		return &resolutionInputs{aliases: aliases, missingParents: missing, nuxt: nuxtimports.LoadTree(src)}
+		reading := committedAliasTree(tree)
+		aliases, missing := tsalias.LoadTreeMissing(reading.tree)
+		inputs := &resolutionInputs{aliases: aliases, missingParents: missing, nuxt: nuxtimports.LoadTree(reading.tree)}
+		inputs.generated = reading.generated
+		return inputs
 	}
 	proven, _ := tree.(provenManifestTree)
 	return workingResolutionInputs(tree.root(), proven.proof)

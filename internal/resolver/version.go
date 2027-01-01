@@ -198,7 +198,8 @@ import (
 // file restores the member registration.
 // Saved worktree declarations rederive the importers that use them.
 // Introduced-name rebinding bounds the total incident call rows it reads.
-const ResolutionSemanticsVersion = 57
+// Rebind Go arguments to resolved methods and admit supported generated TypeScript configs.
+const ResolutionSemanticsVersion = 58
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
