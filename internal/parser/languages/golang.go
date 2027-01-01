@@ -951,6 +951,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	}
 
 	// --- Calls ---
+	methodCalls := make(goMethodCallLines)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -1160,7 +1161,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		attachGoTemporalCallArgNames(edge, c, c.callNode, src, paramNamesByFunc[callerID])
 		result.Edges = append(result.Edges, edge)
 		emitGoSpawnEdge(c, callerID, target, filePath, result)
+		methodCalls.add(c, target, src)
 	}
+	methodCalls.markArguments(result.Edges)
 
 	// --- Observability events ---
 	emitGoObservabilityEvents(observabilityEvents,

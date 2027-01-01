@@ -1487,6 +1487,7 @@ func (b *SparseGenerationBuilder) runEnrichment(
 			Compiler:         scope,
 		})
 	}()
+	followLinkedCalls(ctx, handle, req.Base, pass.LinkedCalls)
 	out.Compiler, out.GoPass = pass.Compiler, pass.GoPass
 	// After the pass, never before it: the warm-up yields to compiler loads,
 	// so starting it ahead of this build's own load would only be preempted.

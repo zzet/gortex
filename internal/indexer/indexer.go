@@ -1779,6 +1779,7 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 			zap.Int("rebound", r.EdgesRebound),
 			zap.Float64("coverage", r.CoveragePercent),
 		)
+		followLinkedCalls(enrichCtx, idx.graph, nil, r.LinkedCalls)
 	}
 	// Clear the pending marker only when every provider that ran for this repo
 	// finished non-partial. A partial / abandoned / failed pass leaves it set
@@ -5418,6 +5419,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 						zap.Int("rebound", r.EdgesRebound),
 						zap.Float64("coverage", r.CoveragePercent),
 					)
+					followLinkedCalls(ctx, idx.graph, nil, r.LinkedCalls)
 				}
 			}
 		}
