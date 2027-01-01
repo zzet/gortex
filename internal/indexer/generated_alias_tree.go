@@ -1,8 +1,54 @@
 package indexer
 
 import (
+	"context"
+	"sync"
+
+	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser/tsalias"
 )
+
+type generatedSpecKey struct {
+	repoDir string
+	treeOID string
+}
+
+const maxGeneratedSpecCacheEntries = 1024
+
+var (
+	generatedSpecCacheMu sync.RWMutex
+	generatedSpecCache   = make(map[generatedSpecKey]tsalias.GeneratedInputSpec)
+)
+
+// generatedInputSpec returns the static list of gitignored generated config
+// inputs named by the immutable treeOID for repoDir, caching only the spec
+// (never live file bytes). The second return value is false when the tree
+// could not be opened or the arguments are invalid.
+func generatedInputSpec(ctx context.Context, repoDir, treeOID string) (tsalias.GeneratedInputSpec, bool) {
+	if repoDir == "" || !validGitOID(treeOID) {
+		return tsalias.GeneratedInputSpec{}, false
+	}
+	key := generatedSpecKey{repoDir: repoDir, treeOID: treeOID}
+	generatedSpecCacheMu.RLock()
+	spec, ok := generatedSpecCache[key]
+	generatedSpecCacheMu.RUnlock()
+	if ok {
+		return spec, true
+	}
+	src, err := source.NewGitTreeSource(ctx, repoDir, treeOID)
+	if err != nil {
+		return tsalias.GeneratedInputSpec{}, false
+	}
+	defer src.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
+	spec = tsalias.ReadGeneratedInputSpec(repoDir, sourceManifestTree{rootPath: repoDir, src: src})
+	generatedSpecCacheMu.Lock()
+	if len(generatedSpecCache) >= maxGeneratedSpecCacheEntries {
+		clear(generatedSpecCache)
+	}
+	generatedSpecCache[key] = spec
+	generatedSpecCacheMu.Unlock()
+	return spec, true
+}
 
 // committedAliasReading is one committed tree with the gitignored generated
 // configs the main checkout supplies laid over it, read once for that build.

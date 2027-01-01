@@ -23,7 +23,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
-	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search/trigram"
@@ -6051,18 +6050,16 @@ func (c *CheckoutCoordinator) configHashForTree(ctx context.Context, targetTree 
 }
 
 // readGeneratedConfigInputs reads the gitignored generated configs a committed
-// build of treeOID reads from repoDir's main checkout. Nil when the tree
-// cannot be opened or the arguments are invalid.
+// build of treeOID reads from repoDir's main checkout. The tree's static list
+// of input paths is cached per immutable treeOID so repeated reads only recheck
+// the supplying checkout's live bytes when the tree names any. Nil when the
+// tree cannot be opened or the arguments are invalid.
 func readGeneratedConfigInputs(ctx context.Context, repoDir, treeOID string) *tsalias.GeneratedInputs {
-	if repoDir == "" || !validGitOID(treeOID) {
+	spec, ok := generatedInputSpec(ctx, repoDir, treeOID)
+	if !ok {
 		return nil
 	}
-	src, err := source.NewGitTreeSource(ctx, repoDir, treeOID)
-	if err != nil {
-		return nil
-	}
-	defer src.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
-	inputs := tsalias.ReadGeneratedInputs(repoDir, sourceManifestTree{rootPath: repoDir, src: src})
+	inputs := spec.Read()
 	return &inputs
 }
 

@@ -77,46 +77,27 @@ func (g GeneratedInputs) Identity() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// checkoutGeneratedFiles reads, once, the generated configs a committed tree
-// names by a relative path and does not itself hold, plus the generated Nuxt
-// import list beside a Nuxt config.
-//
-// Only a file git ignores, whose path stays inside the repository, is read,
-// and it is read from the main checkout: a linked worktree's generated files
-// live in the checkout they were prepared from. A tracked file this commit
-// lacks stays missing, so uncommitted work cannot leak into a committed view.
-// A file that is not there is recorded as absent. repoDir is the checkout the
-// tree was opened from; an empty repoDir, or a tree that names nothing
-// generated, reads nothing.
-// ReadGeneratedInputs is checkoutGeneratedFiles for a caller outside the
-// package: the indexer, which lays the result over the committed tree.
-func ReadGeneratedInputs(repoDir string, committed Tree) GeneratedInputs {
-	return checkoutGeneratedFiles(repoDir, committed)
+// GeneratedInputSpec is the static list of gitignored generated config paths a
+// committed tree names and does not hold, together with the supplying checkout.
+// Caching this spec per immutable tree lets repeated identity checks recheck
+// only the live input bytes without reopening the git tree or rerunning git.
+type GeneratedInputSpec struct {
+	Main  string
+	Paths []string
 }
 
-func checkoutGeneratedFiles(repoDir string, committed Tree) GeneratedInputs {
-	if repoDir == "" || committed == nil {
+// Read reads the live bytes for each path in s from s.Main, recording
+// gitstate.ReadAbsent when a file is not present.
+func (s GeneratedInputSpec) Read() GeneratedInputs {
+	if s.Main == "" || len(s.Paths) == 0 {
 		return GeneratedInputs{}
 	}
-	main := gitstate.LinkedCheckoutMain(repoDir)
-	if main == "" {
-		main = repoDir
+	inputs := GeneratedInputs{
+		Files: make(map[string]string, len(s.Paths)),
+		Reads: make(map[string][]byte, len(s.Paths)),
 	}
-	needed := generatedPathsNamed(committed)
-	if len(needed) == 0 {
-		return GeneratedInputs{}
-	}
-	ignored := gitIgnoredPaths(main, needed)
-	var inputs GeneratedInputs
-	for _, rel := range needed {
-		if !ignored[rel] {
-			continue
-		}
-		data, found := readCheckoutFile(main, rel)
-		if inputs.Files == nil {
-			inputs.Files = map[string]string{}
-			inputs.Reads = map[string][]byte{}
-		}
+	for _, rel := range s.Paths {
+		data, found := readCheckoutFile(s.Main, rel)
 		if found {
 			inputs.Files[rel] = gitstate.BlobSHA256(data)
 			inputs.Reads[rel] = data
@@ -125,6 +106,50 @@ func checkoutGeneratedFiles(repoDir string, committed Tree) GeneratedInputs {
 		}
 	}
 	return inputs
+}
+
+// ReadGeneratedInputSpec inspects committed once and returns the gitignored
+// generated config paths it names but does not hold, bound to repoDir's main
+// checkout. Only a file git ignores, whose path stays inside the repository,
+// is included, and a linked worktree resolves against its main checkout. A
+// tracked file this commit lacks stays missing, so uncommitted work cannot
+// leak into a committed view.
+func ReadGeneratedInputSpec(repoDir string, committed Tree) GeneratedInputSpec {
+	if repoDir == "" || committed == nil {
+		return GeneratedInputSpec{}
+	}
+	main := gitstate.LinkedCheckoutMain(repoDir)
+	if main == "" {
+		main = repoDir
+	}
+	needed := generatedPathsNamed(committed)
+	if len(needed) == 0 {
+		return GeneratedInputSpec{}
+	}
+	ignored := gitIgnoredPaths(main, needed)
+	var paths []string
+	for _, rel := range needed {
+		if ignored[rel] {
+			paths = append(paths, rel)
+		}
+	}
+	if len(paths) == 0 {
+		return GeneratedInputSpec{}
+	}
+	return GeneratedInputSpec{Main: main, Paths: paths}
+}
+
+// ReadGeneratedInputs is checkoutGeneratedFiles for a caller outside the
+// package: the indexer, which lays the result over the committed tree.
+func ReadGeneratedInputs(repoDir string, committed Tree) GeneratedInputs {
+	return checkoutGeneratedFiles(repoDir, committed)
+}
+
+// checkoutGeneratedFiles reads, once, the generated configs a committed tree
+// names by a relative path and does not itself hold, plus the generated Nuxt
+// import list beside a Nuxt config.
+func checkoutGeneratedFiles(repoDir string, committed Tree) GeneratedInputs {
+	return ReadGeneratedInputSpec(repoDir, committed).Read()
 }
 
 // generatedPathsNamed lists the relative configs the committed tree names and
