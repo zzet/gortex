@@ -8917,6 +8917,16 @@ func (r *Resolver) importedDirForSpec(callerFile, spec string) string {
 	if d := pick(r.dirIndex[spec]); d != "" {
 		return d
 	}
+	if isPythonSourcePath(callerFile) && strings.Contains(spec, ".") {
+		// A dotted module is no folder key. resolveImport binds it like this.
+		repo := ""
+		if caller := r.cachedGetNode(callerFile); caller != nil {
+			repo = caller.RepoPrefix
+		}
+		if file, _ := r.resolvePythonDottedImport(spec, repo); file != "" {
+			return filePathDir(file)
+		}
+	}
 	if last := lastPathComponent(spec); last != "" {
 		return pick(r.lastDirIndex[last])
 	}

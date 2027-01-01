@@ -749,6 +749,12 @@ type Indexer struct {
 	// of those added files by graph path (added_importers.go).
 	addedImporters map[string]struct{}
 	addedNodes     map[string][]*graph.Node
+	// definitionImporters are the files to read again because definitions they
+	// use went or came back, and definitionFiles the files of those definitions,
+	// both by graph path, until importersOfDefinitions takes them
+	// (definition_importers.go).
+	definitionImporters map[string]struct{}
+	definitionFiles     map[string]struct{}
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6372,6 +6378,8 @@ func (idx *Indexer) indexFile(
 			}
 		}
 	}
+	idx.noteDefinitionImporters(graphPath, priorNodes, result.Nodes)
+	delete(idx.definitionImporters, graphPath)
 	// Restub from the raw extraction. The later FTS deletion decision
 	// uses the final, prefixed nodes, including any coverage artifacts.
 	if err := prepareEviction(result); err != nil {
