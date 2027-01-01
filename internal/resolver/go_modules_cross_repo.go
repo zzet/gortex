@@ -348,22 +348,7 @@ func (cr *CrossRepoResolver) applyGoModuleReindexes(batch []graph.EdgeReindex, s
 	}
 	cr.removeRetargetedGoModuleParallels(batch)
 	DetectCrossRepoEdgesForReindexes(cr.graph, batch)
-	// Provider restubs park returned-value sources on the bare symbol,
-	// while the call retains its package-qualified import, even as a terminal.
-	sourceReindexes := slices.Clone(batch)
-	for _, row := range batch {
-		if row.Edge.Kind != graph.EdgeCalls || isSyntheticResolveTarget(row.Edge.To) {
-			continue
-		}
-		spec := goModuleEdgeSpec(row.Edge)
-		if sep := strings.LastIndex(spec, "::"); sep >= 0 {
-			sourceReindexes = append(sourceReindexes, graph.EdgeReindex{
-				Edge: row.Edge, OldTo: graph.UnresolvedMarker + spec[sep+2:],
-			})
-		}
-	}
-	if _, ok := reconcilePlaceholderSourcesWithWindow(cr.graph, nil, sourceReindexes, cr.passReindexMaxWait); !ok {
-		cr.placeholderSrcIdx.retainRepoints(repointsFromReindexes(sourceReindexes, cr.inMemoryRepoForEdge))
+	if !cr.moveGoModuleSources(batch) {
 		cr.noteGoModuleRefusalLocked(batch)
 		if stats != nil {
 			stats.WriteRefused = true
@@ -372,6 +357,47 @@ func (cr *CrossRepoResolver) applyGoModuleReindexes(batch []graph.EdgeReindex, s
 	for _, row := range batch {
 		cr.noteRetargetedCall(row.Edge)
 		cr.noteDemotedGoModuleCall(row.Edge)
+	}
+	return true
+}
+
+// moveGoModuleSources moves the dataflow edges that wait for the references in
+// batch. A refused write is kept for a retry and reported as false.
+//
+// Provider restubs park returned-value sources on the bare symbol, while the
+// call retains its package-qualified import, even as a terminal. Those of a
+// replaced repository wait on the import, and on dep:: while it is untracked.
+func (cr *CrossRepoResolver) moveGoModuleSources(batch []graph.EdgeReindex) bool {
+	sourceReindexes := slices.Clone(batch)
+	for _, row := range batch {
+		if isSyntheticResolveTarget(row.Edge.To) {
+			continue
+		}
+		spec := goModuleEdgeSpec(row.Edge)
+		sep := strings.LastIndex(spec, "::")
+		if sep < 0 {
+			continue
+		}
+		var waiting []string
+		if row.Edge.Kind == graph.EdgeCalls {
+			waiting = append(waiting, graph.UnresolvedMarker+spec[sep+2:])
+		}
+		// A reference on a terminal can have left its sources on the way there.
+		if !graph.IsUnresolvedTarget(row.OldTo) {
+			waiting = append(waiting, graph.UnresolvedMarker+"extern::"+spec, "dep::"+spec)
+		}
+		for _, from := range waiting {
+			if from != row.OldTo {
+				sourceReindexes = append(sourceReindexes, graph.EdgeReindex{Edge: row.Edge, OldTo: from})
+			}
+		}
+	}
+	if cr.goModuleWaiting != nil {
+		cr.goModuleWaiting.noteRetargeted(batch)
+	}
+	if _, ok := reconcilePlaceholderSourcesWithWindow(cr.graph, cr.goModuleWaiting, sourceReindexes, cr.passReindexMaxWait); !ok {
+		cr.placeholderSrcIdx.retainRepoints(repointsFromReindexes(sourceReindexes, cr.inMemoryRepoForEdge))
+		return false
 	}
 	return true
 }
@@ -404,6 +430,13 @@ func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdgesForScope(edges []*graph
 		return cmp.Or(strings.Compare(a.FilePath, b.FilePath), cmp.Compare(a.Line, b.Line))
 	}
 	slices.SortFunc(edges, byLine)
+	// Each batch looks up the dataflow edges that wait at its lines by source and
+	// line, which also reads those of all other files. For more than one batch,
+	// list them once instead.
+	var waiting *placeholderSourceIndex
+	if len(edges) > externalCallMutationChunk {
+		waiting = &placeholderSourceIndex{}
+	}
 	for start, end := 0, 0; start < len(edges); start = end {
 		end = min(start+externalCallMutationChunk, len(edges))
 		for end < len(edges) && byLine(edges[end-1], edges[end]) == 0 {
@@ -412,7 +445,9 @@ func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdgesForScope(edges []*graph
 		cr.mu.Lock()
 		prev := cr.goModuleScope
 		cr.goModuleScope = tracker
+		cr.goModuleWaiting = waiting
 		cr.resolveGoModuleEdgesLocked(edges[start:end], stats)
+		cr.goModuleWaiting = nil
 		cr.goModuleScope = prev
 		cr.mu.Unlock()
 	}
@@ -993,6 +1028,7 @@ func (cr *CrossRepoResolver) RestoreGoModuleSourceCalls(edges []*graph.Edge) {
 		cr.noteRetargetedCall(e)
 	}
 	DetectCrossRepoEdgesForReindexes(cr.graph, added)
+	cr.moveGoModuleSources(added)
 }
 
 // Invalidate schedules the module tail after a topology change without replacing

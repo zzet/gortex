@@ -2111,6 +2111,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	// Fresh placeholder-source census per pass while retaining any deferred
 	// repoints a prior refused write left unapplied.
 	r.placeholderSrcIdx.beginPass()
+	r.placeholderSrcIdx.passRepos = nil
 
 	// Drain any prior refused placeholder repoints (first) and cross-package
 	// guard reverts (second) BEFORE scanning pending edges or running deferred
