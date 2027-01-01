@@ -3,11 +3,15 @@
 package indexer
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer/source"
 )
 
 const npmFixtureManifest = `{
@@ -242,5 +246,59 @@ func TestAPackageJSONEditReDerivesNothingWithModulesOff(t *testing.T) {
 	_, report := f.advance(t, withManifestEdit(t, tree, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`))
 	if got := report.ClosureDependentPaths; len(got) != 0 {
 		t.Errorf("dependents = %v, want none", got)
+	}
+}
+
+// TestAPackageJSONChangeReadsOnlyItsOwnRepository is
+// TestAGoModChangeReadsOnlyItsOwnRepository for the other manifests: every
+// repository of a store has import nodes, and a build reads its own.
+func TestAPackageJSONChangeReadsOnlyItsOwnRepository(t *testing.T) {
+	const oldModule = "module::npm:lodash@^3.0.0"
+	store := builderOpenStore(t, "base")
+	var nodes []*graph.Node
+	var edges []*graph.Edge
+	for _, repo := range []string{builderRepoPrefix, "other"} {
+		file := repo + "/src/whole.ts"
+		id := file + "::import::lodash"
+		nodes = append(nodes, &graph.Node{
+			ID: id, Name: "lodash", Kind: graph.KindImport, FilePath: file, RepoPrefix: repo,
+			Meta: map[string]any{"path": "lodash"},
+		})
+		edges = append(edges, &graph.Edge{From: id, To: oldModule, Kind: graph.EdgeDependsOnModule, FilePath: file})
+	}
+	if err := store.AddBatchChecked(nodes, edges); err != nil {
+		t.Fatal(err)
+	}
+	dir := builderTempDir(t, "repo")
+	builderWriteTree(t, dir, npmFixture())
+	target, err := source.NewFilesystemSource(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = target.Close() })
+
+	for name, compose := range map[string]func(repoRowSpy) LayerBase{
+		"over the store": func(s repoRowSpy) LayerBase { return s },
+		"over a layer on the store": func(s repoRowSpy) LayerBase {
+			return commitLayerBase{Reader: graph.NewOverlaidViewWithLayer(s, graph.NewOverlayLayer())}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spy := repoRowSpy{Store: store, foreign: map[string]int{}}
+			out := map[string]struct{}{}
+			req := BuildRequest{
+				Base: compose(spy), Target: target, RepoPrefix: builderRepoPrefix,
+				Changes: []LayerPathChange{{Path: "package.json", Kind: LayerPathModified}},
+			}
+			if err := builderNewBuilder(store).collectRelinkedImporters(context.Background(), req, out); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := slices.Sorted(maps.Keys(out)), []string{builderRepoPrefix + "/src/whole.ts"}; !slices.Equal(got, want) {
+				t.Errorf("files = %v, want %v", got, want)
+			}
+			if len(spy.foreign) != 0 {
+				t.Errorf("rows of another repository were read: %v", spy.foreign)
+			}
+		})
 	}
 }

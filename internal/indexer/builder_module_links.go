@@ -28,7 +28,7 @@ type manifestRequirements struct {
 // parsers an index reads them with. One that is absent, unreadable or does not
 // parse requires nothing here, as it does there.
 func targetModuleLinks(req BuildRequest) *moduleLinks {
-	links := newModuleLinks()
+	links := &moduleLinks{byPath: make(map[string][]string)}
 	for _, m := range rootManifests() {
 		if _, err := req.Target.Stat(m.path); err != nil {
 			continue
@@ -40,25 +40,17 @@ func targetModuleLinks(req BuildRequest) *moduleLinks {
 		if err != nil {
 			continue
 		}
-		links.add(m, data, m.parse(data))
+		specs := m.parse(data)
+		if len(specs) == 0 {
+			continue
+		}
+		requirements := manifestRequirements{specs: modules.SpecsByPath(specs)}
+		if m.ownPathFromSrc != nil {
+			requirements.own = m.ownPathFromSrc(data)
+		}
+		links.manifests = append(links.manifests, requirements)
 	}
 	return links
-}
-
-func newModuleLinks() *moduleLinks {
-	return &moduleLinks{byPath: make(map[string][]string)}
-}
-
-// add records what one manifest requires.
-func (l *moduleLinks) add(m rootManifest, src []byte, specs []modules.Spec) {
-	if len(specs) == 0 {
-		return
-	}
-	requirements := manifestRequirements{specs: modules.SpecsByPath(specs)}
-	if m.ownPathFromSrc != nil {
-		requirements.own = m.ownPathFromSrc(src)
-	}
-	l.manifests = append(l.manifests, requirements)
 }
 
 // of returns the module nodes importPath is linked to, sorted. There can be
@@ -80,39 +72,18 @@ func (l *moduleLinks) of(importPath string) []string {
 	return ids
 }
 
-// importLinkReader reads the stored edges of a batch of import nodes.
-type importLinkReader interface {
-	GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge
-}
-
-// diff compares the module links r stores for imports with the ones they are
-// to have: stale are the stored links to drop, missing the ones to add.
-func (l *moduleLinks) diff(r importLinkReader, imports []*graph.Node) (stale, missing []*graph.Edge) {
-	ids := make([]string, len(imports))
-	for i, node := range imports {
-		ids[i] = node.ID
-	}
-	stored := r.GetOutEdgesByNodeIDs(ids)
-	for _, node := range imports {
-		importPath, _ := node.Meta["path"].(string)
-		want := l.of(importPath)
-		var have []string
-		for _, edge := range stored[node.ID] {
-			switch {
-			case edge == nil || edge.Kind != graph.EdgeDependsOnModule:
-			case slices.Contains(want, edge.To):
-				have = append(have, edge.To)
-			default:
-				stale = append(stale, edge)
-			}
-		}
-		for _, moduleID := range want {
-			if !slices.Contains(have, moduleID) {
-				missing = append(missing, modules.ImportLink(node, moduleID))
-			}
+// moved reports whether the module links among an import node's stored edges
+// are other than the ones it is to have.
+func (l *moduleLinks) moved(node *graph.Node, stored []*graph.Edge) bool {
+	var have []string
+	for _, edge := range stored {
+		if edge != nil && edge.Kind == graph.EdgeDependsOnModule {
+			have = append(have, edge.To)
 		}
 	}
-	return stale, missing
+	slices.Sort(have)
+	importPath, _ := node.Meta["path"].(string)
+	return !slices.Equal(slices.Compact(have), l.of(importPath))
 }
 
 // editsModuleLinks reports a change set that holds a root manifest whose edit
@@ -161,9 +132,15 @@ func (b *SparseGenerationBuilder) collectRelinkedImporters(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		stale, missing := links.diff(req.Base, batch)
-		for _, link := range append(stale, missing...) {
-			out[link.FilePath] = struct{}{}
+		ids := make([]string, len(batch))
+		for i, node := range batch {
+			ids[i] = node.ID
+		}
+		stored := req.Base.GetOutEdgesByNodeIDs(ids)
+		for _, node := range batch {
+			if links.moved(node, stored[node.ID]) {
+				out[node.FilePath] = struct{}{}
+			}
 		}
 	}
 	return ctx.Err()
