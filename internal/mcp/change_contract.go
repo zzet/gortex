@@ -1162,7 +1162,7 @@ func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolReque
 	label := s.labelRelations(ctx, gaps, p.changedIDs, p.touchedFiles)
 	res, err := s.respondJSONOrTOON(ctx, req, label.labelled(env))
 	res = label.decorate(res)
-	if err == nil && freshness.requireFresh && label.state != "" && !isCompact(req) {
+	if err == nil && freshness.requireFresh && label.state != "" {
 		res = s.labelConsumerFreshness(label, waited, res)
 	}
 	if err == nil && freshness.requireFresh && label.state == "" && p.whole() {
