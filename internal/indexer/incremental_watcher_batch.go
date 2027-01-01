@@ -491,12 +491,12 @@ func (idx *Indexer) runIncrementalPointSemantic(graphPaths []string) []string {
 	return paths
 }
 
-func (idx *Indexer) refreshReboundGoUses(reboundFiles []string) []string {
+func (idx *Indexer) refreshGoUses(files []string, requireWatchEnrich bool) []string {
 	if idx == nil || idx.semanticMgr == nil || !idx.semanticMgr.Enabled() ||
-		!idx.semanticMgr.HasProviders() || !idx.semanticMgr.EnrichesOnWatch() {
+		!idx.semanticMgr.HasProviders() || (requireWatchEnrich && !idx.semanticMgr.EnrichesOnWatch()) {
 		return nil
 	}
-	paths := appendUniqueSorted(nil, reboundFiles...)
+	paths := appendUniqueSorted(nil, files...)
 	if len(paths) == 0 {
 		return nil
 	}
@@ -517,6 +517,14 @@ func (idx *Indexer) refreshReboundGoUses(reboundFiles []string) []string {
 	}
 	idx.setReparsePendingEnrichments(pending)
 	return paths
+}
+
+func (idx *Indexer) refreshReboundGoUses(reboundFiles []string) []string {
+	return idx.refreshGoUses(reboundFiles, true)
+}
+
+func (idx *Indexer) refreshRestoredGoUses(restoredFiles []string) []string {
+	return idx.refreshGoUses(restoredFiles, false)
 }
 
 func excludeGraphPaths(paths, excluded []string) []string {
@@ -1202,28 +1210,32 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 				if result != nil {
 					semanticTargets = result.DerivedInvalidation.Files
 				}
-				extraRebound := reboundGoFiles(appendUniqueSorted(appendUniqueSorted(nil, caught.rebound...), caught.restored...))
-				ordinaryTargets := excludeGraphPaths(semanticTargets, extraRebound)
+				restoredGo := reboundGoFiles(caught.restored)
+				useRefreshFiles := restoredGo
+				if idx.semanticMgr != nil && idx.semanticMgr.EnrichesOnWatch() {
+					useRefreshFiles = appendUniqueSorted(reboundGoFiles(caught.rebound), restoredGo...)
+				}
+				ordinaryTargets := excludeGraphPaths(semanticTargets, useRefreshFiles)
 				if mode.exactPointSemantic {
 					idx.runIncrementalPointSemantic(ordinaryTargets)
-					if len(extraRebound) > 0 {
-						idx.refreshReboundGoUses(extraRebound)
+					if len(useRefreshFiles) > 0 {
+						idx.refreshRestoredGoUses(useRefreshFiles)
 					}
 				} else {
 					if repairedAll {
 						if len(ordinaryTargets) > 0 {
 							idx.markPendingEnrichFiles(ordinaryTargets)
-						} else if len(extraRebound) == 0 {
+						} else if len(useRefreshFiles) == 0 {
 							idx.markPendingEnrichFull()
 						}
 					} else if len(repairedFiles) > 0 {
-						idx.markPendingEnrichFiles(excludeGraphPaths(repairedFiles, extraRebound))
+						idx.markPendingEnrichFiles(excludeGraphPaths(repairedFiles, useRefreshFiles))
 					}
-					if len(ordinaryTargets) > 0 || len(extraRebound) == 0 {
+					if len(ordinaryTargets) > 0 || len(useRefreshFiles) == 0 {
 						idx.runIncrementalWatcherSemantic(ordinaryTargets)
 					}
-					if len(extraRebound) > 0 {
-						idx.refreshReboundGoUses(extraRebound)
+					if len(useRefreshFiles) > 0 {
+						idx.refreshRestoredGoUses(useRefreshFiles)
 					}
 				}
 			}
@@ -1673,13 +1685,15 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		}
 	}
 	var reboundSemanticFiles []string
+	var restoredSemanticFiles []string
 	recordStats := func(stats *resolver.ResolveStats) {
 		if stats == nil {
 			return
 		}
 		batch.recordResolveStats(stats)
 		if idx != nil {
-			reboundSemanticFiles = appendUniqueSorted(reboundSemanticFiles, idx.semanticReboundGoFiles(stats)...)
+			reboundSemanticFiles = appendUniqueSorted(reboundSemanticFiles, reboundGoFiles(idx.reboundFactFiles(stats))...)
+			restoredSemanticFiles = appendUniqueSorted(restoredSemanticFiles, reboundGoFiles(idx.restoredFactFiles(stats))...)
 		}
 		if (stats.WriteRefused || len(stats.DroppedFiles) > 0) && result != nil && result.resolutionErr == nil {
 			result.resolutionErr = resolver.ErrReindexWriteRefused
@@ -1840,27 +1854,31 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		masterFailed := fenceFailed || (result != nil && result.resolutionErr != nil)
 		var semanticFiles []string
 		if !masterFailed && idx != nil && result != nil {
-			ordinaryTargets := excludeGraphPaths(result.DerivedInvalidation.Files, reboundSemanticFiles)
+			useRefreshFiles := restoredSemanticFiles
+			if idx.semanticMgr != nil && idx.semanticMgr.EnrichesOnWatch() {
+				useRefreshFiles = appendUniqueSorted(appendUniqueSorted(nil, reboundSemanticFiles...), restoredSemanticFiles...)
+			}
+			ordinaryTargets := excludeGraphPaths(result.DerivedInvalidation.Files, useRefreshFiles)
 			if exactPointSemantic {
 				semanticFiles = idx.runIncrementalPointSemantic(ordinaryTargets)
-				if len(reboundSemanticFiles) > 0 {
-					semanticFiles = appendUniqueSorted(semanticFiles, idx.refreshReboundGoUses(reboundSemanticFiles)...)
+				if len(useRefreshFiles) > 0 {
+					semanticFiles = appendUniqueSorted(semanticFiles, idx.refreshRestoredGoUses(useRefreshFiles)...)
 				}
 			} else {
 				if carriedRetryFull || (hadCarriedRetry && fallbackWholeRepo) {
 					if len(ordinaryTargets) > 0 {
 						idx.markPendingEnrichFiles(ordinaryTargets)
-					} else if len(reboundSemanticFiles) == 0 {
+					} else if len(useRefreshFiles) == 0 {
 						idx.markPendingEnrichFull()
 					}
 				} else if len(ownRetryFiles) > 0 {
 					idx.markPendingEnrichFiles(ordinaryTargets)
 				}
-				if len(ordinaryTargets) > 0 || len(reboundSemanticFiles) == 0 {
+				if len(ordinaryTargets) > 0 || len(useRefreshFiles) == 0 {
 					semanticFiles = idx.runIncrementalWatcherSemantic(ordinaryTargets)
 				}
-				if len(reboundSemanticFiles) > 0 {
-					semanticFiles = appendUniqueSorted(semanticFiles, idx.refreshReboundGoUses(reboundSemanticFiles)...)
+				if len(useRefreshFiles) > 0 {
+					semanticFiles = appendUniqueSorted(semanticFiles, idx.refreshRestoredGoUses(useRefreshFiles)...)
 				}
 			}
 			if len(semanticFiles) > 0 {

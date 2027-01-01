@@ -6635,17 +6635,35 @@ func (idx *Indexer) indexFile(
 				} else {
 					reEnriched = true
 				}
+				enrichDuration = time.Since(enrichStarted)
+			}
+			// Refresh compiler Use edges for Go files whose waiting references
+			// rebound (when watch enrichment is on) or round-trip restored
+			// after a target file delete/restore (even under the default
+			// enrich_on_watch=false setting). Ordinary watch enrichment stays
+			// controlled by EnrichesOnWatch.
+			if providersPresent && !omitSecondarySourceScans && !idx.deferGlobalPasses.Load() {
+				var useRefreshCandidates []string
+				if watchEnrichment {
+					useRefreshCandidates = appendUniqueSorted(
+						idx.semanticReboundGoFiles(resolveStats),
+						idx.semanticReboundGoFiles(introducedStats)...,
+					)
+				} else {
+					useRefreshCandidates = reboundGoFiles(appendUniqueSorted(
+						idx.restoredFactFiles(resolveStats),
+						idx.restoredFactFiles(introducedStats)...,
+					))
+				}
 				var reboundPaths []string
-				for _, reboundPath := range appendUniqueSorted(
-					idx.semanticReboundGoFiles(resolveStats),
-					idx.semanticReboundGoFiles(introducedStats)...,
-				) {
+				for _, reboundPath := range useRefreshCandidates {
 					if reboundPath == graphPath {
 						continue
 					}
 					reboundPaths = append(reboundPaths, reboundPath)
 				}
 				if len(reboundPaths) > 0 {
+					refreshStarted := time.Now()
 					fence := idx.deferredEnrichFence()
 					if !fence.Withdrawn() {
 						if _, err := idx.semanticMgr.RefreshFileUsesWithin(fence.Context(), idx.graph, idx.repoPrefix, idx.rootPath, "go", reboundPaths); err != nil {
@@ -6654,8 +6672,8 @@ func (idx *Indexer) indexFile(
 								zap.Error(err))
 						}
 					}
+					enrichDuration += time.Since(refreshStarted)
 				}
-				enrichDuration = time.Since(enrichStarted)
 			}
 			// Record whether this live re-parse left the file below the
 			// enrichment tier: providers exist (so there IS an lsp/ast tier to
