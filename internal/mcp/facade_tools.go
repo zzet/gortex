@@ -3878,6 +3878,7 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 			source["ranges"] = []map[string]any{{"file": "<file>", "start_line": 1, "end_line": 1}}
 		case "detect":
 			source["scope"] = "unstaged"
+			args["options"] = map[string]any{"include": []string{"tests", "contract"}}
 		case "preview":
 			source["workspace_edit"] = "<WorkspaceEdit JSON>"
 		case "simulate":

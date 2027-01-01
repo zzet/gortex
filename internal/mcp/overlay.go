@@ -444,6 +444,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// untouched; a ready daemon is a transparent pass-through.
 		// See warmup_fastpath.go.
 		env, warming := s.checkWarmupFastPath(req.Params.Name)
+		if warming && legacyName == "detect_changes" {
+			ctx = context.WithValue(ctx, detectWarmupKey{}, env)
+		}
 		// Retrieval query logging: time the call and install a
 		// result-count holder so handlers can report an exact count
 		// (the logger falls back to parsing the response otherwise).

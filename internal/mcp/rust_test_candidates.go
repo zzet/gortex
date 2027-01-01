@@ -135,6 +135,9 @@ func (s *Server) rustTestCandidates(ctx context.Context, r *rustTestInference) (
 	filters := map[rustTestBinary][]string{}
 	search := rustTestSearch{ctx: ctx}
 	for _, prefix := range slices.Sorted(maps.Keys(byRepo)) {
+		if !s.repoPrefixVisible(ctx, prefix) {
+			continue
+		}
 		disk := s.rustTestDisk(ctx, prefix)
 		if disk == nil {
 			continue
