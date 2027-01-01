@@ -1287,6 +1287,18 @@ func isFacadeCall(ctx context.Context) bool {
 	return ok
 }
 
+// facadeSpecFromContext returns the public operation a facade call lowered
+// from, when the caller attached one. The dedicated strict binder uses it to
+// answer in public operations instead of legacy tool names; direct legacy
+// calls carry no spec and keep their legacy guidance.
+func facadeSpecFromContext(ctx context.Context) (facadeOperationSpec, bool) {
+	if ctx == nil {
+		return facadeOperationSpec{}, false
+	}
+	spec, ok := ctx.Value(facadeCallCtxKey{}).(facadeOperationSpec)
+	return spec, ok
+}
+
 func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest, spec facadeOperationSpec) (result *mcpgo.CallToolResult, err error) {
 	started := time.Now()
 	outcome := ""
@@ -1472,6 +1484,14 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
 	}
 	for {
+		if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil {
+			// The entire reader settled before the replacement guard. Bind
+			// this expansion once; a later publication voids the whole read.
+			if guidance, err := s.bindDedicatedRelations(withFacadeCall(ctx, spec), view.dedicatedRead, &forwarded); guidance != nil || err != nil {
+				return guidance, err
+			}
+			break
+		}
 		if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
 			return refusal, nil
 		}

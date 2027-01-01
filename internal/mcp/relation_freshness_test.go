@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
@@ -15,6 +16,31 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
+
+// Deliver the first publication between the scope check and select, then
+// replace its generation before the reader runs. The poll interval is longer
+// than the read budget; only a correctly re-armed subscription can succeed.
+func TestImpactWaitRechecksPublicationBeforeNextPoll(t *testing.T) {
+	s, root := newRelationFixture(t)
+	id := targetID(t, s)
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(root, "caller.go")
+		wake := make(chan struct{})
+		w := &watchedTierFixture{paths: map[string]indexer.MutationTierState{path: {Generation: 1, RelationsChanged: wake}}}
+		s.SetWatcher(w)
+		s.freshnessWaitHook = func() {
+			s.freshnessWaitHook = nil
+			next := make(chan struct{})
+			w.paths[path] = indexer.MutationTierState{Generation: 2, RelationsChanged: next}
+			close(wake)
+			time.AfterFunc(5*time.Millisecond, func() { w.mu.Lock(); defer w.mu.Unlock(); delete(w.paths, path); close(next) })
+		}
+		start := time.Now()
+		label := s.awaitScopedFreshnessMode(t.Context(), "relations", []string{id}, nil, start.Add(15*time.Millisecond), true)
+		require.Empty(t, label.state, "the latest caller was published within the wait budget")
+		require.Equal(t, 5*time.Millisecond, time.Since(start), "the first signal was not evidence for the replacement edit")
+	})
+}
 
 func TestChangeToolsIgnorePendingReceiptOutsideScope(t *testing.T) {
 	s, root := newRelationFixture(t)

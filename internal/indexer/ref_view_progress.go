@@ -96,7 +96,11 @@ func (m *RefViewManager) progress(token string) *RefViewBuildProgress {
 	run, found := m.runs[token]
 	m.runsMu.Unlock()
 	if !found {
-		return nil
+		phase, place, since := m.catalog.RefPayloadProgress(token)
+		if phase == "" {
+			return nil
+		}
+		return &RefViewBuildProgress{Phase: phase, Place: place, Since: since}
 	}
 	progress := m.gate.progressOf(run)
 	return &progress

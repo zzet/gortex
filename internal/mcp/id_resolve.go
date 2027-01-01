@@ -140,12 +140,21 @@ func (s *Server) symbolDisambiguationResult(ctx context.Context, req mcp.CallToo
 		}
 		out = append(out, m)
 	}
+	// A facade caller gets the same candidates rendered against its public
+	// operation, with a compact reminder to keep its view and freshness
+	// controls; a direct legacy caller keeps the legacy hint verbatim.
+	hint := fmt.Sprintf("%q matches %d definitions; re-call %s with one of the candidate ids", name, len(candidates), tool)
 	payload := map[string]any{
 		"ambiguous":  true,
 		"tool":       tool,
 		"name":       name,
 		"candidates": out,
-		"hint":       fmt.Sprintf("%q matches %d definitions; re-call %s with one of the candidate ids", name, len(candidates), tool),
+		"hint":       hint,
+	}
+	if spec, ok := facadeSpecFromContext(ctx); ok {
+		payload["tool"] = spec.Facade
+		payload["operation"] = spec.Operation
+		payload["hint"] = fmt.Sprintf("%q matches %d definitions; re-call %s(operation:%q, target:{symbol:\"<candidate-id>\"}) with a qualified candidate id, keeping the same view and freshness controls", name, len(candidates), spec.Facade, spec.Operation)
 	}
 	setPlaceholders(payload, s.hiddenPlaceholders(ctx, name, candidates, func(n *graph.Node) bool { return nodeIsDefinitionKind(n.Kind) }))
 	return s.respondJSONOrTOON(ctx, req, payload)

@@ -111,6 +111,8 @@ type requestView struct {
 	// same as it did when the base corpus was read unnarrowed. routed() alone
 	// cannot tell the two apart, because it is reader-presence.
 	baseNarrowed bool
+	// Non-nil only while proving a strict read of the live dedicated corpus.
+	dedicatedRead *dedicatedRelationRead
 	// kind is the shape of view for the routing counters, stated by the
 	// producer rather than inferred from which fields happen to be set.
 	// Reader-presence used to stand in for "a checkout answered", and the
@@ -439,7 +441,12 @@ func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
 	base := "Dedicated graph identifier. Reads its indexed graph."
 	if freshness != nil {
 		description += " Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness."
-		base += " Omit require_fresh and wait_deadline to accept the indexed graph. Strict working-copy freshness is unavailable for committed bases."
+		base += " Omit require_fresh and wait_deadline to accept the indexed graph as-is (optional)."
+		if public, ok := strictPublicOperation(spec.Legacy); ok {
+			base += " This operation (" + public + ") can pair require_fresh with require_exact on a watched dedicated checkout CWD or base graph; keep wait_deadline to bound the wait."
+		} else {
+			base += " The paired require_fresh+require_exact is not supported for this operation on a dedicated/base graph without a working-copy proof; on a watched checkout keep require_fresh and wait_deadline without require_exact."
+		}
 	}
 	return map[string]any{
 		"type":        "object",
@@ -452,11 +459,11 @@ func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
 			}, "kind", "graph_id"),
 			object(map[string]any{
 				"kind":        kind(string(graphview.SelectorWorktree)),
-				"checkout_id": text("Registered checkout identifier, available from workspace.checkouts. Graph reads require a ready automatic route; a dedicated checkout without one returns capability_unavailable: select base with its graph_id instead. Source-only file reads prove bytes independently of relationships. For a filesystem path use view.path instead."),
+				"checkout_id": text("Registered checkout identifier, available from workspace.checkouts. Graph reads require a ready automatic route; a dedicated checkout without one returns capability_unavailable: retry from its CWD or select base with its graph_id, keeping both freshness flags for supported strict reads. Source-only file reads prove bytes independently of relationships. For a filesystem path use view.path instead."),
 			}, "kind", "checkout_id"),
 			object(map[string]any{
 				"kind": kind(string(graphview.SelectorWorktree)),
-				"path": text("Absolute root path of a registered checkout. Automatic worktrees need no explicit tracking and can refresh their graph. A dedicated checkout without a ready automatic route cannot serve worktree graph reads: select base with its graph_id instead. Source-only file reads do not certify fresh relationships."),
+				"path": text("Absolute root path of a registered checkout. Automatic worktrees need no explicit tracking and can refresh their graph. A dedicated checkout without a ready automatic route cannot serve worktree graph reads: retry from its CWD or select base with its graph_id, keeping both freshness flags for supported strict reads. Source-only file reads do not certify fresh relationships."),
 			}, "kind", "path"),
 			object(map[string]any{
 				"kind":     kind(string(graphview.SelectorGitRef)),
@@ -581,6 +588,7 @@ func liftViewFreshnessArgs(req *mcp.CallToolRequest, view any) error {
 // use, so a spelling alias cannot accidentally widen grace access.
 type requestViewPolicy struct {
 	allowGraceBaseFallback bool
+	strictRelations        bool
 	// freshness is what the caller asked about the freshness of the answer:
 	// require_exact, require_fresh and wait_deadline. It is parsed by the
 	// middleware before parameter reconciliation runs and handed in here, so
@@ -862,6 +870,9 @@ func (s *Server) settleRequestFreshness(
 		outcome.reason = notWaitable
 		if selectErr != nil {
 			return view, selectErr
+		}
+		if policy.strictRelations && notWaitable == freshReasonCommittedBaseAdvance {
+			return s.settleDedicatedRelations(ctx, selector, view, started, deadline)
 		}
 		if policy.freshness.requireExact {
 			view.close()
@@ -2465,9 +2476,11 @@ func (s *Server) materializeRequestView(
 	case !found || !graphview.RouteReady(route):
 		if checkout.EffectiveMode == store_sqlite.CheckoutModeDedicated {
 			return viewFallback(strict, rider, graphview.NewViewError(graphview.CodeCapabilityUnavailable,
-				fmt.Sprintf("dedicated checkout %q has no ready automatic route; waiting cannot build one. "+
-					"Select its indexed graph with view.kind:base and its graph_id, without require_fresh or wait_deadline, "+
-					"or use an automatic checkout for a fresh working-copy graph", checkout.CheckoutID)))
+				fmt.Sprintf("dedicated checkout %q has no ready automatic route; waiting cannot build one, and an explicit worktree selector cannot serve its graph reads. "+
+					"For a supported strict read ("+strictRelationPublicOpsText+"), retry from the checkout CWD (omit view) or with view.kind:base and its graph_id, keeping require_fresh:true, require_exact:true, freshness_scope:\"relations\" and wait_deadline. "+
+					"For another read on a watched checkout, keep require_fresh and wait_deadline but drop require_exact. "+
+					"Reading the indexed graph as-is is optional: select view.kind:base with its graph_id and remove require_fresh and wait_deadline. "+
+					"Or select an automatic checkout for a fresh working-copy graph", checkout.CheckoutID)))
 		}
 		// The selected worktree has no ready route — it may be dormant, never
 		// built since startup. Kick its coordinator so the awaited or retried
@@ -2794,6 +2807,7 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
 	applyProvenFreshness(res, fields)
+	applyHandlerTierVerdict(res, fields)
 	res = mergeFreshnessResultMeta(res, fields)
 	if res != nil && res.Meta != nil {
 		if combined, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {
@@ -2830,6 +2844,13 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 		}
 		for name, value := range fields {
 			rider[name] = value
+		}
+		// The body's top-level complete is the sibling this rider must be
+		// reconciled against; the body is already parsed here.
+		if complete, ok := asObj["complete"].(bool); ok && !complete {
+			if fresh, ok := rider["fresh"].(bool); ok && fresh {
+				rider["complete"] = false
+			}
 		}
 		reconcileFreshnessConsistency(rider)
 		res = syncReconciledFreshnessMeta(res, rider)
@@ -2948,13 +2969,12 @@ func viewRiderFields(view *requestView) map[string]any {
 	if view.baseCorpusChanged() {
 		fields["base_changed"] = true
 	}
-	// What a require_fresh wait actually did. Emitted only for a request that
-	// asked, and never as a claim: fresh is true exactly when the checkout
-	// coordinator reported a route that describes the working copy it sampled,
-	// and false carries the reason — including
-	// committed_base_advance_unimplemented for a view that reads a committed
-	// base, whose on-demand advancement is not built yet.
+	// A dedicated read has no route epoch: its evidence is the accepted
+	// relation tier of the canonical reader, validated after the walk.
 	if outcome := view.freshnessOutcome(); outcome != nil {
+		if view.dedicatedRead != nil && outcome.fresh {
+			relationFreshness{scope: "relations", state: "fresh"}.apply(fields)
+		}
 		fields["fresh"] = outcome.fresh
 		fields["waited_ms"] = outcome.waited.Milliseconds()
 		if !outcome.deadline.IsZero() {

@@ -15,6 +15,15 @@ import (
 
 var errReindexStopped = fmt.Errorf("reindex stopped with changed files unread: %w", context.Canceled)
 
+// Only discovery can stop without advancing the mutation's source witness.
+// Once the Merkle baseline or file writes begin, leaveUnread and the normal
+// catch-up tail must retain retry evidence for a partially applied pass.
+var errRelationDiscoveryStopped = fmt.Errorf("relation discovery stopped: %w", context.Canceled)
+
+func (mode *incrementalPathMode) discoveryStopped() bool {
+	return mode.relationsOnly && mode.stopped()
+}
+
 func stoppedByAllWaiters(waiters []*repositoryMutationWaiter) func() bool {
 	if len(waiters) == 0 {
 		return nil

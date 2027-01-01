@@ -523,6 +523,18 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			if freshness.requireFresh && label.state != "" {
 				return label.requireFreshError(), nil
 			}
+			// A derived-tier request is not answered by the relations wait:
+			// wait for the requested tier under the same deadline (the
+			// budget bound still caps it at the answer deadline). The
+			// mandatory relations wait above is unchanged.
+			if freshness.requireFresh && freshness.scope == "derived" {
+				derived := s.awaitScopedFreshness(ctx, "derived", nil, keys, budget.bound(relationsBy))
+				budget.add(detectPhaseFreshness, derived.waited)
+				label.waited += derived.waited
+				if derived.state != "" {
+					return derived.requireFreshError(), nil
+				}
+			}
 		}
 		if freshness.requireFresh {
 			// The witnesses taken before the handler predate this wait: an edit
@@ -734,11 +746,15 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		// callers (detectCompute). A call that joined another's walk also
 		// labels what is lagging now, in its own scope.
 		label = label.merge(comp.walkLabel)
+		label.waited += comp.derivedLabel.waited
 		if coalesced {
 			label = label.merge(s.freshnessFor(ctx, "relations", symbolIDs, keys))
 		}
 		if freshness.requireFresh && label.state != "" {
 			return label.requireFreshError(), nil
+		}
+		if freshness.requireFresh && comp.derivedLabel.state != "" {
+			return comp.derivedLabel.requireFreshError(), nil
 		}
 	}
 	impact, enrichment := comp.impact, comp.enrichment
@@ -1159,6 +1175,15 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 
 	s.fitImpactResult(ctx, req, result, label, max(0, req.GetInt("offset", 0)))
+	// The producer knows completeness (lower-bound walk, unresolved ids)
+	// without parsing the encoded body: record it in _meta for every
+	// format so the final rider cannot claim fresh:true over a
+	// complete:false answer. Graph freshness itself is independent and
+	// is preserved as-is.
+	incomplete := false
+	if complete, ok := result["complete"].(bool); ok && !complete {
+		incomplete = true
+	}
 
 	var res *mcp.CallToolResult
 	switch {
@@ -1173,7 +1198,11 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	default:
 		res, err = s.respondJSONOrTOON(ctx, req, result)
 	}
-	return label.decorate(res), err
+	res = label.decorate(res)
+	if incomplete && freshness.requireFresh && res != nil && !res.IsError {
+		res = mergeFreshnessResultMeta(res, map[string]any{"complete": false})
+	}
+	return res, err
 }
 
 // shortenImpactAtLimit marks an impact whose own limit ran out before its

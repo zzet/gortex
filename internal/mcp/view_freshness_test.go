@@ -1367,19 +1367,6 @@ func TestRequireExactRefusesEveryUnfreshOutcome(t *testing.T) {
 	}
 }
 
-// failedTicket is the coordinator answering, and what it answered is a
-// failure: terminal, and not a reason to retry.
-func failedTicket(checkoutID, root string) *indexer.CheckoutRefreshTicket {
-	done := make(chan indexer.MutationResult, 1)
-	done <- indexer.MutationResult{Err: errFreshnessPublication}
-	close(done)
-	return &indexer.CheckoutRefreshTicket{
-		CheckoutID: checkoutID,
-		Root:       root,
-		Ticket:     &indexer.MutationTicket{Path: root, Generation: 1, Done: done},
-	}
-}
-
 // ------------------------------------------------- the parse ordering ---
 
 // overlay.go parses the knobs BEFORE s.reconcileToolParams. That ordering is

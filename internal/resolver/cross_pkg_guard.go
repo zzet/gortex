@@ -1012,6 +1012,14 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if callerFile == "" || target == nil {
 			continue
 		}
+		// A Lua library can be extended in a file the caller never imports.
+		// Both sides name the same required table. Recheck the unique
+		// registration rather than treating the inferred call as a name guess.
+		if spec, _ := j.edge.Meta[graph.LuaModuleMeta].(string); spec != "" && j.kind == graph.EdgeCalls &&
+			origin == graph.OriginASTInferred && target.Meta[graph.LuaModuleMeta] == spec &&
+			r.luaLibraryMember(j.edge, r.callerRepoPrefix(j.edge), spec, target.Name) == j.newTo {
+			continue
+		}
 		if !another && r.targetImportReachable(callerFile, callerNode, target, closure) {
 			continue
 		}

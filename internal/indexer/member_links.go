@@ -171,6 +171,70 @@ func (o *goTypeOwners) membersOfNamesakes() []graph.EdgeReindex {
 	return moves
 }
 
+func isLuaFunction(n *graph.Node) bool {
+	return n != nil && n.Name != "" && (n.Language == "lua" || n.Language == "luau") && (n.Kind == graph.KindMethod || n.Kind == graph.KindFunction)
+}
+
+// luaCallsOfNamesakes opens the calls through a required Lua module that go to
+// another function with the name of one the batch adds or puts into another
+// library. The resolver then decides between them all, as in a new index. It
+// reads nothing for a batch that does neither.
+func luaCallsOfNamesakes(g graph.Store, evicted map[string]struct{}, prior, fresh []*graph.Node, callerSurvives func(*graph.Edge) bool) []graph.EdgeReindex {
+	// By count, not by ID: the ID of a second declaration has its line.
+	type declaration struct {
+		repoName
+		file, module string
+	}
+	counts := make(map[declaration]int)
+	for step, nodes := range map[int][]*graph.Node{1: fresh, -1: prior} {
+		for _, n := range nodes {
+			if isLuaFunction(n) {
+				counts[declaration{repoName{n.RepoPrefix, n.Name}, n.FilePath, stringMeta(n.Meta, graph.LuaModuleMeta)}] += step
+			}
+		}
+	}
+	names := make(map[string]map[string]struct{}) // by repository
+	for d, n := range counts {
+		if n > 0 {
+			if names[d.repo] == nil {
+				names[d.repo] = make(map[string]struct{})
+			}
+			names[d.repo][d.name] = struct{}{}
+		}
+	}
+	others := make(map[string]*graph.Node)
+	for repo, wanted := range names {
+		for _, nodes := range nodesNamedInRepo(g, slices.Sorted(maps.Keys(wanted)), repo) {
+			for _, n := range nodes {
+				if isLuaFunction(n) && n.RepoPrefix == repo {
+					if _, replaced := evicted[n.ID]; !replaced {
+						others[n.ID] = n
+					}
+				}
+			}
+		}
+	}
+	if len(others) == 0 {
+		return nil
+	}
+	ids := slices.Sorted(maps.Keys(others))
+	in := graph.InEdgesByNodeIDsOfKinds(g, ids, []graph.EdgeKind{graph.EdgeCalls})
+	var moves []graph.EdgeReindex
+	for _, id := range ids {
+		for _, edge := range in[id] {
+			if edge == nil || stringMeta(edge.Meta, graph.LuaModuleMeta) == "" || !callerSurvives(edge) {
+				continue
+			}
+			stub, _ := restubStubForEdge(edge, others[id], graph.UnresolvedMarker+others[id].Name)
+			move := graph.EdgeReindex{Edge: edge, OldTo: edge.To}
+			graph.StashRestubProvenance(edge)
+			edge.To = stub
+			moves = append(moves, move)
+		}
+	}
+	return moves
+}
+
 func openMember(edge *graph.Edge, owner *graph.Node) graph.EdgeReindex {
 	move := graph.EdgeReindex{Edge: edge, OldTo: edge.To}
 	graph.StashRestubProvenance(edge)
@@ -316,11 +380,11 @@ func (b *reparsePendingEnrichmentBatch) recordRemovedMethodOwners(stages []*incr
 
 // prefixedTypes copies the types that goTypeOwners knows of an extraction that
 // has not had the repository prefix applied yet, with it applied, and the files
-// with re-exports.
+// with re-exports and the functions of luaCallsOfNamesakes.
 func (idx *Indexer) prefixedTypes(nodes []*graph.Node) []*graph.Node {
 	var out []*graph.Node
 	for _, n := range nodes {
-		if n == nil || !namesItsOwner(n) && stringMeta(n.Meta, "rust_reexports") == "" && (n.Language != "go" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface)) {
+		if n == nil || !isLuaFunction(n) && !namesItsOwner(n) && stringMeta(n.Meta, "rust_reexports") == "" && (n.Language != "go" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface)) {
 			continue
 		}
 		c := *n

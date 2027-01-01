@@ -65,6 +65,13 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("rust_parameter_receiver_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"rust": 16})
+		if got, want := ExtractorVersionStaleLangs(old), []string{"rust"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous Rust parameter extraction must restage Rust: got %v, want %v", got, want)
+		}
+	})
+
 	t.Run("only_behind_langs", func(t *testing.T) {
 		stored := map[string]int{"go": 1, "python": 2, "ruby": 1}
 		current := map[string]int{"go": 2, "python": 2, "ruby": 1, "rust": 3, "lua": 1}
@@ -348,10 +355,10 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
 		}
-		if got, want := merkleSaltFor("script.lua"), policySalt+"|lua@2"; got != want {
+		if got, want := merkleSaltFor("script.lua"), policySalt+"|lua@3"; got != want {
 			t.Errorf("Lua extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("script.luau"), policySalt+"|luau@2"; got != want {
+		if got, want := merkleSaltFor("script.luau"), policySalt+"|luau@3"; got != want {
 			t.Errorf("Luau extractor salt = %q, want %q", got, want)
 		}
 		// Stores from before the two had a version of their own.

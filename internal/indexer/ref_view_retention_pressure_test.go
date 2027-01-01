@@ -170,7 +170,7 @@ func TestQueueRefViewRetirementCreditsOnlyFreshDebt(t *testing.T) {
 					}
 					l.queueRefViewRetirements(ctx)
 					require.Equal(t, map[int64]struct{}{first: {}}, l.owedRetirementSet())
-					n, pending, err := l.serveDeferredRetirementBurst(ctx, gate, []int64{first}, nil, nil)
+					n, pending, err := l.serveDeferredRetirementBurst(ctx, gate, []int64{first}, nil, nil, nil)
 					require.NoError(t, err)
 					require.Zero(t, n)
 					require.True(t, pending)

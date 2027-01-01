@@ -437,6 +437,19 @@ func (s *Server) lowerRangeSource(ctx context.Context, req mcp.CallToolRequest) 
 		changed = append(changed, changedSymbolRef{ID: h.ID, Name: h.Name, Kind: h.Kind, File: h.File})
 		files = append(files, h.File)
 	}
+	// Retain every requested range path independently of the initial hits:
+	// a range in a file whose declaration is not published yet resolves to
+	// no hit, and dropping that file would drop it from the wait/label
+	// scope, letting a positive proof be taken over a stale read. The
+	// wait then re-reads (handleChangeContract) once the file publishes;
+	// paths outside the request are never added.
+	for _, sp := range specs {
+		if absPath, relPath, err := s.resolveFilePath(ctx, sp.File); err == nil {
+			files = append(files, s.resolveOverlayGraphPath(relPath, absPath))
+		} else {
+			files = append(files, sp.File)
+		}
+	}
 	ids = dedupeStrings(ids)
 	nodes := s.nodesForIDs(ctx, ids)
 	p := &prediction{
@@ -1144,9 +1157,14 @@ func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolReque
 	}
 	violations := s.evaluateChange(ctx, p)
 	env := s.assembleEnvelope(ctx, p, violations)
-	label := s.labelRelations(ctx, gaps, p.changedIDs, nil)
+	// Label the files actually touched (including requested ranges with
+	// no hit yet), not the changed symbols alone.
+	label := s.labelRelations(ctx, gaps, p.changedIDs, p.touchedFiles)
 	res, err := s.respondJSONOrTOON(ctx, req, label.labelled(env))
 	res = label.decorate(res)
+	if err == nil && freshness.requireFresh && label.state != "" {
+		res = s.labelConsumerFreshness(label, waited, res)
+	}
 	if err == nil && freshness.requireFresh && label.state == "" && p.whole() {
 		res = s.proveConsumerFreshness(ctx, req, freshness, p.changedIDs, p.touchedFiles, waited, res)
 	}

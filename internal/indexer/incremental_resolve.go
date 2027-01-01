@@ -340,6 +340,9 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if e.Meta[graph.MetaSameLineReceivers] != nil {
 		return nil // stands for several reads, and only the resolver gives each its row
 	}
+	if methodArgument(e) {
+		return nil // it goes where its call goes now
+	}
 	ambient := e.Meta[graph.JSAmbientShadowMeta]
 	if ambient != nil && ambient != graph.JSShadowModule {
 		return nil
@@ -534,7 +537,7 @@ func lineReuseName(e *graph.Edge, target *graph.Node) string {
 }
 
 func lookupLineReuse(lines map[lineReuseKey]*reuseVal, e *graph.Edge) *reuseVal {
-	if len(lines) == 0 || e == nil || e.Line <= 0 || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.MetaSameLineReceivers] != nil {
+	if len(lines) == 0 || e == nil || e.Line <= 0 || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.MetaSameLineReceivers] != nil || methodArgument(e) {
 		return nil
 	}
 	name := lineReuseName(e, nil)
@@ -1174,6 +1177,12 @@ func kotlinImportedCall(e *graph.Edge) bool {
 	return e.Meta["kotlin_import"] != nil
 }
 
+// methodArgument reports an argument of a method call. Its link names the
+// argument and the method, but not the receiver, which an edit can change alone.
+func methodArgument(e *graph.Edge) bool {
+	return e.Kind == graph.EdgeArgOf && strings.HasPrefix(graph.UnresolvedName(e.To), "*.")
+}
+
 func reusableResolvedEdge(e *graph.Edge) bool {
 	if e == nil || e.To == "" || rustImportedCall(e) || kotlinImportedCall(e) {
 		return false
@@ -1254,6 +1263,8 @@ type bindingQualifier struct {
 	// import path so a different module's same-named symbol gets a fresh lookup.
 	pythonImport string
 	pythonAttr   bool
+	// The same for the module that a Lua receiver requires.
+	luaModule string
 	// The class name and source line can stay identical while its import moves.
 	// Compare the module for both same-line carry and resolved-edge reuse.
 	parentImport string
@@ -1276,6 +1287,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		staticReceiver:   staticReceiver(e),
 		swiftImports:     stringMeta(e.Meta, "swift_imports"),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
+		luaModule:        stringMeta(e.Meta, graph.LuaModuleMeta),
 		parentImport:     stringMeta(e.Meta, graph.ParentImportMeta),
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
@@ -1316,7 +1328,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport, q.luaModule} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

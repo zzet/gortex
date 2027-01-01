@@ -21,6 +21,16 @@ const worktreeV3Policy = worktreeV2V3Prefix +
 	"- Target another CWD: `view:{kind:\"worktree\",checkout_id:\"…\"}` or `view:{kind:\"git_ref\",value:\"refs/heads/release\",graph_id:\"…\"}`. Inactive ref/commit views have no working-copy LSP or edits. Exact `git_ref`: bounded literal `search.text`. Approved coordinator-backed exact worktree edits are supported; fallback/ref edits are not.\n" +
 	worktreeV2V3Suffix
 
+// worktreeV4Policy is the immediately prior shipped routing policy: the
+// v3 policy plus the change.detect freshness sentence, before the strict
+// guide pointer. Retained verbatim so pre-upgrade bodies rendered with it
+// keep migrating instead of reading as user edits.
+const worktreeV4Policy = "- CWD/session selects the view. Discovered checkouts (including linked worktrees) use an automatic overlay; don't `track` them. An explicit user request to track creates a dedicated graph.\n" +
+	"- **Overall**: selected overlay plus exactly one designated primary in its Git family; never incompatible branches. Unique overlay/base matches keep normal relevance order; duplicate identity: overlay wins; deletion/tombstone masks hide the base copy.\n" +
+	"- Every fallback is read-only (`exact:false`); `require_exact:true` refuses it. `readback_exact:true`: continue, no polling. Check `graph_freshness`; pending files are not dead. Rename/delete/signature edits or `change.detect` IDs: `require_fresh:true`, `freshness_scope:\"relations\"`, RFC3339 `wait_deadline`. Waits cover watched primaries and routed automatic checkouts; ref/commit: `fresh:false`.\n" +
+	"- Target another CWD: `view:{kind:\"worktree\",checkout_id:\"…\"}` or `view:{kind:\"git_ref\",value:\"refs/heads/release\",graph_id:\"…\"}`. Inactive ref/commit views have no working-copy LSP or edits. Exact `git_ref`: bounded literal `search.text`. Approved coordinator-backed exact worktree edits are supported; fallback/ref edits are not.\n" +
+	"- Untracking a non-primary dedicated worktree demotes it to automatic only if a ready primary survives. Before primary closure, family forget, or `set-primary`, preview the effects and obtain user confirmation.\n"
+
 // PreWorktreeAgentSkillHashes are the last Agent Skills bodies shipped
 // before worktree/branch routing guidance was added. Codex and OpenCode
 // share this rendering.
@@ -110,10 +120,42 @@ func AddWorktreeV1Hashes(rendered map[string]string, currentPolicy string, known
 // WorktreeBodyHashes returns hashes for shipped policies without accepting user edits.
 func WorktreeBodyHashes(body, currentPolicy string) []string {
 	var hashes []string
-	for _, policy := range []string{worktreeV1Policy, worktreeV2Policy, worktreeV3Policy} {
+	policies := []string{worktreeV1Policy, worktreeV2Policy, worktreeV3Policy, worktreeV4Policy}
+	for _, policy := range policies {
 		if old := strings.Replace(body, currentPolicy, policy, 1); old != body {
 			hashes = append(hashes, bodyHash([]byte(old)))
 		}
 	}
+	// The gortex-cli body also gained a strict-read example after the last
+	// shipped policy. Hashing only today's text with historical policies
+	// would bless never-shipped combinations and miss the actual prior
+	// shipped CLI bodies, so also hash the example-stripped body under each
+	// historical policy.
+	if stripped := stripStrictCLIExample(body); stripped != body {
+		for _, policy := range policies {
+			if old := strings.Replace(stripped, currentPolicy, policy, 1); old != stripped {
+				hashes = append(hashes, bodyHash([]byte(old)))
+			}
+		}
+	}
 	return hashes
+}
+
+// stripStrictCLIExample removes the marked gortex-cli strict-read example
+// added after the prior shipped CLI body. The test-only counterpart in
+// internal/agents/agentstest applies the same marker removal when
+// reconstructing pre-worktree bytes from current bodies.
+func stripStrictCLIExample(body string) string {
+	body = strings.Replace(body, "gortex call change --arg operation=detect --arg source='{\"scope\":\"all\"}' --arg require_fresh=true --arg freshness_scope=relations --arg 'wait_deadline=<RFC3339>'", "gortex call change --arg operation=detect --arg source='{\"scope\":\"all\"}'", 1)
+	const startMarker = "Strict dedicated read (supported operations only"
+	const endMarker = "prints the full view/freshness rules.\n\n"
+	start := strings.Index(body, startMarker)
+	if start < 0 {
+		return body
+	}
+	end := strings.Index(body[start:], endMarker)
+	if end < 0 {
+		return body
+	}
+	return body[:start] + body[start+end+len(endMarker):]
 }

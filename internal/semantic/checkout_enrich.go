@@ -81,6 +81,8 @@ type CheckoutEnrichReport struct {
 	// compiler load before it finished. The caller's build goes on without
 	// the pass's facts.
 	Preempted bool
+	// LinkedCalls is the Go pass's EnrichResult.LinkedCalls.
+	LinkedCalls LinkedCalls
 	// Compiler sums the compiler-context work the pass's providers reported.
 	// nil when no provider that ran reports counts.
 	Compiler *CompilerLoadStats
@@ -221,7 +223,13 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 	report.terminalError = errors.Join(evidence.terminalErrors...)
 	report.GoPass = evidence.goPass
 	for _, result := range results {
-		if result == nil || result.Compiler == nil {
+		if result == nil {
+			continue
+		}
+		if len(result.LinkedCalls) > 0 {
+			report.LinkedCalls = result.LinkedCalls
+		}
+		if result.Compiler == nil {
 			continue
 		}
 		if report.Compiler == nil {
