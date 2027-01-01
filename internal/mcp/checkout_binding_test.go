@@ -401,3 +401,63 @@ func TestAForeignBoundDoesNotStickToALaterDeadline(t *testing.T) {
 	require.GreaterOrEqual(t, len(waiter.observed()), 2,
 		"the wait did not retry past the first foreign bound")
 }
+
+// Wire compatibility for the strict refusals a `--require-fresh` CLI maps
+// to exit 4: the public error text and view_building code are unchanged,
+// and the deadline-exceeded / publication-failed outcomes additionally
+// carry additive _meta.freshness evidence (graph state, fresh_reason,
+// and the wait's own deadline/elapsed when known). Every other
+// exact-refusal reason gets no meta at all. The literals here pin the
+// wire spelling the CLI side matches against.
+func TestFreshnessRefusalResultKeepsTextAndAddsMetaEvidence(t *testing.T) {
+	deadline := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		err      error
+		graph    string
+		reason   string
+		deadline string
+	}{
+		"deadline refusal": {
+			freshnessDeadlineRefusal(deadline, 250*time.Millisecond),
+			"pending", "deadline_exceeded", "2027-01-01T00:00:00Z",
+		},
+		"deadline exact refusal": {
+			freshnessExactRefusal("deadline_exceeded", 250*time.Millisecond),
+			"pending", "deadline_exceeded", "",
+		},
+		"publication": {
+			freshnessExactRefusal("publication_failed", 250*time.Millisecond),
+			"failed", "publication_failed", "",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, tc.err, graphview.ErrViewBuilding,
+				"the evidence marker must not change the public view error")
+			res := freshnessRefusalResult(tc.err)
+			require.True(t, res.IsError)
+			require.Equal(t, tc.err.Error(), viewResultText(t, res),
+				"the public refusal text is unchanged; evidence rides in _meta only")
+			require.NotNil(t, res.Meta)
+			fields, ok := res.Meta.AdditionalFields["freshness"].(map[string]any)
+			require.True(t, ok, "_meta.freshness = %v", res.Meta.AdditionalFields["freshness"])
+			require.Equal(t, tc.graph, fields["graph_freshness"])
+			require.Equal(t, tc.reason, fields["fresh_reason"])
+			require.Equal(t, int64(250), fields["waited_ms"])
+			if tc.deadline != "" {
+				require.Equal(t, tc.deadline, fields["wait_deadline"])
+			} else {
+				require.NotContains(t, fields, "wait_deadline")
+			}
+		})
+	}
+
+	interrupted := freshnessExactRefusal("interrupted", time.Second)
+	plain := freshnessRefusalResult(interrupted)
+	require.True(t, plain.IsError)
+	require.Equal(t, interrupted.Error(), viewResultText(t, plain),
+		"an unmarked refusal keeps its plain result")
+	if plain.Meta != nil {
+		require.NotContains(t, plain.Meta.AdditionalFields, "freshness",
+			"only deadline/publication carry evidence: %v", plain.Meta.AdditionalFields)
+	}
+}

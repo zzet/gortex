@@ -59,7 +59,7 @@ func (s *Server) retryFreshSymbolSearch(attempt mcpserver.ToolHandlerFunc) mcpse
 				if last != nil {
 					return last, nil
 				}
-				return mcplib.NewToolResultError(freshnessExactRefusal(freshReasonDeadlineExceeded, time.Since(started)).Error()), nil
+				return freshnessRefusalResult(freshnessExactRefusal(freshReasonDeadlineExceeded, time.Since(started))), nil
 			}
 			copy := req
 			args := cloneFreshSymbolArguments(req.GetArguments())
