@@ -7596,6 +7596,24 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		return
 	}
 
+	// A bare Go parent is looked up in the caller's own package first.
+	// In particular, p and p_test may share a directory, but the latter
+	// cannot refer to p's type without a qualifier.
+	if e.Meta[graph.GoBareParentMeta] == true && strings.HasSuffix(e.FilePath, ".go") {
+		if callerPkg := r.goPackageForEdge(e); callerPkg != "" {
+			var local []*graph.Node
+			for _, c := range candidates {
+				if (c.Kind == graph.KindType || c.Kind == graph.KindInterface) &&
+					r.dirFor(c.FilePath) == callerDir && r.goPackageForNode(c) == callerPkg {
+					local = append(local, c)
+				}
+			}
+			if len(local) > 0 {
+				candidates = local
+			}
+		}
+	}
+
 	// Land the edge on the canonical type/interface definition. The
 	// ranker prefers a real, exported, top-level, non-test definition
 	// over same-named rivals (external stubs, test/mock defs, private or

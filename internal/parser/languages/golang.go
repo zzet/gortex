@@ -1824,14 +1824,18 @@ func (e *GoExtractor) emitTypeDecl(imports map[string]string, m parser.QueryResu
 	}
 	if isInterface {
 		for _, embed := range extractEmbeddedInterfaceTypes(body.Node, src) {
-			result.Edges = append(result.Edges, &graph.Edge{
+			edge := &graph.Edge{
 				From:     id,
-				To:       "unresolved::" + embed,
+				To:       "unresolved::" + embed.name,
 				Kind:     graph.EdgeComposes,
 				FilePath: filePath,
 				Line:     def.StartLine + 1,
 				Origin:   graph.OriginASTInferred,
-			})
+			}
+			if embed.bare {
+				edge.Meta = map[string]any{graph.GoBareParentMeta: true}
+			}
+			result.Edges = append(result.Edges, edge)
 		}
 	}
 	// Newtype `type X Y` where Y is a named type produces an
@@ -1841,14 +1845,18 @@ func (e *GoExtractor) emitTypeDecl(imports map[string]string, m parser.QueryResu
 	if !isStruct && body != nil && body.Node != nil {
 		if isExtendsNewtypeBody(body.Node.Type()) {
 			if target := canonicalizeGoTypeRef(body.Text); target != "" {
-				result.Edges = append(result.Edges, &graph.Edge{
+				edge := &graph.Edge{
 					From:     id,
 					To:       "unresolved::" + target,
 					Kind:     graph.EdgeExtends,
 					FilePath: filePath,
 					Line:     def.StartLine + 1,
 					Origin:   graph.OriginASTInferred,
-				})
+				}
+				if goBareHierarchyType(body.Node, src, target) {
+					edge.Meta = map[string]any{graph.GoBareParentMeta: true}
+				}
+				result.Edges = append(result.Edges, edge)
 			}
 		}
 	}
@@ -1953,6 +1961,8 @@ func emitGoStructFields(imports map[string]string, structNode *sitter.Node, src 
 					}
 					if path, _ := goParamTypeImport(typeNode, src, target, imports); path != "" {
 						edge.Meta = map[string]any{graph.ParentImportMeta: path}
+					} else if goBareHierarchyType(typeNode, src, target) {
+						edge.Meta = map[string]any{graph.GoBareParentMeta: true}
 					}
 					result.Edges = append(result.Edges, edge)
 				}
@@ -2991,6 +3001,11 @@ func extractInterfaceMethods(ifaceNode *sitter.Node, src []byte) []string {
 	return methods
 }
 
+type goEmbeddedInterfaceType struct {
+	name string
+	bare bool
+}
+
 // extractEmbeddedInterfaceTypes walks the children of an
 // interface_type node and returns the canonicalised names of
 // embedded interface references. The Go grammar wraps embedded
@@ -2999,8 +3014,8 @@ func extractInterfaceMethods(ifaceNode *sitter.Node, src []byte) []string {
 // type_identifier / qualified_type directly. Both shapes are
 // accepted so EdgeComposes is emitted regardless of which the
 // grammar produces.
-func extractEmbeddedInterfaceTypes(ifaceNode *sitter.Node, src []byte) []string {
-	var out []string
+func extractEmbeddedInterfaceTypes(ifaceNode *sitter.Node, src []byte) []goEmbeddedInterfaceType {
+	var out []goEmbeddedInterfaceType
 	visit := func(n *sitter.Node) {
 		if n == nil {
 			return
@@ -3008,7 +3023,7 @@ func extractEmbeddedInterfaceTypes(ifaceNode *sitter.Node, src []byte) []string 
 		switch n.Type() {
 		case "type_identifier", "qualified_type", "generic_type":
 			if t := canonicalizeGoTypeRef(n.Content(src)); t != "" {
-				out = append(out, t)
+				out = append(out, goEmbeddedInterfaceType{name: t, bare: goBareHierarchyType(n, src, t)})
 			}
 		}
 	}
@@ -3030,6 +3045,27 @@ func extractEmbeddedInterfaceTypes(ifaceNode *sitter.Node, src []byte) []string 
 		}
 	}
 	return out
+}
+
+// goBareHierarchyType follows the referenced type, not type arguments or
+// array lengths. Only an actual unqualified identifier is evidence for a
+// package-local lookup.
+func goBareHierarchyType(n *sitter.Node, src []byte, name string) bool {
+	for n != nil {
+		switch n.Type() {
+		case "pointer_type", "parenthesized_type":
+			n = firstNonCommentNamedChild(n)
+		case "slice_type", "array_type":
+			n = n.ChildByFieldName("element")
+		case "generic_type":
+			n = n.ChildByFieldName("type")
+		case "type_identifier":
+			return n.Content(src) == name
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func captureText(c *parser.CapturedNode) string {

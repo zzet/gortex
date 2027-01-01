@@ -14,6 +14,10 @@ const (
 	ParentInOwnFile  = "."
 )
 
+// GoBareParentMeta marks a Go hierarchy reference written without a package
+// qualifier, even when canonicalisation would erase a qualifier from its name.
+const GoBareParentMeta = "go_bare_parent"
+
 const (
 	EdgeImports EdgeKind = "imports"
 	// EdgeReExports links a file to a binding it forwards from another
