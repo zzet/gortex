@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1254,8 +1255,23 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	}
 	stampPlanDur := time.Since(stampPlanStart)
 	implementsPlanStart := time.Now()
-	interfaceIDs := implementationInterfaceIDs(objToNode, nodesByID)
-	missingPairs, confirmOnlyPairs := verifiedImplementationPairs(objToNode, nodesByID)
+	implementers, implementerNodes := objToNode, nodesByID
+	var nested nestedBuildModules
+	if checkoutPass && checkoutScope.Declarations != nil {
+		// Also for a whole-module load, which an edit of go.mod or go.work
+		// forces: it holds the replace targets as roots, but the handle has
+		// nodes only for the files its generation carries.
+		nested = findNestedBuildModules(loadDir, nil, nil)
+		if checkoutScope.ManifestChanged {
+			implementers, implementerNodes = withContextInterfaces(pkgs, fset, passPaths, handleFiles, objToNode, nodesByID, checkoutScope.Declarations, nested)
+		}
+	}
+	interfaceIDs := implementationInterfaceIDs(implementers, implementerNodes)
+	missingPairs, confirmOnlyPairs := verifiedImplementationPairs(implementers, implementerNodes)
+	if len(implementers) != len(objToNode) {
+		// An interface outside the handle is only ever implemented here.
+		missingPairs = slices.DeleteFunc(missingPairs, func(pair implementationPair) bool { return nodesByID[pair.from] == nil })
+	}
 	verifiedPairs := implementationPairSet(missingPairs, confirmOnlyPairs)
 	implementsPlanDur := time.Since(implementsPlanStart)
 
@@ -1268,11 +1284,6 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// The reader is the layer below, not the handle, so no handle lock slice
 	// is taken for it; coverage stays the handle's own.
 	if checkoutPass && checkoutScope.Declarations != nil {
-		var nested nestedBuildModules
-		if useHandleRoots {
-			// A whole-module load holds the replace targets as roots.
-			nested = findNestedBuildModules(loadDir, nil, nil)
-		}
 		mapCheckoutContextDeclarations(pkgs, closure, fset, passPaths, handleFiles, objToNode, checkoutScope.Declarations, nested)
 	}
 

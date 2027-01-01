@@ -586,6 +586,9 @@ type BuildReport struct {
 	// tree did, zero when the build did not ask for it.
 	CommittedTypecheck CommittedTypecheckOutcome
 
+	// goLeft is buildPlan.goLeft on its way from the closure walk to the plan.
+	goLeft goLeftFolders
+
 	// PlanningDuration is the wall time spent selecting the sparse file set.
 	PlanningDuration time.Duration
 	// PlanSteps are the wall times of the planning stages in execution order
@@ -1114,6 +1117,9 @@ type buildPlan struct {
 	// against a corpus that deliberately omits what IT resolves into, so it is
 	// never compared with the layer below: it is withheld whole.
 	declared map[string]struct{}
+	// goLeft are the folders whose packages a go.mod or go.work edit took from
+	// some importer (collectRebound).
+	goLeft goLeftFolders
 }
 
 // Declared Go context is withdrawn without comparison, so reading it alone
@@ -1198,7 +1204,7 @@ func (b *SparseGenerationBuilder) planFileSetContext(
 		indexedSet[p] = struct{}{}
 	}
 
-	var plan buildPlan
+	plan := buildPlan{goLeft: report.goLeft}
 	for p := range indexedSet {
 		if err := ctx.Err(); err != nil {
 			return buildPlan{}, report, err
@@ -1346,7 +1352,7 @@ func (b *SparseGenerationBuilder) runPass(
 	}
 	methodsBelow := layerMethodLookupBelow(ctx, req, plan)
 	if methodsBelow != nil {
-		idx.resolver.SetLowerLayerMethodLookup(methodsBelow.find)
+		idx.resolver.SetLowerLayerMethodLookup(methodsBelow.declared, methodsBelow.read)
 	}
 	if b.Embedder != nil {
 		idx.SetEmbedder(b.Embedder)
@@ -1781,6 +1787,7 @@ func (b *SparseGenerationBuilder) planContextSeparation(
 	carried := newBuilderPathPayload(carriedNodes, corpus.AllEdges(), candidates)
 	carried.survivors = builderChangeSurvivors(carriedNodes, changedPaths)
 	carried.rederived = rederived
+	carried.goLeft = plan.goLeft
 	// Withhold a canonical only when declared context has a lower-layer
 	// copy that survives the new masks. Otherwise keep its entire file.
 	contractPaths := make(map[string]struct{})
@@ -2244,6 +2251,9 @@ type builderPathPayload struct {
 	// ran over before the separation (providerRederivedLanguages). See
 	// providerBelowApplies.
 	rederived map[string]struct{}
+	// goLeft is buildPlan.goLeft: what a compiler said about it in the layer
+	// below holds no longer for the files that moved away.
+	goLeft goLeftFolders
 }
 
 // providerRederivedLanguages lists the languages a semantic provider of this
@@ -2439,7 +2449,8 @@ func (p *builderPathPayload) baseEdgesAt(
 // (builderSemanticEdgeBelow). Provider annotations on the path's nodes are
 // copied the same way, onto a node that is otherwise the same row. A path
 // whose language a provider of this build already ran over takes nothing
-// (providerBelowApplies).
+// (providerBelowApplies), and no path takes an edge into a Go module that it
+// no longer gets its packages from (goLeftFolders).
 func (p *builderPathPayload) semanticCarryOver(
 	graphPath string, baseNodes []*graph.Node,
 	baseOutEdges, baseInEdges map[string][]*graph.Edge,
@@ -2465,12 +2476,18 @@ func (p *builderPathPayload) semanticCarryOver(
 			}
 			if builderEdgeEquivalentBelow(edge, below, changed, p.survivors) {
 				taken[i], found = true, true
+				if p.goLeft.staleFrom(below, carriedEdges) {
+					break // the pass's own link stands, unconfirmed
+				}
 				replaced = append(replaced, edge)
 				added = append(added, below)
 				break
 			}
 		}
 		if found {
+			continue
+		}
+		if p.goLeft.staleFrom(below, carriedEdges) {
 			continue
 		}
 		if rebound == nil {
@@ -2712,7 +2729,7 @@ func (p *builderPathPayload) matchesBase(
 		for _, edge := range leftover {
 			found := false
 			for i, candidate := range candidates.forEdge(edge) {
-				if !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
+				if !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) || p.goLeft.staleFrom(candidate, carriedEdges) {
 					continue
 				}
 				matched[i], found = true, true
@@ -2747,7 +2764,7 @@ func (p *builderPathPayload) matchesBase(
 	// be edges a semantic provider added there, which a re-derivation cannot
 	// produce, and none of them may reach into the change.
 	for i, candidate := range baseAtPath {
-		if !matched[i] && (!providerBelow || !builderSemanticEdgeBelow(candidate, changed, p.survivors)) {
+		if !matched[i] && (!providerBelow || !builderSemanticEdgeBelow(candidate, changed, p.survivors) || p.goLeft.staleFrom(candidate, carriedEdges)) {
 			return false
 		}
 	}

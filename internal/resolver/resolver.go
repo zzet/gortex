@@ -7932,7 +7932,11 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		return
 	}
 
-	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
+	rawCandidates, moreBelow := r.withMethodsBelow(e, methodName, rawCandidates)
+	if moreBelow {
+		stats.Unresolved++ // one that wasn't read could be meant as well
+		return
+	}
 	if rawCandidates = cppTakingArgs(scopePositionalArgHints(e.Meta), rawCandidates); len(rawCandidates) == 0 {
 		stats.Unresolved++
 		return
@@ -7982,11 +7986,9 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	}
 
 	callerDir := r.dirFor(e.FilePath)
-	receiverType := edgeReceiverType(e)
+	receiverType, stdlib := r.receiverTypeOf(e)
 	typeHasMethod := false
-	if constructed := r.goConstructedType(e); constructed != "" {
-		receiverType = constructed
-	} else if goStdlibReceiver(e) {
+	if stdlib {
 		if !r.applyBuiltinIfKnown(e, methodName, stats) {
 			stats.Unresolved++
 		}
