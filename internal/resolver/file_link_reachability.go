@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -244,7 +246,8 @@ func (r *Resolver) rubyRequiredReceiver(e *graph.Edge, method string) *graph.Nod
 		return nil
 	}
 	repo := r.callerRepoPrefix(e)
-	var owner *graph.Node
+	var owners []*graph.Node
+	seen := map[string]bool{}
 	for _, n := range r.cachedFindNodesByNameInRepoForEdge(recv, repo, e) {
 		if n.Language != "ruby" || (n.Kind != graph.KindType && n.Kind != graph.KindPackage) {
 			continue
@@ -255,17 +258,27 @@ func (r *Resolver) rubyRequiredReceiver(e *graph.Edge, method string) *graph.Nod
 		if n.Meta["ruby_nested_constant"] == true || !exactFileReachable(reachable, n.FilePath) {
 			continue
 		}
-		if owner != nil && owner.ID != n.ID {
-			return nil
+		if !seen[n.ID] {
+			seen[n.ID] = true
+			owners = append(owners, n)
 		}
-		owner = n
 	}
-	if owner == nil {
+	if len(owners) == 0 {
 		return nil
+	}
+	// A Ruby class can be reopened in several files that the caller requires.
+	// Those declarations name one class, so pick a canonical declaration
+	// instead of leaving the call to ranking, where an unrelated nested class
+	// of the same name could win.
+	slices.SortFunc(owners, func(a, b *graph.Node) int { return cmp.Compare(a.ID, b.ID) })
+	owner := owners[0]
+	ownerFiles := map[string]bool{}
+	for _, o := range owners {
+		ownerFiles[o.FilePath] = true
 	}
 	var methods []*graph.Node
 	for _, n := range r.cachedFindNodesByNameInRepoForEdge(method, repo, e) {
-		if n.Kind == graph.KindMethod && n.FilePath == owner.FilePath && nodeReceiverType(n) == recv {
+		if n.Kind == graph.KindMethod && ownerFiles[n.FilePath] && nodeReceiverType(n) == recv {
 			methods = append(methods, n)
 		}
 	}

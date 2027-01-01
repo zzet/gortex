@@ -98,6 +98,28 @@ func (n rubyRelativeAddedFilesIndex) canMean(target string) bool {
 	return ok
 }
 
+// matchesRequire reports whether an ordinary Ruby require's load-path
+// spelling can name one of the added files: any suffix at a directory
+// boundary of a Ruby file's graph path matches, as Ruby resolves a require
+// against each load-path root.
+func (n rubyRelativeAddedFilesIndex) matchesRequire(requirePath string) bool {
+	if len(n.paths) == 0 || requirePath == "" || strings.HasPrefix(requirePath, "/") ||
+		strings.Contains(requirePath, "\\") {
+		return false
+	}
+	for _, part := range strings.Split(requirePath, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	for file := range n.paths {
+		if file == requirePath || strings.HasSuffix(file, "/"+requirePath) {
+			return true
+		}
+	}
+	return false
+}
+
 func (n rubyRelativeAddedFilesIndex) matches(repoPrefix, importer, link string) bool {
 	rel, own := builderRelPath(repoPrefix, importer)
 	if !own || strings.HasPrefix(link, "/") {
@@ -152,6 +174,18 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			if link, _ := e.Meta[graph.RelativeFileLinkMeta].(string); link != "" {
 				// An exact file link is neither a dotted module nor a guess by basename.
 				if exact.matches(idx.repoPrefix, e.FilePath, link) {
+					rel, _ := builderRelPath(idx.repoPrefix, e.FilePath)
+					abs := filepath.Join(idx.rootPath, filepath.FromSlash(rel))
+					if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+						importers[abs] = struct{}{}
+					}
+				}
+				continue
+			}
+			if requirePath, _ := e.Meta[graph.RubyRequirePathMeta].(string); requirePath != "" {
+				// A literal Ruby require naming one of the added files is exact
+				// evidence too, and must not be capped as a basename guess.
+				if exact.matchesRequire(requirePath) {
 					rel, _ := builderRelPath(idx.repoPrefix, e.FilePath)
 					abs := filepath.Join(idx.rootPath, filepath.FromSlash(rel))
 					if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {

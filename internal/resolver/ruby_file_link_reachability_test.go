@@ -94,10 +94,10 @@ func TestRubyRequiredReceiverUsesOnlyExactImportedClass(t *testing.T) {
 	for _, file := range []string{caller, target, decoy} {
 		seedFile(g, file, "ruby")
 	}
-	for _, file := range []string{target, decoy} {
-		g.AddNode(&graph.Node{ID: file + "::Post", Kind: graph.KindType, Name: "Post", FilePath: file, Language: "ruby"})
-		g.AddNode(&graph.Node{ID: file + "::Post.all", Kind: graph.KindMethod, Name: "all", FilePath: file, Language: "ruby", Meta: map[string]any{"receiver": "Post"}})
-	}
+	g.AddNode(&graph.Node{ID: target + "::Post", Kind: graph.KindType, Name: "Post", FilePath: target, Language: "ruby"})
+	g.AddNode(&graph.Node{ID: target + "::Post.all", Kind: graph.KindMethod, Name: "all", FilePath: target, Language: "ruby", Meta: map[string]any{"receiver": "Post"}})
+	g.AddNode(&graph.Node{ID: decoy + "::Post", Kind: graph.KindType, Name: "Post", FilePath: decoy, Language: "ruby", Meta: map[string]any{"ruby_nested_constant": true}})
+	g.AddNode(&graph.Node{ID: decoy + "::Post.all", Kind: graph.KindMethod, Name: "all", FilePath: decoy, Language: "ruby", Meta: map[string]any{"receiver": "Post"}})
 	g.AddEdge(&graph.Edge{From: caller, To: target, Kind: graph.EdgeImports, FilePath: caller, Meta: map[string]any{graph.RelativeFileLinkMeta: "../models/post.rb"}})
 	r := New(g)
 	r.buildReachabilityIndex()
@@ -113,10 +113,34 @@ func TestRubyRequiredReceiverUsesOnlyExactImportedClass(t *testing.T) {
 	assert.Nil(t, r.rubyRequiredReceiver(e, "all"), "a qualified receiver is not proved by a bare name")
 	delete(e.Meta, "recv_const_qualified")
 	r.reachableDirsByFile[caller][exactFileReachabilityPrefix+decoy] = struct{}{}
-	assert.Nil(t, r.rubyRequiredReceiver(e, "all"), "two exact imports declaring the same class remain ambiguous")
+	require.NotNil(t, r.rubyRequiredReceiver(e, "all"), "a nested class of an exact import is not a rival")
+	assert.Equal(t, target+"::Post.all", r.rubyRequiredReceiver(e, "all").ID)
 	delete(r.reachableDirsByFile[caller], exactFileReachabilityPrefix+decoy)
 	delete(r.reachableDirsByFile[caller], exactFileReachabilityPrefix+target)
 	assert.Nil(t, r.rubyRequiredReceiver(e, "all"), "ordinary directory reachability does not activate the exact receiver rule")
+}
+
+func TestRubyRequiredReceiverAllowsReopenedTopLevelClass(t *testing.T) {
+	g := graph.New()
+	const caller = "test/cases/has_many_associations_test.rb"
+	const model = "test/models/post.rb"
+	const reopen = "test/models/comment.rb"
+	const nested = "test/cases/eager_load_includes_full_sti_class_test.rb"
+	for _, file := range []string{caller, model, reopen, nested} {
+		seedFile(g, file, "ruby")
+	}
+	g.AddNode(&graph.Node{ID: model + "::Post", Kind: graph.KindType, Name: "Post", FilePath: model, Language: "ruby"})
+	g.AddNode(&graph.Node{ID: reopen + "::Post", Kind: graph.KindType, Name: "Post", FilePath: reopen, Language: "ruby"})
+	g.AddNode(&graph.Node{ID: nested + "::Post", Kind: graph.KindType, Name: "Post", FilePath: nested, Language: "ruby", Meta: map[string]any{"ruby_nested_constant": true}})
+	g.AddEdge(&graph.Edge{From: caller, To: model, Kind: graph.EdgeImports, FilePath: caller, Meta: map[string]any{graph.RelativeFileLinkMeta: "../models/post.rb"}})
+	g.AddEdge(&graph.Edge{From: caller, To: reopen, Kind: graph.EdgeImports, FilePath: caller, Meta: map[string]any{graph.RelativeFileLinkMeta: "../models/comment.rb"}})
+	r := New(g)
+	r.buildReachabilityIndex()
+	r.reachableDirsByFile[caller][exactFileReachabilityPrefix+nested] = struct{}{}
+	e := &graph.Edge{From: caller, FilePath: caller, Kind: graph.EdgeCalls, Meta: map[string]any{"recv_const": "Post"}}
+	matched := r.rubyRequiredReceiver(e, "all")
+	require.NotNil(t, matched)
+	require.Equal(t, reopen+"::Post", matched.ID)
 }
 
 func TestOrdinaryRubyLoadPathEvidence(t *testing.T) {

@@ -288,3 +288,73 @@ func testRubyRequirePreservesCallerBindings(t *testing.T, spec string) {
 	g = reopened
 	check("restart")
 }
+
+// A reopened top-level model stays bound across saves, removal and restore,
+// and restoring it refreshes every literal importer even when more than the
+// basename-guess cap require it. A nested Namespaced::Post never wins.
+func TestRubyRequireReopenedModelAndRestore(t *testing.T) {
+	const (
+		caller   = "activerecord/test/cases/associations/has_many_associations_test.rb"
+		relation = "activerecord/test/cases/relation_test.rb"
+		model    = "activerecord/test/models/post.rb"
+		reopen   = "activerecord/test/models/comment.rb"
+		nested   = "activerecord/test/cases/associations/eager_load_includes_full_sti_class_test.rb"
+	)
+	files := map[string]string{
+		caller:   "require \"models/post\"\nrequire \"models/comment\"\n\nmodule ActiveRecord\n  class HasManyAssociationsTest\n    def test_query\n      Post.all\n    end\n  end\nend\n",
+		relation: "require \"models/post\"\nrequire \"models/comment\"\n\nmodule ActiveRecord\n  class RelationTest\n    def test_query\n      FirstPost.all\n    end\n  end\nend\n",
+		model:    "require \"models/comment\"\nclass Post < ActiveRecord::Base\nend\nclass FirstPost < ActiveRecord::Base\nend\n",
+		reopen:   "class Post < ActiveRecord::Base; end\n",
+		nested:   "module Namespaced\n  class Post < ActiveRecord::Base\n  end\nend\n",
+	}
+	var extra []string
+	for i := range 8 {
+		file := fmt.Sprintf("activerecord/test/cases/extra_%d_test.rb", i)
+		extra = append(extra, file)
+		files[file] = "require \"models/post\"\nclass ExtraTest\n  def test_query\n    FirstPost.all\n  end\nend\n"
+	}
+	g, idx, dir := indexMarkdownFiles(t, "repo", files)
+	callTarget := func(file string, line int) string {
+		t.Helper()
+		path := idx.prefixPath(file)
+		for e := range g.EdgesByKind(graph.EdgeCalls) {
+			if e.FilePath == path && e.Line == line {
+				return e.To
+			}
+		}
+		t.Fatalf("no call at %s:%d", file, line)
+		return ""
+	}
+	check := func(label string) {
+		t.Helper()
+		postTarget := callTarget(caller, 7)
+		assert.Equal(t, idx.prefixPath(reopen)+"::Post", postTarget, label)
+		assert.NotEqual(t, idx.prefixPath(nested)+"::Post", postTarget, label)
+		assert.Equal(t, idx.prefixPath(model)+"::FirstPost", callTarget(relation, 7), label)
+		for _, file := range extra {
+			assert.Equal(t, idx.prefixPath(model)+"::FirstPost", callTarget(file, 4), label+" "+file)
+		}
+	}
+	check("fresh")
+	callerPath := filepath.Join(dir, filepath.FromSlash(caller))
+	body, err := os.ReadFile(callerPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(callerPath, append(body, "\n# saved\n"...), 0o644))
+	require.NoError(t, idx.IndexFile(callerPath))
+	check("save")
+	modelPath := filepath.Join(dir, filepath.FromSlash(model))
+	modelBody, err := os.ReadFile(modelPath)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(modelPath))
+	_, err = idx.IncrementalReindexPaths(dir, []string{modelPath})
+	require.NoError(t, err)
+	assert.Equal(t, "unresolved::*.all", callTarget(relation, 7), "removed model opens the caller")
+	for _, file := range extra {
+		assert.Equal(t, "unresolved::*.all", callTarget(file, 4), "removed model opens "+file)
+	}
+	assert.Equal(t, idx.prefixPath(reopen)+"::Post", callTarget(caller, 7), "reopened class keeps its link")
+	require.NoError(t, os.WriteFile(modelPath, modelBody, 0o644))
+	_, err = idx.IncrementalReindexPaths(dir, []string{modelPath})
+	require.NoError(t, err)
+	check("restore")
+}
