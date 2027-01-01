@@ -129,8 +129,6 @@ func TestEnrichTask_OnlyStats_StillBriefs(t *testing.T) {
 	}
 }
 
-// Claude Code 2.1.63 renamed Task to Agent. Context from PreToolUse reaches the
-// session that spawns a subagent, so only SubagentStart may print the briefing.
 func TestSubagentGetsItsTaskContext(t *testing.T) {
 	for _, tool := range []string{"Task", "Agent"} {
 		t.Run(tool, func(t *testing.T) {
@@ -183,7 +181,7 @@ func TestParallelSubagentsGetOnlyTheirOwnBriefing(t *testing.T) {
 
 func TestSubagentStartWaitsForItsLaunch(t *testing.T) {
 	session := newSubagentSession(t, "Agent")
-	subagentLaunchWait = 10 * time.Second
+	setSubagentLaunchWait(t, 10*time.Second)
 	session.request("call-1", "auth")
 	launched := make(chan struct{})
 	go func() {
@@ -200,16 +198,54 @@ func TestSubagentStartWaitsForItsLaunch(t *testing.T) {
 }
 
 func TestForegroundSubagentGetsNoBriefing(t *testing.T) {
-	session := newSubagentSession(t, "Agent")
-	session.toolInput["run_in_background"] = false
-	session.reply = func(task string) string {
-		t.Errorf("looked up %q for a briefing that can't be delivered", task)
-		return task
-	}
-	session.request("call-1", "auth")
+	for name, makeForeground := range map[string]func(*testing.T, *subagentSession){
+		"run_in_background is false": func(_ *testing.T, session *subagentSession) {
+			session.toolInput["run_in_background"] = false
+		},
+		"background tasks are disabled": func(t *testing.T, _ *subagentSession) {
+			t.Setenv("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := newSubagentSession(t, "Agent")
+			makeForeground(t, session)
+			session.reply = func(task string) string {
+				t.Errorf("looked up %q for a briefing that can't be delivered", task)
+				return task
+			}
+			session.request("call-1", "auth")
 
-	if got := session.start("agent-1"); got != "" {
-		t.Errorf("want no output, got: %s", got)
+			if got := session.start("agent-1"); got != "" {
+				t.Errorf("want no output, got: %s", got)
+			}
+		})
+	}
+}
+
+func TestForegroundLaunchWithoutTheFlagDelaysNoSubagent(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	startPromptly := func(agentID string) {
+		t.Helper()
+		began := time.Now()
+		if got := session.start(agentID); got != "" {
+			t.Errorf("%s: want no briefing, got: %s", agentID, got)
+		}
+		if took := time.Since(began); took >= time.Second {
+			t.Errorf("%s was held up for %v", agentID, took)
+		}
+	}
+
+	session.request("foreground", "auth")
+	startPromptly("agent-1")
+	session.finish("foreground", "agent-1")
+
+	setSubagentLaunchWait(t, 2*time.Second)
+	startPromptly("agent-2")
+
+	session.request("background", "billing")
+	session.launch("background", "agent-3")
+	if got := session.start("agent-3"); !strings.Contains(got, "symbols for billing") || strings.Contains(got, "auth") {
+		t.Errorf("agent-3: want only billing, got: %q", got)
 	}
 }
 
@@ -240,12 +276,16 @@ type subagentSession struct {
 	reply     func(task string) string
 }
 
+func setSubagentLaunchWait(t *testing.T, wait time.Duration) {
+	previous := subagentLaunchWait
+	subagentLaunchWait = wait
+	t.Cleanup(func() { subagentLaunchWait = previous })
+}
+
 func newSubagentSession(t *testing.T, tool string) *subagentSession {
 	t.Helper()
 	t.Setenv(hookSessionDirEnvVar, t.TempDir())
-	wait := subagentLaunchWait
-	subagentLaunchWait = 50 * time.Millisecond
-	t.Cleanup(func() { subagentLaunchWait = wait })
+	t.Setenv("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "")
 	session := &subagentSession{
 		t: t, tool: tool, cwd: t.TempDir(),
 		toolInput: map[string]any{"subagent_type": "Explore"},
@@ -283,9 +323,17 @@ func (s *subagentSession) request(callID, task string) string {
 }
 
 func (s *subagentSession) launch(callID, agentID string) {
+	s.respond(callID, agentID, "async_launched")
+}
+
+func (s *subagentSession) finish(callID, agentID string) {
+	s.respond(callID, agentID, "completed")
+}
+
+func (s *subagentSession) respond(callID, agentID, status string) {
 	runPostToolUse(s.payload("PostToolUse", map[string]any{
 		"tool_name": s.tool, "tool_use_id": callID,
-		"tool_response": map[string]any{"status": "async_launched", "agentId": agentID},
+		"tool_response": map[string]any{"status": status, "agentId": agentID},
 	}))
 }
 
