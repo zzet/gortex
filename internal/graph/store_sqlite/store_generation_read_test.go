@@ -1706,6 +1706,18 @@ func generationReadProbes() []genProbe {
 			})
 			return out
 		}, identicalOK: "receiver-mutation rows require receiver metadata the fixture deliberately does not carry, so both handles project nothing. The keyset walk itself is generation-bound; the leak assertion is what this entry preserves."},
+		// The shared fixture carries no receiver metadata (see ScanReceiverMutation above),
+		// so its edge token cannot carry GenZero/GenOne; TestReceiverMutationReaderIsolatesGenerations
+		// covers a receiver present in both generations with distinct mutation edges per generation.
+		{name: "GetReceiverMutation", run: func(t *testing.T, s *Store) []string {
+			var out []string
+			for id, n := range s.GetReceiverMutationNodesByIDs(genReadProbeIDs()) {
+				recv, _ := n.Meta["receiver"].(string)
+				out = append(out, fmt.Sprintf("recvnode %s|%s|%s|%s", id, n.Name, n.Kind, recv))
+			}
+			out = append(out, edgeSliceMapTokens(s.GetReceiverMutationOutEdgesByNodeIDs(genReadProbeIDs()))...)
+			return out
+		}},
 		{name: "GetDataflowEdges", run: func(t *testing.T, s *Store) []string {
 			out := edgeSliceMapTokens(s.GetDataflowCallEdgesByCallerIDs(genReadProbeIDs()))
 			return append(out, edgeSliceMapTokens(s.GetDataflowParamEdgesByOwnerIDs(genReadProbeIDs()))...)
@@ -2392,6 +2404,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.RecordedEdgeReader)(nil), probe: "RecordedEdgesAt"},
 		{iface: (*graph.ReadContextBinder)(nil), probe: "BindReadContext"},
 		{iface: (*graph.ReachableForwardByKinds)(nil), probe: "ReachableForwardByKinds"},
+		{iface: (*graph.ReceiverMutationReader)(nil), probe: "GetReceiverMutation"},
 		{iface: (*graph.ReceiverMutationScanner)(nil), probe: "ScanReceiverMutation"},
 		{iface: (*graph.RefFactsReader)(nil), skip: skipSidecar},
 		{iface: (*graph.RefFactsRebuilder)(nil), skip: skipWrite, writeFence: writerFamilyFence("ref_facts_rebuild")},

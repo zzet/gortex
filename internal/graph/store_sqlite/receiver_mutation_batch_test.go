@@ -115,3 +115,74 @@ func TestReceiverMutationBatchProjection(t *testing.T) {
 		t.Fatalf("overlaid edges = %#v, want only write at line 20", viewEdges)
 	}
 }
+
+func TestReceiverMutationReaderIsolatesGenerations(t *testing.T) {
+	t.Parallel()
+	base, err := Open(filepath.Join(t.TempDir(), "gen.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = base.Close() })
+	derived := base.AtGeneration(1)
+	if derived == nil {
+		t.Fatal("AtGeneration(1) returned nil")
+	}
+
+	const methodID = "repo/pkg/r.go::Svc.Do"
+	seed := func(s *Store, suffix string, writeLine, callLine int) {
+		field := &graph.Node{
+			ID: "repo/pkg/r.go::Svc." + suffix, Name: suffix, Kind: graph.KindField,
+			FilePath: "repo/pkg/r.go", Meta: map[string]any{"receiver": "Svc"},
+		}
+		method := &graph.Node{
+			ID: methodID, Name: "Do_" + suffix, Kind: graph.KindMethod,
+			FilePath: "repo/pkg/r.go", Meta: map[string]any{"receiver": "Svc"},
+		}
+		s.AddBatch(
+			[]*graph.Node{method, field},
+			[]*graph.Edge{
+				{From: methodID, To: field.ID, Kind: graph.EdgeWrites, FilePath: "repo/pkg/r.go", Line: writeLine},
+				{From: methodID, To: field.ID, Kind: graph.EdgeCalls, FilePath: "repo/pkg/r.go", Line: callLine, Meta: map[string]any{"recv_field": suffix}},
+			},
+		)
+	}
+	seed(base, "zero", 10, 11)
+	seed(derived, "one", 20, 21)
+
+	for _, tc := range []struct {
+		name      string
+		store     *Store
+		wantName  string
+		wantTo    string
+		wantField string
+		wantLines []int
+	}{
+		{"gen0", base, "Do_zero", "repo/pkg/r.go::Svc.zero", "zero", []int{10, 11}},
+		{"gen1", derived, "Do_one", "repo/pkg/r.go::Svc.one", "one", []int{20, 21}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := tc.store.GetReceiverMutationNodesByIDs([]string{methodID})
+			if got := nodes[methodID]; got == nil || got.Name != tc.wantName {
+				t.Fatalf("node = %#v, want Name=%q", got, tc.wantName)
+			}
+			edges := tc.store.GetReceiverMutationOutEdgesByNodeIDs([]string{methodID})[methodID]
+			if len(edges) != 2 {
+				t.Fatalf("got %d edges, want 2: %#v", len(edges), edges)
+			}
+			seen := map[int]*graph.Edge{}
+			for _, e := range edges {
+				seen[e.Line] = e
+				if e.To != tc.wantTo {
+					t.Fatalf("edge line %d leaked target %q, want %q", e.Line, e.To, tc.wantTo)
+				}
+			}
+			writeEdge, callEdge := seen[tc.wantLines[0]], seen[tc.wantLines[1]]
+			if writeEdge == nil || writeEdge.Kind != graph.EdgeWrites || writeEdge.Meta != nil {
+				t.Fatalf("write edge = %#v, want line %d EdgeWrites with nil Meta", writeEdge, tc.wantLines[0])
+			}
+			if callEdge == nil || callEdge.Kind != graph.EdgeCalls || !reflect.DeepEqual(callEdge.Meta, map[string]any{"recv_field": tc.wantField}) {
+				t.Fatalf("call edge = %#v, want line %d recv_field=%q", callEdge, tc.wantLines[1], tc.wantField)
+			}
+		})
+	}
+}
