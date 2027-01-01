@@ -744,6 +744,13 @@ type Indexer struct {
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
 	addedFiles []string
+	// cargoLinksRefreshed records that a batch's Cargo lock links were
+	// already re-derived inside its commit window, so the batch-end
+	// fallback does not repeat the work (cargo_lock_links.go).
+	cargoLinksRefreshed bool
+	// Previous members of a touched workspace, retained until the batch
+	// finishes so a replacement lock or a membership edit cannot hide them.
+	cargoPreviousLinks map[string][]string
 	// addedImporters are the unchanged files (absolute, cleaned) that the batch
 	// reads again because they import an added file, and addedNodes are the nodes
 	// of those added files by graph path (added_importers.go).
@@ -1331,6 +1338,10 @@ func (idx *Indexer) shouldIndexForSearch(n *graph.Node) bool {
 		return false
 	}
 	if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
+		return false
+	}
+	// Locked packages are impact targets, not source declarations.
+	if n.Kind == graph.KindModule && n.Language == "toml" && filepath.Base(n.FilePath) == "Cargo.lock" {
 		return false
 	}
 	// KindLocal nodes are intra-function bindings emitted to satisfy
@@ -11571,6 +11582,9 @@ func (idx *Indexer) extractExternalModules() error {
 	// root is a package-manager workspace and materialise its
 	// root→member edges.
 	idx.extractPackageWorkspace()
+	// Cargo manifests at any depth link to their workspace lock's
+	// exact versions; the root-manifest loop above cannot see them.
+	idx.refreshAllCargoLinks()
 	return nil
 }
 

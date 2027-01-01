@@ -5,12 +5,16 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
@@ -360,6 +364,53 @@ func Consume() int {
 		}
 	}
 	r.parity(chain, "import")
+}
+
+// The operator's closure budget bounds how many unchanged members a
+// direct lock rebuild can claim. Never present that generation as complete.
+func TestDirtyChildCargoLockMemberBudget(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "cargo-budget")
+	store := builderOpenStore(t, "cargo-budget")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	const members = 4
+	tree := map[string]string{"Cargo.toml": "[workspace]\nmembers = ['crates/*']\n"}
+	var packages strings.Builder
+	for i := range members {
+		name := fmt.Sprintf("member%d", i)
+		tree["crates/"+name+"/Cargo.toml"] = "[package]\nname = '" + name + "'\nversion = '0.1.0'\n[dependencies]\nserde = '1'\n"
+		fmt.Fprintf(&packages, "[[package]]\nname = '%s'\nversion = '0.1.0'\ndependencies = ['serde']\n", name)
+	}
+	lock := func(version string) string {
+		return "version = 4\n" + packages.String() + "[[package]]\nname = 'serde'\nversion = '" + version + "'\nsource = '" + cargoLockTestRegistry + "'\n"
+	}
+	tree["Cargo.lock"] = lock("1.0.200")
+	builderWriteTree(t, dir, tree)
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-q", "-m", "base")
+	builderIndex(t, store, dir)
+	builder := builderNewBuilder(store)
+	builder.Config.AffectedByReresolveMax = 2
+	chains := newDirtyChainBuilder(t, builder, store, dir, false)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Cargo.lock"), []byte(lock("1.0.201")), 0o644))
+	_, report, chain := chains.build()
+	require.True(t, report.ClosureTruncated && report.ClosureDependentsTruncated)
+	require.Len(t, report.ClosureDependentPaths, 2)
+	view := dirtyChainComposed(t, store, chain)
+	for i := range members {
+		file := fmt.Sprintf("crates/member%d/Cargo.toml", i)
+		var targets []string
+		for _, e := range view.GetOutEdges(builderRepoPrefix + "/" + file + "::serde") {
+			if e.Kind == graph.EdgeReferences {
+				targets = append(targets, e.To)
+			}
+		}
+		if slices.Contains(report.ClosureDependentPaths, file) {
+			require.Equal(t, []string{builderRepoPrefix + "/Cargo.lock::package:serde@1.0.201"}, targets, file)
+		} else {
+			require.Empty(t, targets, "the cut member must not still point at an obsolete lock entry: %s", file)
+		}
+	}
 }
 
 func TestDirtyChildManifestChangeFallsBackDirect(t *testing.T) {

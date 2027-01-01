@@ -15,6 +15,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/resolver"
 )
@@ -404,6 +405,13 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	// cost the whole generation its module identity for the sake of whichever
 	// source file happened to sort earlier.
 	clock := newPhaseClock(&report.PlanSteps)
+	// Cargo lock deltas rebind unchanged manifests: the workspace
+	// manifests a lock delta touches are dependents from the start,
+	// so the manifest admission below classifies them dependent
+	// (payload claimed) instead of declared context (withheld).
+	dependents := make(map[string]struct{})
+	walk.knownDependents = dependents
+	walk.collectCargoLockDependents(dependents)
 	manifests := make(map[string]struct{})
 	walk.collectManifests(manifests)
 	if err := ctx.Err(); err != nil {
@@ -444,7 +452,6 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	// what bounds the walk at ONE hop in each direction: a declared file's own
 	// references are never output, so the files IT resolves into are never
 	// read.
-	dependents := make(map[string]struct{})
 	declared := make(map[string]struct{})
 	clock.lap("closure_manifests")
 	targetEvidence := walk.collectIntroduced(present, dependents, declared)
@@ -742,6 +749,99 @@ func (w *closureWalk) collectManifests(out map[string]struct{}) {
 		}
 		out[builderGraphPath(w.req.RepoPrefix, manifest.path)] = struct{}{}
 	}
+}
+
+// A lock change can move a manifest link even when that manifest has
+// never had a lock. Keep the affected manifests as payload, not just
+// read-only context. Only workspace locks require looking for members.
+func (w *closureWalk) collectCargoLockDependents(dependents map[string]struct{}) {
+	var workspaces map[string]modules.CargoWorkspaceInfo
+	for graphPath := range w.seeds {
+		rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
+		if !owned || path.Base(rel) != "Cargo.lock" {
+			continue
+		}
+		dir := path.Dir(rel)
+		manifest := cargoJoin(dir, "Cargo.toml")
+		dependents[builderGraphPath(w.req.RepoPrefix, manifest)] = struct{}{}
+		if info := modules.ParseCargoWorkspaceInfo(w.readTargetManifest(manifest)); info.HasWorkspace {
+			if workspaces == nil {
+				workspaces = make(map[string]modules.CargoWorkspaceInfo)
+			}
+			workspaces[dir] = info
+		}
+	}
+	if len(workspaces) == 0 {
+		return
+	}
+	// New/edited manifests are already change seeds. Of the unchanged
+	// ones, admit candidates under a changed lock. The linker resolves
+	// ownership from the nearest claiming workspace, including exclusions.
+	w.buildDirIndexes()
+	examined := make(map[string]modules.CargoWorkspaceInfo)
+	for graphPath := range w.fileIndex {
+		if path.Base(graphPath) != "Cargo.toml" {
+			continue
+		}
+		rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
+		if !owned {
+			continue
+		}
+		dir := path.Dir(rel)
+		if _, root := workspaces[dir]; root {
+			continue
+		}
+		for parent := path.Dir(dir); ; parent = path.Dir(parent) {
+			if info, ok := workspaces[parent]; ok && modules.CargoWorkspaceClaims(info, cargoRelDir(parent, dir)) {
+				if !w.insideNestedCargoWorkspace(dir, parent, examined) {
+					dependents[graphPath] = struct{}{}
+				}
+				break
+			}
+			if parent == "." {
+				break
+			}
+		}
+	}
+}
+
+func (w *closureWalk) insideNestedCargoWorkspace(dir, root string, seen map[string]modules.CargoWorkspaceInfo) bool {
+	for at := dir; at != root; at = path.Dir(at) {
+		manifest := cargoJoin(at, "Cargo.toml")
+		if _, indexed := w.fileIndex[builderGraphPath(w.req.RepoPrefix, manifest)]; !indexed {
+			continue
+		}
+		info, ok := seen[at]
+		if !ok {
+			info = modules.ParseCargoWorkspaceInfo(w.readTargetManifest(manifest))
+			seen[at] = info
+		}
+		if info.HasWorkspace && (at == dir || modules.CargoWorkspaceClaims(info, cargoRelDir(at, dir))) {
+			return true
+		}
+	}
+	return false
+}
+
+// readTargetManifest reads one manifest from the target state,
+// recording the read in the content proof like extractInto does.
+func (w *closureWalk) readTargetManifest(rel string) []byte {
+	reader, _, err := w.req.Target.Open(rel)
+	if err != nil {
+		if proof := w.req.contentProof; proof.active() {
+			proof.recordRead(proof.abs(rel), nil, err)
+		}
+		return nil
+	}
+	src, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if proof := w.req.contentProof; proof.active() {
+		proof.recordRead(proof.abs(rel), src, err)
+	}
+	if err != nil {
+		return nil
+	}
+	return src
 }
 
 // collectIntroduced extracts the changed and added files from the target state

@@ -217,6 +217,12 @@ func TestPlanDeltaFallbacks(t *testing.T) {
 			reason: dirtyChainFallbackDependencyManifestChanged,
 		},
 		{
+			name:   "locked Cargo packages changed",
+			parent: withStable(manifestSpec{"app/Cargo.lock": "present:old"}),
+			next:   withStable(manifestSpec{"app/Cargo.lock": "present:new"}),
+			reason: dirtyChainFallbackDependencyManifestChanged,
+		},
+		{
 			name:   "nested package manifest changed",
 			parent: withStable(manifestSpec{"web/package.json": "present:p1"}),
 			next:   withStable(manifestSpec{"web/package.json": "present:p2"}),
@@ -454,6 +460,7 @@ func TestDependencyManifestPathClassification(t *testing.T) {
 	for p, want := range map[string]bool{
 		"go.mod": true, "sub/go.mod": true, "go.sum": true, "go.work": true,
 		"package.json": true, "web/package-lock.json": true, "Cargo.toml": true,
+		"Cargo.lock": true, "tools/Cargo.lock": true, "tools/another.lock": false,
 		"tsconfig.json": true, "apps/x/tsconfig.app.json": true, "jsconfig.json": true,
 		".gitignore": true, "pkg/.gortexignore": true, ".gortex.yaml": true,
 		"pkg/a/a.go": false, "README.md": false, "config.json": false, "gomod.go": false,

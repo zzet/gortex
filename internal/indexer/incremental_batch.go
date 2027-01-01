@@ -185,6 +185,34 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	idx.loadFileIndexFailures()
 	defer idx.flushFileIndexFailures()
 	cargoBefore := idx.cargoPackagesBefore(staleFiles, deletedFiles)
+	// The package entries in the replacement lock must be in the graph
+	// before we can rebind dependencies from unchanged manifests.
+	// The commits refresh inside the batch window; this fallback
+	// covers batches that never reach a commit (deletion-only sets).
+	idx.cargoLinksRefreshed = false
+	if cargoFileTouched(staleFiles) || cargoFileTouched(deletedFiles) {
+		touched := append(slices.Clone(staleFiles), deletedFiles...)
+		defer idx.beginCargoLinkRefresh(touched)()
+		var deletedCargo []string
+		for _, f := range deletedFiles {
+			if cargoFileTouched([]string{f}) {
+				deletedCargo = append(deletedCargo, f)
+			}
+		}
+		defer func() {
+			if idx.batchRefusal() != nil {
+				return
+			}
+			// The in-window refresh covers committed stages only;
+			// deletions never reach it. Refresh deletions always,
+			// and everything only when no commit refreshed.
+			if !idx.cargoLinksRefreshed {
+				idx.refreshCargoLinksForTouched(touched)
+			} else if len(deletedCargo) > 0 {
+				idx.refreshCargoLinksForTouched(deletedCargo)
+			}
+		}()
+	}
 	// Non-deferred resolution finishes inside each chunk and each fallback.
 	// Hold PHP override dispatch until every importer of this batch is back,
 	// then fan out once.
@@ -1412,7 +1440,8 @@ func (idx *Indexer) commitIncrementalStages(
 	idx.replaceIncrementalContentBatch(stages)
 	idx.applyLap("content")
 
-	endFiles := idx.structuralReplace.beginFiles(stageGraphPaths(stages))
+	paths := stageGraphPaths(stages)
+	endFiles := idx.structuralReplace.beginFiles(paths)
 	defer endFiles()
 	if len(structural) > 0 {
 		markerBatch.recordPriorParentBindings(structural, view)
@@ -1427,6 +1456,9 @@ func (idx *Indexer) commitIncrementalStages(
 			return plan
 		}
 	}
+	// One Cargo lock-link refresh per pass, inside the structural
+	// window, over the union of structural and metadata stages.
+	idx.refreshCargoLinksForGraphPaths(paths)
 	idx.applyLap("metadata")
 	idx.persistIncrementalSidecars(stages)
 	endFiles()

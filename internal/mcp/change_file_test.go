@@ -345,6 +345,49 @@ func TestChangeFileCargoLockImpact(t *testing.T) {
 	require.False(t, res.IsError, toolResultText(res))
 }
 
+// An indexed Cargo.lock carries one file-owned entry per resolved
+// package, and the manifest's dependency node references the exact
+// entry its lock proves — so impact on the lockfile reaches the
+// dependent manifest instead of refusing.
+func TestChangeFileCargoLockIndexedImpact(t *testing.T) {
+	s, _ := newRelationFixture(t)
+	const lock = "app/Cargo.lock"
+	const manifest = "app/Cargo.toml"
+	const entry = "app/Cargo.lock::package:serde@1.0.219"
+	const dep = "app/Cargo.toml::serde"
+	s.graph.AddNode(&graph.Node{ID: lock, Kind: graph.KindFile, FilePath: lock})
+	s.graph.AddNode(&graph.Node{ID: manifest, Kind: graph.KindFile, FilePath: manifest})
+	s.graph.AddNode(&graph.Node{ID: entry, Kind: graph.KindModule, Name: "serde@1.0.219", FilePath: lock, Language: "toml",
+		Meta: map[string]any{"ecosystem": "cargo", "path": "serde", "version": "1.0.219"}})
+	s.graph.AddNode(&graph.Node{ID: dep, Kind: graph.KindVariable, Name: "serde", FilePath: manifest, Language: "toml"})
+	s.graph.AddEdge(&graph.Edge{From: lock, To: entry, Kind: graph.EdgeDefines, FilePath: lock})
+	s.graph.AddEdge(&graph.Edge{From: manifest, To: dep, Kind: graph.EdgeDefines, FilePath: manifest})
+	s.graph.AddEdge(&graph.Edge{From: dep, To: entry, Kind: graph.EdgeReferences, FilePath: manifest,
+		Origin: graph.OriginASTResolved, Confidence: 1, ConfidenceLabel: "EXTRACTED"})
+
+	res := changeFileCall(t, s, "impact", lock, nil)
+	require.False(t, res.IsError, toolResultText(res))
+	require.Contains(t, toolResultText(res), manifest, "impact on the lock entry must reach the dependent manifest")
+
+	// Transitive reach: dep -> serde -> serde_core. Impact seeded
+	// at the deepest entry must still reach the manifest two hops
+	// out, which only holds when both reference producers carry
+	// verified confidence (name-only edges are depth-filtered).
+	const core = "app/Cargo.lock::package:serde_core@1.0.219"
+	s.graph.AddNode(&graph.Node{ID: core, Kind: graph.KindModule, Name: "serde_core@1.0.219", FilePath: lock, Language: "toml"})
+	s.graph.AddEdge(&graph.Edge{From: lock, To: core, Kind: graph.EdgeDefines, FilePath: lock})
+	s.graph.AddEdge(&graph.Edge{From: entry, To: core, Kind: graph.EdgeReferences, FilePath: lock,
+		Origin: graph.OriginASTResolved, Confidence: 1, ConfidenceLabel: "EXTRACTED"})
+	res, err := s.handleFacade(t.Context(), "change", makeReq("change", map[string]any{
+		"operation": "impact",
+		"target":    map[string]any{"symbols": []any{core}},
+		"output":    map[string]any{"format": "json"},
+	}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(res))
+	require.Contains(t, toolResultText(res), manifest, "depth-2 impact from serde_core must reach the dependent manifest")
+}
+
 func TestChangeFileSelectorsFailClosed(t *testing.T) {
 	s, root := newRelationFixture(t)
 	writeUnindexed(t, root, "target.go", "package p\n\nfunc Target() { println(1) }\n")

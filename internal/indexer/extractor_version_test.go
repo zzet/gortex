@@ -456,8 +456,13 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("MQL extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@"+strconv.Itoa(extractorVersions["toml"]); got != want {
-			t.Errorf("TOML extractor salt = %q, want %q", got, want)
+		for _, path := range []string{"Cargo.toml", "Cargo.lock", "app/Cargo.lock"} {
+			if got, want := merkleSaltFor(path), policySalt+"|toml@"+strconv.Itoa(extractorVersions["toml"]); got != want {
+				t.Errorf("TOML extractor salt for %s = %q, want %q", path, got, want)
+			}
+		}
+		if got := ExtractorLangForFile("app/yarn.lock"); got == "toml" {
+			t.Error("only Cargo.lock should use TOML extraction among lockfiles")
 		}
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or

@@ -124,7 +124,7 @@ var extractorVersions = map[string]int{
 	// once on upgrade instead of keeping the old, unredacted signatures.
 	"yaml":       4, // Ansible: a task with async, poll or another task keyword beside its module keeps the module call (was: contract shapes: only a Compose service's environment block gives environment variables, not every later KEY=value)
 	"graphql":    2, // contract shapes: arguments of a field are not query fields
-	"toml":       5, // Cargo test target discovery and path mounts (was: Cargo manifest and target evidence for Rust references)
+	"toml":       6, // Cargo manifest dependencies link to locked packages (was: Cargo test target discovery and path mounts)
 	"json":       3, // JSON5 keys written without quotes or in single quotes are top-level keys too
 	"hcl":        2,
 	"properties": 3, // files read at the same time could mix up their keys (was: 2, the redaction policy)
@@ -418,6 +418,8 @@ func extractorVersionExtension(rel string) string {
 		return ".mk"
 	case "CMakeLists.txt":
 		return ".cmake"
+	case "Cargo.lock":
+		return ".toml"
 	}
 	ext := filepath.Ext(rel)
 	switch ext {

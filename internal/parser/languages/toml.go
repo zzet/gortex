@@ -20,10 +20,17 @@ func NewTOMLExtractor() *TOMLExtractor {
 	return &TOMLExtractor{lang: toml.GetLanguage()}
 }
 
-func (e *TOMLExtractor) Language() string     { return "toml" }
-func (e *TOMLExtractor) Extensions() []string { return []string{".toml"} }
+func (e *TOMLExtractor) Language() string { return "toml" }
+
+// Extensions claims .toml by extension and Cargo.lock by exact
+// basename (registry name map) — never by the .lock extension,
+// which belongs to yarn.lock and friends.
+func (e *TOMLExtractor) Extensions() []string { return []string{".toml", "Cargo.lock"} }
 
 func (e *TOMLExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
+	if filepath.Base(filePath) == "Cargo.lock" {
+		return extractCargoLock(filePath, src)
+	}
 	tree, err := parser.ParseFile(src, e.lang)
 	if err != nil {
 		return nil, err
