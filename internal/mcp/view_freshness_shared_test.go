@@ -80,6 +80,20 @@ func pendingTicket(checkoutID, root string) *indexer.CheckoutRefreshTicket {
 	}
 }
 
+// failedTicket is the coordinator answering, and what it answered is a
+// failure: terminal, and not a reason to retry. Shared with the shard-2
+// checkout-control tests, like pendingTicket above.
+func failedTicket(checkoutID, root string) *indexer.CheckoutRefreshTicket {
+	done := make(chan indexer.MutationResult, 1)
+	done <- indexer.MutationResult{Err: errFreshnessPublication}
+	close(done)
+	return &indexer.CheckoutRefreshTicket{
+		CheckoutID: checkoutID,
+		Root:       root,
+		Ticket:     &indexer.MutationTicket{Path: root, Generation: 1, Done: done},
+	}
+}
+
 // writeCaughtUpDirtyGeneration publishes a second working-tree generation
 // carrying a symbol no earlier layer has, so "the request re-read the route
 // after the wait" is observable in the answer rather than only in a rider.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -23,11 +24,15 @@ type goPackageSource struct {
 // closure, while manifest authority remains the full selected target. Both
 // references move together; no reader infers the parent of a source wrapper.
 func (idx *Indexer) setContentSourceWithManifests(src, manifests source.ContentSource) {
+	idx.setContentSourceWithGenerated(src, manifests, nil)
+}
+
+func (idx *Indexer) setContentSourceWithGenerated(src, manifests source.ContentSource, generated *tsalias.GeneratedInputs) {
 	if src == nil {
 		idx.contentSrc.Store(nil)
 		return
 	}
-	idx.contentSrc.Store(&contentSourceRef{src: src, manifests: manifests})
+	idx.contentSrc.Store(&contentSourceRef{src: src, manifests: manifests, generated: generated})
 }
 
 func (idx *Indexer) prepareGoPackageOwnership(ctx context.Context, prefixes []string, files iter.Seq[*graph.Node]) (map[string]resolver.GoPackageOwnershipLookup, error) {

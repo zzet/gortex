@@ -118,6 +118,13 @@ archives:
 checksum:
   name_template: checksums.txt
 
+# release-footer.yml also uses this text when a maintainer replaces the changelog.
+release:
+  footer: |
+    ---
+
+    If Gortex saves you or your team time, [sponsor the Gortex team](https://github.com/sponsors/zzet?metadata_campaign=gortex_release) to help cover benchmarks, automated testing, and releases.
+
 changelog:
   sort: asc
   filters:

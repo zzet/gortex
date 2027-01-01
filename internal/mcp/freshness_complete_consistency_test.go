@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -222,4 +223,47 @@ func TestAnIncompleteAnswerIsNeverFresh(t *testing.T) {
 		require.Contains(t, resultText(resAfter), "DirectCaller")
 		require.Contains(t, resultText(resAfter), "AliasCaller")
 	})
+}
+
+// A lower-bound impact (51 distinct callers over the per-tier cap) is an
+// incomplete answer over a current graph: graph freshness stays "fresh",
+// but the final fresh bool must never be true, in body or _meta, for any
+// wire format.
+func TestIncompleteImpactIsNeverFreshInAnyFormat(t *testing.T) {
+	for _, format := range []string{"json", "gcx", "toon"} {
+		t.Run(format, func(t *testing.T) {
+			s, _, _ := explicitFreshnessFixture(t)
+			for i := range 51 {
+				file := fmt.Sprintf("repo/caller%02d.go", i)
+				id := fmt.Sprintf("repo/caller%02d.go::Caller%02d", i, i)
+				s.graph.AddNode(viewRepoNode(id, fmt.Sprintf("Caller%02d", i), graph.KindFunction, file, 1))
+				s.graph.AddEdge(&graph.Edge{From: id, To: "repo/target.go::Target", Kind: graph.EdgeCalls, FilePath: file, Line: 2, Confidence: 1, Origin: graph.OriginASTResolved})
+			}
+			req := mcp.CallToolRequest{}
+			req.Params.Name = "explain_change_impact"
+			req.Params.Arguments = map[string]any{
+				"ids":             "repo/target.go::Target",
+				"format":          format,
+				"require_fresh":   true,
+				"freshness_scope": "relations",
+				"wait_deadline":   time.Now().Add(20 * time.Second).Format(time.RFC3339Nano),
+			}
+			res, err := s.wrapToolHandler(s.handleEnhancedChangeImpact)(t.Context(), req)
+			require.NoError(t, err)
+			require.False(t, res.IsError, resultText(res))
+			meta, _ := res.Meta.AdditionalFields["freshness"].(map[string]any)
+			require.NotNil(t, meta, resultText(res))
+			require.Equal(t, false, meta["fresh"], "%s: %v", format, meta)
+			if format == "json" {
+				payload := resultJSON(t, res)
+				require.Equal(t, false, payload["complete"], resultText(res))
+				require.Equal(t, true, payload["lower_bound"], resultText(res))
+				freshness, _ := payload["freshness"].(map[string]any)
+				require.Equal(t, false, freshness["fresh"], "%v", freshness)
+				// The relation tier itself is current and stays reported.
+				require.Equal(t, "fresh", freshness["graph_freshness"], "%v", freshness)
+				require.Equal(t, "incomplete_answer", freshness["fresh_reason"], "%v", freshness)
+			}
+		})
+	}
 }

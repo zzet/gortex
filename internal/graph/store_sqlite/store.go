@@ -253,6 +253,7 @@ type storeCore struct {
 	// physical writer. Every handle over this core joins the same rendezvous;
 	// entries vanish when the writer completes and are never persisted.
 	payloadBuildFlights sync.Map
+	refFlights          refPayloadFlights
 
 	// Structural integrity is owned by this logical store. Shadows forward
 	// rejected attempts into the same recorder; warnings are rate-limited per
@@ -648,6 +649,7 @@ type storeCore struct {
 
 	stmtInsertEdge          *sql.Stmt
 	unresolvedInserts       atomic.Uint64
+	importWrites            atomic.Uint64
 	stmtOutEdges            *sql.Stmt
 	stmtInEdges             *sql.Stmt
 	stmtOutEdgesOf          [len(edgeLookupSizes)]*sql.Stmt

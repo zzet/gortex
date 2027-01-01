@@ -86,7 +86,7 @@ func TestAgedRetirementWALPausePacesRetriesOutsideTheLane(t *testing.T) {
 					cancel()
 					return 0, false, nil
 				}
-				return l.serveDeferredRetirementBurst(ctx, gate, []int64{id}, nil, nil)
+				return l.serveDeferredRetirementBurst(ctx, gate, []int64{id}, nil, nil, nil)
 			},
 		}.Run(ctx)
 		require.Equal(t, 2*time.Second, time.Since(started))

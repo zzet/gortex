@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -92,4 +93,58 @@ namespace eval app {
 			assert.Equal(t, 3, e.Line)
 		}
 	}
+}
+
+func TestTclExtractor_PackageRequireExact(t *testing.T) {
+	src := []byte(`package require -exact Tk 8.6
+  package require   -exact   msgcat::mc 1.6; puts hi
+package require -exact http 2.9` + "\r\n" + `package require Tcl 8.6
+package require -exact $name 1.0
+package require -exact
+`)
+	res, err := NewTclExtractor().Extract("p.tcl", src)
+	require.NoError(t, err)
+
+	var got []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeImports {
+			got = append(got, strings.TrimPrefix(ed.To, "unresolved::import::"))
+		}
+	}
+	assert.Equal(t, []string{"Tk", "msgcat::mc", "http", "Tcl"}, got)
+}
+
+func TestTclExtractor_SourceTargets(t *testing.T) {
+	src := []byte(`source utils.tcl
+source plain.tcl; # trailing comment
+source   spaced.tcl ;puts hi
+  source -encoding utf-8 enc.tcl
+source "quoted file.tcl"
+source {braced.tcl}
+source [file join $dir computed.tcl]
+source $path
+source $dir/lib.tcl
+source -rsrc resource
+source {nested{brace}.tcl}
+source [lindex $argv 0] ; # load it
+source \
+source {
+set s "source in.string"
+# source in.comment
+puts "x"; source after.semicolon
+source -encoding
+source crlf.tcl` + "\r\n" + `source `)
+	res, err := NewTclExtractor().Extract("s.tcl", src)
+	require.NoError(t, err)
+
+	var got []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeImports {
+			got = append(got, strings.TrimPrefix(ed.To, "unresolved::import::"))
+		}
+	}
+	assert.Equal(t, []string{
+		"utils.tcl", "plain.tcl", "spaced.tcl", "enc.tcl", "quoted file.tcl", "braced.tcl",
+		"crlf.tcl",
+	}, got)
 }

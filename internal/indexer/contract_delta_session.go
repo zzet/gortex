@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/contracts"
@@ -35,6 +36,18 @@ type contractDeltaSession struct {
 	membershipUnknown                                            bool
 	receiptStamps                                                map[string]ContractReceiptStamp
 	receipts                                                     map[string]contractDeltaReceipt
+	build                                                        *contractBuildCount
+}
+
+// contractBuildCount is how many files a build from scratch reads, zero until
+// the job is known to be one, and how many of them have a unit. The scheduler
+// reads both while the job runs.
+type contractBuildCount struct{ done, total atomic.Int64 }
+
+func (s *contractDeltaSession) countBuilt(files int) {
+	if s.build != nil {
+		s.build.done.Store(int64(files))
+	}
 }
 
 func (s *contractDeltaSession) retainedBudget() int64 {

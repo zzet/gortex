@@ -352,6 +352,17 @@ var (
 func (s *workCountingSource) Identity() string { return s.inner.Identity() }
 func (s *workCountingSource) Close() error     { return s.inner.Close() }
 
+// RepoDir forwards the checkout directory the wrapped source exposes so a
+// committed build can still locate gitignored generated configs beneath the
+// work-counting wrapper.
+func (s *workCountingSource) RepoDir() string {
+	type fromCheckout interface{ RepoDir() string }
+	if src, ok := s.inner.(fromCheckout); ok {
+		return src.RepoDir()
+	}
+	return ""
+}
+
 func (s *workCountingSource) Stat(p string) (source.FileMeta, error) {
 	if !s.extraction {
 		s.work.noteAdmissionStat()

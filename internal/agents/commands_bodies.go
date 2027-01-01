@@ -381,7 +381,7 @@ gortex call read --arg target='{"symbol":"internal/store.go::UserStore"}'
 gortex call relations --arg operation=usages --arg target='{"symbol":"internal/store.go::UserStore"}'
 gortex call change --arg operation=impact --arg target='{"symbol":"internal/store.go::UserStore"}'
 gortex call edit --arg target='{"file":"internal/store.go"}' --arg match='old text' --arg replacement='new text'
-gortex call change --arg operation=detect --arg source='{"scope":"all"}'
+gortex call change --arg operation=detect --arg source='{"scope":"all"}' --arg require_fresh=true --arg freshness_scope=relations --arg 'wait_deadline=<RFC3339>'
 ` + "```" + `
 
 For an exact operation schema:
@@ -389,6 +389,13 @@ For an exact operation schema:
 ` + "```bash" + `
 gortex call capabilities --arg domain=read --arg operation=source --arg detail=schema
 ` + "```" + `
+
+Strict dedicated read (supported operations only; see ` + "`gortex guide views`" + `): retry from the checkout CWD or pass the selector as ` + "`view`" + `, keeping both flags and the deadline:
+
+` + "```bash" + `
+gortex call relations --arg operation=callers --arg target='{"symbol":"internal/store.go::UserStore"}' --arg options='{"require_fresh":true,"require_exact":true,"freshness_scope":"relations","wait_deadline":"<RFC3339>"}' --arg view='{"kind":"base","graph_id":"<graph-id>"}'
+` + "```" + `
+Post-edit, send ` + "`change.detect`" + ` the deadline on the first call, as in the detect example above. Persistent ` + "`--require-fresh`" + ` also sets the CLI exit-4 freshness policy; a raw ` + "`require_fresh`" + ` argument is dispatch only. ` + "`gortex guide views`" + ` prints the full view/freshness rules.
 
 The required order is ` + "`explore`" + ` → targeted ` + "`search/read/relations/trace`" + ` → pre-change ` + "`change`" + ` → ` + "`edit/refactor`" + ` → post-change ` + "`change`" + `. Do not use shell file reads or search as a substitute.
 ` + worktreeBranchRoutingRules

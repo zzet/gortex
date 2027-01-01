@@ -18,17 +18,11 @@ import (
 )
 
 func TestMoveMeasurementUsesActualGoRelocationAndExplicitLanguageRefusal(t *testing.T) {
-	for _, language := range []string{"go", "typescript", "python"} {
+	for _, language := range []string{"go", "python"} {
 		t.Run(language, func(t *testing.T) {
 			s, root := setupTestServer(t)
 			t.Cleanup(s.DrainBackground)
 			file, destination, source, target := "move_source.go", "move_target.go", "package main\nfunc Relocated() int { return 7 }\nfunc StableCaller() int { return Relocated() }\n", "package main\nfunc DestinationAnchor() int { return 2 }\n"
-			if language == "typescript" {
-				file = "move_source.ts"
-				destination = "move_target.ts"
-				source = "export function Relocated(): number { return 7; }\n"
-				target = "export function DestinationAnchor(): number { return 2; }\n"
-			}
 			if language == "python" {
 				file = "move_source.py"
 				destination = "move_target.py"
@@ -52,7 +46,7 @@ func TestMoveMeasurementUsesActualGoRelocationAndExplicitLanguageRefusal(t *test
 			require.NoError(t, err)
 			if language != "go" {
 				require.True(t, result.IsError)
-				require.Contains(t, mustErrText(t, result), "unsupported language: move_symbol only supports Go files")
+				require.Contains(t, mustErrText(t, result), "unsupported language: move_symbol supports Go and TypeScript/JavaScript ES modules")
 				actualSource, err := os.ReadFile(sourcePath)
 				require.NoError(t, err)
 				require.Equal(t, source, string(actualSource))

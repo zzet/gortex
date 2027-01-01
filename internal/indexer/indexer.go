@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -847,6 +848,11 @@ type Indexer struct {
 	preparedMu sync.Mutex
 	prepared   map[string]*preparedExtraction
 
+	// Only root npm and pnpm inputs. A warm save can compare with the
+	// prior parse only while the store still certifies its exact bytes.
+	npmInputs      map[string]*npmInput
+	npmImportIndex *npmImportIndex
+
 	// repositoryMutation is the single discovery/parse/resolve/derived lane
 	// for this repository. It is lazy so focused Indexer fixtures do not need
 	// constructor changes, while every production entry point shares it.
@@ -978,7 +984,7 @@ func (idx *Indexer) manifestTreeWithRef() (manifestTree, *contentSourceRef) {
 		if src == nil {
 			src = ref.src
 		}
-		return sourceManifestTree{rootPath: idx.rootPath, src: src}, ref
+		return sourceManifestTree{rootPath: idx.rootPath, src: src, generated: ref.generated}, ref
 	}
 	if idx.contentProof.active() {
 		// A build that proves its reads puts every manifest-tree answer in
@@ -1773,6 +1779,7 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 			zap.Int("rebound", r.EdgesRebound),
 			zap.Float64("coverage", r.CoveragePercent),
 		)
+		followLinkedCalls(enrichCtx, idx.graph, nil, r.LinkedCalls)
 	}
 	// Clear the pending marker only when every provider that ran for this repo
 	// finished non-partial. A partial / abandoned / failed pass leaves it set
@@ -3262,7 +3269,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	recordFileOutcome := func(path string, err error) {
 		if err != nil {
-			if idx.contentSource() == nil && idx.isIncrementalContractManifest(path) {
+			if idx.contentSource() == nil && (idx.isIncrementalContractManifest(path) || idx.isRootModuleManifest(path)) {
 				if _, ok := idx.effectiveLanguage(path, nil); !ok {
 					idx.captureColdManifest(&coldManifests, ctx, path, err)
 				}
@@ -5414,6 +5421,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 						zap.Int("rebound", r.EdgesRebound),
 						zap.Float64("coverage", r.CoveragePercent),
 					)
+					followLinkedCalls(ctx, idx.graph, nil, r.LinkedCalls)
 				}
 			}
 		}
@@ -5564,6 +5572,16 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					zap.Int("edges", spec),
 				)
 			}
+			// Content->code why-links: mint EdgeMotivates from content
+			// documents (pdf / office / text) to the symbols they name.
+			// Batch callers defer this block wholesale and the
+			// MultiIndexer global pass runs it instead, before the
+			// cross-repo edges layer.
+			reporter.Report("content-code linking", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			idx.linkContentToCode()
 			// Reachability index — used to be precomputed for every
 			// impact seed here. The eager pass was retired because the
 			// breakeven was untenable on monorepo graphs (k8s:
@@ -5724,7 +5742,8 @@ type repoCountSnapshot struct{ nodes, edges int }
 // while the pass itself is O(changed files), so a scoped pass reuses the last
 // whole-repository count and reports cached=true. The count was never exact
 // for a save anyway: it is taken before the resolver catch-up and the derived
-// passes that follow it. Whole-repository passes and `daemon status --exact`
+// passes that follow it. Relation-only refreshes also need only advisory
+// counts. Ordinary whole-repository passes and `daemon status --exact`
 // still count. The first scoped pass of an Indexer with no prior count reads
 // the store's persisted per-repository counters, and counts once only when the
 // store has none.
@@ -7095,9 +7114,14 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		// The fresh parse is not yet repository-prefixed; node IDs are.
 		fresh = newJSFreshImportIndex(extractionNodes(result), idx.prefixPath)
 	}
-	typeOwners := newGoTypeOwners(idx.graph, evicted, nodes, idx.prefixedTypes(extractionNodes(result)))
+	freshOwners := idx.prefixedTypes(extractionNodes(result))
+	typeOwners := newGoTypeOwners(idx.graph, evicted, nodes, freshOwners)
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
 	batch = append(batch, typeOwners.membersOfNamesakes()...)
+	batch = append(batch, luaCallsOfNamesakes(idx.graph, evicted, nodes, freshOwners, func(edge *graph.Edge) bool {
+		_, sourceEvicted := evicted[edge.From]
+		return !sourceEvicted && edge.FilePath != graphPath
+	})...)
 	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
 	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
@@ -8266,15 +8290,18 @@ func (idx *Indexer) IncrementalReindexPaths(root string, paths []string) (*Index
 	return idx.coordinateRepositoryReindex(context.Background(), canonical)
 }
 
-// incrementalPathMode keeps forced point semantics private to the caller that
-// owns an explicit filesystem receipt. Reconcile, storm, and discovery callers
-// retain their historical mtime/Merkle filtering.
+// Explicit point receipts and relation repairs can bypass mtime/Merkle
+// filtering. A coalesced relation request forces only its own files.
 type incrementalPathMode struct {
 	traceDerivedWAL           bool
 	pointPreparation          *watcherPointPreparation // single-use checked built-in parse, never a mutation authority
 	detectDeletions           bool
 	explicitDeletes           repositoryMutationScope // explicit paths coalesced into a full walk
 	forceExplicitFiles        bool
+	forceOnly                 map[string]bool // canonical relation paths, even when the scope widened to full
+	forceWalk                 bool            // explicit relation path set exceeded the coordinator cap
+	reconcilePublication      *reconcilePublication
+	relationsOnly             bool
 	surfaceFirstVersionChange bool
 	exactPointSemantic        bool
 	returnResolutionRefusal   bool
@@ -8406,6 +8433,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	mode incrementalPathMode,
 	markerBatches ...*reparsePendingEnrichmentBatch,
 ) (_ *IndexResult, retErr error) {
+	if mode.discoveryStopped() {
+		return nil, errRelationDiscoveryStopped
+	}
 	idx.incrementalUnchangedContracts = make(map[string]*unchangedFileContracts)
 	idx.contractDependenciesChanged = false
 	idx.contractSharedInputsChanged = false
@@ -8469,6 +8499,12 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		if retErr == nil && markerBatch.deferResolverCatchup {
 			return
 		}
+		if retErr == errRelationDiscoveryStopped && !idx.hasUncertifiedInputChange() && !idx.warmupPending() {
+			// No bindings were touched. Preserve any previous retry rather
+			// than manufacture a new failed pass on a clean cancellation.
+			idx.unpinResolution()
+			return
+		}
 		if err := idx.finishResolutionPass(*completion); err != nil {
 			retErr = err
 		}
@@ -8530,6 +8566,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		requested bool
 	}{{paths, true}, {extra, false}} {
 		for _, p := range discovery.paths {
+			if mode.discoveryStopped() {
+				return nil, errRelationDiscoveryStopped
+			}
 			absPath := p
 			if !filepath.IsAbs(absPath) {
 				absPath = filepath.Join(absRoot, filepath.FromSlash(p))
@@ -8545,17 +8584,19 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			}
 			// Canonical key (slash + NFC) so scopeRels matches fileMtimes
 			// keys when deletion detection intersects the two below.
+			relPath := idx.relKey(absPath)
 			if discovery.requested {
-				scopeRels[idx.relKey(absPath)] = true
+				scopeRels[relPath] = true
 			}
+			force := mode.forceExplicitFiles && (mode.forceOnly == nil || mode.forceOnly[relPath])
 
 			// A file, or a directory above it, replaced by a link out of the
 			// repository after indexing is gone as far as the repository is
 			// concerned: never read through it, and let deletion detection
 			// purge its rows like a removed path's.
 			if pathEscapesRoot(absPath, absRoot) {
-				if discovery.requested && mode.forceExplicitFiles && idx.incrementalPathOwned(absPath) {
-					forcedDeletedFiles = append(forcedDeletedFiles, idx.relKey(absPath))
+				if discovery.requested && force && idx.incrementalPathOwned(absPath) {
+					forcedDeletedFiles = append(forcedDeletedFiles, relPath)
 				} else if !discovery.requested && !relPathInScope(idx.relKey(absPath), scopeRels) && idx.incrementalPathOwned(absPath) {
 					// The old rows still exist. Only an owning deletion request can certify them gone.
 					missingRetry = append(missingRetry, absPath)
@@ -8589,6 +8630,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 
 			if info.IsDir() {
 				walkErr := idx.walkDisk(absRoot, absPath, func(path string, d os.DirEntry, err error) error {
+					if mode.discoveryStopped() {
+						return errRelationDiscoveryStopped
+					}
 					if err != nil {
 						if !os.IsNotExist(err) && !idx.shouldExclude(path, absRoot, d != nil && d.IsDir()) {
 							idx.noteIndexFailure(path, err, true)
@@ -8612,7 +8656,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					// consistently with fileMtimes for non-ASCII names.
 					relPath := idx.relKey(path)
 					diskFiles[relPath] = true
-					if !merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath)) {
+					if mode.forceOnly[relPath] || (!merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath))) ||
+						(mode.forceWalk && !idx.indexedFileReceiptMatches(path)) {
 						staleFiles = append(staleFiles, path)
 					}
 					return nil
@@ -8628,13 +8673,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			if !idx.admitScopedWalkFile(absRoot, absPath) {
 				continue
 			}
-			// relKey (slash + NFC) — same canonical key the graph and
-			// fileMtimes use, so a non-ASCII path passed in here matches
-			// regardless of the Unicode form the caller supplied.
-			relPath := idx.relKey(absPath)
 			diskFiles[relPath] = true
-			if mode.forceExplicitFiles ||
-				(!merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath))) {
+			if force || (!merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath))) {
 				staleFiles = append(staleFiles, absPath)
 			}
 		}
@@ -8644,6 +8684,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		markerBatches[0].requestedFullRoot = fullRoot
 	}
 
+	if mode.discoveryStopped() {
+		return nil, errRelationDiscoveryStopped
+	}
 	staleFiles = append(staleFiles, idx.legacyFileCandidates(diskFiles)...)
 
 	projectionCandidates := make([]string, 0, 1)
@@ -8659,6 +8702,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// In Merkle mode the per-file mtime check is skipped; the stale set
 	// comes from a content-addressed tree diff over the whole repo,
 	// then intersected back down to the requested scope.
+	if mode.discoveryStopped() {
+		return nil, errRelationDiscoveryStopped
+	}
 	if merkleMode {
 		var merkleChanges []string
 		if fullRoot {
@@ -8737,6 +8783,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// disk set covers only the requested subtree and would read the rest of
 		// the repo as deleted.
 		if fullRoot {
+			if !merkleMode && mode.discoveryStopped() {
+				return nil, errRelationDiscoveryStopped
+			}
 			for _, relPath := range idx.indexedFilesAbsentFromDisk(diskFiles) {
 				candidateSet[relPath] = struct{}{}
 			}
@@ -8766,6 +8815,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		sort.Strings(candidates)
 
 		for _, relPath := range candidates {
+			if !merkleMode && mode.discoveryStopped() {
+				return nil, errRelationDiscoveryStopped
+			}
 			absPath := filepath.Join(absRoot, filepath.FromSlash(relPath))
 			info, statErr := os.Stat(absPath)
 			// A build that proves its reads records the answer: a candidate
@@ -8793,6 +8845,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					zap.String("rel", relPath), zap.Error(statErr))
 			}
 		}
+	}
+	if !merkleMode && mode.discoveryStopped() {
+		return nil, errRelationDiscoveryStopped
 	}
 	deletedFiles = appendUniqueSorted(nil, deletedFiles...)
 	discoveryTiming.complete(nil, zap.Int("detected_files", len(diskFiles)),
@@ -8911,11 +8966,26 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	finalizeTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "contracts_and_metadata",
 		zap.Int("manifest_files", len(manifestFiles)), zap.Int("reparsed_files", len(reparsedFiles)))
 	defer finalizeTiming.abort()
+	if p := mode.reconcilePublication; p != nil {
+		for _, path := range manifestFiles {
+			if idx.IsStale(idx.relKey(path)) {
+				p.capture(path, ChangeModified)
+			}
+		}
+	}
 	manifestPlan, manifestFailed := idx.refreshIncrementalContractManifests(manifestFiles)
+	if p := mode.reconcilePublication; p != nil {
+		for _, path := range manifestFiles {
+			if _, failed := slices.BinarySearch(manifestFailed, path); !failed {
+				p.applied(path)
+			}
+		}
+	}
 	invalidation.Merge(manifestPlan)
 	failedFiles = appendUniqueSorted(failedFiles, manifestFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, discoveryFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, missingRetry...)
+	idx.refreshParsedManifests(markerBatch, reparsedFiles, deletedFiles, &invalidation)
 	invalidation.TypeIDs = appendUniqueSorted(invalidation.TypeIDs, markerBatch.methodOwners...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.structuralFiles = appendUniqueSorted(invalidation.structuralFiles, idx.graphFilePaths(reparsedFiles)...)
@@ -8983,7 +9053,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 
 	var nodes, edges int
 	countsCached := false
-	if fullRoot {
+	if fullRoot && !mode.relationsOnly {
 		nodes, edges = idx.repoNodeEdgeCount()
 	} else {
 		nodes, edges, countsCached = idx.scopedPassRepoCounts()
@@ -11447,6 +11517,42 @@ func rootManifests() []rootManifest {
 	}
 }
 
+func rootManifestForRelPath(relPath string) (rootManifest, bool) {
+	rel := filepath.ToSlash(relPath)
+	for _, spec := range rootManifests() {
+		if spec.path == rel {
+			return spec, true
+		}
+	}
+	return rootManifest{}, false
+}
+
+func isRootModuleManifestRelPath(relPath string) bool {
+	_, ok := rootManifestForRelPath(relPath)
+	return ok
+}
+
+func (idx *Indexer) repoRelSlash(absPath string) (string, bool) {
+	if idx == nil || idx.rootPath == "" {
+		return "", false
+	}
+	relPath, err := filepath.Rel(idx.rootPath, absPath)
+	if err != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(relPath), true
+}
+
+func (idx *Indexer) isRootModuleManifest(absPath string) bool {
+	relPath, ok := idx.repoRelSlash(absPath)
+	return ok && isRootModuleManifestRelPath(relPath)
+}
+
+func (idx *Indexer) isRootWorkspaceManifest(absPath string) bool {
+	relPath, ok := idx.repoRelSlash(absPath)
+	return ok && isRootWorkspaceManifestRelPath(relPath)
+}
+
 // extractExternalModules restores deferred module links on restart.
 func (idx *Indexer) extractExternalModules() error {
 	if !idx.config.Coverage.IsEnabled("modules") {
@@ -11514,36 +11620,27 @@ func (idx *Indexer) extractOneModuleManifestSource(
 ) {
 	specs := parse(src)
 	nodes, edges := modules.BuildGraphArtifacts(relPath, specs)
-	// Synthetic file node for the manifest — it isn't represented
-	// through the language-extractor pipeline (no extractor is
-	// registered for the .mod extension; package.json may have one
-	// but the JSON walker doesn't emit a synthetic file node we
-	// can reuse), so the EdgeDependsOnModule edges would otherwise
-	// dangle from a missing source endpoint after applyRepoPrefix
-	// runs in multi-repo mode.
-	manifestNode := &graph.Node{
-		ID:       relPath,
-		Kind:     graph.KindFile,
-		Name:     filepath.Base(relPath),
-		FilePath: relPath,
-		Language: manifestLanguage(relPath),
+	idx.applyRepoPrefix(nodes, edges)
+	// A parsed manifest already owns a file node with extractor fingerprints.
+	// Only parserless manifests need a synthetic file node.
+	existing := idx.graph.GetNode(idx.prefixPath(relPath))
+	if existing == nil || existing.Kind != graph.KindFile {
+		existing = &graph.Node{ID: relPath, Kind: graph.KindFile, Name: filepath.Base(relPath), FilePath: relPath, Language: manifestLanguage(relPath)}
+		idx.applyRepoPrefix([]*graph.Node{existing}, nil)
+	} else if relPath != "composer.json" && relPath != "Cargo.toml" {
+		existing = nil
 	}
-	// composer.json's autoload map is the only statement a PHP repo makes
-	// about which namespaces are its own. Carried on the manifest node so the
-	// resolver can tell a first-party `use` from a dependency's without
-	// re-reading the file.
-	if filepath.Base(relPath) == "composer.json" {
-		if roots := modules.ComposerAutoloadRoots(src); len(roots) > 0 {
-			manifestNode.Meta = map[string]any{"php_autoload_roots": encodeComposerAutoloadRoots(roots)}
-		}
+	if existing != nil {
+		file := *existing
+		file.Meta = maps.Clone(existing.Meta)
+		applyManifestMetadata(&file, relPath, src)
+		nodes = append(nodes, &file)
 	}
-	// Preserve the same Cargo targets as the TOML extractor on replacement.
-	if filepath.Base(relPath) == "Cargo.toml" {
-		modules.ApplyCargoTargets(manifestNode, src)
+	idx.graph.AddBatch(nodes, edges)
+	idx.rememberNPM(relPath, src, specs)
+	if len(specs) == 0 {
+		return
 	}
-	allNodes := append([]*graph.Node{manifestNode}, nodes...)
-	idx.applyRepoPrefix(allNodes, edges)
-	idx.graph.AddBatch(allNodes, edges)
 
 	// Connect each KindImport node to its matching module via
 	// longest-prefix path resolution. Repo-internal imports (the
@@ -11554,7 +11651,29 @@ func (idx *Indexer) extractOneModuleManifestSource(
 	if ownPathFromSrc != nil {
 		ownModulePath = ownPathFromSrc(src)
 	}
-	modules.LinkImportsIn(idx.graph, idx.repoImportNodes(), specs, ownModulePath)
+	modules.LinkImportsIn(idx.graph, idx.manifestImports(relPath), specs, ownModulePath)
+}
+
+func applyManifestMetadata(file *graph.Node, relPath string, src []byte) {
+	switch relPath {
+	case "composer.json":
+		delete(file.Meta, "php_autoload_roots")
+		if roots := modules.ComposerAutoloadRoots(src); len(roots) > 0 {
+			if file.Meta == nil {
+				file.Meta = make(map[string]any)
+			}
+			file.Meta["php_autoload_roots"] = encodeComposerAutoloadRoots(roots)
+		}
+	case "Cargo.toml":
+		for _, key := range []string{"cargo_library_name", "cargo_library_path", "cargo_autotests", "cargo_test_paths"} {
+			delete(file.Meta, key)
+		}
+		modules.ApplyCargoTargets(file, src)
+		if file.Meta == nil {
+			file.Meta = make(map[string]any)
+		}
+		file.Meta[cargoManifestInputs] = cargoManifestDigest(src)
+	}
 }
 
 // repoImportNodes returns this repo's own import nodes. An unscoped import

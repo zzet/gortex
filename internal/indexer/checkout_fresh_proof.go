@@ -70,6 +70,25 @@ type CheckoutFreshProof struct {
 	// needs to be admitted against, so the ticket need not take another.
 	snapshot   *gitstate.DirtySnapshot
 	checkoutID string
+	// rootInfo is the checkout directory the proof found before it sampled.
+	rootInfo os.FileInfo
+}
+
+// planningBound is the start of the sample p lent a ticket admitted for
+// checkout at rootInfo, from which a cycle may plan (planningSample). It is
+// zero, and the cycle samples for itself, unless the ticket names the same
+// physical checkout the proof sampled and the sample began after the request
+// arrived.
+func (p *CheckoutFreshProof) planningBound(checkout store_sqlite.Checkout, rootInfo os.FileInfo) time.Time {
+	if p == nil || !p.ReusableSample() || p.checkoutID != checkout.CheckoutID ||
+		p.Incarnation != checkout.Incarnation || p.rootInfo == nil || !os.SameFile(p.rootInfo, rootInfo) {
+		return time.Time{}
+	}
+	started, ok := p.snapshot.SampleStarted()
+	if !ok || started.Before(p.Since) {
+		return time.Time{}
+	}
+	return started
 }
 
 // ReusableSample reports whether the proof carries a working-copy sample a
@@ -171,7 +190,7 @@ func (c *CheckoutCoordinator) proveFresh(ctx context.Context, checkout store_sql
 	}
 	if err := c.checkRoutedSnapshot(ctx, route, sample); err != nil {
 		proof.Reason = FreshProofSnapshotDiffers
-		proof.snapshot, proof.checkoutID = &sample, c.checkoutID
+		proof.snapshot, proof.checkoutID, proof.rootInfo = &sample, c.checkoutID, rootInfo
 		return proof, nil
 	}
 	after, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
@@ -205,10 +224,10 @@ func (c *CheckoutCoordinator) proveFresh(ctx context.Context, checkout store_sql
 
 // RequestCheckoutRefreshAfterProof is the ticket path a refused proof falls
 // back to. When the proof found the working copy differs from the route, the
-// ticket is admitted against the proof's own sample
-// (RequestCheckoutRefreshFromSample) — it was taken after the caller's
-// request arrived, of this checkout — so the fallback costs no second
-// working-copy sample before admission. Any other proof (fresh, refused for
+// ticket is admitted against the proof's own sample — it was taken after the
+// caller's request arrived, of this checkout — so the fallback costs no second
+// working-copy sample before admission, and the cycle may plan with it too
+// while it still holds (planningSample). Any other proof (fresh, refused for
 // another reason, of another checkout, or the zero value) takes an ordinary
 // RequestCheckoutRefresh, which samples for itself. Completion is unchanged
 // either way: the coordinator completes the ticket only against a sample its
@@ -228,7 +247,7 @@ func (l *CheckoutLifecycle) RequestCheckoutRefreshAfterProof(
 	ctx context.Context, checkoutID, expectedRoot string, proof CheckoutFreshProof,
 ) (*CheckoutRefreshTicket, error) {
 	if proof.ReusableSample() && proof.checkoutID == checkoutID {
-		return l.RequestCheckoutRefreshFromSample(ctx, checkoutID, expectedRoot, *proof.snapshot)
+		return l.requestCheckoutRefresh(ctx, checkoutID, expectedRoot, proof.snapshot, &proof)
 	}
 	if ctx != nil {
 		if since := freshRequestSince(ctx, time.Time{}); !since.IsZero() {

@@ -132,6 +132,31 @@ func TestResolveGRPCStubCalls_RegistrationPreferredOverInterface(t *testing.T) {
 	assert.NotEqual(t, decoy["GetUser"], call.To)
 }
 
+func TestResolveGRPCStubCalls_RegistrationAndFallbackPerMethod(t *testing.T) {
+	b := newGRPCTestGraph()
+	b.addRegistration("Users", "server", "svc/main.go::wire", "svc/main.go", "svc")
+	registered := b.addServerImpl("server", "svc", "svc", "Get")
+	b.addServerImpl("server", "other", "svc", "Get")
+	// The registration wins for Get, but its same-named field must not
+	// hide the interface handler for List.
+	b.g.AddNode(&graph.Node{ID: "svc/impl.go::server.List", Kind: graph.KindField, Name: "List"})
+	b.g.AddEdge(&graph.Edge{From: "svc/impl.go::server.List", To: "svc/impl.go::server", Kind: graph.EdgeMemberOf})
+	fallback := b.addServerImpl("backup", "backup", "svc", "Get", "List")
+	b.addServerInterface("Users", "backup/impl.go::backup", "proto", "svc")
+	b.addCaller("cli/main.go::run", "cli/main.go", "cli")
+	get := b.addStubCall("cli/main.go::run", "Users", "Get", "cli/main.go")
+	list := b.addStubCall("cli/main.go::run", "Users", "List", "cli/main.go")
+
+	store := &countingFrameworkProjectionStore{Store: b.g}
+	require.Equal(t, 2, ResolveGRPCStubCalls(store))
+	assert.Equal(t, registered["Get"], get.To)
+	assert.Equal(t, graph.OriginASTResolved, get.Origin)
+	assert.Equal(t, fallback["List"], list.To)
+	assert.Equal(t, graph.OriginASTInferred, list.Origin)
+	assert.Zero(t, store.nodeProjectionCalls)
+	assert.Zero(t, store.memberProjectionCalls)
+}
+
 func TestResolveGRPCStubCalls_UnimplementedSkipped(t *testing.T) {
 	b := newGRPCTestGraph()
 	b.addCaller("cli/main.go::run", "cli/main.go", "cli")

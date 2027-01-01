@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search/trigram"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -436,8 +437,7 @@ type CheckoutCycle struct {
 	// the checkout is already serving the right answer.
 	BasePinned bool
 	// Rescheduled reports that the cycle stopped short and signalled itself:
-	// a lost route flip, or a working tree that moved under two builds in a
-	// row. The route is left exactly as the cycle found it.
+	// for example, a lost route flip or a working tree that moved under a build.
 	Rescheduled bool
 	// YieldedTo names what a background cycle gave the build lane up to
 	// ("interactive_build"), or why it abandoned its build
@@ -451,7 +451,7 @@ type CheckoutCycle struct {
 	Held bool
 	// rescheduledBy names what stopped a Rescheduled cycle that published
 	// nothing, for the publication-stall run (checkout_publication_stall.go):
-	// torn_by_motion (the working tree moved under two builds), route_moved
+	// torn_by_motion (the working tree moved under a build), route_moved
 	// (a lost route flip), base_moved or head_moved. Empty for every other
 	// cycle, including one batch of a large working tree, which is routed.
 	rescheduledBy string
@@ -589,18 +589,19 @@ type CheckoutCoordinator struct {
 	// publication that FAILS must be re-enterable — the catalog's failed-claim
 	// recovery is built for exactly that — while a 15 s poll over a family
 	// whose publication keeps failing must not re-enter it every 15 s.
-	lastBaseDemand time.Time
+	lastBaseDemand baseDemandStamp
 	// admissionDeferred is set by a cycle that lost build admission after the
 	// loop admitted it (a primary move revoked the family's readiness), so the
 	// loop carries the claim to the gate's wake instead of dropping it.
 	admissionDeferred atomic.Bool
 
-	quiet           time.Duration
-	poll            time.Duration
-	retain          int
-	configHash      string
-	extractors      string
-	resolverVersion string
+	quiet             time.Duration
+	poll              time.Duration
+	retain            int
+	configHash        string
+	configFingerprint string
+	extractors        string
+	resolverVersion   string
 
 	// config is the FROZEN index configuration this coordinator's generations
 	// are built under — the deep snapshot, not the ConfigManager's shallow
@@ -1002,6 +1003,8 @@ type primaryBase struct {
 	// itself is the base — which is what a plainly indexed primary checkout
 	// looks like today.
 	generationID int64
+	// releaseEpoch distinguishes a newly detached fallback from a retry.
+	releaseEpoch int64
 	// treeOID is the committed tree the base corpus holds. It is the left-hand
 	// side of the commit layer's diff.
 	treeOID string
@@ -1104,6 +1107,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		config:                    frozen,
 		configSections:            slices.Clone(cfg.ConfigSections),
 		configHash:                checkoutConfigHash(configFingerprint, cfg.ConfigSections),
+		configFingerprint:         configFingerprint,
 		extractors:                cfg.Builder.extractorVersionsFingerprint(),
 		resolverVersion:           resolverVersionFingerprint(),
 
@@ -2062,12 +2066,8 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
 	case priority == ViewBuildBackground:
 		c.resetBackgroundLaneYields()
-		// A failed cycle keeps the motion backoff, or a checkout whose builds
-		// keep failing would retry at the bare quiet window. So does one whose
-		// two builds the prepublish fence tore: the fence confirms a build by
-		// the bytes it parsed, so a torn pair is a working tree moving under
-		// the reads themselves, the very motion the backoff paces. Every other
-		// cycle that ended without an error resets it.
+		// A failed or torn cycle is not evidence the tree settled, even
+		// when the retry gave way to another checkout.
 		if out.Err == nil && out.rescheduledBy != stallReasonTornByMotion {
 			c.settleTreeMoveAborts()
 		}
@@ -2337,7 +2337,7 @@ func (c *CheckoutCoordinator) lifetimeContext() context.Context {
 // A cycle can settle both slots, so it can carry more than one outcome; the
 // counter reads as "how often did a cycle do this", not as a partition of the
 // cycles. The rescheduled case is deliberately silent here — a lost route flip,
-// a working tree that moved under two builds and a checkout that committed
+// a working tree that moved under a build and a checkout that committed
 // under the cycle share the field but are different failures, so each is
 // counted where it is decided.
 func recordCoordinatorCycle(out CheckoutCycle) {
@@ -3211,7 +3211,7 @@ func (c *CheckoutCoordinator) primaryBase(ctx context.Context) (primaryBase, err
 		// lands the family fan-out (CheckoutLifecycle's base-advance signal)
 		// wakes this coordinator to recompose onto it — bounded, off-route and
 		// installed in one compare-and-set (recomposeOverAdvancedBase).
-		c.demandCommittedBase()
+		c.demandCommittedBase(base.releaseEpoch)
 	}
 	return base, err
 }
@@ -3224,6 +3224,15 @@ var errUnpublishedBaseBeforeWarmup = errors.New("indexer: primary has no publish
 // family's committed base. See CheckoutCoordinator.lastBaseDemand.
 const dedicatedBaseDemandInterval = time.Minute
 
+type baseDemandStamp struct {
+	at           time.Time
+	releaseEpoch int64
+}
+
+func (s baseDemandStamp) suppresses(now time.Time, releaseEpoch int64) bool {
+	return s.releaseEpoch == releaseEpoch && !s.at.IsZero() && now.Sub(s.at) < dedicatedBaseDemandInterval
+}
+
 // demandCommittedBase asks the publisher for the family primary's committed
 // base, at most once per dedicatedBaseDemandInterval.
 //
@@ -3233,17 +3242,17 @@ const dedicatedBaseDemandInterval = time.Minute
 // nothing queued, and a 15 s poll would otherwise re-enter the whole protocol
 // (including the authority claim, which writes) four times a minute for as
 // long as the failure lasts.
-func (c *CheckoutCoordinator) demandCommittedBase() {
+func (c *CheckoutCoordinator) demandCommittedBase(releaseEpoch int64) {
 	if c == nil || c.requestBase == nil || c.repoPrefix == "" {
 		return
 	}
 	now := time.Now()
 	c.baseDemandMu.Lock()
-	if !c.lastBaseDemand.IsZero() && now.Sub(c.lastBaseDemand) < dedicatedBaseDemandInterval {
+	if c.lastBaseDemand.suppresses(now, releaseEpoch) {
 		c.baseDemandMu.Unlock()
 		return
 	}
-	c.lastBaseDemand = now
+	c.lastBaseDemand = baseDemandStamp{at: now, releaseEpoch: releaseEpoch}
 	c.baseDemandMu.Unlock()
 	c.requestBase(c.repoPrefix)
 }
@@ -3286,15 +3295,16 @@ func graphBase(
 		out.treeOID = row.TreeOID
 		return out, nil
 	}
-	owner, found, err := catalog.GetCheckout(ctx, dedicated.OwnerCheckoutID)
+	tree, releaseEpoch, err := catalog.UnpublishedDedicatedHead(ctx, dedicated)
 	if err != nil {
 		return primaryBase{}, err
 	}
-	if !found || owner.HeadTree == "" {
+	if tree == "" {
 		return primaryBase{}, fmt.Errorf(
 			"indexer: primary graph %s names no committed tree to build over", dedicated.GraphID)
 	}
-	out.treeOID = owner.HeadTree
+	out.treeOID = tree
+	out.releaseEpoch = releaseEpoch
 	return out, nil
 }
 
@@ -3843,6 +3853,8 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		}
 	}
 	identity := c.commitIdentity(base, targetTree)
+	var generatedConfigs *tsalias.GeneratedInputs
+	identity.ConfigHash, generatedConfigs = c.configHashForTree(ctx, targetTree)
 	requireComplete := base.pinAnchor > 0
 	// A repair looks for a layer that has what the routed one lacks.
 	onlyWhole := requireComplete || repair != nil
@@ -3951,6 +3963,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		resumeSlot:             &flight,
 		offLane:                offLane,
 		allowAdoptGen:          allowAdoptGen,
+		generatedConfigs:       generatedConfigs,
 		closureBudgetChanges:   budgetChanges,
 		rejectTruncatedClosure: requireComplete,
 		Identity:               identity,
@@ -4612,7 +4625,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 		// stale view of a real state beats a torn view of a state that never was.
 		out.Rescheduled, out.rescheduledBy = true, stallReasonTornByMotion
 		viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
-		c.Signal("the working tree moved under two builds")
+		c.Signal("the working tree moved under the dirty build")
 		return nil
 	}
 	out.DirtyBuilt = true
@@ -4924,19 +4937,23 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 		if errors.As(err, &torn) {
 			c.deferRetire(torn.GenerationID, "torn working-tree build")
 		}
-		// The tree moved under the build (a contract-input correction is not a
-		// move): the checkout's edits defer their enrichment until it settles
-		// (enrichmentDeferredByMotion), so the next attempt is not torn by it.
-		if !errors.Is(err, errContractInputsChanged) {
-			c.noteBuildMotion()
-		}
 		// A pass that read a file saved after the sample (editDeltaReadMoved)
 		// or a contract-input correction abandoned its generation to failed
 		// before the fence; it is owed the same retirement as a torn one.
-		if errors.Is(err, errContractInputsChanged) || errors.Is(err, errFileVersionChanged) {
+		correction := errors.Is(err, errContractInputsChanged)
+		if correction || errors.Is(err, errFileVersionChanged) {
 			c.deferFailedGeneration(ctx, generationID)
 		}
-		if errors.Is(err, errContractInputsChanged) && attempt+1 < 2 {
+		if !correction {
+			c.noteBuildMotion()
+			// Only a loop cycle building the dirty slot can hand its retry to
+			// the next turn. Synchronous mutations and paired stack builds
+			// keep their retry. The cycle lock serializes this checkout, so
+			// a queued interactive build needs the lane for other work.
+			if attempt == 0 && first != nil && !cycleStartFrom(ctx).IsZero() && c.gate.interactiveWaiting() {
+				break
+			}
+		} else if attempt+1 < 2 {
 			// A source correction invalidated construction-time layer masks.
 			// Re-sampling the checkout with the same reader cannot repair that;
 			// rebuild the materialized ancestry for the existing bounded retry.
@@ -6028,6 +6045,48 @@ func (c *CheckoutCoordinator) commitIdentity(base primaryBase, targetTree string
 	}
 }
 
+// configHashForTree widens the checkout's configuration digest with the
+// gitignored generated configs a committed build of targetTree reads from the
+// main checkout, and returns the exact snapshot it read so the build resolves
+// against those same bytes. A tree that names none keeps c.configHash exactly,
+// so a project whose configs are all committed is not rebuilt by an upgrade.
+// The same digest is what the dedicated base of this checkout carries, so a
+// base and the layers over it agree on when the generated files changed.
+func (c *CheckoutCoordinator) configHashForTree(ctx context.Context, targetTree string) (string, *tsalias.GeneratedInputs) {
+	generated := readGeneratedConfigInputs(ctx, c.root, targetTree)
+	if generated == nil || generated.Identity() == "" {
+		return c.configHash, generated
+	}
+	return checkoutConfigHashWithGenerated(c.configFingerprint, c.configSections, generated.Identity()), generated
+}
+
+// readGeneratedConfigInputs reads the gitignored generated configs a committed
+// build of treeOID reads from repoDir's main checkout. The tree's static list
+// of candidate paths is cached per immutable treeOID so trees with no
+// candidates return immediately, while candidate paths still recheck current
+// git ignore status and live bytes in the supplying checkout. Nil when the tree
+// cannot be opened or the arguments are invalid.
+func readGeneratedConfigInputs(ctx context.Context, repoDir, treeOID string) *tsalias.GeneratedInputs {
+	spec, ok := generatedInputSpec(ctx, repoDir, treeOID)
+	if !ok {
+		return nil
+	}
+	inputs := spec.Read()
+	return &inputs
+}
+
+// generatedConfigIdentity is the path-and-content identity of the gitignored
+// generated configs a committed build of treeOID reads from repoDir's main
+// checkout. Empty when the tree names no such file or the tree cannot be
+// opened, which leaves the caller's configuration digest untouched.
+func generatedConfigIdentity(ctx context.Context, repoDir, treeOID string) string {
+	inputs := readGeneratedConfigInputs(ctx, repoDir, treeOID)
+	if inputs == nil {
+		return ""
+	}
+	return inputs.Identity()
+}
+
 // dirtyIdentity is the catalog identity of the working-tree layer. The three
 // fields that identify WHICH working-tree state it describes — the tree, the
 // commit and the content fingerprint — are stamped by BuildDirtyLayer from its
@@ -6489,6 +6548,18 @@ func indexConfigHash(cfg config.IndexConfig) string {
 // The unencodable-configuration fail-safe is preserved by the caller: it hands
 // a unique fingerprint in, and a unique fingerprint makes a unique digest.
 func checkoutConfigHash(fingerprint string, sections []DependencyRevisionConfigSection) string {
+	return checkoutConfigHashWithGenerated(fingerprint, sections, "")
+}
+
+// checkoutConfigHashWithGenerated is checkoutConfigHash plus the identity of
+// the gitignored generated configs a committed build of this checkout reads
+// from the main worktree. generated is empty when the tree names no such
+// file, and the digest is then exactly checkoutConfigHash, so an upgrade does
+// not rebuild a project whose configs are all committed. A generated file
+// that changes, appears or disappears changes the digest, and the next build
+// of the base and of every layer over it takes a new identity instead of
+// reusing edges resolved against the old bytes.
+func checkoutConfigHashWithGenerated(fingerprint string, sections []DependencyRevisionConfigSection, generated string) string {
 	ordered := slices.Clone(sections)
 	slices.SortFunc(ordered, func(a, b DependencyRevisionConfigSection) int {
 		if a.Name != b.Name {
@@ -6508,6 +6579,12 @@ func checkoutConfigHash(fingerprint string, sections []DependencyRevisionConfigS
 	field("domain", checkoutConfigDigestDomain)
 	field("index", fingerprint)
 	field("sections", strconv.Itoa(len(ordered)))
+	if generated != "" {
+		// The path-and-content identity of the gitignored generated configs a
+		// committed build reads from the main checkout. Empty is omitted, so
+		// a project whose configs are all committed keeps its identity.
+		field("generated-configs", generated)
+	}
 	for _, section := range ordered {
 		field("section.name", section.Name)
 		field("section.digest", section.Digest)

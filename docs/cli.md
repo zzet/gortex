@@ -34,7 +34,7 @@ gortex enrich <sub> [path]   churn / blame / coverage / releases / cochange / al
 gortex githook <sub>         install / uninstall / status — manage post-commit, post-merge, and post-checkout hooks
 gortex clean                 Remove Gortex files from a project
 gortex telemetry <sub>       on / off / status — control anonymous, opt-in usage telemetry (off by default; honours DO_NOT_TRACK). ONNX Runtime is separate: GORTEX_ONNX_TELEMETRY=1 in the daemon environment permits it; DO_NOT_TRACK still forces it off
-gortex guide [topic]         Print the reference guide (providers, capabilities, tokens, analyze, search_ast, resources, workflow) — same content as the gortex://guide resource
+gortex guide [topic]         Print the reference guide (providers, capabilities, tokens, views, analyze, search_ast, resources, workflow) — same content as the gortex://guide resource
 gortex version               Print version
 ```
 
@@ -60,6 +60,9 @@ gortex daemon status                # PID, uptime, memory, tracked repos, sessio
                                     # holds and why: active, retention window, held by a named worktree or
                                     # ref view, or retired and waiting for cleanup (storage.stored_copies in
                                     # JSON). Sizes are estimated from maintained row counts, not measured.
+                                    # When strict reads need full checks instead of the fast path, the reason
+                                    # appears as strict_relation_fallback_reason in both the normal text
+                                    # output and the JSON status.
 gortex daemon status --exact        # recount nodes/edges from the store instead of reading the counters the
                                     # indexer maintains, and repair any that have drifted. Proportional to the
                                     # whole corpus — tens of seconds on a large store — so it waits without a
@@ -509,6 +512,35 @@ that call a shared legacy name can retain its historical schema with
 `gortex call --legacy analyze ...`; dedicated legacy names already select the
 legacy-compatible connection automatically.
 
+A strict dedicated read retries from the checkout CWD (omit `view`) or
+passes the selector as `view` with its `graph_id`, keeping both flags and
+the deadline — for `change.impact`, `relations.callers`, `relations.usages`,
+`relations.references`, `relations.dependencies`, `relations.dependents`,
+`relations.implementations`, `trace.call_chain` and `trace.walk` only:
+
+```bash
+gortex call relations \
+  --arg operation=callers \
+  --arg target='{"symbol":"internal/auth/login.go::Login"}' \
+  --arg options='{"require_fresh":true,"require_exact":true,"freshness_scope":"relations","wait_deadline":"<RFC3339>"}' \
+  --arg view='{"kind":"base","graph_id":"<dedicated-graph-id>"}'
+
+# Post-edit symbol check: deadline on the first call.
+gortex call change \
+  --arg operation=detect \
+  --arg source='{"scope":"all"}' \
+  --arg require_fresh=true \
+  --arg freshness_scope=relations \
+  --arg wait_deadline='<RFC3339>'
+```
+
+The persistent `--require-fresh` flag sets `require_fresh` on the request
+and adds the CLI exit-4 policy when the requested tier remains pending or
+failed; a raw `--arg require_fresh=true` is dispatch only (the server
+waits, with no exit-4 policy). `gortex guide views` prints the full
+view/freshness rules, including ordinary scoped waits versus strict
+whole-reader proof and watcher-authority loss.
+
 ```bash
 # Read an uncompressed source file.
 gortex call read \
@@ -655,7 +687,7 @@ agent's user-managed instructions rather than editing generated profile files.
 
 ### `gortex analyze` — unified analysis dispatcher
 
-`gortex analyze --kind <k>` runs the daemon's `analyze` dispatcher. `gortex analyze kinds` lists the valid kinds (no daemon needed). Universal typed flags (`--limit`, `--compact`, `--path-prefix`, `--format json|gcx|toon|text`) cover the common parameters; kind-specific parameters ride on `--arg key=value` (same coercion as `call`, and a `--arg` pair overrides the matching typed flag).
+`gortex analyze --kind <k>` runs the daemon's `analyze` dispatcher. `gortex analyze kinds` lists the valid kinds (no daemon needed). Typed flags (`--limit`, `--compact`, `--path-prefix`, `--format json|gcx|toon|text`) are shortcuts for common parameters. `--limit` and `--path-prefix` apply only to the kinds that read them: `hotspots`, `dead_code` and `pagerank` take a limit, for example, while `todos` and `cycles` ignore it. Other parameters ride on `--arg key=value` (same coercion as `call`, and a `--arg` pair overrides the matching typed flag).
 
 ```bash
 gortex analyze kinds

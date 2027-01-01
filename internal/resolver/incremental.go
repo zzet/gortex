@@ -121,6 +121,9 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 			recv += "\x1fattr"
 		}
 	}
+	if module, _ := e.Meta[graph.LuaModuleMeta].(string); module != "" {
+		recv += "\x1flua:" + module
+	}
 	return e.From + "\x1f" + string(e.Kind) + "\x1f" + recv + "\x1f" + name
 }
 

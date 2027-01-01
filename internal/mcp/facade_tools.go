@@ -326,7 +326,11 @@ func (s *Server) registerFacadeTools() {
 		tool := s.facadeToolDefinition(facade)
 		var handler server.ToolHandlerFunc
 		if facade == "capabilities" {
-			handler = s.handleCapabilities
+			// capabilities has one flat request shape, so the closed-schema
+			// guard fits it as is.
+			closed := tool
+			closed.InputSchema.AdditionalProperties = false
+			handler = wrapToolArgGuard(closed, s.handleCapabilities)
 		} else {
 			handler = func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 				return s.handleFacade(ctx, facade, req)
@@ -401,7 +405,7 @@ func (s *Server) wrapLegacyFacade(name string, raw server.ToolHandlerFunc) serve
 			if name == "analyze" && s.facadeAnalyzeKindAliased(ctx, req) {
 				return s.handleFacade(ctx, name, req)
 			}
-			return raw(ctx, req)
+			return s.callLegacyShape(ctx, name, req, raw)
 		}
 		if name == "analyze" {
 			// Compact calls, including native dispatcher kinds, all pass through
@@ -1253,6 +1257,9 @@ func (s *Server) checkFacadeRequest(ctx context.Context, spec facadeOperationSpe
 	if invalid := s.validateFacadeInput(spec, req.GetArguments()); invalid != nil {
 		return invalid, facadeOutcomeInvalidArgument
 	}
+	if refusal := s.rejectIgnoredFacadeOptions(spec, *req); refusal != nil {
+		return refusal, facadeOutcomeInvalidArgument
+	}
 	return nil, ""
 }
 
@@ -1278,6 +1285,18 @@ func isFacadeCall(ctx context.Context) bool {
 	}
 	_, ok := ctx.Value(facadeCallCtxKey{}).(facadeOperationSpec)
 	return ok
+}
+
+// facadeSpecFromContext returns the public operation a facade call lowered
+// from, when the caller attached one. The dedicated strict binder uses it to
+// answer in public operations instead of legacy tool names; direct legacy
+// calls carry no spec and keep their legacy guidance.
+func facadeSpecFromContext(ctx context.Context) (facadeOperationSpec, bool) {
+	if ctx == nil {
+		return facadeOperationSpec{}, false
+	}
+	spec, ok := ctx.Value(facadeCallCtxKey{}).(facadeOperationSpec)
+	return spec, ok
 }
 
 func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest, spec facadeOperationSpec) (result *mcpgo.CallToolResult, err error) {
@@ -1465,6 +1484,14 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
 	}
 	for {
+		if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil {
+			// The entire reader settled before the replacement guard. Bind
+			// this expansion once; a later publication voids the whole read.
+			if guidance, err := s.bindDedicatedRelations(withFacadeCall(ctx, spec), view.dedicatedRead, &forwarded); guidance != nil || err != nil {
+				return guidance, err
+			}
+			break
+		}
 		if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
 			return refusal, nil
 		}
@@ -1525,6 +1552,9 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		}
 	}
 	result = decorateFacadeResultIdentity(result, spec)
+	if err == nil {
+		s.warnIgnoredFacadeOptions(ctx, spec, req, result)
+	}
 	if state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt); state != nil {
 		state.decorate = func(raw *mcpgo.CallToolResult) *mcpgo.CallToolResult {
 			raw = ensureExplicitJSONPayload(ctx, spec.Facade, forwarded, raw)
@@ -1820,7 +1850,7 @@ func (s *Server) facadeSelectorReaches(spec facadeOperationSpec, selector string
 	// it. That per-kind answer comes from the dispatcher's own annotated
 	// descriptions, the same source capabilities publishes, so the selectors
 	// accepted and the selectors advertised cannot drift apart.
-	return analyzeFieldApplies(spec.Operation, field, property)
+	return analyzeFieldApplies(spec.Operation, property)
 }
 
 // facadeOperationsAcceptingSelector lists the operations of a facade that do
@@ -2161,6 +2191,21 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 		legacy, _ := s.facades.legacy(spec.Legacy)
 		searchFields = legacy.tool.InputSchema.Properties
 	}
+	// read.file dispatches to the captured legacy handler directly, so the
+	// tool arg guard never sees its arguments: an unsupported option
+	// (line_range, a misspelled limit) would vanish and widen the read to
+	// the whole file. Validate against the captured schema only; a bare
+	// capture declaring no fields has nothing to validate against.
+	isReadFile := spec.Legacy == "read_file"
+	var readFileFields map[string]any
+	if isReadFile {
+		if legacy, ok := s.facades.legacy(spec.Legacy); ok {
+			readFileFields = legacy.tool.InputSchema.Properties
+		}
+	}
+	if len(readFileFields) == 0 {
+		isReadFile = false
+	}
 	return forEachFacadeRequestField(input, func(containerName, field, path string, value any) *mcpgo.CallToolResult {
 		if spec.Legacy == "search_text" && field == "regex" {
 			return NewStructuredErrorResult(StructuredError{
@@ -2191,6 +2236,38 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 						ErrorCode: ErrCodeInvalidArgument, Message: message, Data: data,
 					})
 				}
+			}
+			if isReadFile {
+				if field == "window" {
+					if value == nil {
+						return nil
+					}
+					window, ok := value.(map[string]any)
+					if !ok {
+						return facadeReadFileUnknown(path, true)
+					}
+					for _, sub := range sortedFacadeMapKeys(window) {
+						switch sub {
+						case "offset", "limit", "line":
+						default:
+							return facadeReadFileUnknown(path+"."+sub, true)
+						}
+					}
+					return nil
+				}
+				switch field {
+				case "line", "start", "end", "start_line", "end_line", "new_user_task", viewArgName, "compact", "scope", "ref":
+					return nil
+				}
+				_, declared := readFileFields[field]
+				_, shaping := toolArgShapingKeys[field]
+				_, freshness := requestFreshnessArgKeys[field]
+				presentation := containerName == "output" && facadeFallbackPublicPath(spec, field).container == "output"
+				if declared || shaping || freshness || presentation ||
+					s.facadeFieldConsumed(spec, containerName, field, value) {
+					return nil
+				}
+				return facadeReadFileUnknown(path, false)
 			}
 			if !fileOperation {
 				return nil
@@ -2233,6 +2310,19 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 			return nil
 		}
 		return facadeUnknownFieldResult(spec, canonicalPath, containerName, path, field)
+	})
+}
+
+// facadeReadFileUnknown is the diagnostic for an unsupported read.file option.
+func facadeReadFileUnknown(path string, window bool) *mcpgo.CallToolResult {
+	hint := "use offset/limit (options:{offset:120,limit:41}), start_line/end_line, window:{offset:120,limit:41}, or line:120"
+	if window {
+		hint = "window takes offset/limit/line (window:{offset:120,limit:41} or window:{line:120})"
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeInvalidArgument,
+		Message:   fmt.Sprintf(`unknown field %q for read.file; %s; see capabilities(domain:"read",operation:"file",detail:"schema")`, path, hint),
+		Data:      map[string]any{"field": path, "hint": hint},
 	})
 }
 
@@ -2363,6 +2453,21 @@ func isFacadeEnvelopeKey(key string) bool {
 	}
 }
 
+// operationDeclaresField reports whether the operation's handler declares the
+// field. analyze is many handlers behind one schema, so there the requested
+// kind has to be one that reads it.
+func (s *Server) operationDeclaresField(spec facadeOperationSpec, field string) bool {
+	if spec.Legacy != "analyze" {
+		return s.legacyDeclaresField(spec.Legacy, field)
+	}
+	captured, available := s.facades.legacy(spec.Legacy)
+	if !available {
+		return false
+	}
+	_, declared := analyzeKindProperties(spec.Operation, captured.tool.InputSchema.Properties)[field]
+	return declared
+}
+
 // facadeFieldConsumed reports whether the field, lowered through the same
 // normalization the dispatcher applies, reaches the selected handler as a field
 // that handler declares. The probe is diffed against an operation-only baseline
@@ -2377,7 +2482,7 @@ func (s *Server) facadeFieldConsumed(spec facadeOperationSpec, containerName, fi
 		probe[containerName] = map[string]any{field: value}
 	}
 	for lowered, candidateValue := range normalizeFacadeArguments(spec, probe) {
-		if _, fixed := spec.Fixed[lowered]; fixed || !s.legacyDeclaresField(spec.Legacy, lowered) {
+		if _, fixed := spec.Fixed[lowered]; fixed || !s.operationDeclaresField(spec, lowered) {
 			continue
 		}
 		baselineValue, existed := baseline[lowered]
@@ -3535,17 +3640,8 @@ func addReviewOutputCapability(out map[string]any, operation string) {
 func analyzeFacadeCapabilitySchema(spec facadeOperationSpec, legacyProperties map[string]any, legacyRequired []string) (map[string]any, map[string]any, []string) {
 	options := make(map[string]any)
 	output := make(map[string]any)
-	for field, property := range legacyProperties {
-		// kind is the discriminator and target is a top-level envelope
-		// container the switch below publishes explicitly; neither belongs
-		// in the per-operation options object.
-		if field == "kind" || field == "target" {
-			continue
-		}
+	for field, property := range analyzeKindProperties(spec.Operation, legacyProperties) {
 		if _, fixed := spec.Fixed[field]; fixed {
-			continue
-		}
-		if !analyzeFieldApplies(spec.Operation, field, property) {
 			continue
 		}
 		switch field {
@@ -3653,9 +3749,9 @@ func analyzeRequiredFields(kind string) []string {
 
 // analyzeFieldApplies filters the legacy dispatcher's annotated field list.
 // Kind-specific descriptions start with one or more parenthesized kind groups;
-// unannotated fields are shared. A few handlers predate complete annotations
-// and are covered by the explicit additions below.
-func analyzeFieldApplies(kind, field string, raw any) bool {
+// unannotated fields are shared. Options the descriptions leave out are listed
+// in analyzeKindOptions.
+func analyzeFieldApplies(kind string, raw any) bool {
 	if kind == "help" {
 		return false
 	}
@@ -3682,15 +3778,7 @@ func analyzeFieldApplies(kind, field string, raw any) bool {
 			}
 			remaining = strings.TrimSpace(remaining[end+1:])
 		}
-		if !matched {
-			switch kind + "." + field {
-			case "impact.ids", "impact.path_prefix", "impact.kinds", "impact.min_score", "impact.max_score", "impact.limit",
-				"def_use.id", "def_use.ids":
-				return true
-			default:
-				return false
-			}
-		}
+		return matched
 	}
 	return true
 }
