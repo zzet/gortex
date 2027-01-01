@@ -8,7 +8,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -68,4 +70,60 @@ func Run() error {
 		}
 	}
 	assert.True(t, foundTarget, "executes_process edge should target string::process::exec.Command")
+}
+
+// A save can resolve field uses in a file that wasn't re-parsed. Keep the
+// old and new uses in different sources so restoring one can't mask the other.
+func TestIncrementalReindex_FieldDeclaredAfterUse(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "field-after-use")
+	builderWriteTree(t, dir, map[string]string{
+		"go.mod":   "module example.com/p\n\ngo 1.22\n",
+		"pkg/a.go": "package p\n",
+		"pkg/b.go": "package p\n\ntype Box struct{ oldField int }\n",
+	})
+	store := builderOpenStore(t, "field-after-use")
+	idx := New(store, builderGoRegistry(), config.Default().Index, zap.NewNop())
+	defer idx.Close()
+	idx.SetRepoPrefix(builderRepoPrefix)
+	idx.SetWorkspaceID(builderRepoPrefix)
+	idx.SetProjectID(builderRepoPrefix)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	save := func(name, body string) {
+		t.Helper()
+		path := filepath.Join(dir, "pkg", name)
+		writeFile(t, path, body)
+		require.NoError(t, idx.IndexFile(path))
+	}
+	save("a.go", `package p
+
+func (x *Box) Bump() {
+	n := x.oldField
+	x.oldField = n + 1
+}
+
+func read(x *Box) int { return x.newField }
+func (x *Box) Set() { x.newField = 1 }
+func (x *Box) Apply() { x.Set() }
+`)
+
+	require.Len(t, capabilityRows(t, store), 1, "only the old field is known")
+	require.Empty(t, store.GetInEdges("repo/pkg/b.go::Box.newField"))
+
+	// Only b.go changes. The existing access must survive, and the new
+	// read, write and indirect mutation must match a fresh index exactly.
+	save("b.go", `package p
+
+type Box struct {
+	oldField int64
+	newField int
+}
+`)
+	fresh := builderOpenStore(t, "field-after-use-fresh")
+	goIndex(t, fresh, dir)
+	want := capabilityRows(t, fresh)
+	require.Len(t, want, 4)
+	require.Equal(t, want, capabilityRows(t, store))
 }

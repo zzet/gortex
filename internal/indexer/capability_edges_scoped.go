@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,6 +100,8 @@ func changedFileCapabilityNodes(g graph.Store, changedFiles []string) ([]string,
 //     the eviction deleted (prior.restoration): its inputs (its own reads/writes
 //     and receiver calls) are intact, so re-deriving it restores exactly the
 //     rows its whole-index derivation holds;
+//   - outside sources whose reads or writes now resolve to a new field:
+//     there was no accesses_field row for the prior to capture;
 //   - the transitive receiver callers of a root (a changed-file method or a
 //     restored method) only when that root's mutated-field set or receiver
 //     changed. A caller reads a callee's summary only through that set
@@ -127,9 +130,13 @@ func synthesizeCapabilityEdgesForFilesWithPrior(
 	}
 	changedIDs := make(map[string]struct{}, len(changedNodes))
 	changedByID := make(map[string]*graph.Node, len(changedNodes))
+	var newFields []string
 	for _, node := range changedNodes {
 		changedIDs[node.ID] = struct{}{}
 		changedByID[node.ID] = node
+		if _, existed := prior.priorIDs[node.ID]; !existed && node.Kind == graph.KindField && node.ID != "" {
+			newFields = append(newFields, node.ID)
+		}
 	}
 	// A changed-file node whose complete capability input is what it was
 	// gets its prior rows back (capabilityFullInputSignature) unless an
@@ -153,7 +160,22 @@ func synthesizeCapabilityEdgesForFilesWithPrior(
 			restorationIDs = append(restorationIDs, id)
 		}
 	}
+	// A source can both regain an old access and gain one to a new
+	// field. Re-derive it once, from the now resolved reads and writes.
+	if len(newFields) > 0 {
+		for _, edges := range g.GetInEdgesByNodeIDs(newFields) {
+			for _, edge := range edges {
+				if edge == nil || edge.From == "" || (edge.Kind != graph.EdgeReads && edge.Kind != graph.EdgeWrites) {
+					continue
+				}
+				if _, inside := changedIDs[edge.From]; !inside {
+					restorationIDs = append(restorationIDs, edge.From)
+				}
+			}
+		}
+	}
 	sort.Strings(restorationIDs)
+	restorationIDs = slices.Compact(restorationIDs)
 	restorationNodes := g.GetNodesByIDs(restorationIDs)
 	roots := append([]*graph.Node(nil), seedMethods...)
 	for _, id := range restorationIDs {
@@ -231,8 +253,8 @@ func synthesizeCapabilityEdgesForFilesWithPrior(
 			}
 			old = prior.writes[root.ID]
 		} else {
-			// A restored source keeps its accesses_field edges to targets
-			// outside the files; the eviction deleted the ones inside.
+			// Combine surviving accesses with evicted writes. A newly
+			// resolved write has neither, so it can expand its callers.
 			old = make(map[string]struct{})
 			for target := range prior.restoration[root.ID] {
 				old[target] = struct{}{}
