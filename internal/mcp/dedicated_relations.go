@@ -250,9 +250,20 @@ func (s *Server) bindDedicatedRelations(ctx context.Context, read *dedicatedRela
 	var ids []string
 	if req.Params.Name == "explain_change_impact" {
 		field = "ids"
-		ids = splitSymbolIDField(args[field])
-	} else if id := req.GetString(field, ""); id != "" {
-		ids = []string{id}
+		ids = splitSymbolIDField(args["ids"])
+	} else {
+		var id string
+		switch field {
+		case "id":
+			id = req.GetString("id", "")
+		case "symbol_id":
+			id = req.GetString("symbol_id", "")
+		case "name":
+			id = req.GetString("name", "")
+		}
+		if id != "" {
+			ids = []string{id}
+		}
 	}
 	if len(ids) == 0 {
 		return mcp.NewToolResultError("require_fresh: dedicated relations require an indexed symbol"), nil
