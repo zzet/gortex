@@ -141,6 +141,11 @@ type MultiIndexer struct {
 	// it to New; every per-repository construction flows through this factory.
 	newIndexer func(graph.Store, *parser.Registry, config.IndexConfig, *zap.Logger) *Indexer
 	mu         sync.RWMutex
+	// stopCtx is the owning MultiWatcher's stop context, published
+	// atomically (see Indexer.stopCtx) and canceled when it stops.
+	// Whole-graph master passes run under it so shutdown cannot wait on
+	// an uncancellable pass; nil (no watcher) means Background.
+	stopCtx atomic.Pointer[stopContextHolder]
 
 	// trackDiskAvail allows a test to supply disk availability for this indexer.
 	trackDiskAvail func(dir string) (uint64, error)
@@ -1069,11 +1074,11 @@ func (mi *MultiIndexer) resolveDeferredMutations(receipt *graph.MutationReceipt,
 			mi.logger.Info("DEFERRED-TIMING unresolved-target counter unchanged; retaining fallback for definitions and resolved cross-repo edges",
 				zap.String("reason", reason))
 		}
-		if err := mi.runMasterResolveHookedContext(context.Background(), masterScope, false, nil); err != nil {
+		if err := mi.runMasterResolveHookedContext(mi.stopContext(), masterScope, false, nil); err != nil {
 			mi.logger.Error("DEFERRED-TIMING fallback master resolve failed", zap.Error(err))
 			return deferredResolveFailed, false
 		}
-		if err := mi.runCrossRepoResolveContext(context.Background(), false); err != nil {
+		if err := mi.runCrossRepoResolveContext(mi.stopContext(), false); err != nil {
 			mi.logger.Error("DEFERRED-TIMING fallback cross-repo resolve failed", zap.Error(err))
 			return deferredResolveFailed, false
 		}
@@ -2128,8 +2133,29 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 	return master
 }
 
+// stopContext returns the owning MultiWatcher's stop context, or Background
+// when no watcher owns this MultiIndexer.
+func (mi *MultiIndexer) stopContext() context.Context {
+	if held := mi.stopCtx.Load(); held != nil {
+		return held.ctx
+	}
+	return context.Background()
+}
+
+// setStopContext publishes the owning MultiWatcher's stop context. Safe to
+// call concurrently; re-stamping the same context is a no-op.
+func (mi *MultiIndexer) setStopContext(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if held := mi.stopCtx.Load(); held != nil && held.ctx == ctx {
+		return
+	}
+	mi.stopCtx.Store(&stopContextHolder{ctx: ctx})
+}
+
 func (mi *MultiIndexer) runMasterResolve(scope map[string]struct{}, useLSP bool) error {
-	err := mi.runMasterResolveHookedContext(context.Background(), scope, useLSP, nil)
+	err := mi.runMasterResolveHookedContext(mi.stopContext(), scope, useLSP, nil)
 	if err != nil {
 		mi.logger.Error("DEFERRED-TIMING master.ResolveAll", zap.Error(err))
 	}
@@ -2142,6 +2168,13 @@ func (mi *MultiIndexer) runMasterResolve(scope map[string]struct{}, useLSP bool)
 func (mi *MultiIndexer) runMasterResolveHookedContext(ctx context.Context, scope map[string]struct{}, useLSP bool, onComputeDone func()) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// Refuse to launch once canceled (watcher stopping): shutdown waits
+	// unbounded for claimed watcher work, so a fresh whole-graph pass here
+	// hangs `daemon stop` (2027-01-01 incident). In flight, the resolver
+	// observes the same context per super-chunk and aborts.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	setupStart := time.Now()
 	master := mi.newMasterResolver(useLSP)

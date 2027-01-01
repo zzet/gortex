@@ -741,6 +741,12 @@ func NewWatcher(idx *Indexer, cfg config.WatchConfig, logger *zap.Logger) (*Watc
 	}
 
 	stopCtx, cancelStop := context.WithCancel(context.Background())
+	if idx != nil {
+		// The indexer runs whole-graph resolution under this watcher's stop
+		// context; canceling it in Stop aborts a claimed pass that shutdown
+		// would otherwise wait on unbounded (2027-01-01 daemon-stop incident).
+		idx.setStopContext(stopCtx)
+	}
 	return &Watcher{
 		stopCtx:           stopCtx,
 		cancelStop:        cancelStop,
@@ -762,10 +768,18 @@ func NewWatcher(idx *Indexer, cfg config.WatchConfig, logger *zap.Logger) (*Watc
 // Indexer for a MultiWatcher-owned watcher. Standalone watchers have no
 // registry indirection and continue to use their construction-time Indexer.
 func (w *Watcher) currentMutationIndexer() *Indexer {
+	idx := w.indexer
 	if w.currentIndexer != nil {
-		return w.currentIndexer()
+		idx = w.currentIndexer()
 	}
-	return w.indexer
+	if idx != nil && w.stopCtx != nil {
+		// A swapped-in Indexer (reload) inherits this watcher's stop
+		// context on first use. The stamp is atomic: this helper also runs
+		// on concurrent read paths (relation certificates), so a plain
+		// field write here races (PR #3738 race run).
+		idx.setStopContext(w.stopCtx)
+	}
+	return idx
 }
 
 // cloneSymbolChangeNodes detaches callback payloads from graph-owned node and
