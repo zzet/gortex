@@ -287,9 +287,11 @@ type ResolveStats struct {
 	// Their files are not in the edit's own frontier.
 	ReboundFiles map[string]struct{} `json:"-"`
 	// RestoredFiles names the sources of waiting references the incoming leg
-	// bound back to the declaration they previously held (a restub round trip).
-	// ReboundFiles and BoundFiles omit them by contract; semantic Go Use
-	// refresh includes them after a target file is deleted and restored.
+	// bound back to the declaration they previously held (a restub round trip
+	// or a regain via FormerTargetMeta after an earlier delete cleared the
+	// restub stash). ReboundFiles and BoundFiles omit them by contract;
+	// semantic Go Use refresh includes them after a target file is deleted
+	// and restored.
 	RestoredFiles map[string]struct{} `json:"-"`
 	// ReboundParentTypes names child types whose declared parent targets
 	// changed: incoming rebinds excluding restub round trips, and changes
@@ -5790,7 +5792,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			// graph, says nothing about the declaration it waits for.
 			declaration := !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) && strings.Contains(edge.To, "::")
 			if declaration && edge.FilePath != "" {
-				if roundTrip {
+				if roundTrip || followed {
 					if stats.RestoredFiles == nil {
 						stats.RestoredFiles = make(map[string]struct{})
 					}

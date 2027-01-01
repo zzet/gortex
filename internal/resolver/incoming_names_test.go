@@ -444,3 +444,43 @@ func TestBoundFilesSaysWhenItMissesAFile(t *testing.T) {
 		}
 	}
 }
+
+// When a target is deleted in one batch (clearing restub_* and leaving
+// FormerTargetMeta) and restored in a later batch, regaining the former target
+// must classify the caller in RestoredFiles instead of ReboundFiles.
+func TestRestoredFilesIncludesFormerTargetRegain(t *testing.T) {
+	target := waitingFunc("repo/target.go", "Target")
+	caller := waitingFunc("repo/caller.go", "Caller")
+	edge := &graph.Edge{
+		From:       caller.ID,
+		To:         target.ID,
+		Kind:       graph.EdgeCalls,
+		FilePath:   caller.FilePath,
+		Line:       3,
+		Origin:     graph.OriginASTResolved,
+		Confidence: 0.9,
+	}
+	marks := NewTargetMarks([]*graph.Node{target}, nil)
+	graph.StashRestubProvenance(edge)
+	marks.Note(edge, target)
+	edge.To = graph.UnresolvedMarker + "Target"
+	// Simulate the end of the delete batch: restub stash is dropped and the
+	// target is preserved only in FormerTargetMeta.
+	graph.RestoreRestubProvenance(edge)
+	if graph.HasRestubProvenance(edge) {
+		t.Fatal("expected restub stash to be cleared before restore batch")
+	}
+	if len(graph.FormerTargets(edge)) == 0 {
+		t.Fatal("expected FormerTargetMeta to preserve the deleted target")
+	}
+
+	g := graph.New()
+	g.AddBatch([]*graph.Node{caller, target}, []*graph.Edge{edge})
+	stats := New(g).ResolveIncomingForNames([]string{"Target"}, []string{"repo"})
+	if _, restored := stats.RestoredFiles[caller.FilePath]; !restored {
+		t.Fatalf("RestoredFiles = %v, want %q", stats.RestoredFiles, caller.FilePath)
+	}
+	if _, rebound := stats.ReboundFiles[caller.FilePath]; rebound {
+		t.Fatalf("ReboundFiles = %v, must not include restored caller %q", stats.ReboundFiles, caller.FilePath)
+	}
+}
