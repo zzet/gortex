@@ -73,8 +73,7 @@ func (e *Extractor) emitWalkerNode(
 //
 //  1. Per-language overrides — `languageKindMap[language][nodeKind]`
 //     handles grammars whose rule names don't match the conventional
-//     `*_definition` / `*_declaration` suffixes (Erlang's
-//     `fun_decl` / `function_clause`, Haskell's `function` /
+//     `*_definition` / `*_declaration` suffixes (Haskell's `function` /
 //     `signature`, Crystal's `class_def` / `method_def`, etc.).
 //     Researched once per grammar via the dump_kinds_test helper.
 //  2. Generic suffix matching — covers the long tail of grammars that
@@ -134,13 +133,6 @@ func classifyKind(language, t string) graph.NodeKind {
 // generic walker emits zero definitions on real source. Run the
 // dump_kinds_test helper for that language to find the right names.
 var languageKindMap = map[string]map[string]graph.NodeKind{
-	"erlang": {
-		"fun_decl": graph.KindFunction,
-		// `-module(name)` is a `module_attribute` and the name lives
-		// inside an `atom` child the generic nodeName helper doesn't
-		// recognise — leave it to the regex idiom layer in
-		// erlang.go.
-	},
 	"haskell": {
 		"function":     graph.KindFunction,
 		"signature":    graph.KindFunction,

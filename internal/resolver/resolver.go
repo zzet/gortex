@@ -4246,6 +4246,7 @@ func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) 
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return
 	}
+	r.rebindErlangModulesLocked([]string{filePath}, stats)
 
 	// Establish whether this edit left any work before building the four
 	// graph-wide pass indexes. Generated assets and source saves that carry
@@ -4755,6 +4756,7 @@ func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *Resolv
 	}
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
+	r.rebindErlangModulesLocked(filePaths, stats)
 	frontier = r.collectIncrementalFileFrontier(filePaths)
 	r.parkOverriddenCalls(&frontier, stats)
 	if stats.WriteRefused {
@@ -6071,6 +6073,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// the module binder with the same proof a cold index records.
 	case e.Kind == graph.EdgeCalls && phpEdgeMetaString(e, "eloquent_model") != "" && r.resolvePHPDeclaredStatic(e, stats):
 		// A PHP class's declared method wins over the Eloquent shortcut.
+	case erlangModule(e) != "":
+		r.resolveErlangRemoteCall(e, stats)
 	case strings.HasPrefix(target, "grpc::"):
 		// gRPC client-stub call placeholder
 		// (`unresolved::grpc::<Service>::<Method>`). Landed on the

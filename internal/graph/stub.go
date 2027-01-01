@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"path"
 	"strings"
 )
 
@@ -163,6 +164,16 @@ const UnresolvedMarker = "unresolved::"
 // whose receiver expression is not known. Name-only resolution must not bind it.
 const RustOpaqueMacroSelectorPrefix = "rust_opaque_macro_selector/"
 
+// ErlangRemotePrefix starts the name of an Erlang call with a literal module:
+// unresolved::erlang::lists::map. The module is part of the target, so
+// beam_a:same() and beam_b:same() on one line are two edges.
+const ErlangRemotePrefix = "erlang::"
+
+// ErlangRemoteStub is the unresolved target of the call module:name().
+func ErlangRemoteStub(module, name string) string {
+	return UnresolvedMarker + ErlangRemotePrefix + module + "::" + name
+}
+
 // FnValuePlaceholderMarker is the sub-namespace the function-as-value capture
 // gate (parser/languages/fn_value_capture.go) owns inside the unresolved
 // space: a captured function value parks at `unresolved::fnvalue::<name>` until
@@ -263,7 +274,17 @@ func UnresolvedNameCandidateIDs(n *Node) []string {
 	if prefix == "" {
 		prefix = RepoPrefixOfID(n.ID)
 	}
-	return UnresolvedNameCandidateIDsForName(n.Name, prefix)
+	ids := UnresolvedNameCandidateIDsForName(n.Name, prefix)
+	// A call with a module in front names the module too.
+	module, source := strings.CutSuffix(path.Base(n.FilePath), ".erl")
+	if source && n.Kind == KindFunction && len(ids) > 0 {
+		stub := ErlangRemoteStub(module, n.Name)
+		ids = append(ids, stub)
+		if prefix != "" {
+			ids = append(ids, prefix+"::"+stub)
+		}
+	}
+	return ids
 }
 
 // UnresolvedNameCandidateIDsForName is the name-owned expansion behind
@@ -328,6 +349,9 @@ func UnresolvedName(id string) string {
 // what a reader wants there is the symbol's own name.
 func UnresolvedSymbolName(id string) string {
 	name := UnresolvedName(id)
+	if call, ok := strings.CutPrefix(name, ErlangRemotePrefix); ok {
+		return strings.Replace(call, "::", ":", 1)
+	}
 	if file, _, ok := strings.Cut(name, "::"); ok && strings.Contains(file, "/") {
 		return name[strings.LastIndex(name, "::")+2:]
 	}

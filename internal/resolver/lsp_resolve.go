@@ -586,8 +586,8 @@ func identifierFromTarget(target string) string {
 		return "" // Rust scope resolution owns these qualified receivers.
 	case strings.HasPrefix(target, "*."):
 		return strings.TrimPrefix(target, "*.")
-	case strings.HasPrefix(target, "extern::"):
-		// extern::<importPath>::<symbol>
+	case strings.HasPrefix(target, "extern::"), strings.HasPrefix(target, graph.ErlangRemotePrefix):
+		// extern::<importPath>::<symbol> or erlang::<module>::<function>
 		spec := strings.TrimPrefix(target, "extern::")
 		sep := strings.LastIndex(spec, "::")
 		if sep < 0 {

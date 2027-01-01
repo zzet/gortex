@@ -238,6 +238,9 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 
 		scope, languages := resolverNameScope(repo, language)
 		addResolverLookupName(groups, scope, languages, name, r.nameLookupKeepsAllKinds || !goBareNameReference(edge, source, target))
+		if module := erlangModule(edge); module != "" {
+			addResolverLookupName(groups, scope, languages, module, true)
+		}
 		if receiverType := edgeReceiverType(edge); receiverType != "" {
 			addResolverLookupName(groups, scope, languages, receiverType, true)
 		}

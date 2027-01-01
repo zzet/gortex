@@ -437,6 +437,20 @@ func contentLinkPriorNames(prior []string) []string {
 	return out
 }
 
+// docNodesInFiles reads only the document nodes of files where the store can:
+// a save of a much-called function lists every caller file, and loading all
+// their nodes costs more than the relink itself.
+func docNodesInFiles(g graph.Store, files []string) []*graph.Node {
+	if finder, ok := g.(graph.NodesInFilesByKindFinder); ok {
+		return finder.NodesInFilesByKind(files, []graph.NodeKind{graph.KindDoc})
+	}
+	var out []*graph.Node
+	for _, nodes := range g.GetFileNodesByPaths(files) {
+		out = append(out, nodes...)
+	}
+	return out
+}
+
 // relinkContentToFiles re-judges the EdgeMotivates links a save may
 // have invalidated, aiming to reproduce exactly what a fresh index of
 // the final files would compute within the workspace scope. Two
@@ -445,9 +459,11 @@ func contentLinkPriorNames(prior []string) []string {
 //   - Saved content documents: their chunks are rescanned against every
 //     same-named symbol in the workspace scope (names harvested from the
 //     new text), so edited mentions drop and add correctly.
-//   - Names whose declaration set changed: what the saved files declare
+//   - Names whose declaration set changed: what definitionPaths declare
 //     now, plus what they declared before the save (priorNames, the
-//     receipt's evicted names). Existing links to those names survive
+//     receipt's evicted names). changedPaths are the files that only
+//     gained or lost edges, such as the callers of a saved function; they
+//     declare what they declared before, so only their documents count. Existing links to those names survive
 //     only when a rescan of the chunk against the FULL same-name
 //     candidate set still yields them — a duplicate landing elsewhere
 //     makes a bare mention ambiguous and its stale link is removed
@@ -460,7 +476,8 @@ func contentLinkPriorNames(prior []string) []string {
 // cross-repo parallels are materialised for the new edges. Returns the
 // number of links changed (removed and added, parallels included) and
 // the touched files, for topology accounting by the caller.
-func (idx *Indexer) relinkContentToFiles(graphPaths []string, priorNames []string) (int, []string) {
+func (idx *Indexer) relinkContentToFiles(definitionPaths, changedPaths, priorNames []string) (int, []string) {
+	graphPaths := appendUniqueSorted(definitionPaths, changedPaths...)
 	if idx == nil || len(graphPaths) == 0 {
 		return 0, nil
 	}
@@ -474,20 +491,17 @@ func (idx *Indexer) relinkContentToFiles(graphPaths []string, priorNames []strin
 		return 0, nil
 	}
 
-	byFile := g.GetFileNodesByPaths(graphPaths)
 	var docChunks []*graph.Node
-	for _, nodes := range byFile {
-		for _, n := range nodes {
-			if graph.IsContentNode(n) {
-				docChunks = append(docChunks, n)
-			}
+	for _, n := range docNodesInFiles(g, graphPaths) {
+		if graph.IsContentNode(n) {
+			docChunks = append(docChunks, n)
 		}
 	}
 
 	// Names whose declaration set this save may have changed: what the
 	// saved files declare now, plus what they declared before the save.
 	affected := make(map[string]bool)
-	for name := range artifacts.SymbolInfosForFiles(g, graphPaths) {
+	for name := range artifacts.SymbolInfosForFiles(g, definitionPaths) {
 		affected[name] = true
 	}
 	for _, name := range contentLinkPriorNames(priorNames) {

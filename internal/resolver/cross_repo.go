@@ -2160,6 +2160,10 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		} else {
 			stats.Unresolved++
 		}
+	case erlangModule(e) != "":
+		// The module is not in the caller's repository. Nothing says in which
+		// other one it is.
+		stats.Unresolved++
 	case strings.HasSuffix(e.FilePath, ".go") && strings.HasPrefix(target, "extern::"):
 		demotedGoFile = cr.resolveGoExtern(e, strings.TrimPrefix(target, "extern::"), stats)
 	case strings.HasPrefix(target, "import::"):
