@@ -32,7 +32,7 @@ import (
 // (spec §12.8.4), and none of those is a node the graph can point at. The
 // extractor stamps such a call edge Meta["local_shadow"] at the call's
 // offset (csharp.go, the receiverless branch; local functions join the
-// scope index in csharp_binding_scopes.go), and csharpLocalShadowed keeps
+// scope index in csharp_binding_scopes.go), and localShadowed keeps
 // the stub unresolved before ANY tier runs — the same-file pick was
 // binding those at 0.9 too. What remains unseen is a member inherited
 // from an external base (`Ok(...)` in a controller), which the in-graph
@@ -128,12 +128,12 @@ func csharpUsingStaticImportable(c *graph.Node) bool {
 	return !isCSharpExtension(c)
 }
 
-// csharpLocalShadowed reports whether the C# extractor stamped this
-// receiverless call as bound by the caller's own declaration space — a
-// local function, a delegate-typed parameter or local of the same simple
-// name. Such a call has no in-graph callee; every tier must leave the
-// stub alone.
-func csharpLocalShadowed(e *graph.Edge) bool {
+// localShadowed reports whether the C# or Go extractor stamped this
+// receiverless call as bound by the caller's own declaration space: a
+// parameter, a local variable, or a local function or type of the same
+// simple name. Such a call has no in-graph callee; every tier must leave
+// the stub alone.
+func localShadowed(e *graph.Edge) bool {
 	if e == nil || e.Meta == nil {
 		return false
 	}

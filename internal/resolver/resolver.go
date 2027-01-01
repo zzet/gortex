@@ -6906,10 +6906,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// A restubbed C# using-static bind keeps its tag through the restub;
 	// the tier re-stamps it on a rebind, and nothing else may inherit it.
 	csharpDropStaleUsingStaticTag(e)
-	// A C# simple name the caller's own declaration space binds (local
-	// function, delegate parameter, local) is that binding, which no tier
+	// A C# or Go simple name the caller's own declaration space binds (local
+	// function, parameter, local) is that binding, which no tier
 	// below can point at — the stub stays, honestly unresolved.
-	if csharpLocalShadowed(e) {
+	if localShadowed(e) {
 		stats.Unresolved++
 		return
 	}
@@ -7997,6 +7997,11 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	typeHasMethod := false
 	if constructed := r.goConstructedType(e); constructed != "" {
 		receiverType = constructed
+	} else if goStdlibReceiver(e) {
+		if !r.applyBuiltinIfKnown(e, methodName, stats) {
+			stats.Unresolved++
+		}
+		return
 	}
 
 	// If we have a type hint, try exact type match first. These passes scan
