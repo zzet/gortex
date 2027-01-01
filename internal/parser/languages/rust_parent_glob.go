@@ -7,7 +7,7 @@ import (
 )
 
 // A single root-level super glob is usable only when no other import could
-// provide the name. Refuse group and wildcard competitors conservatively.
+// provide the name. Refuse wildcard competitors conservatively.
 func rustParentGlobImports(root *sitter.Node, src []byte) (map[string]bool, bool) {
 	var glob *sitter.Node
 	for item := range root.NamedChildren() {
@@ -30,26 +30,43 @@ func rustParentGlobImports(root *sitter.Node, src []byte) (map[string]bool, bool
 		if n.Type() != "use_declaration" || n.Equal(glob) {
 			return true
 		}
-		arg := n.ChildByFieldName("argument")
-		var binding *sitter.Node
-		if arg != nil {
-			switch arg.Type() {
-			case "identifier":
-				binding = arg
-			case "scoped_identifier":
-				binding = arg.ChildByFieldName("name")
-			case "use_as_clause":
-				binding = arg.ChildByFieldName("alias")
-			}
-		}
-		if binding == nil {
-			valid = false
-			return false
-		}
-		names[binding.Content(src)] = true
+		valid = rustUseNames(n.ChildByFieldName("argument"), src, names)
 		return false
 	})
 	return names, valid
+}
+
+// rustUseNames adds the names that the argument of a use line brings into scope. It is
+// false if they can't all be listed, as with a wildcard.
+func rustUseNames(arg *sitter.Node, src []byte, names map[string]bool) bool {
+	if arg == nil {
+		return false
+	}
+	switch arg.Type() {
+	case "scoped_use_list":
+		return rustUseNames(arg.ChildByFieldName("list"), src, names)
+	case "use_list":
+		for item := range arg.NamedChildren() {
+			if !strings.HasSuffix(item.Type(), "comment") && !rustUseNames(item, src, names) {
+				return false
+			}
+		}
+		return true
+	case "self": // the module or type in front of the group, which can't be called
+		return true
+	case "scoped_identifier":
+		arg = arg.ChildByFieldName("name")
+	case "use_as_clause":
+		arg = arg.ChildByFieldName("alias")
+	case "identifier":
+	default:
+		return false
+	}
+	if arg == nil {
+		return false
+	}
+	names[arg.Content(src)] = true
+	return true
 }
 
 func rustUsesDefaultModuleFile(n *sitter.Node, src []byte) bool {

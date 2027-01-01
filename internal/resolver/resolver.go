@@ -6998,10 +6998,16 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
+	if pick, open, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
-		e.Origin = graph.OriginASTResolved
-		e.Confidence = 0.9
+		if !open {
+			e.Origin = graph.OriginASTResolved
+			e.Confidence = 0.9
+		} else if graph.OriginRank(graph.LastLink(e).Origin) <= graph.OriginRank(graph.OriginASTResolved) {
+			// Without an origin, as in stampLocalFunctionPick. It may have had one
+			// while there was a single version.
+			graph.RegainTarget(e, graph.FormerTarget{ID: pick.ID})
+		}
 		if e.Meta == nil {
 			e.Meta = map[string]any{}
 		}
