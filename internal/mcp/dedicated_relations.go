@@ -31,6 +31,28 @@ func strictRelationRequest(tool string, freshness requestFreshness) bool {
 	return false
 }
 
+// strictRelationPublicOpsText is the written form of the
+// strictRelationRequest allowlist, for the one piece of prose (the guide)
+// that names every supported operation exactly once. Per-operation schemas
+// derive their public name from the facade registry instead (see
+// strictPublicOperation).
+const strictRelationPublicOpsText = "`change.impact`, `relations.callers`, `relations.usages`, `relations.references`, `relations.dependencies`, `relations.dependents`, `relations.implementations`, `trace.call_chain`, `trace.walk`"
+
+// strictPublicOperation resolves a strict-supported legacy tool to its
+// public facade name through the facade registry, so guidance and schemas
+// never carry a second legacy-to-public map.
+func strictPublicOperation(legacy string) (string, bool) {
+	if !strictRelationRequest(legacy, requestFreshness{requireFresh: true, requireExact: true}) {
+		return "", false
+	}
+	for _, spec := range facadeOperationSpecs() {
+		if spec.Legacy == legacy && !spec.Hidden {
+			return spec.Facade + "." + spec.Operation, true
+		}
+	}
+	return "", false
+}
+
 // A dedicated read has no checkout route. Its authority is the live corpus,
 // including every owner the shared AUTO reader can consult. A named base
 // already has a narrowed reader and must prove just that reader, not the CWD.
@@ -273,10 +295,15 @@ func (s *Server) bindDedicatedRelations(ctx context.Context, read *dedicatedRela
 		resolved, ambiguous := s.resolveSymbolTarget(ctx, id)
 		if len(ambiguous) != 0 {
 			read.guidance = true
+			// symbolDisambiguationResult reads the facade spec from ctx
+			// (attached by the facade call site) and answers publicly.
 			return s.symbolDisambiguationResult(ctx, *req, req.Params.Name, id, ambiguous)
 		}
 		if node := reader.GetNode(resolved); node == nil || !s.nodeInSessionScope(ctx, node) {
 			read.guidance = true
+			if spec, ok := facadeSpecFromContext(ctx); ok {
+				return facadeSymbolNotFoundGuidance(id, spec), nil
+			}
 			return symbolNotFoundGuidance(id), nil
 		}
 		ids[i] = resolved

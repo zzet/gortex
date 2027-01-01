@@ -47,16 +47,49 @@ func publishCapabilityRequestFreshnessSchema(schema map[string]any, spec facadeO
 		}
 		container, _ := properties[containerName].(map[string]any)
 		if container == nil {
-			continue
+			if containerName != "options" || !acceptsFreshnessOnlyOptions(spec) {
+				continue
+			}
+			// change.impact, change.verify and change.guards publish no
+			// options container of their own, yet dispatch accepts a
+			// freshness-only options envelope on them. Publish exactly that
+			// closed envelope — never an open container, and never for an
+			// operation whose dispatch would reject it.
+			container = map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			}
+			properties[containerName] = container
 		}
 		containerProperties, _ := container["properties"].(map[string]any)
 		if containerProperties == nil {
-			continue
+			if containerName != "options" || !acceptsFreshnessOnlyOptions(spec) {
+				continue
+			}
+			containerProperties = map[string]any{}
+			container["properties"] = containerProperties
+			container["type"] = "object"
+			container["additionalProperties"] = false
 		}
 		for name, property := range requestFreshnessSchemaProperties(false) {
 			containerProperties[name] = property
 		}
 	}
+}
+
+// acceptsFreshnessOnlyOptions reports whether dispatch accepts an options
+// envelope carrying only the request-level freshness controls for this
+// operation even though its capability schema publishes no options container.
+func acceptsFreshnessOnlyOptions(spec facadeOperationSpec) bool {
+	if spec.Facade != "change" {
+		return false
+	}
+	switch spec.Operation {
+	case "impact", "verify", "guards":
+		return true
+	}
+	return false
 }
 
 func (p facadePublicPath) key() string {

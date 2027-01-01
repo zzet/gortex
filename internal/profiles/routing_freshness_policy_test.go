@@ -45,6 +45,7 @@ func TestRoutingPolicyQualifiesTheFreshnessWait(t *testing.T) {
 		"freshness_scope:\"relations\"",
 		"pending files are not dead",
 		"fresh:false",
+		"gortex guide views",
 	} {
 		if !strings.Contains(policy, required) {
 			t.Errorf("the routing policy lost %q: it promises a wait the server performs only for a "+
