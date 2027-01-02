@@ -370,6 +370,7 @@ type goDeferredValueSel struct {
 	field    string
 	receiver string
 	line     int
+	pos      uint32
 	kind     graph.EdgeKind
 }
 
@@ -813,6 +814,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["selarg.field"].Text,
 				receiver: m.Captures["selarg.receiver"].Text,
 				line:     list.StartLine + 1,
+				pos:      list.Node.StartByte(),
 				kind:     graph.EdgeReads,
 			})
 
@@ -851,6 +853,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["assign.field"].Text,
 				receiver: m.Captures["assign.receiver"].Text,
 				line:     def.StartLine + 1,
+				pos:      def.Node.StartByte(),
 				kind:     graph.EdgeWrites,
 			})
 
@@ -860,6 +863,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["incsel.field"].Text,
 				receiver: m.Captures["incsel.receiver"].Text,
 				line:     def.StartLine + 1,
+				pos:      def.Node.StartByte(),
 				kind:     graph.EdgeWrites,
 			})
 
@@ -869,6 +873,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["decsel.field"].Text,
 				receiver: m.Captures["decsel.receiver"].Text,
 				line:     def.StartLine + 1,
+				pos:      def.Node.StartByte(),
 				kind:     graph.EdgeWrites,
 			})
 
@@ -878,6 +883,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["fieldsel.method"].Text,
 				receiver: m.Captures["fieldsel.receiver"].Text,
 				line:     elem.StartLine + 1,
+				pos:      elem.Node.StartByte(),
 				kind:     graph.EdgeReads,
 			})
 
@@ -887,6 +893,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				field:    m.Captures["retsel.field"].Text,
 				receiver: m.Captures["retsel.receiver"].Text,
 				line:     list.StartLine + 1,
+				pos:      list.Node.StartByte(),
 				kind:     graph.EdgeReads,
 			})
 
@@ -929,14 +936,18 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// constructor name also keeps the constructor, so the resolver can read the
 	// type it returns. Both may come from a variable of this name in another
 	// function. The import of the constructor never does, so the resolver can rely
-	// on it.
-	stampRecvType := func(edge *graph.Edge, callerID, name string) bool {
+	// on it, and neither does the import of a parameter's type.
+	stampRecvType := func(edge *graph.Edge, callerID, name string, pos uint32) bool {
 		recvType, ok := lookupRecvType(callerID, name)
+		path := localsByFunc[callerID].paramImport(name, pos)
+		if edge.Meta == nil && (ok || path != "") {
+			edge.Meta = map[string]any{}
+		}
+		if path != "" {
+			edge.Meta["receiver_import"] = path
+		}
 		if !ok {
 			return false
-		}
-		if edge.Meta == nil {
-			edge.Meta = map[string]any{}
 		}
 		edge.Meta["receiver_type"] = recvType
 		if _, isParam := paramsByFunc[callerID][name]; isParam {
@@ -1173,7 +1184,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				edge.Meta = map[string]any{"recv_field": f}
 			}
 		}
-		if !stampRecvType(edge, callerID, c.receiver) && (strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(")) {
+		if !stampRecvType(edge, callerID, c.receiver, c.callNode.StartByte()) && (strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(")) {
 			// Chain walk needs both the file-wide tenv and the
 			// enclosing function's parameter scope as one map. Compose
 			// without mutating either.
@@ -1201,6 +1212,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		methodCalls.add(c, target, src)
 	}
 	methodCalls.markArguments(result.Edges)
+	stampGoArgReceiverImport(result.Edges)
 
 	// --- Observability events ---
 	emitGoObservabilityEvents(observabilityEvents,
@@ -1274,7 +1286,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		stampRecvType(edge, callerID, v.receiver)
+		stampRecvType(edge, callerID, v.receiver, v.pos)
 		result.Edges = append(result.Edges, edge)
 	}
 
@@ -1318,7 +1330,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		stampRecvType(edge, callerID, v.receiver)
+		stampRecvType(edge, callerID, v.receiver, v.pos)
 		result.Edges = append(result.Edges, edge)
 	}
 
@@ -1361,7 +1373,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		stampRecvType(edge, callerID, v.receiver)
+		stampRecvType(edge, callerID, v.receiver, v.pos)
 		result.Edges = append(result.Edges, edge)
 	}
 
@@ -1483,7 +1495,7 @@ func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string
 	var bodyPlan *goBodyCapturePlan
 	if body := goFuncBody(def.Node); body != nil {
 		bodyPlan = collectGoBodyCapturePlan(node, body, src)
-		bodyPlan.locals = &goLocalNames{decl: def.Node, src: src}
+		bodyPlan.locals = newGoLocalNames(def.Node, src, imports)
 		localsByFunc[id] = bodyPlan.locals
 	}
 	scanGoPragmasAboveByte(src, declStartByte, node)
@@ -1603,7 +1615,7 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 	var bodyPlan *goBodyCapturePlan
 	if body := goFuncBody(def.Node); body != nil {
 		bodyPlan = collectGoBodyCapturePlan(node, body, src)
-		bodyPlan.locals = &goLocalNames{decl: def.Node, src: src}
+		bodyPlan.locals = newGoLocalNames(def.Node, src, imports)
 		localsByFunc[id] = bodyPlan.locals
 	}
 	scanGoPragmasAboveByte(src, declStartByte, node)
@@ -3017,6 +3029,77 @@ func extractGoParamTypes(paramList *sitter.Node, src []byte) typeEnv {
 					continue
 				}
 				out[name] = typeName
+			}
+		}
+	}
+	return out
+}
+
+// stampGoArgReceiverImport copies the import of a call's receiver to the edges of
+// its arguments, which otherwise go to the only method of that name. Calls of one
+// name that share a line but not the import are left alone.
+func stampGoArgReceiverImport(edges []*graph.Edge) {
+	type site struct {
+		line   int
+		callee string
+	}
+	receiverImport := func(e *graph.Edge) string {
+		if path, _ := e.Meta["receiver_import"].(string); path != "" {
+			return path
+		}
+		path, _ := e.Meta["receiver_ctor_import"].(string)
+		return path
+	}
+	imports := map[site]string{}
+	for _, e := range edges {
+		if e.Kind == graph.EdgeCalls {
+			if path := receiverImport(e); path != "" {
+				imports[site{e.Line, e.To}] = path
+			}
+		}
+	}
+	if len(imports) == 0 {
+		return
+	}
+	for _, e := range edges {
+		if e.Kind == graph.EdgeCalls {
+			at := site{e.Line, e.To}
+			if path, found := imports[at]; found && path != receiverImport(e) {
+				imports[at] = ""
+			}
+		}
+	}
+	for _, e := range edges {
+		if e.Kind == graph.EdgeArgOf {
+			if path := imports[site{e.Line, e.To}]; path != "" {
+				e.Meta["receiver_import"] = path
+			}
+		}
+	}
+}
+
+// extractGoParamImports returns the import path of the type of each parameter
+// that has one, or nil.
+func extractGoParamImports(paramList *sitter.Node, src []byte, imports map[string]string) map[string]string {
+	if paramList == nil {
+		return nil
+	}
+	var out map[string]string
+	for decl := range paramList.NamedChildren() {
+		typeNode := decl.ChildByFieldName("type")
+		if typeNode == nil {
+			continue
+		}
+		path, _ := goParamTypeImport(typeNode, src, normalizeGoTypeName(typeNode.Content(src)), imports)
+		if path == "" {
+			continue
+		}
+		for c := range decl.NamedChildren() {
+			if c.Type() == "identifier" {
+				if out == nil {
+					out = map[string]string{}
+				}
+				out[c.Content(src)] = path
 			}
 		}
 	}
