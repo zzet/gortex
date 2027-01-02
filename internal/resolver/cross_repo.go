@@ -174,6 +174,7 @@ type CrossRepoResolver struct {
 	goModulePaths        goModulePathIndex
 	goModuleRepos        goModuleRepos
 	goModuleReplacements map[string][]GoModuleReplacement
+	goBuilds             goBuilds
 	goModuleRetry        *GoModuleDepRetry
 	goModuleRevision     uint64
 	goModuleScope        *goModuleScopeTracker
@@ -2688,6 +2689,10 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 			return
 		}
 		if packageReachable(c) && cr.bareGoNameMeans(e, funcName, c) {
+			if c, _ = cr.goVersionFor(e, c, candidates); c == nil {
+				stats.Unresolved++
+				return
+			}
 			e.To = c.ID
 			stats.Resolved++
 			return
@@ -2714,6 +2719,9 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 		}
 		if !cr.crossWorkspaceEligible(callerWS, candidateWorkspaceID(c), "") {
 			continue
+		}
+		if c, _ = cr.goVersionFor(e, c, candidates); c == nil {
+			break
 		}
 		e.To = c.ID
 		stats.Resolved++

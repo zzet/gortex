@@ -184,6 +184,10 @@ func (r *Resolver) resolveGoModuleExtern(e *graph.Edge, importPath, callerRepo s
 	if match.node == nil {
 		return false
 	}
+	if match = match.version(r.goVersionFor(e, match.node, candidates)); match.open {
+		stats.Unresolved++
+		return true
+	}
 	bindGoModuleEdge(e, match.node, match.proven, own, r.goModules[own], r.goModuleReplacements)
 	stats.Resolved++
 	return true
@@ -197,6 +201,17 @@ func (r *Resolver) resolveGoModuleExtern(e *graph.Edge, importPath, callerRepo s
 type goModuleMatch struct {
 	node   *graph.Node
 	proven bool
+	exact  bool // in the folder that the own module gives the import path
+	open   bool // the package declares it, but nothing tells which version is meant
+}
+
+// version returns the match for the version of the node that is meant, out of
+// this many that can be (see goBuilds.goVersion). The only one is as good as the
+// only declaration.
+func (m goModuleMatch) version(node *graph.Node, versions int) goModuleMatch {
+	m.node, m.open = node, node == nil
+	m.proven = node != nil && (m.proven || m.exact && versions == 1)
+	return m
 }
 
 func goPackageLevelKind(k graph.NodeKind) bool {
@@ -232,6 +247,9 @@ func (r *Resolver) bindGoRootPackage(e *graph.Edge, importPath, repo string, can
 	c := r.goRootPackageByClause(e, importPath, repo, candidates, gate)
 	if c == nil {
 		return false
+	}
+	if c, _ = r.goVersionFor(e, c, candidates); c == nil {
+		return true // the package has the name, but e stays open
 	}
 	e.Meta = maps.Clone(e.Meta)
 	if e.Meta == nil {
@@ -406,7 +424,7 @@ func goModulePreciseLocal(modules map[string]string, paths goModulePathIndex, im
 		}
 	}
 	if exact != nil {
-		return goModuleMatch{node: exact, proven: exactCount == 1}
+		return goModuleMatch{node: exact, proven: exactCount == 1, exact: true}
 	}
 	if fallback != nil {
 		return goModuleMatch{node: fallback}

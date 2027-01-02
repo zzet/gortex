@@ -1060,10 +1060,11 @@ func applyResolvedOutEdgesRestoring(g graph.Store, edges []*graph.Edge, idx map[
 // reuse would restore a target the new usings refuse, and the prior-
 // unresolved skip would park a call the new usings can bind. The types a
 // Java file imports one by one count for the same reason: they decide what
-// a type name binds to. Files of other languages carry none of these keys
-// and always stamp to the zero value.
+// a type name binds to. So does the build constraint of a Go file, which
+// decides between the versions of a function. Files of other languages carry
+// none of these keys and always stamp to the zero value.
 type csharpVisibilityStamp struct {
-	all     string // every using or import stamp, canonicalised
+	all     string // every using, import or build stamp, canonicalised
 	globals string // the global_usings component alone (compilation-scoped)
 }
 
@@ -1092,11 +1093,12 @@ func csharpVisibilityStampFromMeta(meta map[string]any) csharpVisibilityStamp {
 	if gs := section("global_using_static"); gs != "" {
 		globals += "\x1e" + gs
 	}
+	build, _ := meta[graph.MetaGoBuild].(string)
 	all := strings.Join([]string{
 		section("usings"), globals, section("using_static"), section("scoped_usings"),
-		section("java_imports"),
+		section("java_imports"), build,
 	}, "\x1e")
-	if all == "\x1e\x1e\x1e\x1e" {
+	if all == "\x1e\x1e\x1e\x1e\x1e" {
 		all = ""
 	}
 	return csharpVisibilityStamp{all: all, globals: globals}

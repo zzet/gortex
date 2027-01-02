@@ -28,7 +28,8 @@ type introducedName struct {
 // call another file already bound keeps its target: the save re-resolves only
 // open references.
 //
-// Only such calls are looked up. A type, a field or a function is reached by
+// Only such calls are looked up here, and those of Go functions with several
+// versions in goVersionReferrers. A type, a field or a function is reached by
 // an import, a path or a type, which a declaration elsewhere doesn't change;
 // deciding those again in the catch-up, without the passes that bound them,
 // would move them where a fresh index doesn't.
@@ -502,6 +503,8 @@ func (idx *Indexer) rebindIntroducedNames(
 	}
 	maxFiles := idx.affectedByMaxFiles()
 	kept, cut := idx.introducedNameReferrers(added, saved, taken, maxFiles)
+	versions, versionsCut := idx.goVersionReferrers(added, saved, taken, maxFiles)
+	kept, cut = append(kept, versions...), append(cut, versionsCut...)
 	if len(cut) > 0 {
 		idx.reportIntroducedNamesCut(kept, cut, taken, maxFiles)
 	}
@@ -510,6 +513,7 @@ func (idx *Indexer) rebindIntroducedNames(
 	}
 	var moves []graph.EdgeReindex
 	var files []string
+	results := idx.goVersionResults(versions)
 	for _, group := range kept {
 		for _, e := range group.edges {
 			if move, ok := parkIntroducedReference(e, group.targets[e.To]); ok {
@@ -523,6 +527,7 @@ func (idx *Indexer) rebindIntroducedNames(
 	}
 	idx.observeIncrementalCatchup("introduced_names", files)
 	applyRestubMoves(idx.graph, moves, markerBatch)
+	results.follow(idx.graph, markerBatch)
 	var stats *resolver.ResolveStats
 	if idx.incrementalResolveFilesHook != nil {
 		stats = idx.incrementalResolveFilesHook(files)
@@ -557,12 +562,20 @@ func (idx *Indexer) rebindIntroducedNamesNow(
 // parkIntroducedReference moves e off its target onto the stub a fresh
 // extraction gives it, without the target's provenance: the reference is new
 // to the resolver, which decides it from scratch. The stub follows the rules
-// of a restub (restubStubForEdge, goModuleRestubTarget).
+// of a restub (restubStubForEdge, goModuleRestubTarget, argOfToName).
 func parkIntroducedReference(e *graph.Edge, target *graph.Node) (graph.EdgeReindex, bool) {
 	if e == nil || target == nil || graph.IsUnresolvedTarget(e.To) {
 		return graph.EdgeReindex{}, false
 	}
 	oldTo := e.To
+	if e.Kind == graph.EdgeArgOf {
+		moved := argOfToName(target, e)
+		if moved == nil {
+			return graph.EdgeReindex{}, false
+		}
+		*e = *moved
+		return graph.EdgeReindex{Edge: e, OldTo: oldTo}, true
+	}
 	stub, _ := restubStubForEdge(e, target, graph.UnresolvedMarker+target.Name)
 	e.To = goModuleRestubTarget(e, stub)
 	e.CrossRepo = false

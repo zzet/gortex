@@ -27,10 +27,10 @@ import (
 // resolver, via three call-site-local / index lookups (O(1) per edge):
 //
 //   - bare `unresolved::<name>` callee → the sole SAME-FILE function of that
-//     name, else the sole SAME-PACKAGE function (Go package function names are
-//     unique, so a same-dir function match is unambiguous), else the function
-//     the call at the SAME site was bound to, through a dot import. Never a
-//     method, which a bare Go name cannot mean. Matched by FilePath / dir
+//     name, else the sole SAME-PACKAGE function, else the function the call at
+//     the SAME site was bound to: one of several versions that the package has
+//     for different builds, or one through a dot import. Never a method, which
+//     a bare Go name cannot mean. Matched by FilePath / dir
 //     equality, so no repo-prefix logic — identical behaviour in bare and
 //     prefixed graphs.
 //   - `unresolved::*.<method>` callee → the method the call resolver already
@@ -250,7 +250,9 @@ func bindDataflowCalleeEdge(e *graph.Edge, idx *calleeIndex) string {
 		} else if len(ids) == 0 {
 			if ids := idx.byDir[filePathDir(e.FilePath)][name]; len(ids) == 1 {
 				chosen = ids[0]
-			} else if len(ids) == 0 && isExportedGoName(name) {
+			} else if len(ids) > 1 || isExportedGoName(name) {
+				// Of several versions in the package, one per operating system
+				// for example, the call has the one that is meant.
 				chosen = uniqueSiteCallee(idx.bySite[siteKey(e.FilePath, e.Line)], "::"+name)
 			}
 		}

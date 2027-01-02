@@ -2240,6 +2240,9 @@ type restubFrontier struct {
 	conservative bool
 	survivingIDs idKinds
 	changedNames map[string]struct{}
+	// rebuilt is a Go file whose build constraint changed: a call of one of its
+	// functions can mean another version of it now, and the arguments follow.
+	rebuilt bool
 }
 
 // idKinds holds the IDs that a file has after a save, each with the kinds of its
@@ -2286,13 +2289,15 @@ func (f restubFrontier) requiresRestub(node *graph.Node) bool {
 // extraction-time stamp that answers it (Java, Dart, PHP, … ). A
 // public→private edit changes no shape, so without this the frontier would
 // keep a binding a whole index would refuse. The library that a Lua function is
-// put into decides that for the callers that require it.
+// put into decides that for the callers that require it, and in Go the build
+// constraint of the file does.
 func visibilityByStableKey(nodes []*graph.Node) map[string]string {
 	out := make(map[string]string, len(nodes))
 	for _, node := range semanticShapeNodes(nodes) {
 		visibility, _ := node.Meta["visibility"].(string)
+		build, _ := node.Meta[graph.MetaGoBuild].(string)
 		key := stableSymbolKey(node)
-		out[key] = out[key] + visibility + "\x1f" + stringMeta(node.Meta, graph.LuaModuleMeta) + "\n"
+		out[key] = out[key] + visibility + "\x1f" + stringMeta(node.Meta, graph.LuaModuleMeta) + "\x1f" + build + "\n"
 	}
 	return out
 }
@@ -2348,7 +2353,18 @@ func restubFrontierForStage(
 		}
 	}
 
-	return restubFrontier{survivingIDs: survivingIDs, changedNames: changedNames}
+	return restubFrontier{survivingIDs: survivingIDs, changedNames: changedNames, rebuilt: goBuildOf(stage.priorNodes) != goBuildOf(nodes)}
+}
+
+// goBuildOf returns the build constraint of the Go file that has these nodes.
+func goBuildOf(nodes []*graph.Node) string {
+	for _, node := range nodes {
+		if node != nil && node.Kind == graph.KindFile {
+			build, _ := node.Meta[graph.MetaGoBuild].(string)
+			return build
+		}
+	}
+	return ""
 }
 
 // parkRelativeFileLinks moves relative path links into a removed file to the external stub a whole index gives a missing target.
@@ -2927,7 +2943,9 @@ func planIncomingRestub(
 						if edge == nil || !callerSurvives(edge) {
 							continue
 						}
-						if moved := argOfIntoSurvivingOwner(frontier, node, edge); moved != nil {
+						if moved := argOfToOpenCall(frontier, node, edge); moved != nil {
+							carried = append(carried, moved)
+						} else if moved := argOfIntoSurvivingOwner(frontier, node, edge); moved != nil {
 							carried = append(carried, moved)
 						}
 					}
@@ -3075,6 +3093,10 @@ func planIncomingRestub(
 						if _, duplicate := carriedSeen[edge]; !duplicate {
 							carriedSeen[edge] = struct{}{}
 							carried = append(carried, edge)
+						}
+					} else if callerSurvives(edge) {
+						if moved := argOfToOpenCall(frontier, node, edge); moved != nil {
+							carried = append(carried, moved)
 						}
 					}
 					continue
