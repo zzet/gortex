@@ -48,6 +48,7 @@ func (idx *Indexer) incrementalReindexPathsWithReceiptMode(
 	mode incrementalPathMode,
 ) (result *IndexResult, receipt *graph.MutationReceipt, batch *reparsePendingEnrichmentBatch, err error) {
 	batch = &reparsePendingEnrichmentBatch{pointPublicationTarget: mode.pointPublicationTarget, deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, sourceEditReads: mode.sourceEditReads, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead, overtaken: mode.overtaken}
+	batch.bodyPath = mode.bodyPath
 	if p := mode.reconcilePublication; p != nil {
 		p.idx = idx
 		batch.reconcilePublication = p

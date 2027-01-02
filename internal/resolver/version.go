@@ -200,7 +200,8 @@ import (
 // Introduced-name rebinding bounds the total incident call rows it reads.
 // Rebind Go arguments to resolved methods and admit supported generated TypeScript configs.
 // Restore Go local calls and bare hierarchy parents after saves.
-const ResolutionSemanticsVersion = 59
+// Restore Python re-export and Ruby require links.
+const ResolutionSemanticsVersion = 60
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
