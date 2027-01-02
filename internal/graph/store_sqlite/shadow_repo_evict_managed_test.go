@@ -18,7 +18,7 @@ func TestManagedShadowReplacementRefusesPublishedReservations(t *testing.T) {
 			id, h := beginGenerationEvictionHandle(t, s, 1)
 			require.NoError(t, h.AddBatchChecked(nodes, nil))
 			require.NoError(t, s.Catalog().SetViewGenerationState(t.Context(), id, state, ViewGenerationBuilding))
-			n, e, err := h.EvictRepoForShadowReplacement(t.Context(), "shadow")
+			n, e, err := h.EvictRepoForShadowReplacement(t.Context(), "shadow", nil)
 			require.Error(t, err)
 			require.Zero(t, n)
 			require.Zero(t, e)
@@ -32,7 +32,7 @@ func TestManagedShadowReplacementRefusesPublishedReservations(t *testing.T) {
 			id, h := beginGenerationEvictionHandle(t, s, 1)
 			require.NoError(t, h.AddBatchChecked(nodes, nil))
 			s.setPayloadSeal(id, seal)
-			n, e, err := h.EvictRepoForShadowReplacement(t.Context(), "shadow")
+			n, e, err := h.EvictRepoForShadowReplacement(t.Context(), "shadow", nil)
 			require.Error(t, err)
 			require.Zero(t, n)
 			require.Zero(t, e)
@@ -75,7 +75,7 @@ func TestManagedShadowReplacementRechecksLifecycleBetweenChunks(t *testing.T) {
 			}
 		}
 	})
-	go func() { n, e, err := h.EvictRepoForShadowReplacement(ctx, "shadow"); done <- result{n, e, err} }()
+	go func() { n, e, err := h.EvictRepoForShadowReplacement(ctx, "shadow", nil); done <- result{n, e, err} }()
 	select {
 	case <-entered:
 	case <-ctx.Done():
@@ -129,12 +129,12 @@ func TestManagedShadowReplacementCancellationCanResume(t *testing.T) {
 		}
 	}})
 	shadowDeleteTrigger(t, s, "nodes", "OLD.id")
-	n, e, err := h.EvictRepoForShadowReplacement(ctx, "shadow")
+	n, e, err := h.EvictRepoForShadowReplacement(ctx, "shadow", nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 256, n)
 	require.Zero(t, e)
 	shadowDeleteObserver.Store(nil)
-	n, e, err = h.EvictRepoForShadowReplacement(t.Context(), "shadow")
+	n, e, err = h.EvictRepoForShadowReplacement(t.Context(), "shadow", nil)
 	require.NoError(t, err)
 	require.Equal(t, 344, n)
 	require.Zero(t, e)

@@ -29,6 +29,12 @@ type EdgeReindex struct {
 	RefreshIdentity bool
 	OldFilePath     string
 	OldLine         int
+	// Restate, when set, changes the edge instead of taking Edge as it is. A
+	// persistent store calls it, in the transaction of the write, on Edge with the
+	// values of the row stored then, and drops the entry when there is none. A
+	// batch built outside that write needs it: the file that records the edge can
+	// be read again in between.
+	Restate func(*Edge)
 }
 
 // ApplyEdgeReindexes returns the source files of a refused or partially

@@ -98,7 +98,7 @@ func TestCanceledFoldKeepsPinnedWriterUntilRollbackCompletes(t *testing.T) {
 	waitCheckpointSignal(t, callbackDone)
 	retired := make(chan error, 1)
 	go func() {
-		_, _, err := handle.EvictRepoForShadowReplacement(t.Context(), "repo")
+		_, _, err := handle.EvictRepoForShadowReplacement(t.Context(), "repo", nil)
 		retired <- err
 	}()
 	var retirementErr error

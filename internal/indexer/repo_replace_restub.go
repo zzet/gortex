@@ -70,21 +70,17 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 		slices.Sort(linked)
 		nodes := g.GetNodesByIDs(slices.Compact(linked))
 		batch := make([]graph.EdgeReindex, 0, len(links))
+		byModule := make(map[*graph.Edge]bool)
 		moved := make(map[graph.EdgeIdentity]bool)
 		for _, link := range links {
 			for _, e := range candidates.Site(link.From, link.Line, link.Kind) {
 				if graph.EdgeIdentityFor(e) != link {
 					continue
 				}
-				if stub := goModuleRestubTarget(e, ""); stub != "" && graph.IsResolvableRefEdge(e.Kind) {
-					// The module pass decides these again from the import.
-					graph.StashRestubProvenance(e)
-					e.To, e.CrossRepo, e.ConfidenceLabel = stub, false, ""
-					parkedGo = append(parkedGo, graph.EdgeIdentityFor(e))
-				} else {
-					graph.ParkReplacedTarget(e, unresolvedByName(e, nodes[e.To]))
-				}
-				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: link.To})
+				node := nodes[e.To]
+				park := func(e *graph.Edge) { byModule[e] = parkOffReplacedRepo(e, node) }
+				park(e)
+				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: link.To, Restate: park})
 				if !graph.IsResolvableRefEdge(link.Kind) {
 					break
 				}
@@ -100,6 +96,11 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 			}
 		}
 		g.ReindexEdges(batch)
+		for _, parked := range batch {
+			if byModule[parked.Edge] {
+				parkedGo = append(parkedGo, graph.EdgeIdentityFor(parked.Edge))
+			}
+		}
 		if checked == nil || checked.err == nil {
 			recordParkedReferences(target, batch)
 		}
@@ -119,18 +120,47 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 	return parkedGo, nil
 }
 
+// parkOffReplacedRepo parks a link on node, its target in a repository being
+// replaced, and reports whether the Go module pass decides it again.
+func parkOffReplacedRepo(e *graph.Edge, node *graph.Node) bool {
+	if stub := goModuleRestubTarget(e, ""); stub != "" && graph.IsResolvableRefEdge(e.Kind) {
+		// The module pass decides these again from the import.
+		graph.StashRestubProvenance(e)
+		e.To, e.CrossRepo, e.ConfidenceLabel = stub, false, ""
+		return true
+	}
+	graph.ParkReplacedTarget(e, unresolvedByName(e, node))
+	return false
+}
+
+// parkLinksIntoCleared parks the links a file took over from its stored rows
+// when their target's repository was cleared after those rows were read.
+func parkLinksIntoCleared(edges []*graph.Edge, view incrementalPriorView, cleared func(repo string) bool) {
+	for _, e := range edges {
+		if e == nil || graph.IsUnresolvedTarget(e.To) {
+			continue
+		}
+		if repo := graph.RepoPrefixOfID(e.To); repo != "" && cleared(repo) {
+			parkOffReplacedRepo(e, view.nodesByID[e.To])
+		}
+	}
+}
+
 // parkFlowFrom moves flow, which starts at the target that link had, to the
 // placeholder that link is parked on. An argument can also end in repo.
 func parkFlowFrom(flow, link *graph.Edge, repo string) graph.EdgeReindex {
+	park := func(e *graph.Edge) {
+		e.From = graph.PlaceholderSource(link)
+		if graph.RepoPrefixOfID(e.To) == repo {
+			graph.ParkReplacedTarget(e, "")
+		}
+	}
 	parked := *flow
 	parked.Meta = maps.Clone(flow.Meta)
-	parked.From = graph.PlaceholderSource(link)
-	if graph.RepoPrefixOfID(flow.To) == repo {
-		graph.ParkReplacedTarget(&parked, "")
-	}
+	park(&parked)
 	return graph.EdgeReindex{
 		Edge: &parked, OldFrom: flow.From, OldTo: flow.To, OldFilePath: flow.FilePath, OldLine: flow.Line,
-		RefreshIdentity: true,
+		RefreshIdentity: true, Restate: park,
 	}
 }
 

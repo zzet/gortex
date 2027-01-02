@@ -52,6 +52,7 @@ type sqliteReindexMutation struct {
 	oldKey             sqliteReindexKey
 	newRow             sqliteReindexRow
 	resolvedConversion bool
+	restate            func(*graph.Edge)
 }
 
 type sqliteResolvedConversionPlan struct {
@@ -299,6 +300,9 @@ func (s *Store) reindexEdgesSetTransactionLocked(ctx context.Context, batch []gr
 // Repository removal uses the contextual simulator and commits with its purge.
 func (s *Store) applySQLiteReindexSetTx(ctx context.Context, tx *sql.Tx, mutations []sqliteReindexMutation, variableLimit *int, receipt *sqliteReindexReceipt, allowFastPath bool) (stats sqliteReindexSetStats, err error) {
 	var sqlTx sqliteReindexTx = tx
+	if mutations, err = restateSQLiteReindexMutations(tx, s.viewGen, mutations, variableLimit); err != nil || len(mutations) == 0 {
+		return stats, err
+	}
 	var conversionPlan sqliteResolvedConversionPlan
 	var resolvedConversionFastPath bool
 	if allowFastPath {
@@ -429,8 +433,9 @@ func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation,
 		}
 		oldKey := sqliteReindexOldKey(reindex)
 		mutations = append(mutations, sqliteReindexMutation{
-			oldKey: oldKey,
-			newRow: newRow,
+			oldKey:  oldKey,
+			newRow:  newRow,
+			restate: reindex.Restate,
 			resolvedConversion: !reindex.RefreshIdentity &&
 				graph.IsUnresolvedTarget(oldKey.toID) != graph.IsUnresolvedTarget(newRow.key.toID),
 		})
@@ -468,6 +473,63 @@ func sqliteReindexNewKey(edge *graph.Edge) sqliteReindexKey {
 		fromID: edge.From, toID: edge.To, kind: string(edge.Kind),
 		filePath: edge.FilePath, line: edge.Line,
 	}
+}
+
+// restateSQLiteReindexMutations builds the mutations with an EdgeReindex.Restate
+// again from the rows stored now, and leaves out the ones that have none.
+func restateSQLiteReindexMutations(tx sqliteReindexTx, viewGen int64, mutations []sqliteReindexMutation, variableLimit *int) ([]sqliteReindexMutation, error) {
+	var keys []sqliteReindexKey
+	for _, mutation := range mutations {
+		if mutation.restate != nil {
+			keys = append(keys, mutation.oldKey)
+		}
+	}
+	if len(keys) == 0 {
+		return mutations, nil
+	}
+	stored, _, err := sqliteReindexRowsTxLimited(tx, viewGen, keys, variableLimit)
+	if err != nil {
+		return nil, err
+	}
+	kept := make([]sqliteReindexMutation, 0, len(mutations))
+	for _, mutation := range mutations {
+		if mutation.restate != nil {
+			row, ok := stored[mutation.oldKey]
+			if !ok {
+				continue
+			}
+			edge := mutation.newRow.receiptEdge
+			if err := row.restore(edge); err != nil {
+				return nil, err
+			}
+			mutation.restate(edge)
+			if mutation.newRow, err = sqliteReindexRowForEdge(edge); err != nil {
+				return nil, err
+			}
+			mutation.resolvedConversion = edge.From == row.key.fromID && edge.FilePath == row.key.filePath && edge.Line == row.key.line &&
+				graph.IsUnresolvedTarget(row.key.toID) != graph.IsUnresolvedTarget(edge.To)
+		}
+		kept = append(kept, mutation)
+	}
+	return kept, nil
+}
+
+// restore gives edge what the row stores.
+func (row sqliteReindexRow) restore(edge *graph.Edge) error {
+	meta, err := decodeMeta(row.meta)
+	if err != nil {
+		return err
+	}
+	*edge = graph.Edge{
+		From: row.key.fromID, To: row.key.toID, Kind: graph.EdgeKind(row.key.kind),
+		FilePath: row.key.filePath, Line: row.key.line,
+		Confidence: row.confidence, ConfidenceLabel: row.confidenceLabel,
+		Origin: row.origin, Tier: row.tier, CrossRepo: row.crossRepo != 0, Meta: meta,
+	}
+	restorePromotedEdgeMeta(edge, promotedEdgeMeta{
+		resolveTerminal: row.resolveTerminal, resolveTerminalReason: row.resolveTerminalReason, semanticSource: row.semanticSource,
+	})
+	return nil
 }
 
 // sqliteReindexKeys materializes the generic simulator's affected identity set.

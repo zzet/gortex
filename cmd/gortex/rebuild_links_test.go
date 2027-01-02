@@ -213,3 +213,68 @@ func rebuildLinks(t *testing.T, mode string) {
 	require.NoError(t, os.WriteFile(cfg, configured, 0o600))
 	report("restarted", cold, start(nil))
 }
+
+// A call that was changed while the daemon was down stays changed when the same
+// startup also rebuilds the library it calls.
+func TestStartupReadsAChangedCallWhileTheLibraryIsRebuilt(t *testing.T) {
+	for _, order := range [][]string{{"lib", "app"}, {"app", "lib"}} {
+		t.Run(strings.Join(order, " then "), func(t *testing.T) {
+			dir := t.TempDir()
+			write := func(rel, body string, at time.Time) {
+				p := filepath.Join(dir, rel)
+				require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+				require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+				require.NoError(t, os.Chtimes(p, at, at))
+			}
+			at := time.Now()
+			for rel, body := range rebuildLinkFiles {
+				write(rel, body, at)
+			}
+			const caller = "package use\n\nimport \"example.com/lib/store\"\n\nfunc Open() *store.Store { return store.New() }\n\nfunc Both() (int, int) { return store.Helper(), store.Helper() }\n"
+			write("app/use/open.go", caller, at)
+			const keep = "package store\n\nfunc Keep(s *Store) *Store { return s }\n"
+			write("lib/store/keep.go", keep, at)
+			cfg := "repos:\n"
+			for _, repo := range order {
+				cfg += fmt.Sprintf("  - {path: %s, name: %s, workspace: w}\n", filepath.Join(dir, repo), repo)
+			}
+			write("config.yaml", cfg, at)
+			start := func(name string) (links []string) {
+				store, err := store_sqlite.Open(filepath.Join(dir, name))
+				require.NoError(t, err)
+				defer store.Close()
+				cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
+				require.NoError(t, err)
+				reg := parser.NewRegistry()
+				languages.RegisterAll(reg)
+				idx := indexer.New(store, reg, config.Default().Index, zap.NewNop())
+				mi := indexer.NewMultiIndexer(store, reg, idx.Search(), cm, zap.NewNop())
+				watcher, _ := warmupDaemonState(&daemonState{graph: store, indexer: idx, multiIndexer: mi, configManager: cm}, zap.NewNop(), func() {})
+				if watcher != nil {
+					defer func() { _ = watcher.Stop() }()
+				}
+				for _, e := range store.AllEdges() {
+					if (e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeValueFlow) && (e.From == "app/use/open.go::Open" || e.To == "app/use/open.go::Open" || e.From == "app/use/open.go::Both") {
+						links = append(links, fmt.Sprintf("%s -%s-> %s :%d", e.From, e.Kind, e.To, e.Line))
+					}
+				}
+				sort.Strings(links)
+				return links
+			}
+			assert.Contains(t, start("store.db"), "app/use/open.go::Open -calls-> lib/store/store.go::New :5")
+
+			later := at.Add(time.Minute)
+			for rel, body := range rebuildLinkFiles {
+				if strings.HasPrefix(rel, "lib/") {
+					write(rel, body, later)
+				}
+			}
+			write("lib/store/keep.go", keep, later)
+			write("app/use/open.go", strings.Replace(caller, "store.New()", "store.Keep(nil)", 1), later)
+			got := start("store.db")
+			assert.Equal(t, start("new.db"), got)
+			assert.Contains(t, got, "app/use/open.go::Open -calls-> lib/store/keep.go::Keep :5")
+			assert.Equal(t, got, start("store.db"), "restarted")
+		})
+	}
+}

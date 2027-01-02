@@ -287,6 +287,12 @@ type storeCore struct {
 	// without blocking unrelated steady-state mutations.
 	resolveMu sync.Mutex
 
+	// repoRetirements counts the repositories cleared for a replacement.
+	// repoRetiredAt has the count after each one's last clearing, or
+	// repoRetiring while it runs. Both are written under writeMu.
+	repoRetirements atomic.Uint64
+	repoRetiredAt   map[retiredRepo]uint64
+
 	edgeIdentityRevs atomic.Int64
 	// edgeIdentityRevsByView is edgeIdentityRevs per view generation
 	// (generation id → *atomic.Int64; EdgeIdentityRevisions).

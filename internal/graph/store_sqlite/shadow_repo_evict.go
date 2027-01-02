@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +29,53 @@ func SetShadowEvictBatchRowsForTest(rows int) (restore func()) {
 	return func() { shadowEvictBatchRows = prior }
 }
 
+type retiredRepo struct {
+	viewGen int64
+	repo    string
+}
+
+const repoRetiring = math.MaxUint64
+
+// RepoRetirements is the number of repositories cleared so far for a
+// replacement. Read it before the edges a FileReplacement is built from.
+func (s *Store) RepoRetirements() uint64 { return s.repoRetirements.Load() }
+
+// beginRepoRetirement takes writeMu, so that a file replacement either commits
+// before the repository's incoming links are read or learns that they are gone.
+// end says whether rows left: a clearing that was refused before that never
+// happened for the replacements after it.
+func (s *Store) beginRepoRetirement(ctx context.Context, repo string) (end func(retired bool), err error) {
+	key := retiredRepo{s.viewGen, repo}
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return nil, err
+	}
+	defer s.writeMu.Unlock()
+	if s.repoRetiredAt == nil {
+		s.repoRetiredAt = make(map[retiredRepo]uint64)
+	}
+	last := s.repoRetiredAt[key]
+	s.repoRetiredAt[key] = repoRetiring
+	return func(retired bool) {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		if retired {
+			last = s.repoRetirements.Add(1)
+		}
+		s.repoRetiredAt[key] = last
+	}, nil
+}
+
+// repoRetiredSinceLocked returns nil when no repository was cleared after the
+// given count.
+func (s *Store) repoRetiredSinceLocked(count uint64) func(repo string) bool {
+	for _, at := range s.repoRetiredAt {
+		if at > count {
+			return func(repo string) bool { return s.repoRetiredAt[retiredRepo{s.viewGen, repo}] > count }
+		}
+	}
+	return nil
+}
+
 // EvictRepoForShadowReplacement retires mutable base or private building
 // payload rows before a successfully parsed shadow is drained. The caller must own the repository's
 // replacement lane and source/output receipt until the replacement completes.
@@ -35,7 +83,11 @@ func SetShadowEvictBatchRowsForTest(rows int) (restore func()) {
 // returns the counts already committed and the caller must abandon publication.
 // Positive handles require explicit managed admission: each transaction verifies
 // the payload remains unsealed and its catalog reservation is still building.
-func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string) (nodesRemoved, edgesRemoved int, retErr error) {
+//
+// park, when set, runs before the first row leaves, with the resolver locked out.
+// It keeps the links of other repositories into this one; a link the resolver
+// bound after it would leave with the rows.
+func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string, park func() error) (nodesRemoved, edgesRemoved int, retErr error) {
 	if !s.SupportsShadowReplacementRetirement() {
 		return 0, 0, fmt.Errorf("shadow replacement requires a mutable base or managed building payload")
 	}
@@ -60,6 +112,16 @@ func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string) 
 	defer mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
+	}
+	endRetirement, err := s.beginRepoRetirement(ctx, repo)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { endRetirement(retErr == nil || nodesRemoved+edgesRemoved > 0) }()
+	if park != nil {
+		if err := park(); err != nil {
+			return 0, 0, err
+		}
 	}
 
 	var ids []string

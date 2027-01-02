@@ -168,6 +168,8 @@ type incrementalPriorView struct {
 	inByNode               map[string][]*graph.Edge
 	outByNode              map[string][]*graph.Edge
 	partialParentOutByNode map[string][]*graph.Edge
+	// retirements is the store's RepoRetirements before the edges were read.
+	retirements uint64
 }
 
 // reindexIncrementalFilesBatched owns the bounded multi-file engine. Normal
@@ -1012,6 +1014,9 @@ func loadIncrementalPriorView(g graph.Store, stages []*incrementalBatchStage) in
 	view := incrementalPriorView{
 		nodesByFile: make(map[string][]*graph.Node, len(stages)),
 		nodesByID:   make(map[string]*graph.Node),
+	}
+	if store, ok := g.(*store_sqlite.Store); ok {
+		view.retirements = store.RepoRetirements()
 	}
 	var ids []string
 	var partialOwners map[string]struct{}
@@ -1964,9 +1969,12 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	// the ones whose SOURCE survives, so an edge the restub frontier left
 	// alone has to be re-stated here or it is lost. See
 	// restubIncomingRefsFromView.
+	edges = append(edges, carried...)
 	if err := idx.replaceFileIdentities(store_sqlite.FileReplacement{
 		Paths: paths, NodeIDs: legacyIDs, LegacyPaths: legacyPaths,
-		Nodes: nodes, Edges: append(edges, carried...), Moves: moves, Keep: keptCarriedEdges(carried, view, nodes),
+		Nodes: nodes, Edges: edges, Moves: moves, Keep: keptCarriedEdges(carried, view, nodes),
+		Retirements: view.retirements,
+		Retired:     func(cleared func(string) bool) { parkLinksIntoCleared(edges, view, cleared) },
 	}, evictBatch, markerBatch); err != nil {
 		idx.bindingWriteErr = err
 		return
