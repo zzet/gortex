@@ -13,7 +13,8 @@ import (
 )
 
 // pluginCLIEnv names the Claude Code binary TestPluginOnClaudeCode drives. The
-// skill-drift workflow points it at the oldest version the plugin supports.
+// skill-drift workflow points it at the version in tools/claude-cli-min. To check
+// the oldest version the plugin supports, point it at a 2.1.139 binary.
 const pluginCLIEnv = "GORTEX_TEST_CLAUDE_CLI"
 
 // TestPluginOnClaudeCode installs and updates the generated plugin with a real

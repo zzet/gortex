@@ -11,8 +11,8 @@ name: Skill drift
 #      registration.
 #   3. `make claude-plugin-check` generates the Claude Code plugin
 #      marketplace and validates it with `claude plugin validate --strict`.
-#   4. TestPluginOnClaudeCode installs and updates the plugin on the oldest
-#      Claude Code version it supports, and starts a session.
+#   4. TestPluginOnClaudeCode installs and updates the plugin on an older
+#      Claude Code version, and starts a session.
 #
 # All build the pure-Go CLI (no -tags llama), so the gate runs on a
 # stock runner. When a check fails on an intended change, regenerate and
@@ -105,9 +105,10 @@ jobs:
       # The validator above is the newest CLI, so it accepts manifest keys that
       # older versions refuse. An update to such a manifest reports success and
       # then stops the installed plugin from loading. tools/claude-cli-min pins
-      # the oldest version the plugin's README names; change them together.
+      # the oldest version without a published security advisory. That is newer
+      # than the 2.1.139 the plugin supports, which this step does not run.
       # The test needs no sign-in and calls no model.
-      - name: Claude Code plugin installs and updates on the oldest supported version
+      - name: Claude Code plugin installs and updates on an older version
         run: |
           npm ci --prefix tools/claude-cli-min --no-audit --no-fund
           GORTEX_TEST_CLAUDE_CLI="$GITHUB_WORKSPACE/tools/claude-cli-min/node_modules/.bin/claude" \
