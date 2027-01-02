@@ -1,16 +1,18 @@
 package hooks
 
 import (
+	"cmp"
+	"encoding/json"
+	"fmt"
 	"strings"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/profiles"
 	"github.com/zzet/gortex/internal/toolref"
 )
 
-// enrichTask produces a condensed graph-orientation briefing for a Task
-// (subagent) spawn. Claude Code's `Task` tool receives PreToolUse
-// additionalContext before the subagent begins, so this is the hook point
-// for "subagent start".
+// enrichTask produces a condensed graph-orientation briefing for a subagent
+// spawn.
 //
 // The briefing combines:
 //   - repo orientation (graph_stats)
@@ -21,17 +23,9 @@ import (
 // meaningful task text to derive context from. The hook must degrade silently
 // and never block subagent spawning.
 func enrichTask(toolInput map[string]any, port int) enrichResult {
-	description, _ := toolInput["description"].(string)
-	prompt, _ := toolInput["prompt"].(string)
-
-	task := strings.TrimSpace(description + "\n" + prompt)
+	task := subagentTask(toolInput)
 	if task == "" {
 		return enrichResult{}
-	}
-	// Cap the task text we send to the bridge — full prompts can be huge.
-	const maxTaskLen = 2000
-	if len(task) > maxTaskLen {
-		task = task[:maxTaskLen]
 	}
 
 	stats := callServerTool(port, "graph_stats", nil)
@@ -75,6 +69,14 @@ func enrichTask(toolInput map[string]any, port int) enrichResult {
 	return enrichResult{context: sb.String()}
 }
 
+func subagentTask(toolInput map[string]any) string {
+	description, _ := toolInput["description"].(string)
+	prompt, _ := toolInput["prompt"].(string)
+	const maxTaskLen = 2000
+	task := strings.TrimSpace(description + "\n" + prompt)
+	return task[:min(len(task), maxTaskLen)]
+}
+
 // gortexToolGuidance is the condensed tool-swap reference injected into every
 // subagent briefing. Kept short (~14 lines) so the token overhead per Task
 // spawn stays small; the full table lives in CLAUDE.md for parent-agent use.
@@ -99,5 +101,25 @@ func renderTaskContext(port int, task string) string {
 	if raw == "" {
 		return ""
 	}
-	return inertLines(raw, 12)
+	var pack struct {
+		Symbols []struct {
+			ID        string `json:"id"`
+			Kind      string `json:"kind"`
+			Signature string `json:"signature"`
+			Line      int    `json:"start_line"`
+		} `json:"relevant_symbols"`
+	}
+	if json.Unmarshal([]byte(raw), &pack) != nil {
+		return inertLines(raw, 12)
+	}
+	var lines strings.Builder
+	for _, symbol := range pack.Symbols {
+		if symbol.Kind != string(graph.KindParam) {
+			fmt.Fprintf(&lines, "- %s (line %d): %s\n", symbol.ID, symbol.Line, cmp.Or(symbol.Signature, symbol.Kind))
+		}
+	}
+	if lines.Len() == 0 {
+		return ""
+	}
+	return inertLines(lines.String(), 12)
 }

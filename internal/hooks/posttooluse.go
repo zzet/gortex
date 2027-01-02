@@ -72,6 +72,10 @@ func runPostToolUseWithOrigin(data []byte, fromBash bool) {
 	if input.HookEventName != "PostToolUse" {
 		return
 	}
+	if isClaudeSubagentTool(input.ToolName) {
+		recordSubagentLaunch(input)
+		return
+	}
 	// The matcher sends every native edit here. One that postEdit cannot
 	// speak to costs no daemon probe and no telemetry record.
 	if nativeEditOutsideGo(input) {

@@ -36,7 +36,10 @@ const (
 		pluginMCPToolPrefix + "batch_edit|" +
 		// Native edits are watched in every mode too: the hook names the calls
 		// an edit broke, which is a finding rather than graph enrichment.
-		"Edit|Write|MultiEdit"
+		"Edit|Write|MultiEdit|" +
+		// The response to a subagent launch names the subagent, which tells
+		// SubagentStart whose briefing to hand over.
+		"Agent|Task"
 )
 
 func desiredPostToolUseMatcher(mode string) string {

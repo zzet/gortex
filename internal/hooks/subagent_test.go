@@ -2,8 +2,11 @@ package hooks
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/profiles"
 )
@@ -126,40 +129,226 @@ func TestEnrichTask_OnlyStats_StillBriefs(t *testing.T) {
 	}
 }
 
-func TestPreToolUse_RoutesTask(t *testing.T) {
-	srv := newFakeServer(map[string]string{
-		"graph_stats":   `{"total_nodes":1,"total_edges":0,"by_language":{"go":1}}`,
-		"smart_context": "function foo internal/foo.go:1",
-	})
-	defer srv.Close()
-	port := portFromURL(t, srv.URL)
+func TestSubagentGetsItsTaskContext(t *testing.T) {
+	for _, tool := range []string{"Task", "Agent"} {
+		t.Run(tool, func(t *testing.T) {
+			session := newSubagentSession(t, tool)
+			if out := session.request("call-1", "auth"); out != "" {
+				t.Errorf("the spawning session got hook output: %s", out)
+			}
+			session.launch("call-1", "agent-1")
 
-	payload := map[string]any{
-		"hook_event_name": "PreToolUse",
-		"tool_name":       "Task",
-		"tool_input": map[string]any{
-			"description": "Refactor auth",
-			"prompt":      "Rename SessionStore to AuthStore across the codebase",
+			if got := session.start("agent-1"); !strings.Contains(got, "symbols for auth") {
+				t.Errorf("the subagent got no task context: %q", got)
+			}
+			if got := session.start("agent-1"); got != "" {
+				t.Errorf("the subagent got its briefing twice: %s", got)
+			}
+		})
+	}
+}
+
+func TestDeniedLaunchLeavesNoBriefingForALaterSubagent(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	session.request("denied", "auth")
+	session.request("allowed", "billing")
+	session.launch("allowed", "agent-1")
+
+	got := session.start("agent-1")
+	if !strings.Contains(got, "symbols for billing") || strings.Contains(got, "auth") {
+		t.Errorf("want only the briefing for billing, got: %q", got)
+	}
+	if got := session.start("agent-2"); got != "" {
+		t.Errorf("an unidentified subagent got the denied briefing: %s", got)
+	}
+}
+
+func TestParallelSubagentsGetOnlyTheirOwnBriefing(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	session.request("call-1", "auth")
+	session.request("call-2", "billing")
+	session.launch("call-2", "agent-2")
+	session.launch("call-1", "agent-1")
+
+	first, second := session.start("agent-1"), session.start("agent-2")
+	if !strings.Contains(first, "symbols for auth") || strings.Contains(first, "billing") {
+		t.Errorf("agent-1: want only auth, got: %q", first)
+	}
+	if !strings.Contains(second, "symbols for billing") || strings.Contains(second, "auth") {
+		t.Errorf("agent-2: want only billing, got: %q", second)
+	}
+}
+
+func TestSubagentStartWaitsForItsLaunch(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	setSubagentLaunchWait(t, 10*time.Second)
+	session.request("call-1", "auth")
+	launched := make(chan struct{})
+	go func() {
+		defer close(launched)
+		time.Sleep(50 * time.Millisecond)
+		session.launch("call-1", "agent-1")
+	}()
+
+	got := session.start("agent-1")
+	<-launched
+	if !strings.Contains(got, "symbols for auth") {
+		t.Errorf("the subagent got no task context: %q", got)
+	}
+}
+
+func TestForegroundSubagentGetsNoBriefing(t *testing.T) {
+	for name, makeForeground := range map[string]func(*testing.T, *subagentSession){
+		"run_in_background is false": func(_ *testing.T, session *subagentSession) {
+			session.toolInput["run_in_background"] = false
 		},
-	}
-	data, _ := json.Marshal(payload)
+		"background tasks are disabled": func(t *testing.T, _ *subagentSession) {
+			t.Setenv("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := newSubagentSession(t, "Agent")
+			makeForeground(t, session)
+			session.reply = func(task string) string {
+				t.Errorf("looked up %q for a briefing that can't be delivered", task)
+				return task
+			}
+			session.request("call-1", "auth")
 
-	out := captureStdout(t, func() { runPreToolUse(data, port, ModeDeny) })
+			if got := session.start("agent-1"); got != "" {
+				t.Errorf("want no output, got: %s", got)
+			}
+		})
+	}
+}
+
+func TestForegroundLaunchWithoutTheFlagDelaysNoSubagent(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	startPromptly := func(agentID string) {
+		t.Helper()
+		began := time.Now()
+		if got := session.start(agentID); got != "" {
+			t.Errorf("%s: want no briefing, got: %s", agentID, got)
+		}
+		if took := time.Since(began); took >= time.Second {
+			t.Errorf("%s was held up for %v", agentID, took)
+		}
+	}
+
+	session.request("foreground", "auth")
+	startPromptly("agent-1")
+	session.finish("foreground", "agent-1")
+
+	setSubagentLaunchWait(t, 2*time.Second)
+	startPromptly("agent-2")
+
+	session.request("background", "billing")
+	session.launch("background", "agent-3")
+	if got := session.start("agent-3"); !strings.Contains(got, "symbols for billing") || strings.Contains(got, "auth") {
+		t.Errorf("agent-3: want only billing, got: %q", got)
+	}
+}
+
+func TestSubagentBriefingNamesSymbolsFromLongOneLineJSON(t *testing.T) {
+	session := newSubagentSession(t, "Agent")
+	session.reply = func(string) string {
+		return `{"blast_radius":{"warning":"` + strings.Repeat("x", 400) + `"},"relevant_symbols":[` +
+			`{"id":"src/dates.ts::formatDate","kind":"function","signature":"function formatDate(date: Date): string","start_line":5},` +
+			`{"id":"src/dates.ts::formatDate#param:date@0","kind":"param","start_line":5},` +
+			`{"id":"src/dates.ts::DateFormat","kind":"type","start_line":9}]}`
+	}
+	session.request("call-1", "dates")
+	session.launch("call-1", "agent-1")
+
+	got := session.start("agent-1")
+	want := "\n\n- src/dates.ts::formatDate (line 5): function formatDate(date: Date): string\n- src/dates.ts::DateFormat (line 9): type\n"
+	if !strings.HasSuffix(got, want) {
+		t.Errorf("want the briefing to end with:%s\ngot:\n%s", want, got)
+	}
+}
+
+type subagentSession struct {
+	t         *testing.T
+	tool      string
+	cwd       string
+	port      int
+	toolInput map[string]any
+	reply     func(task string) string
+}
+
+func setSubagentLaunchWait(t *testing.T, wait time.Duration) {
+	previous := subagentLaunchWait
+	subagentLaunchWait = wait
+	t.Cleanup(func() { subagentLaunchWait = previous })
+}
+
+func newSubagentSession(t *testing.T, tool string) *subagentSession {
+	t.Helper()
+	t.Setenv(hookSessionDirEnvVar, t.TempDir())
+	t.Setenv("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "")
+	session := &subagentSession{
+		t: t, tool: tool, cwd: t.TempDir(),
+		toolInput: map[string]any{"subagent_type": "Explore"},
+		reply:     func(task string) string { return "symbols for " + task },
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		text := `{"total_nodes":1}`
+		if strings.HasSuffix(r.URL.Path, "/smart_context") {
+			var body struct {
+				Arguments struct {
+					Task string `json:"task"`
+				} `json:"arguments"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			text = session.reply(body.Arguments.Task)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"content": []map[string]any{{"type": "text", "text": text}}})
+	}))
+	t.Cleanup(srv.Close)
+	session.port = portFromURL(t, srv.URL)
+	return session
+}
+
+func (s *subagentSession) payload(event string, fields map[string]any) []byte {
+	fields["hook_event_name"], fields["session_id"], fields["prompt_id"], fields["cwd"] = event, "session", "prompt", s.cwd
+	return mustJSON(s.t, fields)
+}
+
+func (s *subagentSession) request(callID, task string) string {
+	s.toolInput["description"] = task
+	data := s.payload("PreToolUse", map[string]any{
+		"tool_name": s.tool, "tool_use_id": callID, "tool_input": s.toolInput, "permission_mode": "auto",
+	})
+	return captureStdout(s.t, func() { runPreToolUse(data, s.port, ModeDeny) })
+}
+
+func (s *subagentSession) launch(callID, agentID string) {
+	s.respond(callID, agentID, "async_launched")
+}
+
+func (s *subagentSession) finish(callID, agentID string) {
+	s.respond(callID, agentID, "completed")
+}
+
+func (s *subagentSession) respond(callID, agentID, status string) {
+	runPostToolUse(s.payload("PostToolUse", map[string]any{
+		"tool_name": s.tool, "tool_use_id": callID,
+		"tool_response": map[string]any{"status": status, "agentId": agentID},
+	}))
+}
+
+func (s *subagentSession) start(agentID string) string {
+	data := s.payload("SubagentStart", map[string]any{"agent_id": agentID, "agent_type": "Explore"})
+	out := captureStdout(s.t, func() { runSubagentStart(data) })
 	if out == "" {
-		t.Fatal("expected hook output for Task")
+		return ""
 	}
-
 	var parsed HookOutput
-	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
-		t.Fatalf("output is not valid HookOutput JSON: %v\n%s", err, out)
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil || parsed.HookSpecificOutput == nil {
+		s.t.Fatalf("invalid hook output (%v): %s", err, out)
 	}
-	if parsed.HookSpecificOutput == nil {
-		t.Fatal("hookSpecificOutput missing")
+	if parsed.HookSpecificOutput.HookEventName != "SubagentStart" || parsed.HookSpecificOutput.PermissionDecision != "" {
+		s.t.Errorf("unexpected hook output: %s", out)
 	}
-	if parsed.HookSpecificOutput.PermissionDecision == "deny" {
-		t.Error("Task must never be denied")
-	}
-	if !strings.Contains(parsed.HookSpecificOutput.AdditionalContext, "Subagent briefing") {
-		t.Errorf("missing subagent briefing header:\n%s", parsed.HookSpecificOutput.AdditionalContext)
-	}
+	return parsed.HookSpecificOutput.AdditionalContext
 }

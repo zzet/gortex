@@ -67,6 +67,10 @@ type sessionState struct {
 	// stopped accepting new entries, so a briefing can admit that some of
 	// this session's own edits may be missing from the attributed set.
 	WrittenPathsTruncated bool `json:"written_paths_truncated,omitempty"`
+
+	SubagentBriefings map[toolCallID]subagentBriefing `json:"subagent_briefings,omitempty"`
+	SubagentLaunches  map[subagentID]toolCallID       `json:"subagent_launches,omitempty"`
+
 	// UpdatedUnixNano stamps the last write so the janitor can age the
 	// file out even on filesystems with coarse mtimes.
 	UpdatedUnixNano int64 `json:"updated_unix_nano,omitempty"`

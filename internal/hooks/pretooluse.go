@@ -232,6 +232,13 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 		return
 	}
 
+	if host == preToolUseClaude && isClaudeSubagentTool(input.ToolName) {
+		if hookCallTargetsTrackedRepo(input.ToolName, input.ToolInput, input.CWD) {
+			queueSubagentBriefing(input, gortexPort)
+		}
+		return
+	}
+
 	result := mode.evaluateToolCall(input, isGortexMCP, gortexPort)
 
 	if result.context == "" && !result.deny {

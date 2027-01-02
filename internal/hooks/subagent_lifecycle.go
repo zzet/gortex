@@ -8,7 +8,14 @@ import "time"
 func runSubagentStart(data []byte) {
 	started := time.Now()
 	_ = beginLocalizationSubagentFromHook(data)
-	logHookEffectivenessUnknown("SubagentStart", false, 0, time.Since(started))
+	briefing := takeSubagentBriefing(data)
+	if briefing != "" {
+		emitPreToolUse(HookOutput{HookSpecificOutput: &HookSpecificOutput{
+			HookEventName:     "SubagentStart",
+			AdditionalContext: briefing,
+		}})
+	}
+	logHookEffectivenessUnknown("SubagentStart", briefing != "", 0, time.Since(started))
 }
 
 // runSubagentStop removes the exact agent namespace. A delayed PostToolUse may
