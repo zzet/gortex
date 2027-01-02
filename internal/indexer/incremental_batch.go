@@ -2351,13 +2351,13 @@ func restubFrontierForStage(
 	return restubFrontier{survivingIDs: survivingIDs, changedNames: changedNames}
 }
 
-// parkMarkdownPathLinks moves Markdown path links into a removed file to the external stub a whole index gives a missing target.
-func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[string]struct{}, moves []graph.EdgeReindex) []graph.EdgeReindex {
+// parkRelativeFileLinks moves relative path links into a removed file to the external stub a whole index gives a missing target.
+func parkRelativeFileLinks(edges []*graph.Edge, fileID string, evicted map[string]struct{}, moves []graph.EdgeReindex) []graph.EdgeReindex {
 	for _, e := range edges {
 		if e == nil || e.To != fileID {
 			continue
 		}
-		target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string)
+		target := graph.RelativeFileLinkTarget(e.Meta)
 		if _, gone := evicted[e.From]; gone || target == "" {
 			continue
 		}
@@ -2891,7 +2891,7 @@ func planIncomingRestub(
 						}
 					}
 				} else {
-					reindexes = parkMarkdownPathLinks(view.inByNode[node.ID], node.ID, evicted, reindexes)
+					reindexes = parkRelativeFileLinks(view.inByNode[node.ID], node.ID, evicted, reindexes)
 				}
 				continue
 			}

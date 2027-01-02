@@ -68,6 +68,71 @@ func (idx *Indexer) cargoExampleImporters(before map[string]*graph.Node) []strin
 	return idx.forceImporterReads(importers)
 }
 
+// rubyRelativeAddedFiles indexes the exact target spellings emitted by Ruby's
+// require_relative extractor, not names that a generic import might mean.
+type rubyRelativeAddedFilesIndex struct {
+	paths map[string]struct{}
+	bases map[string]struct{}
+}
+
+func rubyRelativeAddedFiles(added []string) rubyRelativeAddedFilesIndex {
+	var result rubyRelativeAddedFilesIndex
+	for _, file := range added {
+		switch path.Ext(file) {
+		case ".rb", ".so", ".o", ".dll", ".bundle":
+			if result.paths == nil {
+				result.paths, result.bases = map[string]struct{}{}, map[string]struct{}{}
+			}
+			result.paths[file] = struct{}{}
+			result.bases[path.Base(file)] = struct{}{}
+		}
+	}
+	return result
+}
+
+func (n rubyRelativeAddedFilesIndex) canMean(target string) bool {
+	if len(n.bases) == 0 {
+		return false
+	}
+	_, ok := n.bases[path.Base(strings.TrimPrefix(target, "external::"))]
+	return ok
+}
+
+// matchesRequire reports whether an ordinary Ruby require's load-path
+// spelling can name one of the added files: any suffix at a directory
+// boundary of a Ruby file's graph path matches, as Ruby resolves a require
+// against each load-path root.
+func (n rubyRelativeAddedFilesIndex) matchesRequire(requirePath string) bool {
+	if len(n.paths) == 0 || requirePath == "" || strings.HasPrefix(requirePath, "/") ||
+		strings.Contains(requirePath, "\\") {
+		return false
+	}
+	for _, part := range strings.Split(requirePath, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	for file := range n.paths {
+		if file == requirePath || strings.HasSuffix(file, "/"+requirePath) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n rubyRelativeAddedFilesIndex) matches(repoPrefix, importer, link string) bool {
+	rel, own := builderRelPath(repoPrefix, importer)
+	if !own || strings.HasPrefix(link, "/") {
+		return false
+	}
+	joined := closureJoinRelative(path.Dir(rel), link)
+	if joined == "" {
+		return false
+	}
+	_, ok := n.paths[builderGraphPath(repoPrefix, joined)]
+	return ok
+}
+
 // importersOfAddedFiles returns the absolute paths of the files with an import that led nowhere
 // and that means a file which the batch has added by now, and has them read again whatever their
 // fingerprints say. The files that the batch has read already are left out: their imports are
@@ -91,18 +156,70 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 		return nil
 	}
 	root := idx.addedGoRootPackage(added)
+	exact := rubyRelativeAddedFiles(added)
 	var targets []string
 	for _, target := range graph.ExternalImportTargets(idx.graph) {
 		specifier := externalSpecifier(target)
-		if len(names.names) != 0 && names.canMean(specifier) || len(rustModules) != 0 && rustSpecifierMeansModule(rustModules, specifier) || root.canMean(specifier) {
+		if exact.canMean(target) || len(names.names) != 0 && names.canMean(specifier) || len(rustModules) != 0 && rustSpecifierMeansModule(rustModules, specifier) || root.canMean(specifier) {
 			targets = append(targets, target)
 		}
 	}
 	imports := idx.pythonImports(names) // the files with an import, by what it names
+	importers := map[string]struct{}{}
 	for target, edges := range idx.graph.GetInEdgesByNodeIDs(targets) {
 		for _, e := range edges {
-			if e != nil && (e.Kind == graph.EdgeImports || e.Kind == graph.EdgeReExports) {
-				imports[externalSpecifier(target)] = append(imports[externalSpecifier(target)], e.FilePath)
+			if e == nil || (e.Kind != graph.EdgeImports && e.Kind != graph.EdgeReExports) {
+				continue
+			}
+			if link, _ := e.Meta[graph.RelativeFileLinkMeta].(string); link != "" {
+				// An exact file link is neither a dotted module nor a guess by basename.
+				if exact.matches(idx.repoPrefix, e.FilePath, link) {
+					rel, _ := builderRelPath(idx.repoPrefix, e.FilePath)
+					abs := filepath.Join(idx.rootPath, filepath.FromSlash(rel))
+					if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+						importers[abs] = struct{}{}
+					}
+				}
+				continue
+			}
+			if requirePath, _ := e.Meta[graph.RubyRequirePathMeta].(string); requirePath != "" {
+				// A literal Ruby require naming one of the added files is exact
+				// evidence too, and must not be capped as a basename guess.
+				if exact.matchesRequire(requirePath) {
+					rel, _ := builderRelPath(idx.repoPrefix, e.FilePath)
+					abs := filepath.Join(idx.rootPath, filepath.FromSlash(rel))
+					if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+						importers[abs] = struct{}{}
+					}
+				}
+				continue
+			}
+			imports[externalSpecifier(target)] = append(imports[externalSpecifier(target)], e.FilePath)
+		}
+	}
+	if len(exact.paths) > 0 {
+		// An ordinary Ruby require can already point at a project file that
+		// is not one of the added files (for example, a fixture the fallback
+		// resolver picked after the required file disappeared). Scan the
+		// repository's import edges by their literal load-path specifier,
+		// not only incoming edges of external targets, so such callers are
+		// read again when the required file returns.
+		for _, row := range graph.ReadRepoEdgesByKinds(idx.graph, []string{idx.repoPrefix}, []graph.EdgeKind{graph.EdgeImports}) {
+			e := row.Edge
+			if e == nil {
+				continue
+			}
+			requirePath, _ := e.Meta[graph.RubyRequirePathMeta].(string)
+			if requirePath == "" || !exact.matchesRequire(requirePath) {
+				continue
+			}
+			rel, own := builderRelPath(idx.repoPrefix, e.FilePath)
+			if !own {
+				continue
+			}
+			abs := filepath.Join(idx.rootPath, filepath.FromSlash(rel))
+			if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+				importers[abs] = struct{}{}
 			}
 		}
 	}
@@ -127,7 +244,7 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			}
 		}
 	}
-	importers, guessed := map[string]struct{}{}, map[string]int{}
+	guessed := map[string]int{}
 	for _, name := range slices.SortedFunc(maps.Keys(found), func(a, b string) int {
 		return cmp.Or(len(found[a])-len(found[b]), strings.Compare(a, b))
 	}) {

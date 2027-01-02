@@ -347,6 +347,21 @@ var validNodeKinds = map[NodeKind]bool{
 // MarkdownPathLinkMeta holds the target of a Markdown link that is relative to the linking file.
 const MarkdownPathLinkMeta = "markdown_path_link"
 
+// RelativeFileLinkMeta holds the exact file path relative to the importing file.
+const RelativeFileLinkMeta = "relative_file_link"
+
+// RubyRequirePathMeta retains a literal ordinary require load-path specifier.
+const RubyRequirePathMeta = "ruby_require_path"
+
+// RelativeFileLinkTarget returns an exact relative file path, including legacy Markdown links.
+func RelativeFileLinkTarget(meta map[string]any) string {
+	if path, _ := meta[RelativeFileLinkMeta].(string); path != "" {
+		return path
+	}
+	path, _ := meta[MarkdownPathLinkMeta].(string)
+	return path
+}
+
 // Persisted JS/TS binding evidence shared by extraction, resolution and restubbing.
 const (
 	DefaultExportMeta          = "default_export"
