@@ -551,6 +551,7 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.priorJSForwarders = from.priorJSForwarders
 	b.priorParentBindings = from.priorParentBindings
 	b.priorCSharpPartials = append(b.priorCSharpPartials, from.priorCSharpPartials...)
+	b.removedMethods = appendUniqueSorted(b.removedMethods, from.removedMethods...)
 	if len(from.rebindPartialNames) != 0 {
 		b.rebindPartialNames = appendUniqueSorted(b.rebindPartialNames, from.rebindPartialNames...)
 	}

@@ -362,6 +362,14 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	idx.rebindParkedCalls(parked, markerBatch)
 	deletion.end()
 	deleteTiming.complete(nil)
+	if markerBatch != nil && !markerBatch.deferResolverCatchup {
+		defer func() {
+			// A batch with files to read again has used these up already.
+			if idx.batchRefusal() == nil {
+				idx.persistRefFactsForFiles(idx.reboundFactFiles(idx.relinkTakenCalls(markerBatch)))
+			}
+		}()
+	}
 	if (markerBatch == nil || !markerBatch.deferResolverCatchup) && len(deletedRenamedCallers) > 0 {
 		defer func() {
 			if idx.batchRefusal() != nil || idx.resolver == nil {
@@ -1212,6 +1220,7 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	for _, stage := range stages {
 		stage.addedDeclarations = added.addFile(stage.graphPath, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result))
+		markerBatch.noteRemovedMethods(stage.priorNodes, extractionNodes(stage.result))
 		stagedFiles = append(stagedFiles, stage.graphPath)
 	}
 	markerBatch.reopenAddedNames(stagedFiles, added.owners)
@@ -2072,6 +2081,12 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			markerBatch.recordResolveStats(nameStats)
 			rebound = appendUniqueSorted(rebound, idx.reboundFactFiles(nameStats)...)
 			if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
+				markerBatch.recordCatchupErr(resolver.ErrReindexWriteRefused)
+			}
+		}
+		if taken := idx.relinkTakenCalls(markerBatch); taken != nil {
+			rebound = appendUniqueSorted(rebound, idx.reboundFactFiles(taken)...)
+			if taken.WriteRefused || len(taken.DroppedFiles) > 0 {
 				markerBatch.recordCatchupErr(resolver.ErrReindexWriteRefused)
 			}
 		}
@@ -4254,6 +4269,7 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 			stage := &incrementalBatchStage{graphPath: graphPath, priorNodes: priorNodes}
 			stages = append(stages, stage)
 			markerBatch.noteDeletedNames(graphPath, priorNodes)
+			markerBatch.noteRemovedMethods(priorNodes, nil)
 			priorDerived := storedDerivedFingerprints(priorNodes)
 			deletedPlan := derivedPlanForDelta(
 				priorDerived, derivedFingerprints{}, true, graphPath, priorNodes, nil,

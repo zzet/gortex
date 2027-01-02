@@ -9,6 +9,10 @@ import (
 // a note of the passes over the graph and nothing that a reader of the edge is told.
 const FormerTargetMeta = "former_target"
 
+// TakenFromMeta is the key of the method that a call was linked to until a save
+// added another one of the name, which the call may mean instead.
+const TakenFromMeta = "taken_from"
+
 // Restub provenance handoff.
 //
 // When a file is re-parsed, its symbols are evicted and every incoming

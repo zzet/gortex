@@ -262,7 +262,8 @@ func TestExporters_Smoke(t *testing.T) {
 
 // What an edge remembers of an earlier target is for the passes over the graph.
 func TestExportLeavesOutTheFormerTarget(t *testing.T) {
-	meta := map[string]any{"receiver_type": "Rect", graph.FormerTargetMeta: map[string]any{"to": "area.go::Rect.Width"}}
+	meta := map[string]any{"receiver_type": "Rect", graph.FormerTargetMeta: map[string]any{"to": "area.go::Rect.Width"},
+		graph.TakenFromMeta: "area.go::Rect.Width"}
 	if got := metaToJSON(meta); got != `{"receiver_type":"Rect"}` {
 		t.Errorf("exported %s", got)
 	}

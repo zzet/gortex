@@ -208,10 +208,13 @@ func (r *Resolver) finishIncomingLeg(stats *ResolveStats, files []string, takeOp
 	overflow := stats.incomingOverflow
 	stats.incomingOverflow = nil
 	leg := incomingLeg{repo: r.retryRepoPrefix}
-	if overflow == nil && (stats.WriteRefused || maxWait > 0 || !r.OwesIncoming()) {
+	if overflow == nil && (stats.WriteRefused || maxWait > 0 || stats.takenOnly || !r.OwesIncoming()) {
 		return
 	}
-	pages := &incomingPages{graph: r.graph, owed: r.incomingBacklog.take(leg).keys}
+	pages := &incomingPages{graph: r.graph}
+	if !stats.takenOnly { // it skips most of what it reads, so the backlog has to wait
+		pages.owed = r.incomingBacklog.take(leg).keys
+	}
 	var unchanged []parkedKey
 	if overflow != nil {
 		if overflow.compare != nil {

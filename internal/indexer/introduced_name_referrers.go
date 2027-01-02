@@ -564,6 +564,10 @@ func parkIntroducedReference(e *graph.Edge, target *graph.Node) (graph.EdgeReind
 	}
 	oldTo := e.To
 	stub, _ := restubStubForEdge(e, target, graph.UnresolvedMarker+target.Name)
+	if e.Meta == nil {
+		e.Meta = make(map[string]any)
+	}
+	e.Meta[graph.TakenFromMeta] = oldTo // for the save that removes the new one again
 	e.To = goModuleRestubTarget(e, stub)
 	e.CrossRepo = false
 	e.Origin, e.Tier, e.Confidence, e.ConfidenceLabel = "", "", 0, ""
@@ -666,4 +670,50 @@ func (b *reparsePendingEnrichmentBatch) takeAddedDeclarations() []declarationKey
 		return added[i].language < added[j].language
 	})
 	return added
+}
+
+// noteRemovedMethods notes the names of which fresh, the file's nodes after the
+// save, has fewer methods than prior.
+func (b *reparsePendingEnrichmentBatch) noteRemovedMethods(prior, fresh []*graph.Node) {
+	if b == nil {
+		return
+	}
+	left := make(map[string]int)
+	for _, n := range prior {
+		if n != nil && n.Kind == graph.KindMethod && n.Name != "" {
+			left[n.Name]++
+		}
+	}
+	for _, n := range fresh {
+		if n != nil && n.Kind == graph.KindMethod && left[n.Name] > 0 {
+			left[n.Name]--
+		}
+	}
+	for name, n := range left {
+		if n > 0 {
+			b.removedMethods = appendUniqueSorted(b.removedMethods, name)
+		}
+	}
+}
+
+// relinkTakenCalls links the calls again that were open because they could mean one
+// of the removed methods or another one that is left. It is nil if there are none.
+func (idx *Indexer) relinkTakenCalls(b *reparsePendingEnrichmentBatch) *resolver.ResolveStats {
+	if b == nil || len(b.removedMethods) == 0 || idx.graph == nil || idx.resolver == nil {
+		return nil
+	}
+	var names []string
+	found := graph.FindNodesByNamesInRepoLanguages(idx.graph, b.removedMethods, idx.repoPrefix, nil)
+	for _, name := range b.removedMethods {
+		if slices.ContainsFunc(found[name], func(n *graph.Node) bool { return n != nil && n.Kind == graph.KindMethod }) {
+			names = append(names, name)
+		}
+	}
+	b.removedMethods = nil
+	if len(names) == 0 {
+		return nil
+	}
+	stats := idx.resolver.ResolveTakenCallsForNames(names, []string{idx.repoPrefix})
+	b.recordResolveStats(stats)
+	return stats
 }

@@ -378,7 +378,10 @@ type reparsePendingEnrichmentBatch struct {
 	// must be rebound after a deferred catch-up. The deletion path reconciles
 	// immediately, but the name pass waits until the catch-up resolves.
 	rebindPartialNames []string
-	resolution         resolutionCompletion
+	// removedMethods are the names of methods this mutation took away, for the
+	// open calls that had waited between one of them and another method.
+	removedMethods []string
+	resolution     resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.

@@ -360,6 +360,10 @@ type ResolveStats struct {
 	// pages, and incomingOverflow is what is left for them.
 	pageIncoming     bool
 	incomingOverflow *incomingOverflow
+	// takenOnly limits the pass to the calls that a second method of their name had
+	// opened (graph.TakenFromMeta). TakenCallFiles are the files it found them in.
+	takenOnly      bool
+	TakenCallFiles map[string]struct{}
 	// changedKeys is what IncomingEvidence reports, nil without evidence.
 	changedKeys map[string]struct{}
 
@@ -5526,7 +5530,16 @@ func (r *Resolver) resolveIncomingForFile(filePath string, stats *ResolveStats) 
 // resolveEdge refuses ambiguity identically here, so a name whose surviving
 // candidates are still ambiguous binds no differently and stays pending.
 func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *ResolveStats {
-	stats := &ResolveStats{pageIncoming: true}
+	return r.resolveIncomingForNamesInto(names, repoPrefixes, &ResolveStats{pageIncoming: true})
+}
+
+// ResolveTakenCallsForNames is ResolveIncomingForNames for the calls that were
+// linked until a save added another method of the name (graph.TakenFromMeta).
+func (r *Resolver) ResolveTakenCallsForNames(names, repoPrefixes []string) *ResolveStats {
+	return r.resolveIncomingForNamesInto(names, repoPrefixes, &ResolveStats{pageIncoming: true, takenOnly: true})
+}
+
+func (r *Resolver) resolveIncomingForNamesInto(names, repoPrefixes []string, stats *ResolveStats) *ResolveStats {
 	if len(names) == 0 {
 		return stats
 	}
@@ -5805,6 +5818,17 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 	// A carried key's parked references were last attempted against the same
 	// candidates; only the restubbed ones are re-attempted (and prepared).
 	inByStub = r.incomingCarried.filter(stubKeys, inByStub)
+	if stats.takenOnly {
+		taken := make(map[string][]*graph.Edge)
+		for key, edges := range inByStub {
+			for _, e := range edges {
+				if e != nil && e.Meta[graph.TakenFromMeta] != nil {
+					taken[key] = append(taken[key], e)
+				}
+			}
+		}
+		inByStub = taken
+	}
 	pending, err := r.prepareGoPackageIncomingFrontier(stubKeys, inByStub)
 	legs.lap("go_package_prepare")
 	if err != nil {
@@ -5837,6 +5861,12 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			}
 		}
 		followed := linkedByMemory(edge, stashed, former)
+		if stats.takenOnly && edge.FilePath != "" {
+			if stats.TakenCallFiles == nil {
+				stats.TakenCallFiles = make(map[string]struct{})
+			}
+			stats.TakenCallFiles[edge.FilePath] = struct{}{}
+		}
 		// Restore the provenance the restub stashed when the stub rebound
 		// to the same target it had before the re-parse.
 		restored := graph.RestoreRestubProvenance(edge)
