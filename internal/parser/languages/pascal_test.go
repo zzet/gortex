@@ -147,6 +147,87 @@ end.
 		"paren-less call DoThing; should emit an edge; got %v", calls)
 }
 
+// TestPascalMethodBodyInSameFile pins that a method whose class is declared in
+// the same file covers its implementation, so what its body reads and passes by
+// name belongs to it, also in the body of a second overload, and that a default
+// value in the declaration still does.
+func TestPascalMethodBodyInSameFile(t *testing.T) {
+	src := []byte(`unit u;
+interface
+type
+  TFoo = class
+    procedure Go;
+    procedure Limit(N: Integer = MaxItems;
+      M: Integer = MinItems);
+    procedure Load(A: Integer); overload;
+    procedure Load(A: string); overload;
+    procedure Later; virtual; abstract;
+  end;
+const
+  DefaultName = 'x';
+  MaxItems = 3;
+  MinItems = 1;
+implementation
+procedure Handler;
+begin
+end;
+procedure TFoo.Go;
+begin
+  Writeln(DefaultName);
+  Register(Handler);
+end;
+procedure TFoo.Limit(N: Integer; M: Integer);
+begin
+end;
+procedure TFoo.Load(A: Integer);
+begin
+end;
+procedure TFoo.Load(A: string);
+begin
+  Writeln(DefaultName);
+  Register(Handler);
+end;
+end.
+`)
+	res, err := NewPascalExtractor().Extract("u.pas", src)
+	require.NoError(t, err)
+
+	lines := map[string][2]int{}
+	for _, n := range res.Nodes {
+		lines[n.ID] = [2]int{n.StartLine, n.EndLine}
+		if n.ID == "u.pas::TFoo.Limit" {
+			assert.Equal(t, 6, n.Meta[metaDeclarationLine])
+			assert.Equal(t, 7, n.Meta[metaDeclarationEndLine])
+		}
+	}
+	assert.Equal(t, [2]int{20, 24}, lines["u.pas::TFoo.Go"])
+	assert.Equal(t, [2]int{25, 27}, lines["u.pas::TFoo.Limit"])
+	assert.Equal(t, [2]int{28, 30}, lines["u.pas::TFoo.Load"], "the first of two overloads")
+	assert.Equal(t, [2]int{10, 10}, lines["u.pas::TFoo.Later"], "a method without an implementation")
+
+	type edge struct {
+		kind     graph.EdgeKind
+		from, to string
+		line     int
+	}
+	got := map[edge]bool{}
+	for _, e := range res.Edges {
+		got[edge{e.Kind, e.From, e.To, e.Line}] = true
+	}
+	for _, want := range []edge{
+		{graph.EdgeReads, "u.pas::TFoo.Go", "unresolved::valueref::DefaultName", 22},
+		{graph.EdgeReferences, "u.pas::TFoo.Go", "unresolved::fnvalue::Handler", 23},
+		{graph.EdgeReads, "u.pas::TFoo.Limit", "unresolved::valueref::MaxItems", 6},
+		{graph.EdgeReads, "u.pas::TFoo.Limit", "unresolved::valueref::MinItems", 7},
+		{graph.EdgeReads, "u.pas::TFoo.Load", "unresolved::valueref::DefaultName", 33},
+		{graph.EdgeReferences, "u.pas::TFoo.Load", "unresolved::fnvalue::Handler", 34},
+		{graph.EdgeDefines, "u.pas", "u.pas::TFoo.Go", 20},
+		{graph.EdgeMemberOf, "u.pas::TFoo.Go", "u.pas::TFoo", 5},
+	} {
+		assert.True(t, got[want], "missing %v", want)
+	}
+}
+
 func TestPascalExtractor_FactoryChainReceiver(t *testing.T) {
 	src := []byte("procedure Run;\nbegin\n  Builder().WithX().Build();\nend;\n")
 	res, err := NewPascalExtractor().Extract("w.pas", src)

@@ -43,11 +43,8 @@ type walkAdmission struct {
 // directory pruning, language detection, the effective ignore list, and
 // the configured size cap.
 //
-// absPath is the entry's absolute path under root. A content-source walk
-// has no on-disk path of its own and synthesises one by joining root with
-// the source-relative path: the language registry and the ignore matchers
-// are lexical, and the one filesystem check left — symlink confinement —
-// is inert for a path that is not on disk.
+// absPath must be a working-tree path: shouldExclude checks symlink
+// confinement on disk. A snapshot walk uses the source's metadata instead.
 //
 // size is the entry's byte size, or negative when the caller does not
 // know it and does not want the cap applied (the scoped walk stats
@@ -98,7 +95,7 @@ func (idx *Indexer) admitFileWithRules(root, absPath string, size int64, mode os
 func (idx *Indexer) admitUnexcludedWalkFile(absPath string, size int64) walkAdmission {
 	lang, ok := idx.effectiveLanguage(absPath, nil)
 	if !ok {
-		return walkAdmission{manifest: idx.isIncrementalContractManifest(absPath)}
+		return walkAdmission{manifest: idx.isIncrementalContractManifest(absPath) || idx.isRootModuleManifest(absPath)}
 	}
 	if maxSize := idx.config.MaxFileSize; maxSize > 0 && size > maxSize {
 		return walkAdmission{lang: lang, oversize: true}
@@ -178,7 +175,14 @@ func (idx *Indexer) walkSource(
 	root := idx.rootPath
 	return src.Walk(ctx, func(meta source.FileMeta) error {
 		absPath := filepath.Join(root, filepath.FromSlash(meta.Path))
-		adm := idx.admitWalkEntry(root, absPath, meta.Size, false)
+		// The checkout may have an unrelated link at this path. Only a
+		// source that follows a link needs the disk confinement check;
+		// Git serves even a symlink as an ordinary blob of target text.
+		mode := meta.Mode
+		if meta.SymlinkBlob {
+			mode &^= fs.ModeSymlink
+		}
+		adm := idx.admitWalkFileKnownType(root, absPath, meta.Size, mode)
 		if !adm.admit && !adm.oversize {
 			return nil
 		}

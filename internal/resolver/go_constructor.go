@@ -39,6 +39,14 @@ func (r *Resolver) goConstructedType(e *graph.Edge) string {
 	return constructed
 }
 
+// goStdlibReceiver reports whether a constructor of the standard library made the
+// receiver of a Go call. A type of the repository that has the guessed name is
+// another one then: `time.NewTimer()` returns no Timer of ours.
+func goStdlibReceiver(e *graph.Edge) bool {
+	importPath, _ := e.Meta["receiver_ctor_import"].(string)
+	return isGoStdlibImport(importPath)
+}
+
 // goFirstResultType returns the name of the first type that a Go function returns.
 func (r *Resolver) goFirstResultType(functionID string) string {
 	for _, edge := range r.graph.GetOutEdges(functionID) {

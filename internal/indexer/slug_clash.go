@@ -204,19 +204,36 @@ func repoLocalClaims(root string) (ws, proj string) {
 	return pc.ws, pc.proj
 }
 
+// canonicalPathsOnce wraps canonicalize so that one operation resolves each
+// spelling once. Make one per operation and drop it with the operation: a root
+// can be moved or replaced by a link at any time.
+func canonicalPathsOnce(canonicalize func(string) string) func(string) string {
+	resolved := map[string]string{}
+	return func(path string) string {
+		canonical, ok := resolved[path]
+		if !ok {
+			canonical = canonicalize(path)
+			resolved[path] = canonical
+		}
+		return canonical
+	}
+}
+
 func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string, selfLive bool) map[string]slugPair {
 	lookup := mi.configMgr.RepoPathLookup()
 	configured := mi.configMgr.Global().AllRepoEntries()
+	canonicalPath := canonicalPathsOnce(pathkey.CanonicalPath)
 	order := map[string]int{}
 	for i, e := range configured {
-		if _, dup := order[pathkey.CanonicalPath(e.Path)]; !dup {
-			order[pathkey.CanonicalPath(e.Path)] = i
+		root := canonicalPath(e.Path)
+		if _, dup := order[root]; !dup {
+			order[root] = i
 		}
 	}
 	// Configured repos rank by their position in the global config; live
 	// repos outside it keep their place ahead of a repo being tracked now.
 	rankOf := func(root string, live bool) int {
-		if r, ok := order[pathkey.CanonicalPath(root)]; ok {
+		if r, ok := order[canonicalPath(root)]; ok {
 			return r
 		}
 		if live {
@@ -232,10 +249,10 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 			self.entry = lookup(self.root)
 		}
 		self.rank = rankOf(self.root, selfLive)
-		seen[pathkey.CanonicalPath(self.root)] = true
+		seen[canonicalPath(self.root)] = true
 	}
 	for p, r := range roots {
-		seen[pathkey.CanonicalPath(r)] = true
+		seen[canonicalPath(r)] = true
 		e := lookup(r)
 		if e == nil {
 			if v, ok := mi.slugEntries.Load(p); ok {
@@ -248,10 +265,11 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 	// Configured repositories that are not live yet still own their names, so
 	// the outcome does not depend on the order warmup tracks them in.
 	for _, e := range configured {
-		if seen[pathkey.CanonicalPath(e.Path)] {
+		root := canonicalPath(e.Path)
+		if seen[root] {
 			continue
 		}
-		seen[pathkey.CanonicalPath(e.Path)] = true
+		seen[root] = true
 		pfx := config.ResolvePrefix(e)
 		dup := false
 		for _, c := range cands {
@@ -271,7 +289,7 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 		if c.entry != nil {
 			c.opWS, c.opProj = c.entry.Workspace, c.entry.Project
 		}
-		c.family = gitFamily(c.root)
+		c.family = gitFamily(c.root, canonicalPath)
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].rank != cands[j].rank {
@@ -411,7 +429,7 @@ func (mi *MultiIndexer) warnDefaultGroupCollisions(cands []*slugCandidate, grant
 // directory: the worktree's gitdir must carry a `gitdir` file pointing back at
 // root's `.git`, so a hand-written `.git` file naming another repository's
 // directory cannot join its family.
-func gitFamily(root string) string {
+func gitFamily(root string, canonicalize func(string) string) string {
 	if root == "" {
 		return ""
 	}
@@ -422,7 +440,7 @@ func gitFamily(root string) string {
 	if info.IsWorktree && !worktreeBackLinked(root, info.GitCommonDir) {
 		return ""
 	}
-	return pathkey.CanonicalPath(info.GitCommonDir)
+	return canonicalize(info.GitCommonDir)
 }
 
 // worktreeBackLinked reports whether the gitdir that root's `.git` file names

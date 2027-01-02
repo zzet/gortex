@@ -288,7 +288,50 @@ func walkerName(language string, n *sitter.Node, src []byte) string {
 	if language == "fsharp" && (n.Type() == "type_definition" || n.Type() == "record_type_defn") {
 		return fsharpTypeName(n, src)
 	}
+	if language == "haskell" && (n.Type() == "function" || n.Type() == "signature") {
+		if name := haskellDeclName(n, src); name != "" {
+			return name
+		}
+	}
 	return nodeName(n, src)
+}
+
+// haskellDeclName returns the name of a Haskell function definition or type
+// signature, including infix operator definitions (`a ~~> b = ...`,
+// “x `op` y = ...“), parenthesized infix heads (`(a <<< b) c = ...`), and
+// parenthesized prefix operator forms (`(<+>) a b = ...`, `(~~>) :: ...`).
+func haskellDeclName(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	if op := n.ChildByFieldName("operator"); op != nil {
+		return unwrapHaskellNameNode(op, src)
+	}
+	if name := n.ChildByFieldName("name"); name != nil {
+		return unwrapHaskellNameNode(name, src)
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		c := n.NamedChild(i)
+		if c != nil && (c.Type() == "function_head_parens" || c.Type() == "infix") {
+			if name := haskellDeclName(c, src); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func unwrapHaskellNameNode(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	switch n.Type() {
+	case "prefix_id", "infix_id":
+		if n.NamedChildCount() > 0 {
+			return strings.TrimSpace(n.NamedChild(0).Content(src))
+		}
+	}
+	return strings.TrimSpace(n.Content(src))
 }
 
 // fsharpTypeName returns the name of an F# type definition. Attributes stand

@@ -11,8 +11,15 @@ type EdgeKind string
 // changes the hierarchy fingerprint used by incremental indexing.
 const (
 	ParentImportMeta = "parent_import"
-	ParentInOwnFile  = "."
+	// LuaModuleMeta is the module that the receiver of a Lua or Luau call requires. On a
+	// function, it is the required module that the function is put into.
+	LuaModuleMeta   = "lua_module"
+	ParentInOwnFile = "."
 )
+
+// GoBareParentMeta marks a Go hierarchy reference written without a package
+// qualifier, even when canonicalisation would erase a qualifier from its name.
+const GoBareParentMeta = "go_bare_parent"
 
 const (
 	EdgeImports EdgeKind = "imports"

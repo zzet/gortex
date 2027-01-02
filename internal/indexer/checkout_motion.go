@@ -89,6 +89,8 @@ type checkoutMotion struct {
 	// bound.
 	paths     map[string]motionStamp
 	pathsLost bool
+	// lostAt is when a change was last reported without its path being kept.
+	lostAt time.Time
 	// abort is the in-flight background build's movement abort, nil when
 	// none is armed; armedFingerprint the working tree it was building.
 	abort            *treeMoveAbort
@@ -115,6 +117,8 @@ type checkoutMotion struct {
 type motionStamp struct {
 	missing bool
 	info    os.FileInfo
+	// at is when the watcher last reported the path.
+	at time.Time
 }
 
 func statMotion(p string) motionStamp {
@@ -288,14 +292,15 @@ func (c *CheckoutCoordinator) noteFilesystemChange(paths []string) {
 		m.burstStart = now
 	}
 	if paths == nil || len(stamps) < len(rels) {
-		m.pathsLost = true
+		m.pathsLost, m.lostAt = true, now
 	}
 	for p, stamp := range stamps {
+		stamp.at = now
 		if m.paths == nil {
 			m.paths = make(map[string]motionStamp)
 		}
 		if len(m.paths) >= motionPathsBound {
-			m.pathsLost = true
+			m.pathsLost, m.lostAt = true, now
 			break
 		}
 		m.paths[p] = stamp
@@ -321,6 +326,31 @@ func (c *CheckoutCoordinator) noteFilesystemChange(paths []string) {
 		abort.y.fire()
 	}
 	c.signalWindow("filesystem change", false)
+}
+
+// motionReportedSince is the root-relative paths the watcher has reported at or
+// after since. known is false when a change was reported in that time whose path
+// was not kept.
+func (c *CheckoutCoordinator) motionReportedSince(since time.Time) (rels []string, known bool) {
+	roots := c.motionRoots()
+	m := &c.motion
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.lostAt.Before(since) {
+		return nil, false
+	}
+	for p, stamp := range m.paths {
+		if stamp.at.Before(since) {
+			continue
+		}
+		for _, root := range roots {
+			if rel, ok := checkoutRelPath(root, p); ok {
+				rels = append(rels, rel)
+				break
+			}
+		}
+	}
+	return rels, true
 }
 
 // backgroundCoalesceCap is how long a burst may keep background cycles held.
@@ -388,6 +418,7 @@ func (c *CheckoutCoordinator) holdBackgroundCycle(ctx context.Context) (string, 
 			m.mu.Lock()
 			m.lastEvent = time.Now()
 			for p, stamp := range moved {
+				stamp.at = m.lastEvent
 				m.paths[p] = stamp
 			}
 			m.mu.Unlock()
@@ -565,8 +596,7 @@ func commitTreeMoveAbort(ctx context.Context) {
 
 // settleTreeMoveAborts records an admitted background cycle that ended without
 // an error: the run of aborts for changes git does not see is over. A cycle
-// that failed, or whose two builds were torn, does not call it, so either
-// keeps the backoff.
+// that failed or rescheduled a torn build keeps its backoff.
 func (c *CheckoutCoordinator) settleTreeMoveAborts() {
 	m := &c.motion
 	m.mu.Lock()

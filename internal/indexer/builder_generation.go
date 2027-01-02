@@ -227,6 +227,10 @@ type BuildRequest struct {
 	// deltaResolution pins the working-copy resolution inputs for the whole
 	// delta. Nil when neither the base nor the change set has a JS/TS caller.
 	deltaResolution *resolutionInputs
+	// generatedConfigs pins the gitignored generated configs read when
+	// computing Identity.ConfigHash so identity and resolution share one
+	// snapshot for this build.
+	generatedConfigs *tsalias.GeneratedInputs
 	// semanticMotion brackets only the actual unbounded enrichment call.
 	semanticMotion func() func(error)
 
@@ -447,7 +451,8 @@ type BuildReport struct {
 	// set and its dependents resolve (the manifests and the files they bind
 	// into); the generation withholds it without comparison.
 	// ClosureDependentPaths is the rest: the files whose own payload the change
-	// can move, re-derived and compared with the layer below.
+	// can move, re-derived and compared with the layer below. A delta, which
+	// walks no closure, lists the ones it derived again (editDeltaDependents).
 	ClosureDeclaredPaths  []string
 	ClosureDependentPaths []string
 
@@ -482,6 +487,10 @@ type BuildReport struct {
 	// stayed unresolved where a clean index would bind them.
 	LayerFieldLookupCapHit bool
 
+	// DependentsCut reports that a delta left out, for its cap, files that are
+	// known to use what the change moved. Local resolution and incoming edges
+	// are then declared incomplete (graphview.ReasonDependentsCut).
+	DependentsCut bool
 	// MissingExtendedConfigs are the configs the build's tree lacks although
 	// the tsconfig or jsconfig its JS/TS files use extends them. Aliases they
 	// declare did not resolve, so local resolution and incoming edges are
@@ -1348,7 +1357,7 @@ func (b *SparseGenerationBuilder) runPass(
 		idx.parseAdmission.Store(b.Admissions.parseAdmission.Load())
 		idx.nativeParseAdmission.Store(b.Admissions.nativeParseAdmission.Load())
 	}
-	idx.setContentSourceWithManifests(report.Work.extractionSource(newFileSetSource(req.Target, plan.indexed)), req.Target)
+	idx.setContentSourceWithGenerated(report.Work.extractionSource(newFileSetSource(req.Target, plan.indexed)), req.Target, req.generatedConfigs)
 
 	result, err := idx.IndexCtx(ctx, req.RootPath)
 	if err != nil {
@@ -1482,6 +1491,7 @@ func (b *SparseGenerationBuilder) runEnrichment(
 			Compiler:         scope,
 		})
 	}()
+	followLinkedCalls(ctx, handle, req.Base, pass.LinkedCalls)
 	out.Compiler, out.GoPass = pass.Compiler, pass.GoPass
 	// After the pass, never before it: the warm-up yields to compiler loads,
 	// so starting it ahead of this build's own load would only be preempted.
@@ -3402,14 +3412,35 @@ func (b *SparseGenerationBuilder) writeMasks(
 	}
 	// Count the final payload from the same rows the masks describe. On
 	// the direct path the indexer's counts still include withdrawn context.
-	edges := handle.AllEdges()
-	report.NodeCount, report.EdgeCount = len(nodes), len(edges)
+	unclaimed := make(map[string]struct{})
+	noteSource := func(id string) {
+		if id != "" {
+			if _, claimed := covered[builderMaskKey(id)]; !claimed {
+				unclaimed[id] = struct{}{}
+			}
+		}
+	}
+	report.NodeCount = len(nodes)
+	// Initial bases use graph.New() as their lower layer. Without nodes
+	// there can be no inherited pathless stubs. Don't count a store or
+	// composed reader just to choose this fast path.
+	base, inMemory := req.Base.(*graph.Graph)
+	if req.Base == nil || inMemory && base.NodeCount() == 0 {
+		report.EdgeCount, err = handle.VisitVisibleEdgeSources(noteSource)
+		if err != nil {
+			return fmt.Errorf("indexer: read generation edge sources: %w", err)
+		}
+	} else {
+		edges := handle.AllEdges()
+		report.EdgeCount = len(edges)
+		for _, edge := range edges {
+			if edge != nil {
+				noteSource(edge.From)
+			}
+		}
 
-	// A pathless stub (a builtin sentinel, a stdlib or dependency symbol)
-	// whose last references the layer below held in the files this
-	// generation replaces or deletes is withdrawn with them: a whole index of
-	// the tree has no such stub, and no file mask can reach it.
-	if req.Base != nil {
+		// A layer can hide the last references to a pathless stub. Both
+		// endpoints of the remaining payload determine which stubs survive.
 		claimed := make(map[string]struct{}, len(covered)+len(plan.deleted))
 		for graphPath := range covered {
 			claimed[graphPath] = struct{}{}
@@ -3432,7 +3463,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 	}
 	report.NodeIdentityClaims = len(identityClaims)
 
-	markers, contested := b.unclaimedEdgeSources(req, edges, covered)
+	markers, contested := b.unclaimedEdgeSources(req, unclaimed, covered)
 	markers = withoutSettledContextSources(handle, markers, withdrawn, covered)
 	for _, marker := range markers {
 		// A marker over a context path would claim an outgoing set the layer
@@ -3489,19 +3520,8 @@ func (b *SparseGenerationBuilder) writeMasks(
 // than one that names what it dropped.
 func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 	req BuildRequest,
-	edges []*graph.Edge,
-	covered map[string]struct{},
+	unclaimed, covered map[string]struct{},
 ) ([]store_sqlite.EdgeSourceMask, map[string]struct{}) {
-	unclaimed := make(map[string]struct{})
-	for _, edge := range edges {
-		if edge == nil || edge.From == "" {
-			continue
-		}
-		if _, claimed := covered[builderMaskKey(edge.From)]; claimed {
-			continue
-		}
-		unclaimed[edge.From] = struct{}{}
-	}
 	if len(unclaimed) == 0 {
 		return nil, nil
 	}
@@ -3656,7 +3676,15 @@ func builderMaskKey(id string) string {
 //
 // The compile database, the include-root heuristic, the npm / workspace
 // manifests and the tsconfig / jsconfig path-alias scopes are read through the
-// installed content source and are deliberately absent from this list. They
+// installed content source and are deliberately absent from this list. A
+// gitignored generated config that a committed config names by a relative path
+// (SvelteKit's `.svelte-kit/tsconfig.json`, Nuxt's `.nuxt/tsconfig*.json` and
+// its `.nuxt/imports.d.ts`) is the one exception: it is read once from the
+// main checkout, and only when git ignores it. It describes that checkout as
+// it is now, not the commit being built, so an old commit may receive an
+// alias it never had; the edge still needs a target file in that commit. Its
+// path and content, absence included, are part of the base and layer
+// identity, so a change rebuilds rather than reusing stale edges. They
 // belong on a different axis anyway: each of them decides where an import or
 // an include BINDS, so a reader off the wrong tree lands a present, wrong edge
 // — a resolution defect, not a configuration absence — and naming that risk
@@ -3816,6 +3844,9 @@ func (b *SparseGenerationBuilder) declareProducers(
 	}
 	if len(report.MissingExtendedConfigs) > 0 {
 		narrowResolution(rows, graphview.ReasonExtendedConfigMissing)
+	}
+	if report.DependentsCut {
+		narrowResolution(rows, graphview.ReasonDependentsCut)
 	}
 	if report.ClosureTruncated {
 		// The syntax and resolution the generation carries are whole only when

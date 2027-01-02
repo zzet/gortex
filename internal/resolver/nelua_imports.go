@@ -14,16 +14,20 @@ func isNeluaRequire(e *graph.Edge) bool {
 // Collect just the Lua, Luau and Nelua files during the existing directory scan.
 // The buckets are read-only while ResolveAll workers are running.
 func (r *Resolver) indexLuaModule(file graph.FileNodeIdentity) {
+	addLuaModule(&r.luaByBase, file)
+}
+
+func addLuaModule(byBase *map[string][]graph.FileNodeIdentity, file graph.FileNodeIdentity) {
 	switch file.Language {
 	case "lua", "luau", "nelua":
 	default:
 		return
 	}
-	if r.luaByBase == nil {
-		r.luaByBase = make(map[string][]graph.FileNodeIdentity)
+	if *byBase == nil {
+		*byBase = make(map[string][]graph.FileNodeIdentity)
 	}
 	base := path.Base(file.FilePath)
-	r.luaByBase[base] = append(r.luaByBase[base], file)
+	(*byBase)[base] = append((*byBase)[base], file)
 }
 
 // Resolve ?.nelua and ?/init.nelua within the importing repository. A

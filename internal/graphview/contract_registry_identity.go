@@ -38,10 +38,13 @@ type contractRegistrySourceIdentity struct {
 
 // Equal reports whether both identities name the same projection inputs.
 func (id ContractRegistryIdentity) Equal(other ContractRegistryIdentity) bool {
+	return id.samePayload(other) && id.core == other.core && slices.Equal(id.sources, other.sources) && id.store == other.store
+}
+
+func (id ContractRegistryIdentity) samePayload(other ContractRegistryIdentity) bool {
 	return id.repo == other.repo && id.checkout == other.checkout && id.version == other.version &&
 		id.fingerprint == other.fingerprint && slices.Equal(id.tokens, other.tokens) && id.payload == other.payload &&
-		id.layer == other.layer && id.layerEpoch == other.layerEpoch && id.core == other.core &&
-		slices.Equal(id.sources, other.sources) && id.store == other.store
+		id.layer == other.layer && id.layerEpoch == other.layerEpoch
 }
 
 // RegistryIdentity samples the identity without a database read. It reports
@@ -90,4 +93,68 @@ func (v *ContractAnalysisView) RegistryIdentity(ctx context.Context) (ContractRe
 	sort.Slice(id.sources, func(i, j int) bool { return id.sources[i].repo < id.sources[j].repo })
 	id.store = handle.MutationRevision()
 	return id, true
+}
+
+// ContractRegistrySources retains only the core queries and owner namespaces
+// consulted by a checked registry load. The contracts, owner edges and their
+// metadata come from the separate payload generation, never from core.
+type ContractRegistrySources struct {
+	reads []contractRegistryRead
+}
+
+type contractRegistryRead struct {
+	ids    []string
+	owners map[string]string
+}
+
+// RecordRegistrySources returns a request-local reader. No live reader or
+// lease is stored in the recorded checks.
+func (v *ContractAnalysisView) RecordRegistrySources(dst *ContractRegistrySources) graph.Reader {
+	reader, ok := v.RegistryReader.(*contractRegistryReader)
+	if !ok {
+		return v.RegistryReader
+	}
+	observed := *reader
+	observed.capture = dst
+	return &observed
+}
+
+func (s *ContractRegistrySources) record(ids []string, nodes map[string]*graph.Node) {
+	// ids was built by LayerContractIDProjectionContext and is no longer mutated.
+	owners := make(map[string]string, len(ids))
+	for _, id := range ids {
+		if n := nodes[id]; n != nil {
+			owners[id] = n.RepoPrefix
+		}
+	}
+	s.reads = append(s.reads, contractRegistryRead{ids: ids, owners: owners})
+}
+
+// Recheck permits reuse across a core mutation only if the payload is
+// unchanged and each checked source lookup has the same presence and repo.
+// These are exactly the core facts CompleteContractIDProjection consumes.
+func (s ContractRegistrySources) Recheck(ctx context.Context, v *ContractAnalysisView, old, current ContractRegistryIdentity) (bool, error) {
+	if len(s.reads) == 0 || !old.samePayload(current) {
+		return false, nil
+	}
+	reader, ok := v.RegistryReader.(*contractRegistryReader)
+	if !ok {
+		return false, nil
+	}
+	for _, read := range s.reads {
+		nodes := make(map[string]*graph.Node, len(read.owners))
+		if err := reader.readRegistrySources(ctx, read.ids, nodes); err != nil {
+			return false, err
+		}
+		if len(nodes) != len(read.owners) {
+			return false, nil
+		}
+		for id, repo := range read.owners {
+			if n := nodes[id]; n == nil || n.RepoPrefix != repo {
+				return false, nil
+			}
+		}
+	}
+	after, ok := v.RegistryIdentity(ctx)
+	return ok && after.Equal(current), ctx.Err()
 }

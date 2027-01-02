@@ -277,6 +277,24 @@ func (idx *Indexer) oweFullEnrich() (added bool, err error) {
 	return true, nil
 }
 
+type startupPassesKey struct{}
+
+// WithStartupPasses marks ctx for the reconciles of a startup, which leave the
+// resolve of the files they replace to passes that run once every repository is
+// loaded. owe records durably that the repository needs those passes. A
+// reconcile calls it before it replaces or deletes its first file, and changes
+// nothing when it fails: stopped in between, the next start would find the
+// files current and their references unresolved.
+func WithStartupPasses(ctx context.Context, owe func(repoPrefix string) error) context.Context {
+	return context.WithValue(ctx, startupPassesKey{}, owe)
+}
+
+// startupPassesOf is what WithStartupPasses put into ctx, nil without it.
+func startupPassesOf(ctx context.Context) func(repoPrefix string) error {
+	owe, _ := ctx.Value(startupPassesKey{}).(func(repoPrefix string) error)
+	return owe
+}
+
 // owesFullEnrich reports whether this repository's durable record owes the
 // whole-repository semantic pass.
 func (idx *Indexer) owesFullEnrich() bool {

@@ -391,6 +391,21 @@ func (p *BasePin) ValidateCurrent() error {
 	return p.validateCurrent(false)
 }
 
+// BaseSourceStamp is comparable across reads of the same accepted corpus.
+// It carries no lease: only another live pin can confirm the observation.
+type BaseSourceStamp struct {
+	owner   *repositoryOwnerState
+	witness rawSourceObservation
+}
+
+// AcceptedSourceStamp never identifies an in-flight or abandoned mutation.
+func (p *BasePin) AcceptedSourceStamp() (BaseSourceStamp, bool) {
+	if p.ValidateAcceptedCurrent() != nil {
+		return BaseSourceStamp{}, false
+	}
+	return BaseSourceStamp{owner: p.state, witness: p.witness}, true
+}
+
 // ValidateAcceptedCurrent additionally requires the captured and current raw
 // source to be accepted. Stable observation of an in-progress or interrupted
 // apply is not authority for publishing a background contract baseline.

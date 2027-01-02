@@ -293,6 +293,10 @@ func (m statusTUI) View() string {
 	}
 	push(m.renderRepos())
 	gap(1)
+	if s := m.renderStrictRelationNotes(); s != "" {
+		push(s)
+		gap(1)
+	}
 	if s := m.renderSessions(); s != "" {
 		push(s)
 		gap(1)
@@ -427,6 +431,68 @@ func (m statusTUI) renderRepos() string {
 	return row + "\n" + m.repos.View()
 }
 
+// tuiStrictNotesMax caps the strict-relation section so a fleet-wide
+// watcher event cannot push the frame offscreen; the remainder collapses
+// into one summary line (the repos list still shows every repo).
+const tuiStrictNotesMax = 3
+
+// strictRelationNotes is every tracked repo carrying a strict-relation
+// fallback reason, in status order.
+func (m statusTUI) strictRelationNotes() []daemon.TrackedRepoStatus {
+	if !m.hasStatus {
+		return nil
+	}
+	var notes []daemon.TrackedRepoStatus
+	for _, r := range m.status.TrackedRepos {
+		if r.StrictRelationFallbackReason != "" {
+			notes = append(notes, r)
+		}
+	}
+	return notes
+}
+
+// renderStrictRelationNotes mirrors the plain status warning block: strict
+// relation reads fall back to full checks while the watcher itself may be
+// live and healthy, so the reason rides in its own section instead of the
+// repo row state, where it would read as a degraded watcher and replace
+// the row's counts — or hide behind an ordinary failure state.
+func (m statusTUI) renderStrictRelationNotes() string {
+	notes := m.strictRelationNotes()
+	if len(notes) == 0 {
+		return ""
+	}
+	shown := notes
+	if len(shown) > tuiStrictNotesMax {
+		shown = shown[:tuiStrictNotesMax]
+	}
+	// indentBlock adds the left inset in View, so the content budget is
+	// the terminal width minus that inset. Truncate the plain fields
+	// before styling so narrow terminals keep the section on one line
+	// per repo instead of wrapping the reason across the row below.
+	avail := m.width - tuiPadding
+	if avail < 16 {
+		avail = 16
+	}
+	nameW := 24
+	if avail-4-nameW < 12 {
+		nameW = maxInt(6, avail-4-12)
+	}
+	reasonW := avail - 4 - nameW
+	lines := []string{
+		tuiHeading.Render(truncate("strict relation reads use full checks until the watcher restarts", avail)),
+	}
+	for _, r := range shown {
+		name := truncate(firstNonEmpty(r.Prefix, r.Name), nameW)
+		line := "  " + tuiKey.Render(padRight(name, nameW)) + "  " +
+			tuiVal.Render(truncate(r.StrictRelationFallbackReason, reasonW))
+		lines = append(lines, line)
+	}
+	if len(notes) > len(shown) {
+		lines = append(lines, "  "+tuiHint.Render(fmt.Sprintf("+%d more", len(notes)-len(shown))))
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (m statusTUI) renderSessions() string {
 	if !m.hasStatus || len(m.status.MCPSessions) == 0 {
 		return ""
@@ -556,6 +622,13 @@ func (m statusTUI) reposListHeight() int {
 		}
 		if len(m.status.ConfiguredServers) > 0 {
 			reserved += 1 + len(m.status.ConfiguredServers) + 1
+		}
+		if strict := len(m.strictRelationNotes()); strict > 0 {
+			shown := min(strict, tuiStrictNotesMax)
+			if strict > tuiStrictNotesMax {
+				shown++ // the "+N more" summary line
+			}
+			reserved += 1 + shown + 1
 		}
 	}
 	reserved += 1 // repos heading row

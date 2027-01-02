@@ -187,7 +187,7 @@ func cppScopesBefore(src []byte, pos int) (scopes []string, global bool) {
 // arguments a generic owner carries (`Holder<T>` → `Holder`) so the segment
 // matches the type node's name.
 func cppScopeSegment(node *sitter.Node, src []byte) string {
-	if node.Type() == "template_type" {
+	if node.Type() == "template_type" || node.Type() == "template_function" {
 		if inner := node.ChildByFieldName("name"); inner != nil {
 			return strings.TrimSpace(inner.Content(src))
 		}

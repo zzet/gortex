@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"iter"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -481,4 +482,20 @@ func goInventoryBelowChain(viewFiles, touched []string, below graph.Reader, repo
 	}
 	sort.Strings(files)
 	return files
+}
+
+// goPackageFilesOf lists the Go files of dir (a graph path) as the delta's view
+// holds them, from its ownership's inventory when it has one.
+func goPackageFilesOf(o *editDeltaGoOwnership, idx *Indexer, dir string) []string {
+	files := graph.NodesInScopeSeq(idx.graph, []string{idx.repoPrefix}, nil, graph.KindFile)
+	if o != nil {
+		files = o.currentFiles()
+	}
+	var out []string
+	for _, file := range goInventoryOf(files) {
+		if path.Dir(file) == dir {
+			out = append(out, file)
+		}
+	}
+	return out
 }

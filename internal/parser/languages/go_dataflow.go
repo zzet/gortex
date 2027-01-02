@@ -157,6 +157,9 @@ type goFlowWalker struct {
 	// shape the call extractor uses — instead of collapsing the
 	// qualifier to `*.` and losing the resolution evidence.
 	imports map[string]string
+	// locals tells a call through a local variable from a call to the package
+	// function with the same name.
+	locals *goLocalNames
 }
 
 // goArgumentKey is what tells one arg_of edge of a file from another.
@@ -198,6 +201,80 @@ func (w *goFlowWalker) emitArgOf(source, callee string, position, line int) {
 	}
 	w.arguments[key] = append(emitted, edge)
 	w.result.Edges = append(w.result.Edges, edge)
+}
+
+// goMethodCallLines records the method calls of a file by line and method.
+type goMethodCallLines map[goMethodCallLine]*goMethodCallsOnLine
+
+type goMethodCallLine struct {
+	line   int
+	target string
+}
+
+type goMethodCallsOnLine struct {
+	first   goDeferredCall
+	several bool // another call is made on a different receiver
+}
+
+func (l goMethodCallLines) add(c goDeferredCall, target string, src []byte) {
+	key := goMethodCallLine{line: c.line, target: target}
+	if seen := l[key]; seen == nil {
+		l[key] = &goMethodCallsOnLine{first: c}
+	} else if !seen.several {
+		seen.several = goReceiverIdentity(seen.first, src) != goReceiverIdentity(c, src)
+	}
+}
+
+// goReceiverIdentity tells the receivers of two calls in a file apart. For a
+// parameter it is the type as written, package included, since receiver_type
+// has only the last part of the name. Any other receiver is its own text: the
+// types known for those are guesses.
+func goReceiverIdentity(c goDeferredCall, src []byte) string {
+	for n := c.callNode; n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "func_literal", "function_declaration", "method_declaration":
+			for _, field := range []string{"parameters", "receiver"} {
+				if written := goWrittenParamType(n.ChildByFieldName(field), c.receiver, src); written != "" {
+					return strings.TrimPrefix(written, "*")
+				}
+			}
+		}
+	}
+	return "(" + c.receiver + ")" // no type has this spelling
+}
+
+// goWrittenParamType returns the type of the parameter name as the source has it.
+func goWrittenParamType(params *sitter.Node, name string, src []byte) string {
+	if params == nil {
+		return ""
+	}
+	for i := 0; i < int(params.NamedChildCount()); i++ {
+		decl := params.NamedChild(i)
+		typeNode := decl.ChildByFieldName("type")
+		if typeNode == nil {
+			continue
+		}
+		for j := 0; j < int(decl.NamedChildCount()); j++ {
+			if c := decl.NamedChild(j); c.Type() == "identifier" && c.Content(src) == name {
+				return typeNode.Content(src)
+			}
+		}
+	}
+	return ""
+}
+
+// markArguments marks the arguments whose line has calls of the same method on
+// different receivers (graph.MetaArgSharedLine). The graph keeps such calls of
+// one function as one edge, so this is the last place that can tell.
+func (l goMethodCallLines) markArguments(edges []*graph.Edge) {
+	for _, edge := range edges {
+		if edge.Kind != graph.EdgeArgOf {
+			continue
+		}
+		if calls := l[goMethodCallLine{line: edge.Line, target: edge.To}]; calls != nil && calls.several {
+			edge.Meta[graph.MetaArgSharedLine] = true
+		}
+	}
 }
 
 func (w *goFlowWalker) walk(n *sitter.Node) {
@@ -489,6 +566,7 @@ func (w *goFlowWalker) handleCall(n *sitter.Node, lhsLocals []string) {
 		return
 	}
 	calleeText := w.calleeRef(n)
+	callee := w.localCallee(n, calleeText)
 	args := w.callArguments(n)
 	line := int(n.StartPoint().Row) + 1
 
@@ -502,10 +580,10 @@ func (w *goFlowWalker) handleCall(n *sitter.Node, lhsLocals []string) {
 			w.walk(arg)
 			sources := w.exprSources(arg)
 			for _, src := range sources {
-				if src == "" {
+				if src == "" || callee == "" {
 					continue
 				}
-				w.emitArgOf(src, calleeText, i, line)
+				w.emitArgOf(src, callee, i, line)
 			}
 		}
 		// returns_to: emitted with placeholder From=ownerID. The
@@ -642,6 +720,19 @@ func (w *goFlowWalker) calleeRef(call *sitter.Node) string {
 	return ""
 }
 
+// localCallee returns the binding a call goes through when the function declares
+// the called name itself, and ref otherwise.
+func (w *goFlowWalker) localCallee(call *sitter.Node, ref string) string {
+	name, bare := strings.CutPrefix(ref, "unresolved::")
+	if !bare || !w.locals.declared(name, call.StartByte()) {
+		return ref
+	}
+	if bindings := w.scope.bindings[name]; len(bindings) > 0 {
+		return bindings[0]
+	}
+	return ""
+}
+
 // exprSources computes the dataflow source IDs for an expression.
 // Constants and unsupported shapes return an empty slice. Flow is
 // over-approximated: a binary expression contributes both operand
@@ -698,6 +789,9 @@ func (w *goFlowWalker) exprSources(n *sitter.Node) []string {
 		// Recurse into arguments so nested calls emit their own
 		// arg_of edges; the call's value source is the callee.
 		w.handleCall(n, nil)
+		if ref = w.localCallee(n, ref); ref == "" {
+			return nil
+		}
 		return []string{ref}
 	case "parenthesized_expression":
 		for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {

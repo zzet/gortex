@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sort"
@@ -107,7 +108,14 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 		if rows[i].Method != rows[j].Method {
 			return rows[i].Method < rows[j].Method
 		}
-		return rows[i].Handler < rows[j].Handler
+		if rows[i].Handler != rows[j].Handler {
+			return rows[i].Handler < rows[j].Handler
+		}
+		// One order for every call: a cursor counts rows.
+		if rows[i].File != rows[j].File {
+			return rows[i].File < rows[j].File
+		}
+		return rows[i].Line < rows[j].Line
 	})
 	// A zero-row answer here is ambiguous: this repository may register no
 	// routes, or its contract tier may never have been built (a lost index
@@ -119,38 +127,97 @@ func (s *Server) handleAnalyzeRoutes(ctx context.Context, req mcp.CallToolReques
 	if len(rows) == 0 {
 		unbuilt = s.contractTierUnbuiltRepos(ctx, repoAllowFromContext(ctx))
 	}
+	// The page asked for: limit rows from the cursor, or all that is left.
+	total := len(rows)
+	offset := min(max(0, decodeCursor(req.GetString("cursor", ""))), total)
+	end := total
+	if limit := req.GetInt("limit", 0); limit > 0 && limit < total-offset {
+		end = offset + limit
+	}
+	rows = rows[offset:end]
+	nextCursor := ""
+	if end < total {
+		nextCursor = encodeCursor(end)
+	}
 	if s.isGCX(ctx, req) {
 		items := make([]routeItem, 0, len(rows))
 		for _, r := range rows {
 			items = append(items, routeItem(*r))
 		}
-		res, err := s.gcxResponseWithBudget(req)(encodeAnalyze("routes", items))
+		res, err := fitRoutesPage(ctx, req, len(items), func(kept int) ([]byte, error) {
+			page, err := encodeAnalyze("routes", items[:kept])
+			if next := offset + kept; err == nil && next < total {
+				paged, _ := injectGCXHeaderMeta(string(page), map[string]any{"total": total, "next_cursor": encodeCursor(next)})
+				page = []byte(paged)
+			}
+			return page, err
+		})
 		if err == nil {
 			stampContractTierCaveat(res, unbuilt)
 		}
 		return res, err
 	}
 	if isCompact(req) {
-		var b strings.Builder
-		for _, r := range rows {
-			fmt.Fprintf(&b, "%s %-6s %s  →  %s  (%s:%d)\n", r.Kind, r.Method, r.Path, r.Handler, r.File, r.Line)
-		}
-		if len(rows) == 0 {
-			b.WriteString("no routes\n")
-		}
-		if len(unbuilt) > 0 {
-			b.WriteString(contractTierCaveatLine(unbuilt))
-		}
-		return mcp.NewToolResultText(b.String()), nil
+		return fitRoutesPage(ctx, req, len(rows), func(kept int) ([]byte, error) {
+			var b bytes.Buffer
+			for _, r := range rows[:kept] {
+				fmt.Fprintf(&b, "%s %-6s %s  →  %s  (%s:%d)\n", r.Kind, r.Method, r.Path, r.Handler, r.File, r.Line)
+			}
+			if total == 0 {
+				b.WriteString("no routes\n")
+			}
+			if next := offset + kept; next < total {
+				fmt.Fprintf(&b, "... truncated (%d total, next_cursor=%s)\n", total, encodeCursor(next))
+			}
+			if len(unbuilt) > 0 {
+				b.WriteString(contractTierCaveatLine(unbuilt))
+			}
+			return b.Bytes(), nil
+		})
 	}
 	payload := map[string]any{
-		"routes": rows,
-		"total":  len(rows),
+		"routes":    rows,
+		"total":     total,
+		"truncated": nextCursor != "",
+	}
+	if nextCursor != "" {
+		// A byte budget that cuts the page moves this to the first row it
+		// left out (offsetCursorListKey).
+		payload["next_cursor"] = nextCursor
 	}
 	if len(unbuilt) > 0 {
 		payload["contract_tier"] = contractTierCaveat(unbuilt)
 	}
 	return s.respondJSONOrTOON(ctx, req, payload)
+}
+
+// fitRoutesPage renders the most of the n rows that fit the byte budget. A
+// budget that cannot hold one row is an error: an empty page would name the
+// cursor it was read from, and lead nowhere.
+func fitRoutesPage(ctx context.Context, req mcp.CallToolRequest, n int, render func(kept int) ([]byte, error)) (*mcp.CallToolResult, error) {
+	budget := effectiveBudget(req)
+	added := contractConsumerReserve(ctx, false)
+	page, err := render(n)
+	if err == nil && budget > 0 && len(page)+added > budget {
+		// The first count that is too long; every shorter page is smaller.
+		kept := sort.Search(n, func(k int) bool {
+			var shorter []byte
+			shorter, err = render(k)
+			return err != nil || len(shorter)+added > budget
+		}) - 1
+		if err == nil && kept < 1 {
+			if page, err = render(min(1, n)); err == nil {
+				return responseBudgetError(len(page)+added, budget), nil
+			}
+		}
+		if err == nil {
+			page, err = render(kept)
+		}
+	}
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("routes page encode failed: %v", err)), nil
+	}
+	return mcp.NewToolResultText(string(page)), nil
 }
 
 // handleAnalyzeRouteFrameworks lists the registered structural route passes
