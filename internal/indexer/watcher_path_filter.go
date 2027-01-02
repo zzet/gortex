@@ -29,34 +29,40 @@ func (f *watcherExcludeFilter) ShouldInclude(path string) bool {
 	if f == nil || f.w == nil || f.w.isProbeMarkerPath(path) {
 		return true
 	}
-	m := f.w.recentExcludeMatcher()
-	if m == nil {
-		return true
-	}
-	path = f.w.eventPath(path)
-	root := f.w.indexer.rootPath
+	w := f.w
+	path = w.eventPath(path)
+	m := w.recentExcludeMatcher()
+	root := w.indexer.rootPath
 	if root == "" {
-		return !m.MatchRelEither(path)
-	}
-	// An ignore file's events keep the per-folder rule cache current, even
-	// when the file itself is excluded; the full check still keeps it out
-	// of the index.
-	if slices.Contains(dirIgnoreFiles, filepath.Base(path)) {
-		return true
+		return m == nil || !m.MatchRelEither(path)
 	}
 	rel, err := filepath.Rel(root, path)
-	// Defer MCP config paths to the full check, without statting paths in
-	// this backend hot path. Other agent-config paths fall to the Builtin
-	// exclusion below.
-	if err == nil && (excludes.IsAgentConfigMCPDir(rel) || excludes.IsAgentConfigMCPFile(rel)) {
-		return true
-	}
-	// The backend does not know whether this is a file or a folder.
-	// A directory-only negation must keep its folder events deliverable.
 	if err != nil {
+		w.relations.invalidate()
 		return true
 	}
-	return !m.MatchRelEither(rel)
+	ignore := slices.Contains(dirIgnoreFiles, filepath.Base(path))
+	include := m == nil || ignore || excludes.IsAgentConfigMCPDir(rel) || excludes.IsAgentConfigMCPFile(rel) || !m.MatchRelEither(rel)
+	// Record before aggregation. Git object and reflog traffic cannot
+	// contain admitted sources. Windows also echoes the marker's parent.
+	if rel == ".git" || !include && relationGitNoise(rel) {
+		return include
+	}
+	if !include || ignore || rel == ".gortex.yaml" || !filepath.IsLocal(rel) {
+		w.relations.invalidate()
+	} else {
+		w.relations.record(rel)
+	}
+	return include
+}
+
+func relationGitNoise(rel string) bool {
+	git, sub, ok := strings.Cut(rel, string(filepath.Separator))
+	if !ok || git != ".git" {
+		return false
+	}
+	dir, _, _ := strings.Cut(sub, string(filepath.Separator))
+	return dir == "objects" || dir == "logs" || sub == "FETCH_HEAD" || sub == "index.lock"
 }
 
 // ShouldSkipDir reports whether a manual backend rescan can omit a whole

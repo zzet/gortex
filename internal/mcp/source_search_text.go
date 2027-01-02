@@ -173,7 +173,7 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 			return nil, perr
 		}
 		if (deadlineMissed || publishCtx.Err() != nil) && view != nil && view.sourceRequestFreshness.requireFresh && view.sourceRequestFreshness.requireExact && errors.Is(err, context.DeadlineExceeded) {
-			return mcp.NewToolResultError(freshnessDeadlineRefusal(deadline, time.Since(started)).Error()), nil
+			return freshnessRefusalResult(freshnessDeadlineRefusal(deadline, time.Since(started))), nil
 		}
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -187,7 +187,7 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 			view.freshness.reason = freshReasonDeadlineExceeded
 		}
 		if view != nil && view.sourceRequestFreshness.requireFresh && view.sourceRequestFreshness.requireExact {
-			return mcp.NewToolResultError(freshnessDeadlineRefusal(deadline, time.Since(started)).Error()), nil
+			return freshnessRefusalResult(freshnessDeadlineRefusal(deadline, time.Since(started))), nil
 		}
 	} else if view != nil && view.freshness != nil {
 		view.freshness.fresh = true

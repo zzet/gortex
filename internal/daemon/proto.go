@@ -1672,6 +1672,9 @@ type TrackedRepoStatus struct {
 	WatcherFallbackSinceUnix int64  `json:"watcher_fallback_since_unix,omitempty"`
 	WatcherRetryCount        int    `json:"watcher_retry_count,omitempty"`
 	WatcherNextRetryUnix     int64  `json:"watcher_next_retry_unix,omitempty"`
+	// StrictRelationFallbackReason explains why strict relation reads need
+	// full checks even when the file watcher is live.
+	StrictRelationFallbackReason string `json:"strict_relation_fallback_reason,omitempty"`
 	// RestampState reports an outstanding workspace/project re-stamp for this
 	// repository: "restamping" while a background re-stamp/re-index is running
 	// or queued for retry, "failed" when re-stamping failed without recovery,

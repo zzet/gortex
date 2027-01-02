@@ -11,7 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/parser/tsitter/typescript"
 )
 
-// tsQAll is one tree-sitter query with 13 alternation patterns covering
+// tsQAll is one tree-sitter query with alternation patterns covering
 // everything the TypeScript extractor needs at the root of a file. One
 // query = one tree walk per Extract call, down from 14 walks in the
 // per-query-per-call design. Each pattern uses a disjoint set of
@@ -23,6 +23,9 @@ import (
 const tsQAll = `
 [
   (function_declaration
+    name: (identifier) @func.name) @func.def
+
+  (generator_function_declaration
     name: (identifier) @func.name) @func.def
 
   (ambient_declaration

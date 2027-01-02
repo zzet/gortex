@@ -152,10 +152,14 @@ func (g *structuralReplaceGate) openFor(paths []string) (uint64, bool, <-chan st
 	if !open {
 		return g.seq, false, nil
 	}
+	return g.seq, true, g.wakeLocked()
+}
+
+func (g *structuralReplaceGate) wakeLocked() <-chan struct{} {
 	if g.changed == nil {
 		g.changed = make(chan struct{})
 	}
-	return g.seq, true, g.changed
+	return g.changed
 }
 
 // StructuralReplaceTouchedSince reports whether a window over any of
@@ -175,12 +179,19 @@ func (g *structuralReplaceGate) touchedSince(seq uint64, paths []string) bool {
 	if g.seq == seq {
 		return false
 	}
-	if seq > g.seq || g.seq-seq > replaceEventRing {
-		return true
-	}
 	want := make(map[string]struct{}, len(paths))
 	for _, path := range paths {
 		want[path] = struct{}{}
+	}
+	return g.touchedSinceLocked(seq, func(path string) bool {
+		_, hit := want[path]
+		return hit
+	})
+}
+
+func (g *structuralReplaceGate) touchedSinceLocked(seq uint64, covers func(string) bool) bool {
+	if seq > g.seq || g.seq-seq > replaceEventRing {
+		return true
 	}
 	for at := seq + 1; at <= g.seq; at++ {
 		event := g.events[(at-1)%replaceEventRing]
@@ -188,9 +199,77 @@ func (g *structuralReplaceGate) touchedSince(seq uint64, paths []string) bool {
 			return true
 		}
 		for _, path := range event.paths {
-			if _, hit := want[path]; hit {
+			if covers(path) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// BaseReplaceScope excludes only known sibling repositories. A sibling's
+// replacement can still cover this base through a foreign endpoint, or an
+// unqualified path whose owner cannot be proved from the graph path.
+type BaseReplaceScope struct {
+	multi    *MultiIndexer
+	siblings map[string]*Indexer
+}
+
+// BaseReplaceScope captures the indexers whose replacements a named base observes.
+func (mi *MultiIndexer) BaseReplaceScope(repo string, indexers []*Indexer) *BaseReplaceScope {
+	s := &BaseReplaceScope{multi: mi, siblings: make(map[string]*Indexer, len(indexers))}
+	for _, idx := range indexers {
+		if prefix := idx.RepoPrefix(); prefix != "" && prefix != repo {
+			s.siblings[prefix] = idx
+		}
+	}
+	return s
+}
+
+func (s *BaseReplaceScope) covers(path string) bool {
+	return s.siblings[graph.RepoPrefixOfID(path)] == nil
+}
+
+// StructuralState observes the same windows as StructuralReplaceState but
+// wakes on the next change, so unrelated open windows never delay this base.
+func (s *BaseReplaceScope) StructuralState(idx *Indexer) (uint64, <-chan struct{}) {
+	if s.siblings[idx.RepoPrefix()] == nil {
+		return idx.StructuralReplaceState()
+	}
+	g := &idx.structuralReplace
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.openAll > 0 {
+		return g.seq, g.wakeLocked()
+	}
+	for path := range g.open {
+		if s.covers(path) {
+			return g.seq, g.wakeLocked()
+		}
+	}
+	return g.seq, nil
+}
+
+// StructuralTouchedSince includes completed windows and fails closed if a
+// sibling's event history no longer covers the read.
+func (s *BaseReplaceScope) StructuralTouchedSince(idx *Indexer, seq uint64) bool {
+	g := &idx.structuralReplace
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if s.siblings[idx.RepoPrefix()] == nil {
+		return g.seq != seq
+	}
+	return g.touchedSinceLocked(seq, s.covers)
+}
+
+// InstalledIndexerTouched checks a sibling rebuilt during the read. The new
+// indexer's first replacement may already touch this base through an endpoint.
+func (s *BaseReplaceScope) InstalledIndexerTouched() bool {
+	s.multi.mu.RLock()
+	defer s.multi.mu.RUnlock()
+	for prefix, prior := range s.siblings {
+		if idx := s.multi.indexers[prefix]; idx != nil && idx != prior && s.StructuralTouchedSince(idx, 0) {
+			return true
 		}
 	}
 	return false
@@ -343,6 +422,9 @@ type repositoryReindexGate struct {
 	mu    sync.Mutex
 	seq   uint64
 	repos map[string]int
+	// Retain the latest change per repository even after its rebuild ends.
+	// A global sequence alone cannot distinguish a completed sibling rebuild.
+	last map[string]uint64
 }
 
 func (g *repositoryReindexGate) begin(repo string) func() {
@@ -350,7 +432,9 @@ func (g *repositoryReindexGate) begin(repo string) func() {
 	g.seq++
 	if g.repos == nil {
 		g.repos = make(map[string]int)
+		g.last = make(map[string]uint64)
 	}
+	g.last[repo] = g.seq
 	g.repos[repo]++
 	g.mu.Unlock()
 	var once sync.Once
@@ -359,6 +443,7 @@ func (g *repositoryReindexGate) begin(repo string) func() {
 			g.mu.Lock()
 			defer g.mu.Unlock()
 			g.seq++
+			g.last[repo] = g.seq
 			if g.repos[repo]--; g.repos[repo] <= 0 {
 				delete(g.repos, repo)
 			}
@@ -375,6 +460,28 @@ func (g *repositoryReindexGate) state() (uint64, []string) {
 	}
 	sort.Strings(repos)
 	return g.seq, repos
+}
+
+func (g *repositoryReindexGate) stateFor(scope *BaseReplaceScope) (seq uint64, busy bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for repo, changed := range g.last {
+		if scope.siblings[repo] == nil {
+			seq = max(seq, changed)
+			busy = busy || g.repos[repo] > 0
+		}
+	}
+	return seq, busy
+}
+
+// BaseReindexState reports whole-repository rebuilds not known to be outside scope.
+func (idx *Indexer) BaseReindexState(scope *BaseReplaceScope) (uint64, bool) {
+	return idx.repositoryReindex.stateFor(scope)
+}
+
+// BaseReindexState includes rebuilds that install a new per-repository indexer.
+func (mi *MultiIndexer) BaseReindexState(scope *BaseReplaceScope) (uint64, bool) {
+	return mi.repositoryReindex.stateFor(scope)
 }
 
 // RepositoryReindexState returns the indexer's whole-repository re-index

@@ -47,6 +47,23 @@ var toolArgShapingKeys = map[string]struct{}{
 	"cursor":     {},
 }
 
+const (
+	toolArgGuardWarn   = "warn"
+	toolArgGuardReject = "reject"
+	toolArgGuardOff    = "off"
+)
+
+func toolArgGuardMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(toolArgGuardEnv))) {
+	case "0", "false", "off", "no":
+		return toolArgGuardOff
+	case "reject":
+		return toolArgGuardReject
+	default:
+		return toolArgGuardWarn
+	}
+}
+
 // The echoed unknown-key list is caller-controlled text: bound it in count
 // and per-key length so the rider stays a nudge and the reject error stays
 // an error, whatever the caller sent.
@@ -71,6 +88,45 @@ func toolArgGuardEcho(unknown []string) string {
 		echo = append(echo, k)
 	}
 	return strings.Join(echo, ", ")
+}
+
+// toolArgGuardVerdict words one unknown-option finding, shared by the closed
+// schema guard and the facade dispatcher.
+type toolArgGuardVerdict struct {
+	name, ignored, validGloss string
+}
+
+func newToolArgGuardVerdict(name string, unknown, valid []string) toolArgGuardVerdict {
+	gloss := "this tool takes no options"
+	if len(valid) > 0 {
+		gloss = "valid options: " + strings.Join(valid, ", ")
+	}
+	return toolArgGuardVerdict{name: name, ignored: toolArgGuardEcho(unknown), validGloss: gloss}
+}
+
+func (v toolArgGuardVerdict) refusal() *mcp.CallToolResult {
+	return mcp.NewToolResultError(fmt.Sprintf(
+		"%s does not accept option(s): %s; %s. The call was not executed — resend it with declared options only.",
+		v.name, v.ignored, v.validGloss))
+}
+
+// warn puts the rider on a successful result. An error result keeps its error
+// text clean, and structured readers get the same nudge mirrored into the
+// structured payload — Content alone is invisible to them. When the dispatch
+// wrapper armed the deferred slot, the rider is recorded there and attached
+// after the warming / freshness decorators — appending it here would hand it
+// to rebuildTextResult to drop. A slot-less call (direct handler invocation)
+// attaches inline, where no decorator runs.
+func (v toolArgGuardVerdict) warn(ctx context.Context, res *mcp.CallToolResult) {
+	if res == nil || res.IsError {
+		return
+	}
+	text := fmt.Sprintf("_ignored_options: %s — not options of %s; %s", v.ignored, v.name, v.validGloss)
+	if slot := pendingArgGuardRider(ctx); slot != nil {
+		slot.text, slot.ignored = text, v.ignored
+		return
+	}
+	attachRiderToResult(res, text, v.ignored)
 }
 
 // argGuardPendingRider carries one warn verdict from the guard (which runs
@@ -121,7 +177,13 @@ func (s *Server) attachPendingArgGuardRider(ctx context.Context, res *mcp.CallTo
 	if pending == nil || pending.text == "" {
 		return res
 	}
-	attachRiderToResult(res, pending.text, pending.ignored)
+	if cappedExploreTaskMarked(ctx) && res != nil && !res.IsError {
+		// Marked capped task: the rider (caller text) is screened below and
+		// kept in _meta.diagnostics instead of a content block.
+		res = appendResultDiagnostics(res, pending.text)
+	} else {
+		attachRiderToResult(res, pending.text, pending.ignored)
+	}
 	if s.sanitizeInjection && res != nil && !res.IsError {
 		if hits := detectInjection(pending.text); len(hits) > 0 {
 			if res.Meta == nil || res.Meta.AdditionalFields["gortex_security"] == nil {
@@ -167,15 +229,10 @@ func wrapToolArgGuard(tool mcp.Tool, handler server.ToolHandlerFunc) server.Tool
 		valid = append(valid, k)
 	}
 	sort.Strings(valid)
-	validGloss := "valid options: " + strings.Join(valid, ", ")
-	if len(valid) == 0 {
-		validGloss = "this tool takes no options"
-	}
 	name := tool.Name
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		mode := strings.ToLower(strings.TrimSpace(os.Getenv(toolArgGuardEnv)))
-		switch mode {
-		case "0", "false", "off", "no":
+		mode := toolArgGuardMode()
+		if mode == toolArgGuardOff {
 			return handler(ctx, req)
 		}
 		var unknown []string
@@ -204,29 +261,13 @@ func wrapToolArgGuard(tool mcp.Tool, handler server.ToolHandlerFunc) server.Tool
 			return handler(ctx, req)
 		}
 		sort.Strings(unknown)
-		ignored := toolArgGuardEcho(unknown)
-		if mode == "reject" {
-			return mcp.NewToolResultError(fmt.Sprintf(
-				"%s does not accept option(s): %s; %s. The call was not executed — resend it with declared options only.",
-				name, ignored, validGloss)), nil
+		verdict := newToolArgGuardVerdict(name, unknown, valid)
+		if mode == toolArgGuardReject {
+			return verdict.refusal(), nil
 		}
 		res, err := handler(ctx, req)
-		// The rider is a nudge on a successful result only: an error result
-		// keeps its error text clean, and structured readers get the same
-		// nudge mirrored into the structured payload — Content alone is
-		// invisible to them. When the dispatch wrapper armed the deferred
-		// slot, the rider is recorded there and attached after the
-		// warming / freshness decorators — appending it here would hand it
-		// to rebuildTextResult to drop. A slot-less call (direct handler
-		// invocation) attaches inline, where no decorator runs.
-		if err == nil && res != nil && !res.IsError {
-			text := fmt.Sprintf("_ignored_options: %s — not options of %s; %s",
-				ignored, name, validGloss)
-			if slot := pendingArgGuardRider(ctx); slot != nil {
-				slot.text, slot.ignored = text, ignored
-			} else {
-				attachRiderToResult(res, text, ignored)
-			}
+		if err == nil {
+			verdict.warn(ctx, res)
 		}
 		return res, err
 	}

@@ -65,7 +65,7 @@ var requestFreshnessPropertySchemas = map[string]map[string]any{
 	},
 	requireFreshArgName: {
 		"type":        "boolean",
-		"description": "Wait for the selected worktree route to reflect current filesystem state.",
+		"description": "Wait for the selected view to reflect the working copy where supported.",
 	},
 	waitDeadlineArgName: {
 		"type":        "string",
@@ -349,8 +349,8 @@ const (
 	freshReasonCheckoutRefreshStopped = "checkout_refresh_stopped"
 	// freshReasonCommittedBaseAdvance: the view that answered reads a
 	// committed base — the shared corpus, a labelled base graph, a ref view,
-	// or a dedicated/primary checkout. Advancing a committed base on demand is
-	// not implemented; require_fresh waits for a routed working copy only.
+	// or a dedicated checkout without an applicable watched relation proof.
+	// No request advances the immutable committed generation on demand.
 	//
 	// It is a statement ABOUT THE VIEW, so it is emitted only when the request
 	// really did resolve to a committed base. A wait that could not start for
@@ -754,10 +754,10 @@ func freshnessWaitRetryable(err error) bool {
 // caller gets when the bound expired. It names the deadline, because the one
 // thing the caller must decide is whether to extend it.
 func freshnessDeadlineRefusal(deadline time.Time, waited time.Duration) error {
-	return graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
+	return &freshnessRefusalError{reason: freshReasonDeadlineExceeded, waitDeadline: deadline, waited: waited, err: graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
 		"the selected checkout view did not reach the current working copy before wait_deadline %s "+
 			"(waited %dms); require_exact refused the stale route and no fallback was served",
-		deadline.UTC().Format(time.RFC3339), waited.Milliseconds()))
+		deadline.UTC().Format(time.RFC3339), waited.Milliseconds()))}
 }
 
 // freshnessExactRefusal is the typed refusal for every OTHER way a
@@ -788,22 +788,37 @@ func freshnessExactRefusal(reason string, waited time.Duration) error {
 		reason = freshReasonRouteWithdrawn
 	}
 	if reason == freshReasonCommittedBaseAdvance {
-		return graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
-			"the selected graph cannot advance its committed base (fresh_reason %q), "+
-				"so require_exact together with require_fresh is always refused here and a later wait_deadline cannot help. "+
+		return &freshnessRefusalError{reason: reason, waited: waited, err: graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
+			"the selected graph cannot certify this read from its committed base (fresh_reason %q); "+
+				"a later wait_deadline cannot help. "+
 				"On a watched primary or dedicated checkout, remove require_exact and keep require_fresh and wait_deadline: "+
 				"callers, usages, impact and symbol search then wait for pending edits. "+
 				"For a ref or commit view, or to read the indexed graph as it is, remove require_fresh and wait_deadline "+
 				"(view.kind:base with a graph_id selects a dedicated graph). "+
-				"Only an automatic checkout can serve both; no fallback was served",
-			reason))
+				"For strict relations use a watched dedicated checkout's CWD or base, or an automatic checkout; no fallback was served",
+			reason))}
 	}
-	return graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
+	return &freshnessRefusalError{reason: reason, waited: waited, err: graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
 		"the selected checkout view is not current (fresh_reason %q after %dms); "+
 			"require_fresh asked for the working copy and require_exact refused the stale route, "+
 			"so no fallback was served",
-		reason, waited.Milliseconds()))
+		reason, waited.Milliseconds()))}
 }
+
+// freshnessRefusalError carries the fresh_reason of a strict
+// require_exact + require_fresh refusal beside its view error, so the
+// result builder can attach additive freshness evidence for the two
+// outcomes a `--require-fresh` CLI maps to exit 4. The wrapped view error
+// is untouched: same public code, same message, same unwrap chain.
+type freshnessRefusalError struct {
+	reason       string
+	waitDeadline time.Time
+	waited       time.Duration
+	err          error
+}
+
+func (e *freshnessRefusalError) Error() string { return e.err.Error() }
+func (e *freshnessRefusalError) Unwrap() error { return e.err }
 
 // exactnessWithdrawnRefusal is the typed refusal for the third way a
 // require_exact call can end without the view it asked for: selection served

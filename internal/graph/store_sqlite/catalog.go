@@ -2912,7 +2912,11 @@ func (c *Catalog) AdoptRefViewGeneration(ctx context.Context, req AdoptRefViewGe
 		if closing.Valid {
 			return fmt.Errorf("%w: graph %s", ErrCatalogGraphClosing, closing.String)
 		}
-		if req.BuildID != "" {
+		if strings.HasPrefix(req.ExpectedDesiredBuildFingerprint, RefPayloadPrefix) {
+			if err := admitRefPayloadTx(ctx, tx, req); err != nil {
+				return err
+			}
+		} else if req.BuildID != "" {
 			err := execGuardedTx(ctx, tx, fmt.Sprintf("ref view build %s", req.BuildID), `
 UPDATE ref_view_builds SET state = ?, generation_id = ?, last_progress = ?, error = ''
  WHERE build_id = ? AND build_token = ? AND state = ?`,
@@ -3143,26 +3147,19 @@ ON CONFLICT(build_id) DO UPDATE SET
 // abandonedRefViewBuildError is what a reclaimed attempt records as its cause.
 const abandonedRefViewBuildError = "abandoned: the worker holding this claim stopped reporting progress"
 
-// ClaimRefViewBuild starts one build attempt, or reports the attempt that is
-// already running the same work.
-//
-// The partial unique index is the lock. A second claimer of the same ref view,
-// tree, base generation and fingerprint has its insert refused by the index,
-// and the row it collided with is read back inside the same transaction and
-// returned alongside ErrRefViewBuildInFlight — so the loser gets the winner's
-// build token instead of a bare failure, and never needs to guess whether the
-// work it wanted is being done.
+// ClaimRefViewBuild starts an attempt or reports its live owner alongside
+// ErrRefViewBuildInFlight. A shared payload already serving another selector
+// returns Ready with a generation and no claim. The lookup and reservation
+// share the writer transaction so a concurrent publication cannot slip between
+// them. Legacy keys retain the selector-local partial unique index.
 //
 // A unique failure that no in-flight row explains is not coalescing: it is a
 // caller reusing a build id or a build token, and it comes back unchanged.
 //
 // abandonedBefore is the liveness cutoff, in unix seconds. A colliding row
-// whose last progress predates it is not a live claim but the wreckage of a
-// worker that died holding one — a killed daemon, a canceled request — so it
-// is failed and the new claim takes its place in the same transaction. Without
-// that, the index would hand every later claimant of that tree a build nobody
-// is running, forever. Zero disables the reclaim, and every collision
-// coalesces.
+// without recent progress or a local payload flight belongs to a dead worker.
+// Fail it and take its place in the same transaction, or every later claimant
+// would wait for a build nobody is running. Zero disables reclamation.
 func (c *Catalog) ClaimRefViewBuild(
 	ctx context.Context,
 	build RefViewBuild,
@@ -3184,26 +3181,41 @@ func (c *Catalog) ClaimRefViewBuild(
 		if err := validateRefGraphAdmissionTx(ctx, tx, build.RefViewID); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, insertRefViewBuildSQL, refViewBuildInsertArgs(build)...)
-		if err == nil {
-			return nil
+		if build.BaseGenerationID > 0 && strings.HasPrefix(build.BuildFingerprint, RefPayloadPrefix) {
+			row := tx.QueryRowContext(ctx, sharedRefBuildSQL, build.DesiredTree, build.BaseGenerationID,
+				build.BuildFingerprint, build.RefViewID)
+			err := scanRefViewBuild(row.Scan, &inFlight)
+			if errors.Is(err, sql.ErrNoRows) {
+				id, err := reusableRefPayloadTx(ctx, tx, build)
+				if err != nil {
+					return err
+				}
+				if id != 0 {
+					build.BuildID, build.BuildToken = "", ""
+					build.State, build.GenerationID = ViewGenerationReady, id
+					return nil
+				}
+				_, err = tx.ExecContext(ctx, insertRefViewBuildSQL, refViewBuildInsertArgs(build)...)
+				return err
+			}
+			if err != nil {
+				return err
+			}
+		} else {
+			_, err := tx.ExecContext(ctx, insertRefViewBuildSQL, refViewBuildInsertArgs(build)...)
+			if err == nil || !isSQLiteUniqueViolation(err) {
+				return err
+			}
+			row := tx.QueryRowContext(ctx, selectorRefBuildSQL,
+				build.RefViewID, build.DesiredTree, build.BaseGenerationID, build.BuildFingerprint)
+			switch lookupErr := scanRefViewBuild(row.Scan, &inFlight); {
+			case errors.Is(lookupErr, sql.ErrNoRows):
+				return err
+			case lookupErr != nil:
+				return lookupErr
+			}
 		}
-		if !isSQLiteUniqueViolation(err) {
-			return err
-		}
-		row := tx.QueryRowContext(ctx, `
-SELECT build_id, `+refViewBuildColumns+` FROM ref_view_builds
- WHERE ref_view_id = ? AND desired_tree = ? AND base_generation_id = ?
-   AND build_fingerprint = ? AND state = ?`,
-			build.RefViewID, build.DesiredTree, build.BaseGenerationID,
-			build.BuildFingerprint, string(ViewGenerationBuilding))
-		switch lookupErr := scanRefViewBuild(row.Scan, &inFlight); {
-		case errors.Is(lookupErr, sql.ErrNoRows):
-			return err
-		case lookupErr != nil:
-			return lookupErr
-		}
-		if abandonedBefore > 0 && inFlight.LastProgress < abandonedBefore {
+		if c.store.refFlights.abandoned(inFlight, abandonedBefore) {
 			// Failing the dead attempt releases the index slot it held, so the
 			// retry is an ordinary insert. A second reclaimer racing this one
 			// collides with the fresh claim instead and coalesces on it.
@@ -3266,10 +3278,9 @@ UPDATE ref_view_builds SET state = ?, generation_id = ?, last_progress = ?, erro
 
 // TouchRefViewBuild stamps progress on one attempt that is still running.
 //
-// The liveness cutoff ClaimRefViewBuild applies reads last_progress and
-// nothing else, so this is the only thing that tells a slow build from a dead
-// one. The guard is the claim's: an attempt is stamped by the worker holding
-// it, and only while it is still in the building state — re-stamping a
+// Outside a local run, the liveness cutoff reads last_progress to distinguish
+// a slow build from a dead one. Only the worker holding the claim stamps it,
+// and only while it is still in the building state — re-stamping a
 // finished or reclaimed attempt would resurrect a claim the coalescing index
 // has already released.
 func (c *Catalog) TouchRefViewBuild(ctx context.Context, buildID, buildToken string, lastProgress int64) error {
@@ -3422,22 +3433,23 @@ type RefViewBuildKey struct {
 // about to report.
 //
 // aliveAfter is the liveness cutoff ClaimRefViewBuild would apply. An attempt
-// that has not stamped progress since is one the next claim reclaims, so it is
-// not reported in flight here either — handing back a dead build's token is
-// exactly the wedge the reclaim exists to break. A cutoff at or below zero
-// disables the check, as it does on the claim.
+// without recent progress or a local flight would be reclaimed, so don't
+// hand back its token here either. A cutoff at or below zero disables this
+// check, as it does on the claim.
 func (c *Catalog) InFlightRefViewBuild(
 	ctx context.Context,
 	key RefViewBuildKey,
 	aliveAfter int64,
 ) (RefViewBuild, bool, error) {
 	var build RefViewBuild
-	row := c.store.db.QueryRowContext(ctx, `
-SELECT build_id, `+refViewBuildColumns+` FROM ref_view_builds
- WHERE ref_view_id = ? AND desired_tree = ? AND base_generation_id = ?
-   AND build_fingerprint = ? AND state = ?`,
-		key.RefViewID, key.DesiredTree, key.BaseGenerationID,
-		key.BuildFingerprint, string(ViewGenerationBuilding))
+	var row *sql.Row
+	if key.BaseGenerationID > 0 && strings.HasPrefix(key.BuildFingerprint, RefPayloadPrefix) {
+		row = c.store.db.QueryRowContext(ctx, sharedRefBuildSQL, key.DesiredTree,
+			key.BaseGenerationID, key.BuildFingerprint, key.RefViewID)
+	} else {
+		row = c.store.db.QueryRowContext(ctx, selectorRefBuildSQL, key.RefViewID,
+			key.DesiredTree, key.BaseGenerationID, key.BuildFingerprint)
+	}
 	err := scanRefViewBuild(row.Scan, &build)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RefViewBuild{}, false, nil
@@ -3445,7 +3457,7 @@ SELECT build_id, `+refViewBuildColumns+` FROM ref_view_builds
 	if err != nil {
 		return RefViewBuild{}, false, err
 	}
-	if aliveAfter > 0 && build.LastProgress < aliveAfter {
+	if c.store.refFlights.abandoned(build, aliveAfter) {
 		return build, false, nil
 	}
 	return build, true, nil

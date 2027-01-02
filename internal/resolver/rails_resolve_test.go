@@ -70,6 +70,27 @@ func TestResolveRailsRefs_ServiceModelHelper(t *testing.T) {
 		"ApplicationHelper.fmt binds to /app/helpers/")
 }
 
+func TestResolveRailsRefs_JobAndWorkerWithoutModels(t *testing.T) {
+	g := graph.New()
+	const file = "app/controllers/jobs_controller.rb"
+	const ctrl = file + "::JobsController.start"
+	railsType(g, ctrl, file, "start", graph.KindMethod)
+	for _, tc := range []struct{ file, class, method string }{
+		{"app/jobs/sync_job.rb", "SyncJob", "perform"},
+		{"app/workers/import_worker.rb", "ImportWorker", "run"},
+	} {
+		id := tc.file + "::" + tc.class
+		railsType(g, id, tc.file, tc.class, graph.KindType)
+		railsMethod(g, id, id+"."+tc.method, tc.file, tc.method)
+		railsRecvCall(g, ctrl, file, tc.method, tc.class)
+	}
+	store := &countingFrameworkProjectionStore{Store: g}
+	require.Equal(t, 2, ResolveRailsRefs(store))
+	assert.NotNil(t, synthRailsEdge(g, ctrl, "app/jobs/sync_job.rb::SyncJob.perform"))
+	assert.NotNil(t, synthRailsEdge(g, ctrl, "app/workers/import_worker.rb::ImportWorker.run"))
+	assert.Equal(t, 1, store.nodeProjectionCalls)
+}
+
 func TestResolveRailsRefs_AmbiguousServiceLeftAlone(t *testing.T) {
 	g := graph.New()
 	const ctrl = "app/controllers/x_controller.rb::XController.act"
@@ -91,6 +112,8 @@ func TestResolveRailsRefs_NonModelBareConstSkipped(t *testing.T) {
 	railsType(g, "lib/widget.rb::Widget", "lib/widget.rb", "Widget", graph.KindType)
 	railsRecvCall(g, ctrl, "app/controllers/x_controller.rb", "build", "Widget")
 
-	require.Equal(t, 0, ResolveRailsRefs(g))
+	store := &countingFrameworkProjectionStore{Store: g}
+	require.Equal(t, 0, ResolveRailsRefs(store))
 	assert.Nil(t, synthRailsEdge(g, ctrl, "lib/widget.rb::Widget"))
+	assert.Zero(t, store.nodeProjectionCalls, "rejected receivers need no method index")
 }

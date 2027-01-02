@@ -571,6 +571,100 @@ func TestDetectChangesUsesSelectedCheckoutAndLabelsPendingGraph(t *testing.T) {
 	}
 }
 
+// An exact detect whose selection already failed with the precise
+// freshness refusal (the wait_deadline expired, or publication failed)
+// must surface THAT refusal at the require_exact gate. The checkout-scoped
+// detect/change fallback used to discard the selection error and answer
+// with a generic "retry after publication" that named neither the
+// deadline that expired nor the fresh_reason that failed — sending the
+// caller to extend a wait that was not the problem, or to wait for a
+// publication that had already happened. The same failure without
+// require_exact keeps serving the handler the labelled fallback view.
+func TestExactDetectPreservesViewFailureCause(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		failed bool
+		exact  bool
+	}{
+		{name: "deadline expiry", exact: true},
+		{name: "publication failed", failed: true, exact: true},
+		{name: "nonexact deadline expiry still answers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack := newViewStack(t)
+			if tc.failed {
+				stack.srv.freshnessWaiter = &fakeFreshnessWaiter{
+					answer: func(_ int, checkoutID, root string) (*indexer.CheckoutRefreshTicket, error) {
+						return failedTicket(checkoutID, root), nil
+					},
+				}
+			} else {
+				stack.srv.freshnessWaiter = &fakeFreshnessWaiter{
+					answer: func(_ int, checkoutID, root string) (*indexer.CheckoutRefreshTicket, error) {
+						return pendingTicket(checkoutID, root), nil
+					},
+				}
+			}
+			deadline := time.Now().Add(250 * time.Millisecond)
+			view := map[string]any{"kind": "worktree", "checkout_id": viewTestWorktree}
+			if tc.exact {
+				view[requireExactArgName] = true
+			}
+			args := map[string]any{
+				"view": view,
+				"options": map[string]any{
+					requireFreshArgName:   true,
+					freshnessScopeArgName: "relations",
+					waitDeadlineArgName:   deadline.Format(time.RFC3339Nano),
+				},
+			}
+			ran := false
+			started := time.Now()
+			res, err := stack.callWithView(t, stack.worktreeRoot, "detect_changes", args,
+				func(context.Context) (*mcp.CallToolResult, error) {
+					ran = true
+					return mcp.NewToolResultText(`{"ok":true}`), nil
+				})
+			require.NoError(t, err)
+			elapsed := time.Since(started)
+			text := viewResultText(t, res)
+			if !tc.exact {
+				require.False(t, res.IsError, text)
+				require.True(t, ran, "a nonexact caller still reads the labelled fallback view: %s", text)
+				return
+			}
+			require.False(t, ran, "an exact caller must not be served the fallback view: %s", text)
+			assertToolError(t, res, graphview.CodeViewBuilding)
+			require.NotNil(t, res.Meta)
+			meta, ok := res.Meta.AdditionalFields["freshness"].(map[string]any)
+			require.True(t, ok, "%v", res.Meta)
+			require.Contains(t, meta, "waited_ms")
+			if tc.failed {
+				require.Equal(t, "failed", meta["graph_freshness"])
+				require.Equal(t, "publication_failed", meta["fresh_reason"])
+			} else {
+				require.Equal(t, "pending", meta["graph_freshness"])
+				require.Equal(t, "deadline_exceeded", meta["fresh_reason"])
+				require.Equal(t, deadline.UTC().Format(time.RFC3339), meta["wait_deadline"])
+			}
+			require.NotContains(t, text, "the requested exact checkout view is unavailable",
+				"the gate discarded the selection failure's own cause: %s", text)
+			switch {
+			case tc.failed:
+				require.Contains(t, text, freshReasonPublicationFailed,
+					"the refusal must name the failed publication: %s", text)
+			default:
+				require.Contains(t, text,
+					"did not reach the current working copy before wait_deadline "+deadline.UTC().Format(time.RFC3339),
+					"the refusal must name the wait_deadline that expired: %s", text)
+				require.Contains(t, text, "waited", "the refusal must report the wait: %s", text)
+			}
+			require.Less(t, elapsed, 15*time.Second,
+				"an exact detect outran its wait_deadline by an unbounded margin: %s", text)
+		})
+	}
+}
+
 func BenchmarkCheckoutControlReceiptWhileGraphPending(b *testing.B) {
 	fixture := newRealCheckoutMutationFixture(b)
 	require.NoError(b, fixture.store.Catalog().DeleteCheckoutRoute(context.Background(), fixture.checkoutID))

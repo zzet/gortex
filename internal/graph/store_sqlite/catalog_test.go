@@ -1204,6 +1204,174 @@ func TestCatalogUnheldRefViewGenerationsRechecksHolders(t *testing.T) {
 	require.Equal(t, before[key]+2, after[key], key)
 }
 
+func TestRefPayloadPublishedZeroStillReleasesWaiters(t *testing.T) {
+	c := openCatalogStore(t).Catalog()
+	owner := RefView{RefViewID: "branch"}
+	peer := RefView{RefViewID: "commit"}
+	flight := c.RegisterRefPayload(RefViewBuild{RefViewID: owner.RefViewID, BuildToken: "attempt", BuildFingerprint: RefPayloadPrefix + "shared"})
+	waiter := c.JoinRefPayload("attempt", peer)
+	require.NotNil(t, waiter)
+	flight.Publish(0)
+	flight.Leave(owner, false, errors.New("late failure"))
+	id, err := waiter.Wait(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, id)
+	require.Zero(t, waiter.Leave(peer, false, nil))
+}
+
+func TestCatalogRefPayloadAliasAdmission(t *testing.T) {
+	t.Run("displacement during adoption", func(t *testing.T) { testRefPayloadAdmission(t, false) })
+	t.Run("withdrawal before owner adoption", func(t *testing.T) { testRefPayloadAdmission(t, true) })
+}
+
+func testRefPayloadAdmission(t *testing.T, withdraw bool) {
+	store := openCatalogStore(t)
+	ctx, c := t.Context(), store.Catalog()
+	seedFamilyAndCheckout(t, c, "family", "checkout", "incarnation")
+	base := seedBuildingGeneration(t, c, "graph")
+	require.NoError(t, c.PublishViewGeneration(ctx, base, 1))
+	require.NoError(t, c.UpsertDedicatedGraph(ctx, DedicatedGraph{
+		GraphID: "graph", OwnerCheckoutID: "checkout", RepoPrefix: "repo", FamilyID: "family",
+		State: "ready", ActiveGenerationID: base,
+	}))
+	const key = RefPayloadPrefix + "certified"
+	desire := func(id, graph string) RefView {
+		seedRefView(t, c, id, graph)
+		require.NoError(t, c.UpdateRefViewDesire(ctx, UpdateRefViewDesireRequest{
+			RefViewID: id, DesiredTree: "target", DesiredBuildFingerprint: key, State: RefViewBuilding,
+		}))
+		return readRefView(t, c, id)
+	}
+	branch, commit := desire("branch", "graph"), desire("commit", "graph")
+	other := desire("other", "another-graph")
+	attempt := RefViewBuild{
+		BuildID: "build", BuildToken: "token", RefViewID: branch.RefViewID, DesiredTree: "target",
+		BuildFingerprint: key, EnrichmentProfile: "default", BaseGenerationID: base,
+		CapturedRouteEpoch: branch.RouteEpoch, State: ViewGenerationBuilding, LastProgress: 10,
+	}
+	// Old selector-local claims may coexist on the same base and tree, but
+	// cannot participate in a versioned shared lookup, regardless of age.
+	legacy := attempt
+	legacy.BuildID, legacy.BuildToken, legacy.BuildFingerprint = "legacy", "legacy-token", strings.Repeat("a", 32)
+	legacy.LastProgress = 1
+	_, err := c.ClaimRefViewBuild(ctx, legacy, 0)
+	require.NoError(t, err)
+	_, err = c.ClaimRefViewBuild(ctx, attempt, 0)
+	require.NoError(t, err)
+	live, found, err := c.InFlightRefViewBuild(ctx, RefViewBuildKey{
+		RefViewID: commit.RefViewID, DesiredTree: "target", BaseGenerationID: base, BuildFingerprint: key,
+	}, 5)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, attempt.BuildToken, live.BuildToken)
+	follower := attempt
+	follower.BuildID, follower.BuildToken, follower.RefViewID = "next", "next-token", commit.RefViewID
+	claim, err := c.ClaimRefViewBuild(ctx, follower, 0)
+	require.ErrorIs(t, err, ErrRefViewBuildInFlight)
+	require.Equal(t, attempt.BuildToken, claim.BuildToken)
+	_, found, err = c.InFlightRefViewBuild(ctx, RefViewBuildKey{
+		RefViewID: other.RefViewID, DesiredTree: "target", BaseGenerationID: base, BuildFingerprint: key,
+	}, 0)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	id, err := c.CreateViewGeneration(ctx, ViewGeneration{
+		OwnerKind: "ref_view", GraphID: "graph", GenerationKind: "commit", BaseGenerationID: base,
+		TreeOID: "target", LayerID: key, State: ViewGenerationBuilding,
+	})
+	require.NoError(t, err)
+	var states []ProducerCompleteness
+	for _, name := range []string{"source.snapshot", "source.config", "graph.syntax", "graph.incoming_edges", "graph.resolution.local", "search.symbols", "search.content"} {
+		states = append(states, ProducerCompleteness{Producer: name, State: ProducerStateComplete})
+	}
+	require.NoError(t, store.AtGeneration(id).SetProducerStates(states))
+	require.NoError(t, c.PublishViewGeneration(ctx, id, 11))
+	adopt := AdoptRefViewGenerationRequest{
+		RefViewID: commit.RefViewID, ExpectedRouteEpoch: commit.RouteEpoch, ExpectedDesiredTree: "target",
+		ExpectedDesiredBuildFingerprint: key, ActiveBuildFingerprint: key, ExactView: true,
+		GenerationID: id, ActiveTree: "target", ActiveCommit: "commit", BuildID: attempt.BuildID, BuildToken: attempt.BuildToken,
+	}
+	// A published but unadopted generation is not a cache hit. Neither an
+	// unclaimed adoption, a stale selector nor a reclaimed worker can route it.
+	for _, mutate := range []func(*AdoptRefViewGenerationRequest){
+		func(r *AdoptRefViewGenerationRequest) { r.BuildID, r.BuildToken = "", "" },
+		func(r *AdoptRefViewGenerationRequest) { r.ExpectedRouteEpoch++ },
+		func(r *AdoptRefViewGenerationRequest) { r.BuildToken = "wrong" },
+		func(r *AdoptRefViewGenerationRequest) { r.RefViewID = other.RefViewID },
+	} {
+		stale := adopt
+		mutate(&stale)
+		_, err = c.AdoptRefViewGeneration(ctx, stale)
+		require.ErrorIs(t, err, ErrCatalogStaleGuard)
+	}
+	require.Zero(t, readRefView(t, c, commit.RefViewID).ActiveGenerationID)
+	follower.LastProgress = 20
+	_, err = c.ClaimRefViewBuild(ctx, follower, 15)
+	require.NoError(t, err)
+	_, err = c.AdoptRefViewGeneration(ctx, adopt)
+	require.ErrorIs(t, err, ErrCatalogStaleGuard)
+	// The reclaimed claim now belongs to the commit. The branch is a
+	// follower, with its own stale pointer that would otherwise be evictable.
+	old, err := c.CreateViewGeneration(ctx, ViewGeneration{
+		OwnerKind: "ref_view", GraphID: "graph", GenerationKind: "commit", BaseGenerationID: base,
+		TreeOID: "old", LayerID: "old-layer", State: ViewGenerationBuilding,
+	})
+	require.NoError(t, err)
+	require.NoError(t, c.PublishViewGeneration(ctx, old, 12))
+	branch.ActiveGenerationID, branch.ActiveTree, branch.LastSelected = old, "old", 1
+	require.NoError(t, c.UpsertRefView(ctx, branch))
+	flight := c.RegisterRefPayload(follower)
+	require.Same(t, flight, c.JoinRefPayload(follower.BuildToken, branch))
+	require.Nil(t, c.JoinRefPayload(follower.BuildToken, branch))
+	released, err := c.ReleaseRefViewGeneration(ctx, ReleaseRefViewGenerationRequest{
+		RefViewID: branch.RefViewID, GenerationID: old, ExpectedRouteEpoch: branch.RouteEpoch,
+		ExpectedLastSelected: 1, ActiveBuildSince: 15, ExpectedGenerationState: ViewGenerationReady,
+	})
+	require.NoError(t, err)
+	require.False(t, released.Released)
+	flight.Publish(id)
+	adopt.BuildID, adopt.BuildToken = follower.BuildID, follower.BuildToken
+	alias := adopt
+	alias.RefViewID, alias.ExpectedRouteEpoch, alias.ActiveRef = branch.RefViewID, branch.RouteEpoch, branch.SelectorValue
+	if withdraw {
+		_, err = c.AdoptRefViewGeneration(ctx, alias)
+		require.NoError(t, err)
+		require.Zero(t, flight.Leave(branch, true, nil))
+		require.NoError(t, c.WithdrawProducer(ctx, id, "source.snapshot", "blob missing"))
+		_, err = c.AdoptRefViewGeneration(ctx, adopt)
+		require.ErrorIs(t, err, ErrCatalogStaleGuard)
+		require.Zero(t, flight.Leave(commit, false, nil))
+		require.Zero(t, readRefView(t, c, commit.RefViewID).ActiveGenerationID)
+		return
+	}
+	_, err = c.AdoptRefViewGeneration(ctx, adopt)
+	require.NoError(t, err)
+	require.Zero(t, flight.Leave(commit, true, nil))
+	// Move the first adopter to another already-cached payload while the
+	// other selector is still in Git. Neither displacement nor GC may win.
+	require.NoError(t, c.UpdateRefViewDesire(ctx, UpdateRefViewDesireRequest{
+		RefViewID: commit.RefViewID, DesiredTree: "old", DesiredBuildFingerprint: "old-key", State: RefViewBuilding,
+	}))
+	outcome, err := c.AdoptRefViewGeneration(ctx, AdoptRefViewGenerationRequest{
+		RefViewID: commit.RefViewID, ExpectedRouteEpoch: readRefView(t, c, commit.RefViewID).RouteEpoch,
+		ExpectedDesiredTree: "old", ExpectedDesiredBuildFingerprint: "old-key", ActiveTree: "old",
+		ActiveBuildFingerprint: "old-key", GenerationID: old, ExactView: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, RefViewGenerationDispositionHeldByReference, outcome.DisplacedDisposition)
+	require.ErrorIs(t, c.BeginViewGenerationRetirement(ctx, id), ErrCatalogGenerationReferenced)
+	_, err = c.AdoptRefViewGeneration(ctx, alias)
+	require.NoError(t, err)
+	require.Equal(t, id, flight.Leave(branch, true, nil))
+	disposition, err := c.MarkUnreferencedRefViewGenerationSuperseded(ctx, id, 0)
+	require.NoError(t, err)
+	require.Equal(t, RefViewGenerationDispositionHeldByReference, disposition)
+	require.NoError(t, c.WithdrawProducer(ctx, id, "graph.incoming_edges", "withdrawn"))
+	adopt.RefViewID, adopt.BuildID, adopt.BuildToken = desire("late", "graph").RefViewID, "", ""
+	_, err = c.AdoptRefViewGeneration(ctx, adopt)
+	require.ErrorIs(t, err, ErrCatalogStaleGuard)
+}
+
 func TestCatalogRefAdmissionAdoptClosingGraphs(t *testing.T) {
 	f, view, request := newCatalogAdmissionAdoptionFixture(t, true)
 	other := seedRefView(t, f.c, "other", "other-graph")

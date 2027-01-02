@@ -32,7 +32,8 @@ func TestContractAnalysisRegistryIdentityTracksEveryProjectionInput(t *testing.T
 	v := open(s.AtGeneration(0))
 	id, ok := v.RegistryIdentity(t.Context())
 	require.True(t, ok)
-	registry, err := contracts.LoadRegistryFromGraphChecked(t.Context(), v.RegistryReader, contracts.RegistryLoadOptions{RepoPrefix: "repo"})
+	var checks ContractRegistrySources
+	registry, err := contracts.LoadRegistryFromGraphChecked(t.Context(), v.RecordRegistrySources(&checks), contracts.RegistryLoadOptions{RepoPrefix: "repo"})
 	require.NoError(t, err)
 	require.Len(t, registry.ByID("http::GET::route"), 1)
 
@@ -77,6 +78,30 @@ func TestContractAnalysisRegistryIdentityTracksEveryProjectionInput(t *testing.T
 	current, ok := open(s.AtGeneration(0)).RegistryIdentity(t.Context())
 	require.True(t, ok)
 	require.True(t, moved.Equal(current))
+	reuse, err := checks.Recheck(t.Context(), v, id, current)
+	require.NoError(t, err)
+	require.True(t, reuse, "the owner is unchanged")
+	reuse, err = checks.Recheck(t.Context(), v, id, tokens)
+	require.NoError(t, err)
+	require.False(t, reuse, "different attachment tokens cannot reuse source evidence")
+
+	// A later concurrent write must invalidate a recheck, even when it
+	// leaves the set of live owners unchanged.
+	require.NoError(t, s.AtGeneration(0).AddBatchChecked([]*graph.Node{{ID: "repo/more.go::More", Kind: graph.KindFunction, FilePath: "repo/more.go", RepoPrefix: "repo"}}, nil))
+	reuse, err = checks.Recheck(t.Context(), v, id, current)
+	require.NoError(t, err)
+	require.False(t, reuse, "core moved after the recheck's starting observation")
+
+	// A visible owner with the same ID but a different namespace changes
+	// the result of canonical group completion.
+	movedOwner := *source
+	movedOwner.RepoPrefix = "other"
+	require.NoError(t, s.AtGeneration(0).AddBatchChecked([]*graph.Node{&movedOwner}, nil))
+	changed, ok := v.RegistryIdentity(t.Context())
+	require.True(t, ok)
+	reuse, err = checks.Recheck(t.Context(), v, id, changed)
+	require.NoError(t, err)
+	require.False(t, reuse, "owner changed repository")
 
 	// A payload correction after selection makes the layer's checked
 	// projection refuse; it has no reusable identity.

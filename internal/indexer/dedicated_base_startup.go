@@ -31,6 +31,7 @@ import (
 // here relabels generation 0, and nothing here routes a request.
 
 var errInitialBasePublisherInput = errors.New("indexer: invalid initial dedicated base publisher")
+var errDedicatedBaseReleased = errors.New("committed base released before observation")
 
 // initialDedicatedBaseAuthorityDomain versions the deterministic authority
 // token the startup publisher claims with.
@@ -1049,6 +1050,11 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 
 	observe := func(ctx context.Context) (dedicatedBaseObservation, error) {
 		observation, err := p.observe(ctx, graphID, repoPrefix, target)
+		if err == nil && out.Advanced && observation.ExpectedActiveGenerationID == 0 {
+			// Release won before admission to the advance. Don't turn it into
+			// a cold rebuild, even if ensureInitial discovered the warm head.
+			return dedicatedBaseObservation{}, errDedicatedBaseReleased
+		}
 		observation.HeldBy = func() []string { return p.heldBy(graph.FamilyID, req) }
 		observation.InputsRenewed = func() bool { return p.inputsRenewed(req) }
 		return observation, err
@@ -1085,6 +1091,9 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 	out.Coalesced = result.Report.Coalesced
 	switch {
 	case err == nil:
+	case errors.Is(err, errDedicatedBaseReleased):
+		out.Advanced = false
+		out.Skipped = errDedicatedBaseReleased.Error()
 	case errors.Is(err, context.Canceled), errors.Is(err, errDedicatedBaseRuntimeClosed):
 		// Shutdown cancelled the publication. The attempt record survives and
 		// the next start recovers it; this is not a failure to report.
@@ -1195,10 +1204,17 @@ func (p *InitialBasePublisher) observe(ctx context.Context, graphID, repoPrefix 
 	if l.now != nil {
 		now = l.now
 	}
+	configHash := checkoutConfigHash(fingerprint, sections)
+	if generated := generatedConfigIdentity(ctx, checkout.RootPath, target.TreeOID); generated != "" {
+		// The same widening the commit layer applies, so a base and the
+		// layers over it take a new identity together when a generated
+		// config changes. Empty leaves the digest untouched.
+		configHash = checkoutConfigHashWithGenerated(fingerprint, sections, generated)
+	}
 	return dedicatedBaseObservation{
 		Identity: store_sqlite.DedicatedBaseIdentity{
 			TreeOID:            target.TreeOID,
-			ConfigHash:         checkoutConfigHash(fingerprint, sections),
+			ConfigHash:         configHash,
 			ExtractorVersions:  builder.extractorVersionsFingerprint(),
 			ResolverVersion:    resolverVersionFingerprint(),
 			DependencyRevision: revision,

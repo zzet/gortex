@@ -45,6 +45,9 @@ func (r *Resolver) parkOverriddenCalls(frontier *incrementalFileFrontier, stats 
 		name, owner := overridden[id].Name, nodeReceiverType(overridden[id])
 		for _, e := range calls[id] {
 			receiver := edgeReceiverType(e)
+			if made := scopeMetaString(e.Meta, MetaScopeTemporary); receiver == "" && made != "" {
+				_, receiver = splitQualifiedFunctionName(made)
+			}
 			if caller := r.nodeByID[e.From]; receiver == "" && caller != nil && e.Meta["resolution"] == "scope" {
 				receiver = callerEnclosingClass(caller)
 			}

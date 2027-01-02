@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -102,6 +104,124 @@ func TestStoredCopiesExplainEveryFullCopy(t *testing.T) {
 	}
 	require.Equal(t, StoredCopyRetired, orphaned[root])
 	require.Equal(t, StoredCopyWorktree, orphaned[windowed], "a deleted graph has no window")
+}
+
+func TestStoredCopiesIsolateIncompleteInventory(t *testing.T) {
+	ctx := t.Context()
+	f := newDedicatedChainFixture(t)
+	require.NoError(t, f.store.EnsureRowCounters(ctx))
+	root := f.base(store_sqlite.ViewGenerationReady, 0)
+	layer := f.dependentLayer("reader", root)
+	require.NoError(t, f.catalog.UpsertCheckoutRoute(ctx, store_sqlite.CheckoutRoute{
+		CheckoutID: "reader", GraphID: dedicatedChainGraphID, CommitGenerationID: layer, State: store_sqlite.RouteActive,
+	}))
+	f.activate(root)
+
+	good := GraphIDFor("healthy")
+	active, err := f.catalog.CreateViewGeneration(ctx, store_sqlite.ViewGeneration{
+		GraphID: good, OwnerKind: checkoutLayerOwnerKind, GenerationKind: DedicatedBaseGenerationKind,
+		State: store_sqlite.ViewGenerationReady,
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.catalog.UpsertDedicatedGraph(ctx, store_sqlite.DedicatedGraph{
+		GraphID: good, RepoPrefix: "healthy", FamilyID: dedicatedChainFamilyID, ActiveGenerationID: active, State: "ready",
+	}))
+	require.NoError(t, f.store.SetRepoIndexState(graph.RepoIndexState{RepoPrefix: "healthy", NodeCount: 70}))
+
+	core, logs := observer.New(zap.WarnLevel)
+	lifecycle := f.lifecycle(1)
+	lifecycle.logger = zap.New(core)
+	poll := func() ViewsHealth {
+		t.Helper()
+		health, err := lifecycle.ViewsHealth(ctx)
+		require.NoError(t, err)
+		return health
+	}
+	before := poll()
+	require.NotNil(t, before.LiveCorpus)
+	// A legacy pointer to a checkout layer cannot prove a dedicated chain.
+	// Neither the routed holder nor the layer should bring this repo back.
+	f.activate(layer)
+	partial := poll()
+	require.Equal(t, before.Generations, partial.Generations)
+	require.Equal(t, before.LiveCorpus, partial.LiveCorpus)
+	var healthy RepositoryStoredCopies
+	for _, repo := range partial.StoredCopies {
+		require.NotEqual(t, dedicatedChainGraphID, repo.GraphID)
+		if repo.GraphID == good {
+			healthy = repo
+		}
+	}
+	require.Len(t, healthy.Copies, 1)
+	require.Equal(t, active, healthy.Copies[0].GenerationID)
+	require.Equal(t, StoredCopyActive, healthy.Copies[0].Reason)
+	require.EqualValues(t, 70, healthy.LiveCorpus.Nodes)
+	require.Zero(t, logs.Len(), "one incomplete poll can be a publication race")
+	poll()
+	poll()
+	require.Equal(t, 1, logs.Len())
+	warning := logs.All()[0].ContextMap()
+	require.Equal(t, dedicatedChainGraphID, warning["graph_id"])
+	require.Equal(t, dedicatedChainRepoPrefix, warning["repo"])
+	require.Equal(t, layer, warning["active_generation_id"])
+
+	f.activate(root)
+	require.Equal(t, before.StoredCopies, poll().StoredCopies)
+	f.activate(layer)
+	poll()
+	require.Equal(t, 1, logs.Len())
+	poll()
+	require.Equal(t, 2, logs.Len(), "recovery starts a new warning streak")
+}
+
+func TestStoredCopiesUseHeadsFromBeforeTheListing(t *testing.T) {
+	ctx := t.Context()
+	f := newDedicatedChainFixture(t)
+	lifecycle := f.lifecycle(1)
+	active := f.base(store_sqlite.ViewGenerationReady, 0)
+	f.activate(active)
+	older := f.base(store_sqlite.ViewGenerationSuperseded, 0)
+	layer := f.dependentLayer("reader", older)
+	graphs, err := f.catalog.ListDedicatedGraphs(ctx, dedicatedChainFamilyID)
+	require.NoError(t, err)
+	heads, err := f.catalog.ListDedicatedBaseRetentions(ctx)
+	require.NoError(t, err)
+	// The next poll may observe a release. This one must not use it to
+	// explain away the absence of the active generation in its listing.
+	f.activate(0)
+	rows, err := lifecycle.listAllViewGenerations(ctx)
+	require.NoError(t, err)
+	in := storedCopiesInput{graphs: graphs, heads: heads, generations: rows}
+	check := func(wantActive bool) {
+		t.Helper()
+		repos, err := lifecycle.storedCopies(ctx, in)
+		require.NoError(t, err)
+		for _, repo := range repos {
+			if repo.GraphID != dedicatedChainGraphID {
+				continue
+			}
+			require.True(t, wantActive, "incomplete graph leaked into status: %+v", repo)
+			for _, copy := range repo.Copies {
+				if copy.GenerationID == active {
+					require.Equal(t, StoredCopyActive, copy.Reason)
+					return
+				}
+			}
+		}
+		require.False(t, wantActive, "the active copy should be visible")
+	}
+	check(true)
+	in.generations = nil
+	for _, row := range rows {
+		if row.GenerationID == layer || row.GenerationID == older {
+			in.generations = append(in.generations, row)
+		}
+	}
+	check(false)                        // missing active, but an older base is still listed
+	in.generations = in.generations[:1] // newest first: only the checkout layer
+	check(false)
+	in.generations, in.heads = rows, nil // graph disappeared between the two pointer reads
+	check(false)
 }
 
 // Generation zero's share comes from the indexer's own counters, under the

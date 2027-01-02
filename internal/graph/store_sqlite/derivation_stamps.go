@@ -446,6 +446,9 @@ func (c *DerivedCorrection) ReplaceSourceEdges(ctx context.Context, sources []st
 		if invalidated {
 			s.analysisGenerationPresent = s.analysisLatchRemaining
 		}
+		if updated > 0 {
+			s.noteImportWrites(nodes)
+		}
 		s.bumpAnalysisViewRevision(c.req.GenerationID)
 		c.stats.ChangedChunks++
 		c.stats.Chunks++

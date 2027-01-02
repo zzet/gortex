@@ -131,7 +131,8 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithString("ticket", mcp.Description("(todos) Filter by exact ticket reference — e.g. PROJ-42")),
 			mcp.WithBoolean("has_assignee", mcp.Description("(todos) Keep only TODOs that have an assignee set")),
 			mcp.WithString("base_kind", mcp.Description("(cross_repo) Scope to one base relation — calls, implements, or extends")),
-			mcp.WithNumber("limit", mcp.Description("(cross_repo, error_surface, unsafe_patterns) Cap the number of rows returned — default 200")),
+			mcp.WithNumber("limit", mcp.Description("(cross_repo, error_surface, unsafe_patterns) Cap the number of rows returned — default 200. (routes) Rows per page")),
+			mcp.WithString("cursor", mcp.Description("(routes) next_cursor of the previous page")),
 			mcp.WithString("language", mcp.Description("(unsafe_patterns, sast, hygiene) Comma-separated subset of languages to keep — rust, python, javascript, typescript, go, java, ruby, php")),
 			mcp.WithString("detector", mcp.Description("(unsafe_patterns, sast, hygiene) Comma-separated subset of bundled detector names. The full catalog is available via the search_ast tool with no args; for SAST the names follow `py-*` / `go-*` / `js-*` / `java-*` / `ruby-*` / `php-*` / `rust-*` / `hygiene-*` conventions.")),
 			mcp.WithString("severity", mcp.Description("(unsafe_patterns, sast, hygiene) Comma-separated subset of severity labels to keep — error, warning, info")),
@@ -2775,11 +2776,16 @@ func (s *Server) handleFindHotspots(ctx context.Context, req mcp.CallToolRequest
 		entries = kept
 	}
 
-	// Truncate to top 20
 	totalCount := len(entries)
+	// Anything below one row, NaN included, keeps the default. Bounding by the
+	// row count before converting keeps a huge value inside the integer range.
+	limit := 20
+	if v, ok := req.GetArguments()["limit"].(float64); ok && v >= 1 {
+		limit = int(min(v, float64(totalCount)))
+	}
 	truncated := false
-	if len(entries) > 20 {
-		entries = entries[:20]
+	if len(entries) > limit {
+		entries = entries[:limit]
 		truncated = true
 	}
 

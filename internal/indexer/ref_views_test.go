@@ -13,12 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -45,9 +47,409 @@ import (
 
 // --- the ordinary path --------------------------------------------------
 
-// TestRefViewBuildsOnceAndReusesThePayload is the base claim: selecting a
-// branch nobody has checked out builds a generation for its tree, and
-// selecting it again while nothing moved builds nothing.
+func TestRefViewAliasColdClaimAndIndependentAdoption(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		branchOwn bool
+		move      string
+	}{
+		{"branch and exact commit", true, ""},
+		{"claimant deleted", true, "delete"},
+		{"claimant moved", true, "move"},
+		{"follower deleted", false, "delete"},
+		{"follower moved", false, "move"},
+		{"follower same tree", false, "recommit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRefViewFixture(t)
+			publishCommittedBase(t, f)
+			commit, tree := f.commitTree(builderTreeB(), "target")
+			const ref = "refs/heads/feature"
+			f.setRef(ref, commit)
+			branch, exact := f.request(ref), f.commitRequest(commit)
+			first, second := branch, exact
+			if !tc.branchOwn {
+				first, second = second, first
+			}
+
+			// Force both requests through the real claim path before either
+			// selector can adopt. Let the grace expire, then cancel the follower.
+			parked, release := make(chan struct{}), make(chan struct{})
+			unpark := sync.OnceFunc(func() { close(release) })
+			var passes atomic.Int64
+			barrier := func() {
+				if passes.Add(1) == 1 {
+					close(parked)
+					<-release
+				}
+			}
+			short := func(cfg *RefViewManagerConfig) { cfg.buildGrace = time.Millisecond }
+			leader := f.certifiedManager(barrier, short)
+			follower := f.certifiedManager(barrier, short)
+			t.Cleanup(func() {
+				require.NoError(t, follower.Close())
+				require.NoError(t, leader.Close())
+			})
+			defer unpark()
+			a, err := leader.EnsureRefView(t.Context(), first)
+			require.NoError(t, err)
+			require.Equal(t, store_sqlite.RefViewBuilding, a.State)
+			select {
+			case <-parked:
+			case <-time.After(15 * time.Second):
+				t.Fatal("builder never reached publication")
+			}
+			if tc.branchOwn && tc.move == "move" {
+				// Simulate a previous deferred commit selection. Its saved desire
+				// gets a read-pool hit but no worker remains to publish for it.
+				second.EnrichmentProfile = defaultEnrichmentProfile
+				row, err := follower.row(t.Context(), refViewID(second), second)
+				require.NoError(t, err)
+				_, err = follower.desire(t.Context(), row, gitstate.ResolvedSelector{CommitOID: commit, TreeOID: tree}, f.view(a.RefViewID).DesiredBuildFingerprint, false)
+				require.NoError(t, err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			b, err := follower.EnsureRefView(ctx, second)
+			cancel()
+			require.NoError(t, err)
+			require.Equal(t, store_sqlite.RefViewBuilding, b.State)
+			require.NotEmpty(t, a.BuildToken)
+			require.Equal(t, a.BuildToken, b.BuildToken)
+			require.NotEqual(t, a.RefViewID, b.RefViewID)
+			require.Empty(t, f.builds(b.RefViewID))
+			require.Len(t, f.generations(), 1)
+			branchID, exactID := a.RefViewID, b.RefViewID
+			if !tc.branchOwn {
+				branchID, exactID = exactID, branchID
+			}
+			branchCommit := commit
+			switch tc.move {
+			case "move":
+				f.setRef(ref, builderGit(t, f.repo, "rev-parse", "main"))
+			case "delete":
+				builderGit(t, f.repo, "update-ref", "-d", ref)
+			case "recommit":
+				branchCommit = f.recommit(commit)
+				f.setRef(ref, branchCommit)
+			}
+			unpark()
+			// Building is also the pre-publication state. Wait for both workers
+			// to finish naturally; Close would cancel the revalidation under test.
+			waitRefViewIdle(t, leader)
+			waitRefViewIdle(t, follower)
+			exactView, branchView := f.view(exactID), f.view(branchID)
+			require.Equal(t, store_sqlite.RefViewReady, exactView.State)
+			switch tc.move {
+			case "delete":
+				require.Equal(t, store_sqlite.RefViewFailed, branchView.State)
+			case "move":
+				require.Equal(t, store_sqlite.RefViewBuilding, branchView.State)
+			default:
+				require.Equal(t, store_sqlite.RefViewReady, branchView.State)
+			}
+			require.Equal(t, commit, exactView.ActiveCommit)
+			require.Equal(t, tree, exactView.ActiveTree)
+			require.Empty(t, exactView.ActiveRef)
+			id := exactView.ActiveGenerationID
+			require.Equal(t, store_sqlite.ViewGenerationReady, f.generation(id).State)
+			require.NotEmpty(t, f.store.AtGeneration(id).GetFileNodes(builderRepoPrefix+"/added.go"))
+			require.EqualValues(t, 1, passes.Load())
+			if tc.move == "delete" || tc.move == "move" {
+				require.Zero(t, branchView.ActiveGenerationID)
+			} else {
+				require.Equal(t, ref, branchView.ActiveRef)
+				require.Equal(t, branchCommit, branchView.ActiveCommit)
+				require.Equal(t, id, branchView.ActiveGenerationID)
+			}
+		})
+	}
+}
+
+func waitRefViewIdle(t *testing.T, m *RefViewManager) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		m.lifetime.mu.Lock()
+		defer m.lifetime.mu.Unlock()
+		return m.lifetime.active == 0
+	}, 15*time.Second, 5*time.Millisecond)
+}
+
+func TestRefViewAliasQueuedClaimHasOneOwner(t *testing.T) {
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	f.setRef("refs/heads/feature", commit)
+	gate := NewViewBuildGate()
+	tune := func(cfg *RefViewManagerConfig) { cfg.Gate = gate }
+	owner := f.certifiedManager(nil, tune)
+	follower := f.certifiedManager(nil, tune)
+	t.Cleanup(func() {
+		require.NoError(t, follower.Close())
+		require.NoError(t, owner.Close())
+	})
+	ctx := t.Context()
+	branch, exact := f.request("refs/heads/feature"), f.commitRequest(commit)
+	waiting, err := owner.EnsureRefView(ctx, branch)
+	require.NoError(t, err)
+	require.NotNil(t, waiting.Progress)
+	require.Equal(t, RefViewBuildWarmup, waiting.Progress.Phase)
+	claim := f.builds(waiting.RefViewID)[0]
+	// A queued owner writes no heartbeats. Age its stamp past the window
+	// before the alias first claims (writer), then polls (read pool).
+	require.NoError(t, f.catalog.TouchRefViewBuild(ctx, claim.BuildID, claim.BuildToken, 1))
+	joined, err := follower.EnsureRefView(ctx, exact)
+	require.NoError(t, err)
+	require.Equal(t, waiting.BuildToken, joined.BuildToken)
+	require.Equal(t, waiting.Progress, joined.Progress)
+	written := f.store.WALWriteMark()
+	poll, err := owner.EnsureRefView(ctx, exact)
+	require.NoError(t, err)
+	require.Equal(t, waiting.BuildToken, poll.BuildToken)
+	require.Equal(t, waiting.Progress, poll.Progress)
+	require.Equal(t, written, f.store.WALWriteMark())
+
+	// Cancelling the follower must not close the claim or lose the run.
+	require.NoError(t, follower.Close())
+	again, err := owner.EnsureRefView(ctx, exact)
+	require.NoError(t, err)
+	require.Equal(t, waiting.BuildToken, again.BuildToken)
+	require.Equal(t, waiting.Progress, again.Progress)
+	require.Equal(t, store_sqlite.ViewGenerationBuilding, f.builds(waiting.RefViewID)[0].State)
+	gate.Open()
+	waitRefViewIdle(t, owner)
+	ready := f.view(waiting.RefViewID)
+	require.Equal(t, store_sqlite.RefViewReady, ready.State)
+	require.Positive(t, ready.ActiveGenerationID)
+	require.Equal(t, ready.ActiveGenerationID, f.view(joined.RefViewID).ActiveGenerationID)
+	require.Len(t, f.generations(), 1)
+}
+
+func TestRefViewAliasTakesOverAfterQueuedOwnerCancellation(t *testing.T) {
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	f.setRef("refs/heads/feature", commit)
+	ctx := t.Context()
+
+	// Hold the open lane so the owner cannot build, but the alias still
+	// waits for its result rather than immediately returning for warmup.
+	gate := NewViewBuildGate()
+	gate.Open()
+	release, err := gate.Acquire(ctx, ViewBuildInteractive)
+	require.NoError(t, err)
+	release = sync.OnceFunc(release)
+	defer release()
+	owner := f.certifiedManager(nil, func(cfg *RefViewManagerConfig) {
+		cfg.Gate, cfg.buildGrace = gate, time.Millisecond
+	})
+	alias := f.certifiedManager(nil, func(cfg *RefViewManagerConfig) {
+		cfg.Gate, cfg.buildGrace = gate, time.Minute
+	})
+	defer func() { _ = owner.Close() }()
+	defer func() { _ = alias.Close() }()
+	queued, err := owner.EnsureRefView(ctx, f.request("refs/heads/feature"))
+	require.NoError(t, err)
+	require.NotEmpty(t, queued.BuildToken)
+
+	exact := f.commitRequest(commit)
+	var waited RefViewResult
+	var waitErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		waited, waitErr = alias.EnsureRefView(ctx, exact)
+	}()
+	// The selection and its detached waiter are both admitted only after
+	// the alias joins the flight. A poll must name the same claim.
+	require.Eventually(t, func() bool {
+		alias.lifetime.mu.Lock()
+		defer alias.lifetime.mu.Unlock()
+		return alias.lifetime.active == 2
+	}, 15*time.Second, 5*time.Millisecond)
+	poll, err := owner.EnsureRefView(ctx, exact)
+	require.NoError(t, err)
+	require.Equal(t, queued.BuildToken, poll.BuildToken)
+	require.NoError(t, owner.Close())
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("alias kept waiting on the cancelled claim")
+	}
+	// Superseded means retry without a token, not a physical build failure.
+	require.NoError(t, waitErr)
+	require.Equal(t, store_sqlite.RefViewBuilding, waited.State)
+	require.Empty(t, waited.BuildToken)
+	require.False(t, waited.Built)
+	require.Zero(t, waited.GenerationID)
+	require.Empty(t, f.generations())
+
+	release()
+	ready := f.selectReady(alias, exact)
+	require.True(t, ready.Built)
+	require.Equal(t, waited.RefViewID, ready.RefViewID)
+	require.Equal(t, commit, ready.Resolved.CommitOID)
+	claims := f.builds(ready.RefViewID)
+	require.Len(t, claims, 1)
+	require.NotEqual(t, queued.BuildToken, claims[0].BuildToken)
+	require.Equal(t, ready.GenerationID, claims[0].GenerationID)
+}
+
+func TestRefViewAliasClaimEndsWhenAdoptionFails(t *testing.T) {
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	f.setRef("refs/heads/feature", commit)
+	graph, found, err := f.catalog.GetDedicatedGraph(t.Context(), f.graphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	graph.State = store_sqlite.DedicatedGraphClosing
+	gate := NewViewBuildGate()
+	m := f.certifiedManager(func() {
+		// Close after the physical build, before either selector can adopt.
+		if err := f.catalog.UpsertDedicatedGraph(t.Context(), graph); err != nil {
+			t.Errorf("close graph: %v", err)
+		}
+	}, func(cfg *RefViewManagerConfig) { cfg.Gate = gate })
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+	owner, err := m.EnsureRefView(t.Context(), f.request("refs/heads/feature"))
+	require.NoError(t, err)
+	follower, err := m.EnsureRefView(t.Context(), f.commitRequest(commit))
+	require.NoError(t, err)
+	require.Equal(t, owner.BuildToken, follower.BuildToken)
+	require.Equal(t, owner.Progress, follower.Progress)
+	gate.Open()
+	waitRefViewIdle(t, m)
+	for _, id := range []string{owner.RefViewID, follower.RefViewID} {
+		view := f.view(id)
+		require.Equal(t, store_sqlite.RefViewFailed, view.State)
+		require.NotEmpty(t, view.LastError)
+		require.Zero(t, view.ActiveGenerationID)
+	}
+	require.Equal(t, store_sqlite.ViewGenerationFailed, f.builds(owner.RefViewID)[0].State)
+	require.Empty(t, f.builds(follower.RefViewID))
+	generations := f.generations()
+	require.Len(t, generations, 1)
+	require.Equal(t, store_sqlite.ViewGenerationSuperseded, generations[0].State)
+}
+
+func TestRefViewAliasFailedBuildReachesFollower(t *testing.T) {
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	f.setRef("refs/heads/feature", commit)
+	blob := builderGit(t, f.repo, "rev-parse", commit+":added.go")
+	require.NoError(t, os.Remove(filepath.Join(f.repo, ".git", "objects", blob[:2], blob[2:])))
+	parked, release := make(chan struct{}), make(chan struct{})
+	unpark := sync.OnceFunc(func() { close(release) })
+	defer unpark()
+	m := f.certifiedManager(func() { close(parked); <-release }, func(cfg *RefViewManagerConfig) {
+		cfg.buildGrace = time.Millisecond
+	})
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+	owner, err := m.EnsureRefView(t.Context(), f.request("refs/heads/feature"))
+	require.NoError(t, err)
+	select {
+	case <-parked:
+	case <-time.After(15 * time.Second):
+		t.Fatal("missing-object build did not complete")
+	}
+	alias, err := m.EnsureRefView(t.Context(), f.commitRequest(commit))
+	require.NoError(t, err)
+	require.NotEmpty(t, owner.BuildToken)
+	require.Equal(t, owner.BuildToken, alias.BuildToken)
+	unpark()
+	waitRefViewIdle(t, m)
+	for _, id := range []string{owner.RefViewID, alias.RefViewID} {
+		row := f.view(id)
+		require.Equal(t, store_sqlite.RefViewFailed, row.State)
+		require.Contains(t, row.LastError, gitstate.ErrRefNotAvailableLocally.Error())
+	}
+}
+
+func TestRefViewAliasCacheHitBoundsAdoptionWrite(t *testing.T) {
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	f.setRef("refs/heads/feature", commit)
+	m := f.certifiedManager(nil, nil)
+	first := f.selectReady(m, f.request("refs/heads/feature"))
+	req := f.commitRequest(commit)
+	req.EnrichmentProfile = defaultEnrichmentProfile
+	base, _, err := m.base(t.Context(), req.GraphID)
+	require.NoError(t, err)
+	view, err := m.row(t.Context(), refViewID(req), req)
+	require.NoError(t, err)
+	view, err = m.desire(t.Context(), view, first.Resolved, f.view(first.RefViewID).ActiveBuildFingerprint, false)
+	require.NoError(t, err)
+	cached, err := m.catalog.ClaimRefViewBuild(t.Context(), store_sqlite.RefViewBuild{
+		BuildID: "lookup", BuildToken: "lookup-token", RefViewID: view.RefViewID,
+		DesiredTree: view.DesiredTree, BuildFingerprint: view.DesiredBuildFingerprint,
+		BaseGenerationID: base.generationID, EnrichmentProfile: view.EnrichmentProfile, State: store_sqlite.ViewGenerationBuilding,
+	}, 0)
+	require.NoError(t, err)
+	require.Equal(t, first.GenerationID, cached.GenerationID)
+	m.writerBudget = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	release := f.holdWriter()
+	_, err = m.adoptPayload(ctx, req, view, cached, base, cached.GenerationID, false)
+	release()
+	require.ErrorIs(t, err, ErrRefViewStoreBusy)
+	require.Equal(t, first.GenerationID, f.selectReady(m, req).GenerationID)
+}
+
+func TestRefViewAliasInputFences(t *testing.T) {
+	f := newRefViewFixture(t)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	const ref = "refs/heads/feature"
+	f.setRef(ref, commit)
+	branch, exact := f.request(ref), f.commitRequest(commit)
+	m := f.certifiedManager(nil, nil)
+	// HEAD alone cannot certify the mutable generation-zero base.
+	require.NotEqual(t, f.selectReady(m, branch).GenerationID, f.selectReady(m, exact).GenerationID)
+	publishCommittedBase(t, f)
+	degraded := f.manager(t, nil)
+	require.NotEqual(t, f.selectReady(degraded, branch).GenerationID, f.selectReady(degraded, exact).GenerationID)
+
+	ready := f.selectReady(m, branch)
+	id := ready.GenerationID
+	require.Equal(t, id, f.selectReady(m, exact).GenerationID)
+	profile := exact
+	profile.EnrichmentProfile = "other"
+	require.NotEqual(t, id, f.selectReady(m, profile).GenerationID)
+	namespace := exact
+	namespace.ProjectID = "another-project"
+	require.NotEqual(t, id, f.selectReady(m, namespace).GenerationID)
+	changed := f.certifiedManager(nil, func(cfg *RefViewManagerConfig) {
+		cfg.Builder.Config.DeclaredContextMax++
+	})
+	require.NotEqual(t, id, f.selectReady(changed, exact).GenerationID)
+	changed = f.certifiedManager(nil, func(cfg *RefViewManagerConfig) {
+		cfg.ConfigSections[0].Digest += "-changed"
+	})
+	require.NotEqual(t, id, f.selectReady(changed, exact).GenerationID)
+	changed = f.certifiedManager(nil, func(cfg *RefViewManagerConfig) {
+		cfg.Leases = graphview.NewLeaseManager()
+		require.NoError(t, cfg.Leases.RegisterRepositoryOwner(graphview.RepositoryOwner{
+			GraphID: f.graphID, CheckoutID: f.checkoutID, RepoPrefix: builderRepoPrefix, Incarnation: "new-incarnation",
+		}))
+	})
+	require.NotEqual(t, id, f.selectReady(changed, exact).GenerationID)
+	changed = f.certifiedManager(nil, nil)
+	changed.extractors += "-changed"
+	require.NotEqual(t, id, f.selectReady(changed, exact).GenerationID)
+	changed = f.certifiedManager(nil, nil)
+	changed.resolverVersion += "-changed"
+	require.NotEqual(t, id, f.selectReady(changed, exact).GenerationID)
+
+	require.NoError(t, f.catalog.WithdrawProducer(t.Context(), id, string(graphview.CapIncomingEdges), "coverage withdrawn"))
+	require.NotEqual(t, id, f.selectReady(m, exact).GenerationID)
+	base := publishCommittedBase(t, f)
+	next := f.selectReady(m, branch)
+	require.NotEqual(t, id, next.GenerationID)
+	require.Equal(t, base, f.generation(next.GenerationID).BaseGenerationID)
+}
+
 func TestRefViewBuildsOnceAndReusesThePayload(t *testing.T) {
 	f := newRefViewFixture(t)
 	commitB, treeB := f.commitTree(builderTreeB(), "B")

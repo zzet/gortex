@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 const dataflowRewriteBatchSize = 2048
@@ -204,6 +205,76 @@ func materializeDataflowInHolds(ctx context.Context, g graph.Store, graphPaths [
 	return nil
 }
 
+// followLinkedCalls moves the arguments of `x.F(...)` calls to the parameters of
+// the functions in calls. The Go type check runs after the resolver, which left an
+// argument open if it couldn't link the call, and may have picked a method of the
+// wrong type if it could. below, if set, has the parameters of functions that g,
+// a layer over it, doesn't carry.
+func followLinkedCalls(ctx context.Context, g graph.Store, below LayerBase, calls semantic.LinkedCalls) {
+	if len(calls) == 0 {
+		return
+	}
+	follow := func(read func() []*graph.Edge) bool {
+		return ctx.Err() == nil && semantic.AdmitApply(ctx, func() {
+			g.ResolveMutex().Lock()
+			defer g.ResolveMutex().Unlock()
+			var moved []*graph.Edge
+			var batch []graph.EdgeReindex
+			for _, edge := range read() {
+				if edge == nil || edge.Kind != graph.EdgeArgOf {
+					continue
+				}
+				callee, method := argumentMethod(edge)
+				target := calls[edge.FilePath][semantic.CallSite{Line: edge.Line, Name: method}]
+				if method == "" || target == "" || target == callee {
+					continue
+				}
+				batch = append(batch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
+				edge.To = target
+				moved = append(moved, edge)
+			}
+			if len(moved) > 0 {
+				g.ReindexEdges(batch)
+				rewriteDataflowBatchLegs(g, moved, nil, nil, below)
+			}
+		})
+	}
+	recorded, ok := graph.RecordedEdgesOf(g)
+	if !ok {
+		// An in-memory graph has no index by recording file: one scan for all.
+		follow(func() (edges []*graph.Edge) {
+			graph.ScanEdgesByKindsBatched(g, []graph.EdgeKind{graph.EdgeArgOf}, dataflowRewriteBatchSize, func(batch []*graph.Edge) bool {
+				edges = append(edges, batch...)
+				return true
+			})
+			return edges
+		})
+		return
+	}
+	for paths := range slices.Chunk(slices.Sorted(maps.Keys(calls)), dataflowFilesPerHold) {
+		if !follow(func() []*graph.Edge { return recorded.RecordedEdgesAt(paths) }) {
+			return
+		}
+	}
+}
+
+// argumentMethod returns the method an argument is passed to and its name. An open
+// argument has only the name, one of a plain function neither.
+func argumentMethod(edge *graph.Edge) (callee, name string) {
+	if graph.IsUnresolvedTarget(edge.To) {
+		if method, ok := strings.CutPrefix(graph.UnresolvedName(edge.To), "*."); ok {
+			return "", method
+		}
+		return "", ""
+	}
+	callee, _, _ = strings.Cut(edge.To, "#")
+	symbol := callee[strings.LastIndex(callee, "::")+1:]
+	if dot := strings.LastIndexByte(symbol, '.'); dot >= 0 {
+		return callee, symbol[dot+1:]
+	}
+	return "", ""
+}
+
 // argumentsAtFunctionsOf returns the arg_of edges that end at a function
 // declared in paths, and not at one of its parameters.
 func argumentsAtFunctionsOf(g graph.Store, paths []string) []*graph.Edge {
@@ -378,13 +449,14 @@ type pendingReturnsTo struct {
 // value more than once) and one ReindexEdges call are made for a batch,
 // regardless of how many arg_of / returns_to edges it contains.
 func rewriteDataflowBatch(g graph.Store, edges []*graph.Edge) int {
-	return rewriteDataflowBatchLegs(g, edges, nil, nil)
+	return rewriteDataflowBatchLegs(g, edges, nil, nil, nil)
 }
 
 // rewriteDataflowBatchLegs is rewriteDataflowBatch timing its legs (the
 // callee parameter index, the caller call index, the reindex) on legs, and
-// reading the callee parameter index through params when set.
-func rewriteDataflowBatchLegs(g graph.Store, edges []*graph.Edge, legs *refFactLegs, params *editDeltaParamIndex) int {
+// reading the callee parameter index through params when set. The parameters of
+// a callee that g has no node for come from below, when set.
+func rewriteDataflowBatchLegs(g graph.Store, edges []*graph.Edge, legs *refFactLegs, params *editDeltaParamIndex, below LayerBase) int {
 	if len(edges) == 0 {
 		return 0
 	}
@@ -419,6 +491,14 @@ func rewriteDataflowBatchLegs(g graph.Store, edges []*graph.Edge, legs *refFactL
 		paramIdx = params.index(g, callees)
 	} else {
 		paramIdx = buildParamPositionIndex(g, callees)
+	}
+	if below != nil {
+		carried := g.GetNodesByIDs(slices.Collect(maps.Keys(callees)))
+		maps.DeleteFunc(callees, func(id string, _ struct{}) bool { return carried[id] != nil })
+		if paramIdx == nil {
+			paramIdx = make(map[string]map[int]string)
+		}
+		maps.Copy(paramIdx, buildParamPositionIndex(below, callees))
 	}
 	legs.lap("param_index")
 	callIdx := buildCallTargetIndex(g, callers)
@@ -502,7 +582,7 @@ func rewriteDataflowBatchLegs(g graph.Store, edges []*graph.Edge, legs *refFactL
 // the dominant cost of the per-file dataflow pass on a large file. The
 // position is read from the param node's Meta exactly as
 // paramNodeAtPosition does, with the first param at a position winning.
-func buildParamPositionIndex(g graph.Store, callees map[string]struct{}) map[string]map[int]string {
+func buildParamPositionIndex(g graph.Reader, callees map[string]struct{}) map[string]map[int]string {
 	if len(callees) == 0 {
 		return nil
 	}

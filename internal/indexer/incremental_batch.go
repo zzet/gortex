@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -53,6 +55,9 @@ type incrementalBatchStage struct {
 	resolutionStale        bool
 	bindingCallers         []string
 	metadataOnly           bool
+	npm                    *npmInput
+	cargoRoot              bool
+	keepCargoMember        bool
 	priorRawEdgesCompleted bool
 	edgeRefreshes          []graph.EdgeReindex
 	abSnap                 *affectedBySnapshot
@@ -539,8 +544,21 @@ func (idx *Indexer) reindexIncrementalChunk(
 	for i, filePath := range files {
 		graphPaths[i] = idx.prefixPath(idx.relKey(filePath))
 	}
-	priorByFile := idx.graph.GetFileNodesByPaths(graphPaths)
 	legacyByFile := idx.legacyNodesByPath(graphPaths)
+	// A root manifest can own thousands of rows. An inert decision
+	// reads only the file stamps. Load the whole frontier before any
+	// structural work, including fallbacks and forced reparses.
+	var priorByFile map[string][]*graph.Node
+	if len(files) == 1 && len(legacyByFile) == 0 && idx.priorFingerprints == nil && idx.config.Coverage.IsEnabled("modules") &&
+		(graphPaths[0] == idx.prefixPath("package-lock.json") || graphPaths[0] == idx.prefixPath("Cargo.toml")) {
+		if file := idx.graph.GetNode(graphPaths[0]); file != nil && file.Kind == graph.KindFile {
+			priorByFile = map[string][]*graph.Node{graphPaths[0]: {file}}
+		}
+	}
+	deferredPrior := priorByFile != nil
+	if !deferredPrior {
+		priorByFile = idx.graph.GetFileNodesByPaths(graphPaths)
+	}
 	priorTiming.complete(nil)
 	parseTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "chunk_parse",
 		zap.Int("candidate_files", len(files)), zap.Bool("includes_admission_wait", true))
@@ -631,11 +649,24 @@ func (idx *Indexer) reindexIncrementalChunk(
 		// structural stage whatever its fingerprints say
 		// (deletion_importers.go).
 		forced := idx.forceReparse(filePath) || len(legacyIDs) > 0
+		// Parser fingerprints can omit dependency versions. Retain the inert path
+		// when the stored content hash proves the manifest bytes are identical.
+		rootManifest := idx.config.Coverage.IsEnabled("modules") && (idx.isRootModuleManifest(filePath) || idx.isRootWorkspaceManifest(filePath))
 		resolutionStale := idx.inputsStaleForFile(idx.relKey(filePath)) || importsAffectBinding(graphPath) && probeOK && importSurfaceChanged(storedDerived, probe.derived)
 		inert := !resolutionStale && probeOK && storedGraph.semantic != "" &&
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&
 			unchangedProbeContractInputs(priorNodes, probe)
+		var npm *npmInput
+		manifestReuse := false
+		if rootManifest && !forced && probeOK && !resolutionStale {
+			if len(files) == 1 && graphPath == idx.prefixPath("Cargo.toml") {
+				manifestReuse = idx.unchangedCargoManifest(filePath, priorNodes)
+			} else if inert || npmManifest(idx.relKey(filePath)) {
+				npm, manifestReuse = idx.inertManifest(filePath, graphPath)
+			}
+			inert = inert && manifestReuse
+		}
 		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil &&
 			!idx.forceReparseDropsResolutions(filePath) && !idx.isDeletionImporter(filePath) &&
 			!idx.importsDeleted(filePath) {
@@ -667,6 +698,17 @@ func (idx *Indexer) reindexIncrementalChunk(
 			}
 		}
 		if !forced && inert {
+			if npm != nil {
+				// Only manifest attribution changed. The source import and
+				// framework binding rows are still current.
+				if err := idx.applyNPMChange(npm); err != nil {
+					idx.discardPreparedExtraction(filePath)
+					delete(inertMeta, filePath)
+					idx.noteFileIndexFailure(filePath, err)
+					readFailed = append(readFailed, filePath)
+					continue
+				}
+			}
 			if _, kept := inertMeta[filePath]; !kept {
 				if prepared, ok := idx.takePreparedSnapshot(filePath); ok {
 					if row, ok := idx.prepareFileMeta(prepared.relPath, prepared.src, prepared.result); ok {
@@ -687,6 +729,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 			continue
 		}
 
+		if deferredPrior {
+			priorNodes = idx.graph.GetFileNodes(graphPath)
+		}
 		if !probeOK {
 			if probe.readErr != nil {
 				idx.noteFileIndexFailure(filePath, probe.readErr)
@@ -729,9 +774,16 @@ func (idx *Indexer) reindexIncrementalChunk(
 			storedGraph: storedGraph, storedDerived: storedDerived, probe: probe,
 			resolutionStale:  resolutionStale,
 			deletedReuseKeys: idx.deletedImporterReuseKeys(filePath),
-			metadataOnly: !resolutionStale && !forced && storedGraph.semantic != "" &&
+			metadataOnly: !rootManifest && !resolutionStale && !forced && storedGraph.semantic != "" &&
 				probe.fingerprints.semantic == storedGraph.semantic &&
 				unchangedProbeContractInputs(priorNodes, probe),
+		}
+		if manifestReuse && len(files) == 1 && markerBatch != nil && (npm != nil || prepared.relPath == "Cargo.toml") &&
+			storedGraph.semantic != "" && unchangedProbeContractInputs(priorNodes, probe) {
+			stage.npm = npm
+			stage.cargoRoot = prepared.relPath == "Cargo.toml"
+			stage.metadataOnly = probe.fingerprints.semantic == storedGraph.semantic ||
+				prepared.relPath == "package.json" && onlyPackageSearchChanged(stage)
 		}
 		// Capture completion authority BEFORE commitIncrementalStages opens
 		// the next pending receipt. Absence/errors preserve the old path.
@@ -754,6 +806,13 @@ func (idx *Indexer) reindexIncrementalChunk(
 		zap.Int("inert_files", plan.InertFiles), zap.Int("read_failed_files", len(readFailed)),
 		zap.Int("fallback_files", len(fallbacks)), zap.Int("nodes", nodeCount), zap.Int("edges", edgeCount),
 		zap.Duration("prior_fingerprints", priorFingerprintTime))
+	var publication *reconcilePublication
+	if markerBatch != nil {
+		publication = markerBatch.reconcilePublication
+	}
+	if publication != nil {
+		publication.captureChunk(graphPaths[:consumed], stages, inertMeta, fallbacks)
+	}
 	if len(stages) > 0 {
 		plan.Merge(idx.commitIncrementalStages(stages, markerBatch))
 		if refused := idx.batchRefusal(); refused != nil {
@@ -811,6 +870,12 @@ func (idx *Indexer) reindexIncrementalChunk(
 	freshSet := make(map[string]struct{}, len(freshPaths))
 	for _, filePath := range freshPaths {
 		freshSet[filePath] = struct{}{}
+		if publication != nil {
+			if change := publication.files[filePath]; change != nil {
+				change.applied = true
+				_, change.inert = inertMeta[filePath]
+			}
+		}
 	}
 	if markerBatch != nil && (markerBatch.readRepair != nil || markerBatch.sourceEditReads != nil) {
 		for _, receipt := range receipts {
@@ -868,6 +933,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 			continue
 		}
 		idx.noteFileIndexFailure(fallback.filePath, nil)
+		if publication != nil {
+			publication.applied(fallback.filePath)
+		}
 		reparsed = append(reparsed, fallback.filePath)
 	}
 	if fallbackTiming != nil {
@@ -877,6 +945,10 @@ func (idx *Indexer) reindexIncrementalChunk(
 	for _, stage := range stages {
 		if _, fresh := freshSet[stage.absPath]; fresh && !stage.metadataOnly {
 			reparsed = append(reparsed, stage.absPath)
+		} else if fresh && publication != nil {
+			if change := publication.files[stage.absPath]; change != nil {
+				change.metadataOnly = true
+			}
 		}
 	}
 	return consumed, plan, reparsed, failed, versionChanged
@@ -1099,6 +1171,9 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	idx.startApplyLaps()
 	view := loadIncrementalPriorView(idx.graph, stages)
+	if len(stages) == 1 && markerBatch != nil && idx.config.Coverage.IsEnabled("modules") {
+		stages[0].keepCargoMember = stages[0].existingCargoMemberPath()
+	}
 	idx.applyLap("prior_view")
 	defer func() {
 		in, out := 0, 0
@@ -1348,6 +1423,9 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	if len(metadata) > 0 {
 		idx.commitMetadataIncrementalBatch(metadata, markerBatch)
+		if idx.batchRefusal() != nil {
+			return plan
+		}
 	}
 	idx.applyLap("metadata")
 	idx.persistIncrementalSidecars(stages)
@@ -1634,6 +1712,47 @@ func applyResolvedOutEdgesFromView(
 	return reused
 }
 
+// Membership is determined by root patterns and file existence, not by
+// dependencies in the crate. Preserve absence too: a path dependency
+// need not be listed in workspace.members. Discovery still runs for a
+// new manifest, an eviction, or a batch that replaces the workspace.
+func (stage *incrementalBatchStage) existingCargoMemberPath() bool {
+	if !strings.HasSuffix(stage.relPath, "/Cargo.toml") || len(stage.legacyIDs) != 0 {
+		return false
+	}
+	isFile := func(n *graph.Node) bool { return n != nil && n.Kind == graph.KindFile && n.ID == stage.graphPath }
+	return slices.ContainsFunc(stage.priorNodes, isFile) && slices.ContainsFunc(stage.result.Nodes, isFile)
+}
+
+// The JSON extractor indexes each top-level key's line for search. Recheck
+// the full semantic fingerprint with the prior display text before treating
+// a value edit as metadata-only. The actual write keeps the new display text.
+func onlyPackageSearchChanged(stage *incrementalBatchStage) bool {
+	prior := make(map[string]*graph.Node, len(stage.priorNodes))
+	for _, n := range stage.priorNodes {
+		if n != nil {
+			prior[n.ID] = n
+		}
+	}
+	probe := *stage.result
+	probe.Nodes = slices.Clone(stage.result.Nodes)
+	for i, n := range probe.Nodes {
+		if n == nil || n.Kind != graph.KindVariable || n.Language != "json" {
+			continue
+		}
+		old := prior[n.ID]
+		if old == nil {
+			return false
+		}
+		copyNode := *n
+		copyNode.Meta = maps.Clone(n.Meta)
+		graph.SetRetrievalMetadata(&copyNode, old.RetrievalMetadata())
+		probe.Nodes[i] = &copyNode
+	}
+	fp, _, ok := extractionFingerprints(&probe)
+	return ok && fp.semantic == stage.storedGraph.semantic
+}
+
 func prepareMetadataRefreshFromView(
 	stage *incrementalBatchStage,
 	outByNode map[string][]*graph.Edge,
@@ -1641,9 +1760,16 @@ func prepareMetadataRefreshFromView(
 ) bool {
 	priorByID := make(map[string]*graph.Node, len(stage.priorNodes))
 	for _, node := range stage.priorNodes {
-		if node != nil {
-			priorByID[node.ID] = node
+		if node == nil {
+			continue
 		}
+		if node.Kind == graph.KindModule && (stage.npm != nil || stage.cargoRoot) {
+			continue
+		}
+		if stage.cargoRoot && node.Kind == graph.KindPackage && node.Meta["package_workspace"] == true {
+			continue
+		}
+		priorByID[node.ID] = node
 	}
 	if len(priorByID) != len(stage.result.Nodes) {
 		return false
@@ -1709,6 +1835,32 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	for _, stage := range stages {
 		paths = append(paths, stage.graphPath)
 		legacyIDs = append(legacyIDs, stage.legacyIDs...)
+		if stage.keepCargoMember {
+			markerBatch.keepManifest(stage.relPath)
+		} else {
+			legacyIDs = append(legacyIDs, idx.workspaceReplacementIDs(stage.relPath)...)
+		}
+		// Include file-owned module rows in the same replacement as the
+		// parse. SQLite can then retain unchanged lockfile rows in place.
+		if markerBatch != nil && idx.config.Coverage.IsEnabled("modules") {
+			if manifest, ok := rootManifestForRelPath(stage.relPath); ok {
+				save := idx.captureManifest(markerBatch, stage.relPath, stage.priorNodes)
+				save.specs = manifest.parse(stage.src)
+				idx.rememberNPM(stage.relPath, stage.src, save.specs)
+				if manifest.ownPathFromSrc != nil {
+					save.own = manifest.ownPathFromSrc(stage.src)
+				}
+				mods, deps := modules.BuildGraphArtifacts(stage.relPath, save.specs)
+				idx.applyRepoPrefix(mods, deps)
+				nodes = append(nodes, mods...)
+				edges = append(edges, deps...)
+				for _, file := range stage.result.Nodes {
+					if file.ID == stage.graphPath && file.Kind == graph.KindFile {
+						applyManifestMetadata(file, stage.relPath, stage.src)
+					}
+				}
+			}
+		}
 		if stage.legacyPath != "" {
 			legacyPaths = append(legacyPaths, stage.legacyPath)
 		}
@@ -1962,11 +2114,39 @@ func (idx *Indexer) commitMetadataIncrementalBatch(stages []*incrementalBatchSta
 	var nodes []*graph.Node
 	var updates []graph.EdgeReindex
 	for _, stage := range stages {
-		nodes = append(nodes, stage.result.Nodes...)
+		if stage.cargoRoot {
+			// Updating an end line need not restate every dependency key.
+			prior := make(map[string]*graph.Node, len(stage.priorNodes))
+			for _, n := range stage.priorNodes {
+				if n != nil {
+					prior[n.ID] = n
+				}
+			}
+			for _, n := range stage.result.Nodes {
+				if !reflect.DeepEqual(prior[n.ID], n) {
+					nodes = append(nodes, n)
+				}
+			}
+		} else {
+			nodes = append(nodes, stage.result.Nodes...)
+		}
 		updates = append(updates, stage.edgeRefreshes...)
 	}
 	idx.addIncrementalNodes(nodes, nil, markerBatch)
 	idx.graph.ReindexEdges(updates)
+	for _, stage := range stages {
+		if stage.cargoRoot || stage.keepCargoMember {
+			markerBatch.keepManifest(stage.relPath)
+		}
+		if stage.npm == nil {
+			continue
+		}
+		if err := idx.applyNPMChange(stage.npm); err != nil {
+			idx.bindingWriteErr = err
+			return
+		}
+		markerBatch.keepManifest(stage.relPath)
+	}
 }
 
 // addIncrementalNodes observes the existing graph commit only when the exact
@@ -2060,13 +2240,14 @@ func (f restubFrontier) requiresRestub(node *graph.Node) bool {
 // bind here at all is a separate question, and `Meta["visibility"]` is the
 // extraction-time stamp that answers it (Java, Dart, PHP, … ). A
 // public→private edit changes no shape, so without this the frontier would
-// keep a binding a whole index would refuse.
+// keep a binding a whole index would refuse. The library that a Lua function is
+// put into decides that for the callers that require it.
 func visibilityByStableKey(nodes []*graph.Node) map[string]string {
 	out := make(map[string]string, len(nodes))
 	for _, node := range semanticShapeNodes(nodes) {
 		visibility, _ := node.Meta["visibility"].(string)
 		key := stableSymbolKey(node)
-		out[key] = out[key] + visibility + "\n"
+		out[key] = out[key] + visibility + "\x1f" + stringMeta(node.Meta, graph.LuaModuleMeta) + "\n"
 	}
 	return out
 }
@@ -2601,6 +2782,7 @@ func planIncomingRestub(
 	}
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	reindexes = append(reindexes, typeOwners.membersOfNamesakes()...)
+	reindexes = append(reindexes, luaCallsOfNamesakes(g, evicted, priorNodes, freshNodes, callerSurvives)...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
 	rustRenames := resolver.RustRenames(saved)
 	frontiers := make([]restubFrontier, len(stages))
@@ -2648,7 +2830,11 @@ func planIncomingRestub(
 				// reindexed to external:: by restubTrackedNpmImportsFromView.
 				if _, survives := frontier.survivingIDs[node.ID]; survives {
 					for _, edge := range view.inByNode[node.ID] {
-						if edge == nil || (edge.Kind != graph.EdgeImports && edge.Kind != graph.EdgeReExports) || edge.To != node.ID {
+						if edge == nil || edge.To != node.ID {
+							continue
+						}
+						membership := stage.keepCargoMember && edge.Kind == graph.EdgePackageWorkspaceMember
+						if !membership && edge.Kind != graph.EdgeImports && edge.Kind != graph.EdgeReExports {
 							continue
 						}
 						if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
@@ -3383,7 +3569,7 @@ func (idx *Indexer) materializeDataflowParamsForStages(stages []*incrementalBatc
 			}
 		}
 	}
-	rewriteDataflowBatchLegs(idx.graph, edges, nil, idx.dataflowParams)
+	rewriteDataflowBatchLegs(idx.graph, edges, nil, idx.dataflowParams, nil)
 }
 
 // materializeDataflowParamsForFiles is the receipt-frontier counterpart of the
@@ -3408,7 +3594,7 @@ func (idx *Indexer) materializeDataflowParamsForFiles(graphPaths []string) {
 		paths := graphPaths[start:end]
 		edges := callDataflowEdgesAt(idx.graph, paths)
 		legs.lap("out_edges")
-		rewriteDataflowBatchLegs(idx.graph, edges, legs, idx.dataflowParams)
+		rewriteDataflowBatchLegs(idx.graph, edges, legs, idx.dataflowParams, nil)
 	}
 }
 
@@ -3921,6 +4107,7 @@ func (idx *Indexer) evictFileIncrementalRawMode(relPath string, reason fileEvict
 	invalidation.Files = appendUniqueSorted(invalidation.Files, parked...)
 	graphPath := idx.prefixPath(relPath)
 	idx.removeIncrementalContractsForFile(graphPath, &invalidation)
+	idx.refreshParsedManifests(batch, nil, []string{relPath}, &invalidation)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, dependencyFiles...)
 
 	idx.noteTrigramDirty(filepath.ToSlash(relPath))
@@ -4000,6 +4187,9 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 	// A failure envelope evicts stale graph rows, not the file's diagnostics.
 	// Only a deletion or a later successful save clears the failure.
 	if reason == evictForDeletion {
+		if markerBatch != nil && markerBatch.reconcilePublication != nil {
+			markerBatch.reconcilePublication.captureDeletions(deleted)
+		}
 		for _, path := range deleted {
 			idx.noteFileIndexFailure(filepath.Join(idx.rootPath, filepath.FromSlash(path)), nil)
 		}
@@ -4048,7 +4238,10 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 		if err != nil {
 			return nodesRemoved, edgesRemoved, parked, renamedCallers, err
 		}
-		for _, priorNodes := range nodesByFile {
+		for graphPath, priorNodes := range nodesByFile {
+			if rel, ok := idx.graphPathRelKey(graphPath); ok && markerBatch != nil {
+				idx.captureManifest(markerBatch, rel, priorNodes)
+			}
 			for _, node := range priorNodes {
 				if node == nil {
 					continue
@@ -4091,7 +4284,19 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 		idx.deleteRefFactsForFiles(idx.repoPrefix, graphPaths)
 		idx.clearIncrementalContent(graphPaths)
 		idx.noteStdlibStubCandidates(&view, graphPaths...)
-		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
+		var workspaceIDs []string
+		for _, path := range graphPaths {
+			if rel, ok := idx.graphPathRelKey(path); ok {
+				workspaceIDs = append(workspaceIDs, idx.workspaceReplacementIDs(rel)...)
+			}
+		}
+		var nodes, edges int
+		if len(workspaceIDs) > 0 {
+			nodes, edges = idx.graph.(graph.FileIdentityBatchEvicter).EvictFilesWithNodeIDs(graphPaths, appendUniqueSorted(nil, workspaceIDs...))
+			edges += evictDetachedRecordedEdges(idx.graph, graphPaths)
+		} else {
+			nodes, edges = evictFilesBatched(idx.graph, graphPaths)
+		}
 		if len(shared) > 0 {
 			idx.graph.AddBatch(shared, sharedLinks)
 			idx.indexSharedNodes(stages)
@@ -4126,6 +4331,11 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 		// accepted inventory. Establish the graph tombstone before sidecar
 		// cleanup so constant ownership cannot restore a live file receipt.
 		idx.deleteIncrementalSidecars(graphPaths)
+		if reason == evictForDeletion && markerBatch != nil && markerBatch.reconcilePublication != nil {
+			for _, rel := range relPaths {
+				markerBatch.reconcilePublication.applied(filepath.Join(idx.rootPath, filepath.FromSlash(rel)))
+			}
+		}
 		nodesRemoved += nodes
 		edgesRemoved += edges
 	}
