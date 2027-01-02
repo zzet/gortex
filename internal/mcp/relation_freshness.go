@@ -377,6 +377,10 @@ func (f relationFreshness) line() string {
 
 // requireFreshError names the blockers that remained when the wait ended.
 func (f relationFreshness) requireFreshError() *mcp.CallToolResult {
+	return mcp.NewToolResultError(f.requireFreshMessage())
+}
+
+func (f relationFreshness) requireFreshMessage() string {
 	message := fmt.Sprintf("require_fresh: %s after waiting %d ms",
 		f.line(), f.waited.Milliseconds())
 	if len(f.files) > 0 {
@@ -394,7 +398,7 @@ func (f relationFreshness) requireFreshError() *mcp.CallToolResult {
 	if f.catchingUp {
 		message += "; relations of recent edits are still being resolved"
 	}
-	return mcp.NewToolResultError(message)
+	return message
 }
 
 // publicationPending labels an answer whose impact walk a graph publication

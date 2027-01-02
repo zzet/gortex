@@ -206,6 +206,61 @@ func TestDetectDerivedScopeWaitsForDerivedTier(t *testing.T) {
 	require.GreaterOrEqual(t, fields["waited_ms"], float64(freshnessPollMS), "%v", fields)
 }
 
+// A specific edit can be covered even though the workspace or a later edit
+// still blocks the strict relation read. Exercise the facade and view rider.
+func TestDetectRefusalKeepsPublishedEditAndWorkspaceBlocker(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	s, watcher, edited, _ := detectLabelFixture(t)
+	r := s.beginMutationCommit(t.Context(), "edit_file", "", "", "repo/edit.go", edited)
+	r.markCommitted("blob", 4)
+	r.recordGraph(mutationReindexOutcome{Reindexed: true})
+	finish := s.multiIndexer.BeginRecoveryRelations()
+	defer finish()
+	call := func() *mcp.CallToolResult {
+		t.Helper()
+		return callFacadeThroughMiddleware(t, s, t.Context(), "change", map[string]any{
+			"operation": "detect", "output": map[string]any{"format": "json"},
+			"options": map[string]any{"after_receipt": r.id, "require_fresh": true,
+				"wait_deadline": time.Now().Add(150 * time.Millisecond).Format(time.RFC3339Nano)},
+		})
+	}
+	for _, n := range []int{0, 1} {
+		if n == 0 {
+			s.PublishReadiness("parallel_parse", false, nil)
+		} else {
+			s.PublishReadiness("ready", true, nil)
+			watcher.mu.Lock()
+			watcher.paths = map[string]indexer.MutationTierState{edited: {Generation: 2, AckAt: time.Now(), FileGraphAt: time.Now()}}
+			watcher.mu.Unlock()
+		}
+		res := call()
+		require.True(t, res.IsError, resultText(res))
+		require.Contains(t, resultText(res), "require_fresh: relations: pending")
+		require.Contains(t, resultText(res), "disk_status: committed")
+		require.Contains(t, resultText(res), "read.file")
+		fields := res.Meta.AdditionalFields["freshness"].(map[string]any)
+		require.Equal(t, false, fields["complete"])
+		require.Equal(t, false, fields["fresh"])
+		require.Equal(t, "pending", fields["graph_freshness"])
+		require.Equal(t, "relations", fields["freshness_scope"])
+		require.Equal(t, true, fields["workspace_relations_pending"])
+		require.Equal(t, n, fields["pending_file_count"])
+		require.Contains(t, fields, "waited_ms")
+		require.Equal(t, r.id, fields["after_receipt"])
+		require.Equal(t, "committed", fields["disk_status"])
+		require.Equal(t, "fresh", fields["publication_status"])
+		require.Contains(t, fields, "publication_wait_ms")
+		if n == 0 {
+			require.Equal(t, "workspace_relations_pending", fields["reason"])
+			require.Equal(t, "parallel_parse", fields["warmup_phase"])
+			require.Equal(t, warmupPhaseProgress["parallel_parse"], fields["warmup_percent"])
+		} else {
+			require.NotContains(t, fields, "warmup_phase", "recovery can outlast warmup")
+			require.Equal(t, []string{"repo/edit.go"}, fields["pending_files"])
+		}
+	}
+}
+
 // The derived wait is bounded by the same deadline: when derived never
 // publishes the request refuses on the derived tier at the deadline
 // instead of answering with a relations-only proof withheld.
@@ -224,4 +279,9 @@ func TestDetectDerivedScopeRefusesAtDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, res.IsError, resultText(res))
 	require.Contains(t, resultText(res), "derived: pending")
+	fields := res.Meta.AdditionalFields["freshness"].(map[string]any)
+	require.Equal(t, "derived", fields["freshness_scope"])
+	require.Equal(t, "graph_pending", fields["fresh_reason"])
+	require.NotContains(t, fields, "disk_status")
+	require.NotContains(t, fields, "publication_status")
 }

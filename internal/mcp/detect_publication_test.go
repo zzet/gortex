@@ -51,6 +51,12 @@ func TestDetectPublicationSelectsThePublishedWorktree(t *testing.T) {
 			})
 			payload := lifecycleResultPayload(t, result)
 			require.Equal(t, "fresh", payload["publication_status"])
+			require.Equal(t, "committed", payload["disk_status"])
+			if kind == "transaction" {
+				require.Equal(t, options["after_transaction"], payload["after_transaction"])
+			} else {
+				require.Equal(t, options["after_receipt"], payload["after_receipt"])
+			}
 			require.Equal(t, filepath.ToSlash(f.worktree), payload["repo_root"])
 			require.Contains(t, payload["changed_files"], "edit.go")
 			require.Equal(t, "edit.go", payload["target_file"])
@@ -72,6 +78,7 @@ func TestDetectPublicationDeadlineAndTerminalResults(t *testing.T) {
 	deadline := func() string { return time.Now().Add(100 * time.Millisecond).UTC().Format(time.RFC3339Nano) }
 	partial := lifecycleResultPayload(t, call(map[string]any{"after_receipt": ticket.id, "wait_deadline": deadline()}))
 	require.Equal(t, "pending", partial["publication_status"])
+	require.NotContains(t, partial, "disk_status", "a graph ticket is not a disk receipt")
 	require.Less(t, partial["publication_wait_ms"].(float64), float64(2000), "wait_deadline must shorten the default wait")
 	require.Equal(t, "pending", partial["graph_status"])
 	require.Equal(t, false, partial["complete"])
@@ -106,6 +113,16 @@ func TestDetectPublicationDeadlineAndTerminalResults(t *testing.T) {
 	require.Contains(t, lagging["detail"], "require_fresh:true")
 	require.NotContains(t, lagging["detail"], "same after_receipt")
 
+	strict := call(map[string]any{"after_receipt": ticket.id, "wait_deadline": deadline(), "require_fresh": true})
+	require.True(t, strict.IsError)
+	fields := strict.Meta.AdditionalFields["freshness"].(map[string]any)
+	require.Equal(t, "fresh", fields["publication_status"])
+	require.Equal(t, ticket.id, fields["after_receipt"])
+	require.NotContains(t, fields, "disk_status")
+	require.NotContains(t, fields, "workspace_relations_pending")
+	require.Equal(t, []string{"caller.go"}, fields["pending_files"])
+	require.NotContains(t, resultText(strict), "disk_status")
+
 	failed := pendingFreshnessReceipt(s, "mutation-14", "", path, 14)
 	completeFreshnessReceipt(failed, indexer.MutationResult{RequestedGeneration: 14, Err: errors.New("failed")})
 	compact := freshnessToolResultText(call(map[string]any{"after_receipt": failed.id, "compact": true}))
@@ -113,6 +130,47 @@ func TestDetectPublicationDeadlineAndTerminalResults(t *testing.T) {
 	require.Contains(t, compact, "complete\tfalse")
 	require.NotContains(t, compact, "changed_symbol\t")
 	require.NotContains(t, compact, "impact_seed_id\t")
+}
+
+func TestDetectAfterTransactionKeepsDiskEvidenceWhileWaiting(t *testing.T) {
+	s, root := newRelationFixture(t)
+	t.Cleanup(s.indexer.Close)
+	r := detectTransactionFixture(root)
+	r.Files[0].Path = writeUnindexed(t, root, "target.go", "package p\n\nfunc Target() { println(1) }\n")
+	r.Files[1].Path = filepath.Join(root, "caller.go")
+	state := &batchTransactionState{done: make(chan struct{})}
+	state.publicationOwners.Add(1)
+	state.publish(r, true)
+	s.batchTransactions.Store(r.TransactionID, state)
+	call := func(compact bool) *mcp.CallToolResult {
+		t.Helper()
+		return callChangeTool(t, s.handleDetectChanges, "detect_changes", map[string]any{
+			"after_transaction": r.TransactionID, "require_fresh": true, "format": "json", "compact": compact,
+			"wait_deadline": time.Now().Add(100 * time.Millisecond).Format(time.RFC3339Nano),
+		})
+	}
+	// The disk ACK is available before ticket admission.
+	pending := lifecycleResultPayload(t, call(false))
+	require.Equal(t, "committed", pending["disk_status"])
+	require.Equal(t, "pending", pending["publication_status"])
+	require.Empty(t, pending["impact_seed_ids"])
+	require.Contains(t, resultText(call(true)), "disk_status\t\"committed\"")
+
+	// After the batch publishes, a subsequent file failure still refuses
+	// analysis. It cannot retroactively fail the batch or its publication.
+	r.GraphStatus = "fresh"
+	state.publish(r, true)
+	failed := pendingFreshnessReceipt(s, "mutation-66", "", r.Files[0].Path, 66)
+	completeFreshnessReceipt(failed, indexer.MutationResult{RequestedGeneration: 66, Err: errors.New("failed")})
+	res := call(false)
+	require.True(t, res.IsError, resultText(res))
+	fields := res.Meta.AdditionalFields["freshness"].(map[string]any)
+	require.Equal(t, r.TransactionID, fields["after_transaction"])
+	require.Equal(t, "committed", fields["disk_status"])
+	require.Equal(t, "fresh", fields["publication_status"])
+	require.Equal(t, "failed", fields["graph_freshness"])
+	require.NotEmpty(t, fields["recovery_hint"])
+	require.NotContains(t, fields, "suggestion")
 }
 
 func TestDetectPublicationRejectsInvalidSelectors(t *testing.T) {

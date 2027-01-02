@@ -16,18 +16,24 @@ type detectPublicationKey struct{}
 // A publication can cover an earlier edit without proving that every
 // relation in the current diff is fresh.
 type detectPublication struct {
-	target    detectTarget
-	status    string
-	selector  string
-	failure   string
-	waited    time.Duration
-	freshness requestFreshness
-	answerBy  time.Time
+	target        detectTarget
+	status        string
+	selector      string
+	id            string
+	diskCommitted bool
+	failure       string
+	waited        time.Duration
+	freshness     requestFreshness
+	answerBy      time.Time
 }
 
 func (p *detectPublication) apply(result map[string]any, graphPending bool) {
 	if p == nil {
 		return
+	}
+	result[p.selector] = p.id
+	if p.diskCommitted {
+		result["disk_status"] = mutationDiskCommitted
 	}
 	result["publication_status"] = p.status
 	result["publication_wait_ms"] = p.waited.Milliseconds()
@@ -38,11 +44,40 @@ func (p *detectPublication) apply(result map[string]any, graphPending bool) {
 		}
 	}
 	if p.status == mutationGraphPending {
-		result["detail"] = "Publication is pending. Repeat with the same " + p.selector + " and a later wait_deadline."
+		result["detail"] = "Publication is pending. Check change.receipt for status without another publication wait, or repeat detection with the same " + p.selector + " and a later wait_deadline."
 	} else if p.status == mutationGraphFresh && graphPending && !p.freshness.requireFresh {
 		result["detail"] = `The edit is covered but the graph is still pending. For current symbols, use require_fresh:true, freshness_scope:"relations" and a future RFC3339 wait_deadline.`
 	}
 }
+
+// A strict refusal returns no analysis. Preserve the observed blockers and
+// the earlier publication wait, even for clients that only display text.
+func (s *Server) detectFreshnessRefusal(label relationFreshness, publication *detectPublication) *mcp.CallToolResult {
+	fields := label.consumerFreshnessFields(label.waited)
+	publication.apply(fields, false)
+	message := label.requireFreshMessage()
+	if publication != nil {
+		message += "; publication_status: " + publication.status
+		if publication.diskCommitted {
+			message += "; disk_status: committed (do not repeat the write)"
+		}
+	}
+	if label.workspacePending {
+		// The workspace can block this read alongside individual files.
+		fields["workspace_relations_pending"] = true
+		if w := s.warmupSnapshot(); w.warming() {
+			fields["warmup_phase"] = w.phase
+			fields["warmup_percent"] = w.percent
+		}
+	}
+	if label.state == "pending" {
+		fields["suggestion"] = detectSourceHint
+		message += "; " + detectSourceHint
+	}
+	return mergeFreshnessResultMeta(mcp.NewToolResultError(message), fields)
+}
+
+const detectSourceHint = "Use read.file for saved source independently of this wait. Defer graph analysis until the requested tier publishes."
 
 func detectPublicationRequested(req mcp.CallToolRequest) bool {
 	_, receipt := requestRawArg(&req, "after_receipt")
@@ -110,6 +145,10 @@ func (s *Server) prepareDetectPublication(ctx context.Context, req mcp.CallToolR
 	if p.status == detectPublicationUnavailable {
 		return nil, invalidDetectPublication("this daemon has no usable publication evidence for that ID in the selected repository and checkout. Check the ID and view; after a restart or expiry, run change.detect without after_receipt or after_transaction")
 	}
+	// Both waitDetectTransaction and commitPublication require committed
+	// disk evidence. A graph ticket alone only witnesses publication.
+	p.id = id
+	p.diskCommitted = batch || !graphFreshnessReceiptID.MatchString(id)
 	return p, nil
 }
 
