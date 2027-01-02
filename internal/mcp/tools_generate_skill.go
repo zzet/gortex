@@ -49,7 +49,7 @@ func (s *Server) registerGenerateSkillTool() {
 			mcp.WithString("output_dir", mcp.Description("Where to write SKILL.md (repo-relative or absolute). Defaults to .claude/skills/<skill_name>/ under the resolved input directory's repo root. Agent sessions cannot write under .claude/skills: their default is the staging folder .gortex/generated-skills/<skill_name>/, and the result's next_step / move_command tell the user how to review and install it.")),
 			mcp.WithString("include_patterns", mcp.Description("Comma-separated glob patterns (filepath.Match syntax) for files to KEEP. Matched against the file path RELATIVE to `directory`. Empty = keep all.")),
 			mcp.WithString("ignore_patterns", mcp.Description("Comma-separated glob patterns for files to SKIP. Applied after include_patterns. Empty = no extra exclusion. The common noise (.git/, node_modules/, .gortex/, .claude/) is always skipped.")),
-			mcp.WithBoolean("compress", mcp.Description("When true, reference files written for Go / TS / JS / Python source get function bodies elided via the same compress_bodies surface as read_file. Default false.")),
+			mcp.WithBoolean("compress", mcp.Description("When true, reference files written for source in a language the parser-based elider supports (Go, TS/JS, Python, Rust, Java, C/C++, C#, Kotlin, Scala, PHP, Ruby, Bash, Elixir, ...) get function bodies elided via the same compress_bodies surface as read_file. Default false.")),
 			mcp.WithNumber("max_references", mcp.Description("Cap on the number of files written under references/ (default: 50).")),
 			mcp.WithBoolean("dry_run", mcp.Description("When true, returns what WOULD be written without touching disk. Default false.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx, or toon")),
@@ -551,10 +551,27 @@ func isAlwaysSkipped(base string) bool {
 	return false
 }
 
-// shouldCompressByExt reports whether body elision is meaningful
-// for this extension — purely brace-bound languages benefit; YAML /
-// JSON / markdown should be passed through unchanged.
+// shouldCompressByExt reports whether a reference file of this name has
+// function bodies supported by the parser-based elider (internal/elide,
+// including indented languages like Python). YAML / JSON / markdown have
+// no bodies and are passed through unchanged.
 func shouldCompressByExt(name string) bool {
+	return compressionLanguage(name) != ""
+}
+
+// compressionLanguage returns the internal/elide language name for a
+// file, or "" when the elider has no grammar wired in for it.
+func compressionLanguage(name string) string {
+	lang := langForFileExt(name)
+	if lang != "" && elide.IsSupported(lang) {
+		return lang
+	}
+	return ""
+}
+
+// braceCompressExt reports whether elideBraceBodies is meaningful for
+// this extension — purely brace-bound languages benefit.
+func braceCompressExt(name string) bool {
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".go", ".ts", ".tsx", ".js", ".jsx", ".java", ".kt", ".rs", ".c", ".cpp", ".cc", ".h", ".hpp", ".cs":
 		return true
