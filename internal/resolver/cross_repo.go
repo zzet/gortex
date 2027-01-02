@@ -177,6 +177,7 @@ type CrossRepoResolver struct {
 	goModuleRetry        *GoModuleDepRetry
 	goModuleRevision     uint64
 	goModuleScope        *goModuleScopeTracker
+	goModuleWaiting      *placeholderSourceIndex // of the running multi-batch pass
 	goModuleDemotedMu    sync.Mutex
 	goModuleDemotedFiles map[string]struct{}
 	goModuleSourceFiles  map[string]struct{}

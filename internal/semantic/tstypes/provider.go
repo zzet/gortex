@@ -332,6 +332,58 @@ func (p *Provider) EnrichFile(g graph.Store, repoRoot, filePath string) (*semant
 	return res, nil
 }
 
+// ConfirmJavaOverrideCalls reapplies the same receiver proof as the cold
+// Java binder, but only to existing speculative override-dispatch rows. No
+// general watch enrichment, new bindings, coverage census or LSP is needed.
+func (p *Provider) ConfirmJavaOverrideCalls(g graph.Store, repoRoot, filePath string) error {
+	if p.Name() != "java-types" {
+		return nil
+	}
+	nodes := g.GetFileNodes(filePath)
+	var file *graph.Node
+	var ids []string
+	for _, n := range nodes {
+		if n.Kind == graph.KindFile {
+			file = n
+		} else {
+			ids = append(ids, n.ID)
+		}
+	}
+	if file == nil || file.Language != "java" {
+		return nil
+	}
+	lines := speculativeJavaOverrideCallLines(g, ids, filePath)
+	if len(lines) == 0 {
+		return nil
+	}
+	ref, ok := fileRefFor(file, repoRoot)
+	if !ok {
+		return nil
+	}
+	facts, err := analyzeFile(p.spec, ref)
+	if err != nil || facts == nil {
+		return err
+	}
+	calls := facts.calls[:0]
+	for _, cf := range facts.calls {
+		if lines[cf.line] {
+			calls = append(calls, cf)
+		}
+	}
+	if len(calls) == 0 {
+		return nil
+	}
+	facts.calls = calls
+	facts.supers, facts.metas, facts.aliases = nil, nil, nil
+	mu := g.ResolveMutex()
+	mu.Lock()
+	defer mu.Unlock()
+	ap := p.newApplier(g)
+	ap.overrideOnly = true
+	ap.applyAll([]*fileFacts{facts}, &semantic.EnrichResult{})
+	return nil
+}
+
 // countCoverage fills the symbols-covered counters: total is every
 // symbol of the provider's languages, covered is the subset living in
 // files the pass analyzed.
