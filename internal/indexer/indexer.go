@@ -6569,6 +6569,8 @@ func (idx *Indexer) indexFile(
 		if resolveStats != nil && len(resolveStats.RebindPartialNames) > 0 {
 			markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(resolveStats.RebindPartialNames, []string{idx.repoPrefix}))
 		}
+		markerBatch.noteRemovedMethods(priorNodes, result.Nodes)
+		idx.relinkTakenCalls(markerBatch)
 		if idx.isDeletionImporter(absPath) && languages.IsPHPSourcePath(graphPath) {
 			idx.dispatchDeletionImporterPHPFiles([]string{graphPath})
 		}
@@ -6688,6 +6690,7 @@ func (idx *Indexer) indexFile(
 			abSnap:    abSnap,
 		}}))
 		markerBatch.recordAddedDeclarations(addedKeys)
+		markerBatch.noteRemovedMethods(priorNodes, result.Nodes)
 		// Nothing has tried the references of this body yet. A body that joins
 		// this catch-up must not take them for ones that had stayed unresolved.
 		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), []string{graphPath}, nil, nil)

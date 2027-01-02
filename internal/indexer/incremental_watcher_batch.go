@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -270,6 +272,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 	affected := batch.deferredAffectedPlan()
 	added := batch.takeAddedDeclarations()
 	resolveRefused := false
+	var takenCalls []string
 	resolveStep := func() {
 		inStructuralReplaceWindow("resolverCatchup", files)
 		idx.observeIncrementalCatchup("resolve", files)
@@ -297,6 +300,14 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 					out.refused = true
 				}
 			}
+			if taken := idx.relinkTakenCalls(batch); taken != nil {
+				out.rebound = appendUniqueSorted(out.rebound, idx.reboundFactFiles(taken)...)
+				// The pass across repositories may know these calls by rules of its own.
+				takenCalls = slices.Sorted(maps.Keys(taken.TakenCallFiles))
+				if taken.WriteRefused || len(taken.DroppedFiles) > 0 {
+					out.refused = true
+				}
+			}
 			if batch != nil && len(batch.phpDeletionDispatchFiles) > 0 && (stats == nil || !stats.WriteRefused) {
 				idx.dispatchDeletionImporterPHPFiles(batch.phpDeletionDispatchFiles)
 				batch.phpDeletionDispatchFiles = nil
@@ -304,7 +315,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		})
 		resolve.end()
 		resolveRefused = out.refused
-		out.factFiles = appendUniqueSorted(files, affected.files...)
+		out.factFiles = appendUniqueSorted(appendUniqueSorted(files, affected.files...), takenCalls...)
 		if out.refused {
 			out.factFiles = appendUniqueSorted(out.factFiles, out.rebound...)
 		}

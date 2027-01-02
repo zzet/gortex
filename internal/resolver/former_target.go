@@ -181,6 +181,9 @@ func (r *Resolver) remembersAnotherMethod(e *graph.Edge, target *graph.Node) boo
 	if target == nil || target.Language != "go" && target.Language != "csharp" {
 		return false
 	}
+	if e.Meta[graph.TakenFromMeta] == target.ID {
+		return false // it did mean this one before the other was added
+	}
 	of, dir := nodeReceiverType(target), path.Dir(target.FilePath)
 	return slices.ContainsFunc(graph.FormerTargets(e), func(link graph.FormerTarget) bool {
 		owner, method := strings.CutSuffix(idWithoutLine(link.ID), "."+target.Name)

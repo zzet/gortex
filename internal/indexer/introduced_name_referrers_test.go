@@ -783,3 +783,86 @@ func introducedNameFileCalls(store graph.Store, file string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// A call that a second method of its name opened goes back to the first one when
+// the second is removed (#3517).
+func TestCallsGoBackWhenTheAddedMethodIsRemoved(t *testing.T) {
+	goMethod := func(pkg, typ string) string {
+		return "package " + pkg + "\n\ntype " + typ + " struct{}\n\nfunc (" + typ + ") Helper() int { return 1 }\n"
+	}
+	csMethod := func(typ string) string {
+		return "namespace Shop {\n    public class " + typ + " {\n        public int Helper() { return 1; }\n    }\n}\n"
+	}
+	pyMethod := func(typ string) string { return "class " + typ + ":\n    def helper(self):\n        return 1\n" }
+	cases := []struct {
+		name, saved, with, target string
+		files                     map[string]string
+	}{
+		{"go", "svc/other.go", goMethod("svc", "Other"), "lib/state.go::State.Helper", map[string]string{
+			"go.mod":        "module example.com/m\n\ngo 1.22\n",
+			"lib/state.go":  goMethod("lib", "State"),
+			"svc/other.go":  "package svc\n\nvar X = 1\n",
+			"svc/caller.go": "package svc\n\nfunc H(x any) int { return pick(x).Helper() }\n",
+		}},
+		{"csharp", "svc/other.cs", csMethod("Other"), "lib/state.cs::State.Helper", map[string]string{
+			"lib/state.cs":  csMethod("State"),
+			"svc/other.cs":  "namespace Shop {\n    public class Other {}\n}\n",
+			"svc/caller.cs": "namespace Shop {\n    public class Caller {\n        public int G(dynamic s) { return s.Helper(); }\n    }\n}\n",
+		}},
+		// Nothing imports State, so only the pass across repositories links these.
+		{"python without an import", "lib/other.py", pyMethod("Other"), "lib/state.py::State.helper", map[string]string{
+			"lib/__init__.py": "",
+			"lib/state.py":    pyMethod("State"),
+			"lib/other.py":    "x = 1\n",
+			"svc/caller.py":   "def g(s):\n    return s.helper()\n\n\ndef h(s):\n    return s.a.helper()\n",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newLinkRepo(t, tc.files)
+			linked := func() bool {
+				return slices.ContainsFunc(r.edges(), func(e string) bool {
+					return strings.Contains(e, "caller") && strings.Contains(e, " -calls-> repo/"+tc.target)
+				})
+			}
+			calls := func(r *linkRepo) []string {
+				return slices.DeleteFunc(r.edges(), func(e string) bool { return !strings.Contains(e, " -calls-> ") })
+			}
+			step := func(what string, want bool, changed map[string]string) {
+				t.Helper()
+				r.save(changed)
+				require.Equal(t, want, linked(), what)
+				require.Equal(t, calls(newLinkRepo(t, r.files)), calls(r), what)
+			}
+			require.True(t, linked())
+			step("added", false, map[string]string{tc.saved: tc.with})
+			step("removed", true, map[string]string{tc.saved: tc.files[tc.saved]})
+			step("added again", false, map[string]string{tc.saved: tc.with})
+			step("file deleted", true, map[string]string{tc.saved: ""})
+		})
+	}
+}
+
+func TestIndexFileBringsCallsBackWhenTheAddedMethodIsRemoved(t *testing.T) {
+	files := map[string]string{
+		"go.mod":        "module example.com/m\n\ngo 1.22\n",
+		"lib/state.go":  "package lib\n\ntype State struct{}\n\nfunc (State) Helper() int { return 1 }\n",
+		"svc/other.go":  "package svc\n\nvar X = 1\n",
+		"svc/caller.go": "package svc\n\nfunc H(x any) int { return pick(x).Helper() }\n",
+	}
+	dir := t.TempDir()
+	for rel, src := range files {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o755))
+		writeFile(t, filepath.Join(dir, rel), src)
+	}
+	idx, g := introducedNameIndex(t, dir, registerGo)
+	callers := []string{"svc/caller.go::H"}
+	before := introducedNameCalls(g, callers)
+	other := filepath.Join(dir, "svc/other.go")
+	writeFile(t, other, files["svc/other.go"]+"\ntype Other struct{}\n\nfunc (Other) Helper() int { return 2 }\n")
+	require.NoError(t, idx.IndexFile(other))
+	require.NotEqual(t, before, introducedNameCalls(g, callers))
+	writeFile(t, other, files["svc/other.go"])
+	require.NoError(t, idx.IndexFile(other))
+	require.Equal(t, before, introducedNameCalls(g, callers))
+}

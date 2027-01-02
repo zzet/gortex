@@ -200,7 +200,7 @@ func flattenMeta(meta map[string]any) []metaEntry {
 	out := make([]metaEntry, 0, len(meta))
 	for k, v := range meta {
 		safeKey := sanitizePropertyName(k)
-		if safeKey == "" || k == graph.FormerTargetMeta {
+		if safeKey == "" || k == graph.FormerTargetMeta || k == graph.TakenFromMeta {
 			continue
 		}
 		out = append(out, metaEntry{Key: safeKey, Value: coerceValue(v)})
