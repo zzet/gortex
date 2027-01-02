@@ -494,7 +494,7 @@ func (s *Store) beginBulkLoadLocked() (outcome, reason string) {
 	// synchronous=OFF drops crash durability for the load window —
 	// acceptable only because a crash on a fresh index just re-indexes. The
 	// mark tells the next Open to do that.
-	if err := markFirstLoad(s.dbPath, false); err != nil {
+	if err := markFirstLoad(s.dbPath); err != nil {
 		_ = conn.Close()
 		log.Printf("store_sqlite: first load mark: %v", err)
 		return outcome, "first_load_mark"

@@ -988,32 +988,34 @@ func openWithObserver(path string, current int, migrations []schemaMigration, al
 // mutating package globals.
 func openStore(path string, current int, migrations []schemaMigration, o openOptions) (*Store, error) {
 	allowRebuild, observe, hook := o.allowRebuild, o.migrationObserver, o.upgradeHook
-	// Before the first read of the file: a lost first index can be damaged.
 	firstLoad, err := checkFirstLoadMark(path)
 	if err != nil {
 		return nil, err
 	}
-	if firstLoad.doubt != "" {
-		log.Printf("store_sqlite: %s may be damaged: %s. The store is kept; delete it to index again.", path, firstLoad.doubt)
-	}
-	if firstLoad.lost {
-		if !allowRebuild {
-			return nil, ErrFirstLoadLost
-		}
-		log.Printf("store_sqlite: the machine restarted while the first index was being written; rebuilding %s", path)
-		if err := removeStoreFiles(path); err != nil {
-			return nil, fmt.Errorf("sqlite rebuild: %w", err)
-		}
-		firstLoad.marked = false
-	}
 	// Refuse unsupported newer schemas before a writer connection can change
 	// journal mode or checkpoint their WAL. WithRebuild does not override this.
 	probe, err := probeStoreSchema(path)
+	if firstLoad.lost && allowRebuild {
+		if err := removeLostFirstLoad(path, firstLoad, probe, err, current); err != nil {
+			return nil, err
+		}
+		firstLoad.marked = false
+		probe, err = probeStoreSchema(path)
+	}
+	if firstLoad.lost && isDamagedStoreError(err) {
+		return nil, ErrFirstLoadLost
+	}
 	if err != nil {
 		return nil, err
 	}
 	if err := probe.refuseNewer(current); err != nil {
 		return nil, err
+	}
+	if firstLoad.lost && !allowRebuild {
+		return nil, ErrFirstLoadLost
+	}
+	if firstLoad.doubt != "" {
+		log.Printf("store_sqlite: %s may be damaged: %s. The store is kept; delete it to index again.", path, firstLoad.doubt)
 	}
 	unlock, err := lockStoreForUpgrade(&probe, current, migrations, o)
 	if err != nil {

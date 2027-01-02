@@ -8,7 +8,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/zzet/gortex/internal/platform"
 )
@@ -18,10 +22,11 @@ import (
 // any part of the file behind, and SQLite doesn't notice most of the damage.
 //
 // So a mark with the id of the boot lies next to the store, on disk before the
-// first unsynced write, until a checkpoint has synced everything. Once the
-// index is complete, the mark says that too. If the machine has restarted
-// during an incomplete index, the store is rebuilt. In every other case the
-// store stays, and the log says what may be wrong with it.
+// first unsynced write, until a checkpoint has synced everything. The end of
+// the index is a second file, because rewriting the mark could be interrupted
+// and leave it saying the wrong thing. If the machine has restarted during an
+// incomplete index, the store is rebuilt. In every other case the store stays,
+// and the log says what may be wrong with it.
 
 // firstLoadBootID and firstLoadSameBoot are variables only for the tests.
 var (
@@ -33,33 +38,60 @@ var (
 // the first index of a store and the caller did not pass WithRebuild.
 var ErrFirstLoadLost = errors.New("store_sqlite: the machine restarted while the first index was being written, and the store must be rebuilt")
 
-func firstLoadMarkPath(dbPath string) string { return dbPath + ".first-load" }
-
 const (
+	firstLoadMarkSuffix = ".first-load"
+	firstLoadDoneSuffix = ".first-load-done"
+
 	firstLoadUnknownBoot = "unknown"
-	firstLoadFinished    = "finished"
 )
 
-// markFirstLoad puts the mark on disk. Writing it again with finished says that
-// the store is complete and only not synced yet.
-func markFirstLoad(dbPath string, finished bool) error {
-	content, err := firstLoadBootID()
+func firstLoadMarkPath(dbPath string) string { return dbPath + firstLoadMarkSuffix }
+func firstLoadDonePath(dbPath string) string { return dbPath + firstLoadDoneSuffix }
+
+// markFirstLoad puts the mark on disk. It holds the boot and the schema version,
+// since a damaged store may not be able to tell its own.
+func markFirstLoad(dbPath string) error {
+	boot, err := firstLoadBootID()
 	if err != nil {
-		content = firstLoadUnknownBoot
+		boot = firstLoadUnknownBoot
 	}
-	if finished {
-		content += "\n" + firstLoadFinished
+	// Left over from an earlier index, it would speak for this one.
+	if err := removeIfPresent(firstLoadDonePath(dbPath)); err != nil {
+		return err
 	}
-	path := firstLoadMarkPath(dbPath)
+	return writeFirstLoadFile(firstLoadMarkPath(dbPath), fmt.Sprintf("%s\n%d\n", boot, currentSchemaVersion))
+}
+
+func writeFirstLoadFile(path, content string) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	_, writeErr := file.WriteString(content + "\n")
+	_, writeErr := file.WriteString(content)
 	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
 		return err
 	}
 	return syncDir(filepath.Dir(path))
+}
+
+func removeIfPresent(path string) error {
+	if err := platform.RemoveFile(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// removeFirstLoadMark forgets the mark before the note that the index is
+// complete. In the other order, a cut in between would leave a complete store
+// with the mark of an incomplete one.
+func removeFirstLoadMark(dbPath string) error {
+	if err := removeIfPresent(firstLoadMarkPath(dbPath)); err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Dir(dbPath)); err != nil {
+		return err
+	}
+	return removeIfPresent(firstLoadDonePath(dbPath))
 }
 
 // firstLoadState is what the mark says about a store.
@@ -68,6 +100,8 @@ type firstLoadState struct {
 	// lost means that an incomplete index was certainly cut off by a restart of
 	// the machine.
 	lost bool
+	// schema is the version that the lost store was written with.
+	schema int
 	// doubt is why the store may be damaged when that isn't certain.
 	doubt string
 }
@@ -84,22 +118,63 @@ func checkFirstLoadMark(dbPath string) (firstLoadState, error) {
 		return firstLoadState{}, fmt.Errorf("sqlite first load mark: %w", err)
 	}
 	state := firstLoadState{marked: true}
-	boot, rest, complete := strings.Cut(string(content), "\n")
-	if !complete || boot == "" || boot == firstLoadUnknownBoot {
+	// Any trace of it counts, whatever it holds: it is only created once the
+	// index is complete.
+	_, err = os.Lstat(firstLoadDonePath(dbPath))
+	done := err == nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return firstLoadState{}, fmt.Errorf("sqlite first load mark: %w", err)
+	}
+	lines := strings.Split(string(content), "\n")
+	if len(lines) != 3 || lines[0] == "" || lines[0] == firstLoadUnknownBoot || lines[2] != "" {
 		state.doubt = "its first index was interrupted, and the mark doesn't say in which run of the machine"
 		return state, nil
 	}
-	same, err := firstLoadSameBoot(boot)
+	schema, err := strconv.Atoi(lines[1])
+	if err != nil {
+		state.doubt = "its first index was interrupted, and the mark can't be read"
+		return state, nil
+	}
+	same, err := firstLoadSameBoot(lines[0])
 	switch {
 	case err != nil:
 		state.doubt = fmt.Sprintf("its first index was interrupted, and it is unknown whether the machine has restarted since: %v", err)
 	case same:
-	case strings.TrimSpace(rest) == "":
-		state.lost = true
-	default:
+	case done:
 		state.doubt = "the machine restarted before its finished first index was synced to disk"
+	default:
+		state.lost, state.schema = true, schema
 	}
 	return state, nil
+}
+
+// removeLostFirstLoad deletes the store of a lost first index, unless a newer
+// version wrote it. The store may be too damaged to say so itself, and then the
+// mark has to.
+func removeLostFirstLoad(path string, state firstLoadState, probe storeProbe, probeErr error, supported int) error {
+	if probeErr != nil && !isDamagedStoreError(probeErr) {
+		return probeErr
+	}
+	if err := probe.refuseNewer(supported); err != nil {
+		return err
+	}
+	if state.schema > supported {
+		return &SchemaTooNewError{Stored: state.schema, Supported: supported}
+	}
+	log.Printf("store_sqlite: the machine restarted while the first index was being written; rebuilding %s", path)
+	if err := removeStoreFiles(path); err != nil {
+		return fmt.Errorf("sqlite rebuild: %w", err)
+	}
+	return nil
+}
+
+func isDamagedStoreError(err error) bool {
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	code := sqliteErr.Code() & 0xff
+	return code == sqlite3.SQLITE_CORRUPT || code == sqlite3.SQLITE_NOTADB
 }
 
 // markFirstLoadFinished notes that the index is complete. It does nothing while
@@ -115,7 +190,7 @@ func (s *Store) markFirstLoadFinished() {
 	if !s.firstLoadMarked.Load() || s.bulkConn != nil || s.coordinatedBulkLoad {
 		return
 	}
-	if err := markFirstLoad(s.dbPath, true); err != nil {
+	if err := writeFirstLoadFile(firstLoadDonePath(s.dbPath), ""); err != nil {
 		log.Printf("store_sqlite: first load mark: %v", err)
 	}
 }
@@ -155,7 +230,7 @@ func (s *Store) settleFirstLoad(ctx context.Context, mode string) error {
 	if _, err := s.checkpointWALOnce(ctx, mode); err != nil {
 		return err
 	}
-	if err := platform.RemoveFile(firstLoadMarkPath(s.dbPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := removeFirstLoadMark(s.dbPath); err != nil {
 		return err
 	}
 	s.firstLoadMarked.Store(false)

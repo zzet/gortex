@@ -1,10 +1,13 @@
 package store_sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -161,18 +164,24 @@ func TestUncertainFirstIndexIsKept(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	for _, tc := range []struct {
+	whole := fmt.Sprintf("%s\n%d\n", boot, currentSchemaVersion)
+	type testCase struct {
 		name, mark string
+		done       bool
 		sameErr    error
 		report     bool
-	}{
-		{name: "finished", mark: boot + "\nfinished\n", report: true},
-		{name: "unknown boot", mark: "unknown\n", report: true},
-		{name: "empty mark", report: true},
-		{name: "torn mark", mark: boot[:len(boot)/2], report: true},
-		{name: "boots can't be compared", mark: boot + "\n", sameErr: errors.New("no boot id"), report: true},
+	}
+	cases := []testCase{
+		// The note is empty, so an interrupted write of it looks the same.
+		{name: "finished", mark: whole, done: true, report: true},
+		{name: "unknown boot", mark: fmt.Sprintf("unknown\n%d\n", currentSchemaVersion), report: true},
+		{name: "boots can't be compared", mark: whole, sameErr: errors.New("no boot id"), report: true},
 		{name: "no mark", mark: "-"},
-	} {
+	}
+	for _, end := range []int{0, len(boot) / 2, len(boot), len(boot) + 1, len(boot) + 2, len(whole) - 1} {
+		cases = append(cases, testCase{name: fmt.Sprintf("mark torn after %d bytes", end), mark: whole[:end], report: true})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			path := interruptFirstLoad(t)
 			var err error
@@ -183,6 +192,11 @@ func TestUncertainFirstIndexIsKept(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.done {
+				if err := writeFirstLoadFile(firstLoadDonePath(path), ""); err != nil {
+					t.Fatal(err)
+				}
 			}
 			simulateReboot(t)
 			firstLoadSameBoot = func(string) (bool, error) { return false, tc.sameErr }
@@ -205,6 +219,103 @@ func TestUncertainFirstIndexIsKept(t *testing.T) {
 	}
 }
 
+func TestLostFirstIndexOfANewerVersionIsKept(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// damaged: the store can't tell its own version any more.
+		damaged bool
+	}{{"readable", false}, {"damaged", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := interruptFirstLoad(t)
+			newer := currentSchemaVersion + 1
+			if tc.damaged {
+				if err := os.WriteFile(path, bytes.Repeat([]byte("damaged "), 1024), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(path + "-wal"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				db, err := sql.Open("sqlite", path+"?_pragma=wal_autocheckpoint(0)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", newer)); err != nil {
+					t.Fatal(err)
+				}
+				// Still open, so the newer version is only in the log.
+				t.Cleanup(func() { _ = db.Close() })
+			}
+			boot, err := firstLoadBootID()
+			if err != nil {
+				t.Skip(err)
+			}
+			if err := os.WriteFile(firstLoadMarkPath(path), fmt.Appendf(nil, "%s\n%d\n", boot, newer), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Nothing reads these here; they stand for files that belong to the store.
+			for _, suffix := range []string{".close-progress", ".close-rate"} {
+				if err := os.WriteFile(path+suffix, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			contents := func() map[string]string {
+				found := map[string]string{}
+				for _, suffix := range []string{"", "-wal", ".close-progress", ".close-rate", ".first-load"} {
+					if content, err := os.ReadFile(path + suffix); err == nil {
+						found[suffix] = string(content)
+					}
+				}
+				return found
+			}
+			before := contents()
+			simulateReboot(t)
+			for _, options := range [][]Option{nil, {WithRebuild()}} {
+				store, err := Open(path, options...)
+				if err == nil {
+					_ = store.Close()
+					t.Fatal("opened a store of a newer version")
+				}
+				if tc.damaged && len(options) == 0 {
+					if !errors.Is(err, ErrFirstLoadLost) {
+						t.Fatalf("error = %v, want ErrFirstLoadLost", err)
+					}
+				} else if !errors.Is(err, ErrSchemaTooNew) {
+					t.Fatalf("error = %v, want ErrSchemaTooNew", err)
+				}
+				if after := contents(); !maps.Equal(before, after) {
+					t.Fatalf("the refused open changed the files of the store (options: %d)", len(options))
+				}
+			}
+		})
+	}
+}
+
+// Whatever is left of a store when its removal is interrupted must still lead
+// to a rebuild, also if the index was complete.
+func TestInterruptedRemovalOfAFirstIndexIsRepeated(t *testing.T) {
+	path := interruptFirstLoad(t)
+	if err := writeFirstLoadFile(firstLoadDonePath(path), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeStoreFiles(path); err == nil {
+		t.Fatal("the removal should have been interrupted")
+	}
+	simulateReboot(t)
+	if state, err := checkFirstLoadMark(path); err != nil || !state.lost {
+		t.Fatalf("state = %+v, %v, want a lost store", state, err)
+	}
+}
+
 // The checkpoint that removes the mark has to copy a page, or SQLite wouldn't
 // sync the database file.
 func TestSettlingAFirstIndexAlwaysCopiesAPage(t *testing.T) {
@@ -218,7 +329,7 @@ func TestSettlingAFirstIndexAlwaysCopiesAPage(t *testing.T) {
 	if _, err := store.writerDB.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 		t.Fatal(err)
 	}
-	if err := markFirstLoad(path, false); err != nil {
+	if err := markFirstLoad(path); err != nil {
 		t.Fatal(err)
 	}
 	store.firstLoadMarked.Store(true)
@@ -320,5 +431,17 @@ func TestOnlyAFinishedFirstIndexSaysSo(t *testing.T) {
 				t.Fatalf("state = %+v, %v, want lost = %v", state, err, tc.lost)
 			}
 		})
+	}
+}
+
+func TestNewFirstIndexForgetsAnEarlierEnd(t *testing.T) {
+	store, path := openTempStore(t)
+	if err := writeFirstLoadFile(firstLoadDonePath(path), ""); err != nil {
+		t.Fatal(err)
+	}
+	store.BeginBulkLoad()
+	simulateReboot(t)
+	if state, err := checkFirstLoadMark(path); err != nil || !state.lost {
+		t.Fatalf("state = %+v, %v, want the running index to count as incomplete", state, err)
 	}
 }
