@@ -556,7 +556,7 @@ func isAlwaysSkipped(base string) bool {
 // JSON / markdown should be passed through unchanged.
 func shouldCompressByExt(name string) bool {
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".go", ".ts", ".tsx", ".js", ".jsx", ".java", ".kt", ".rs", ".c", ".cpp", ".cc", ".h", ".hpp", ".cs":
+	case ".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".java", ".kt", ".rs", ".c", ".cpp", ".cc", ".h", ".hpp", ".cs":
 		return true
 	}
 	return false
