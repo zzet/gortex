@@ -48,7 +48,9 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 			if e.Kind == graph.EdgeImports && (isNeluaRequire(e) || isLuaRequireEdge(e)) {
 				continue
 			}
-			skip[r.edgeShape(e)] = struct{}{}
+			for _, shape := range r.receiverShapes(e) {
+				skip[shape] = struct{}{}
+			}
 			if !terminalOverflow && edgeTerminalFlag(e) && e.FilePath != "" && e.Line > 0 {
 				if r.incrementalTerminals == nil {
 					r.incrementalTerminals = make(map[graph.EdgeIdentity]*graph.Edge)
@@ -96,6 +98,11 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 	if self, _ := e.Meta["receiver_self"].(bool); self {
 		recv += "\x1fself"
 	}
+	if graph.CoReceiverSplit(e) {
+		// The mark keeps the call off package functions: a call that lost
+		// it (its line lost the call bound beside it) is tried again.
+		recv += "\x1fsplit"
+	}
 	if path, _ := e.Meta["kotlin_import"].(string); path != "" {
 		recv += "\x1f" + path
 		if e.Meta["kotlin_lambda"] == true {
@@ -126,6 +133,11 @@ func (r *Resolver) incrementalSkipped(e *graph.Edge) bool {
 	if r.incrementalSkip == nil || e == nil || jsCallHasScopeEvidence(e) {
 		return false
 	}
-	_, ok := r.incrementalSkip[r.edgeShape(e)]
-	return ok
+	// A merged call is a carry-over only if every receiver on it was open.
+	for _, shape := range r.receiverShapes(e) {
+		if _, ok := r.incrementalSkip[shape]; !ok {
+			return false
+		}
+	}
+	return true
 }

@@ -590,6 +590,17 @@ func lineReuseRecv(e *graph.Edge) string {
 	if expr := stringMeta(e.Meta, "rust_recv_expr"); expr != "" {
 		return "rust:" + expr
 	}
+	// The plain key tells same-named methods apart by the receiver as spelled
+	// (staticReceiver); so does the line key, or the one link left on a line
+	// whose other call lost its target (`Causes.getCause(t)` beside
+	// `ExceptionUtils.getCause(t)` once ExceptionUtils is deleted) goes to
+	// whichever call asks first. PHP keeps its own path above.
+	switch ExtractorLangForFile(e.FilePath) {
+	case "csharp", "java", "kotlin", "python":
+		if name := stringMeta(e.Meta, "receiver_name"); name != "" {
+			return "name:" + name
+		}
+	}
 	return ""
 }
 

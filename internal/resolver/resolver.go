@@ -2418,6 +2418,8 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	applyStoreElapsed := time.Duration(0)
 	applyPlaceholderElapsed := time.Duration(0)
 	applyGuardSpoolElapsed := time.Duration(0)
+	// Next receivers of merged calls the pages bind (co_receivers.go).
+	var passCoCalls []coReceiverCall
 	sawImportsPhase := len(pending) > 0 && pendingStream.lastPageImports
 	for {
 		if err := ctx.Err(); err != nil {
@@ -2495,6 +2497,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			perWorkerStats := make([]ResolveStats, workers)
 			perWorkerJobs := make([][]reindexJob, workers)
 			perWorkerDeferred := make([][]deferredLSPEdge, workers)
+			perWorkerCoCalls := make([][]coReceiverCall, workers)
 			var wg sync.WaitGroup
 			chunk := (len(scPending) + workers - 1) / workers
 			for w := 0; w < workers; w++ {
@@ -2512,6 +2515,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 					ws := &perWorkerStats[idx]
 					jobs := make([]reindexJob, 0, len(slice))
 					var deferred []deferredLSPEdge
+					var coCalls []coReceiverCall
 					for _, e := range slice {
 						if ctx.Err() != nil {
 							break
@@ -2529,9 +2533,13 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 						lspTarget, lspElig := r.lspDeferTarget(e)
 						oldKind := e.Kind
 						clone := cloneEdgeForResolve(e)
-						oldTo, changed := r.resolveEdge(clone, ws)
+						pre, oldTo, changed := r.resolveMergedEdge(clone, ws)
 						processed.Add(1)
 						if changed {
+							// e is untouched: resolveEdge mutated only clone.
+							if c, ok := splitCoReceivers(&pre, clone); ok {
+								coCalls = append(coCalls, c)
+							}
 							// A now-resolved edge sheds any durable terminal-skip
 							// flag it carried (full self-healing pass): it has left
 							// the pending set, so a later scoped pass must not treat
@@ -2576,9 +2584,13 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 					}
 					perWorkerJobs[idx] = jobs
 					perWorkerDeferred[idx] = deferred
+					perWorkerCoCalls[idx] = coCalls
 				}(w, scPending[start:end])
 			}
 			wg.Wait()
+			for i := range perWorkerCoCalls {
+				passCoCalls = append(passCoCalls, perWorkerCoCalls[i]...)
+			}
 			workersElapsed += time.Since(workersStart)
 			if err := ctx.Err(); err != nil {
 				return resolveError(err)
@@ -2790,6 +2802,8 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			return resolveError(err)
 		}
 	}
+	// The pages bound merged calls; their other receivers get the slots now.
+	r.resolveCoReceiverCallsLocked(passCoCalls, total)
 	defer r.trackPassWriteRefused(&tailWriteRefused)()
 	if yielded {
 		// Re-absorb any remaining bridged retry state now that no further
@@ -5142,6 +5156,7 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 		r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
 		return
 	}
+	var coCalls []coReceiverCall
 	resolveOne := func(edge *graph.Edge) {
 		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || r.incrementalSkipped(edge) {
 			return
@@ -5149,9 +5164,12 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 		oldKind := edge.Kind
 		attempted++
 		stashed, former := graph.HasRestubProvenance(edge), len(graph.FormerTargets(edge)) > 0
-		oldTo, changed := r.resolveEdge(edge, stats)
+		pre, oldTo, changed := r.resolveMergedEdge(edge, stats)
 		if !changed {
 			return
+		}
+		if c, ok := splitCoReceivers(&pre, edge); ok {
+			coCalls = append(coCalls, c)
 		}
 		reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
 		jobs = append(jobs, reindexJob{
@@ -5196,6 +5214,7 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 	if !stats.WriteRefused {
 		RepointPlaceholderSourcesInBatch(detached, reindexBatch)
 	}
+	r.resolveCoReceiverCallsLocked(coCalls, stats)
 }
 
 func (stats *ResolveStats) applyReindexesWithWindow(g graph.Store, batch []graph.EdgeReindex, maxWait time.Duration) bool {
@@ -5231,6 +5250,17 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 	reindexBatch []graph.EdgeReindex,
 	jobs []reindexJob,
 	stats *ResolveStats,
+) {
+	r.applyReindexesLocked(reindexBatch, jobs, stats, true)
+}
+
+// applyReindexesLocked is applyIncrementalReindexesLocked; reconcile false
+// leaves the dataflow edges keyed from the placeholder where they are.
+func (r *Resolver) applyReindexesLocked(
+	reindexBatch []graph.EdgeReindex,
+	jobs []reindexJob,
+	stats *ResolveStats,
+	reconcile bool,
 ) {
 	legs := r.applyLegs
 	if len(reindexBatch) > 0 {
@@ -5286,7 +5316,9 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 		r.noteImportEdgeReindexes(reindexBatch)
 		// nil index: incremental batches are file-sized, direct probes
 		// stay under the single-save latency budget.
-		if _, ok := reconcilePlaceholderSourcesWithWindow(r.graph, nil, reindexBatch, r.passReindexMaxWait); !ok {
+		if !reconcile {
+			// Nothing to move.
+		} else if _, ok := reconcilePlaceholderSourcesWithWindow(r.graph, nil, reindexBatch, r.passReindexMaxWait); !ok {
 			r.placeholderSrcIdx.retainRepoints(repointsFromReindexes(reindexBatch, r.inMemoryRepoForEdge))
 			stats.WriteRefused = true
 			recordRefusedRebindFiles()
@@ -5814,6 +5846,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 	}
 	var reindexBatch []graph.EdgeReindex
 	var jobs []reindexJob
+	var coCalls []coReceiverCall
 	var incoming []*graph.Edge
 	for _, key := range stubKeys {
 		incoming = append(incoming, inByStub[key]...)
@@ -5824,7 +5857,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 		attempted++
 		stashed, prevTo := restubStash(edge)
 		former := len(graph.FormerTargets(edge)) > 0
-		oldTo, changed := r.resolveEdge(edge, stats)
+		pre, oldTo, changed := r.resolveMergedEdge(edge, stats)
 		if calls != nil {
 			open := bindDataflowCalleeEdge(edge, calls)
 			if open == "" && stashed {
@@ -5846,6 +5879,9 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 		switch {
 		case changed:
 			stats.noteBound(edge)
+			if c, ok := splitCoReceivers(&pre, edge); ok {
+				coCalls = append(coCalls, c)
+			}
 			roundTrip := stashed && prevTo != "" && prevTo == edge.To
 			// A binding to the module's file, or to a name outside the
 			// graph, says nothing about the declaration it waits for.
@@ -5941,6 +5977,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 	if !stats.WriteRefused {
 		RepointPlaceholderSourcesInBatch(detached, reindexBatch)
 	}
+	r.resolveCoReceiverCallsLocked(coCalls, stats)
 }
 
 // reindexJob captures the resolved state for an edge whose target
@@ -8274,14 +8311,20 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	// calling method ITSELF (the PHP shield above exists for the identical
 	// failure). Leave the site for the extension/locality tiers and
 	// semantic enrichment.
+	//
+	// A Go call split off beside a same-line call of its name
+	// (graph.CoReceiverSplitMeta) may take a method of the caller's type, but
+	// not the calling method itself: the call's receiver is another value on
+	// the line (#3591).
 	memberCall, _ := e.Meta["member_call"].(bool)
+	notSelf := func(c *graph.Node) bool { return c.ID != e.From || !graph.CoReceiverSplit(e) }
 	callerNode := r.cachedGetNode(e.From)
 	if callerNode != nil && callerNode.Kind == graph.KindMethod && !memberCall {
 		callerRecv := nodeReceiverType(callerNode)
 		if callerRecv != "" {
 			// Same receiver type + same directory = very high confidence.
 			for _, c := range candidates {
-				if c.Kind == graph.KindMethod &&
+				if c.Kind == graph.KindMethod && notSelf(c) &&
 					r.dirFor(c.FilePath) == callerDir &&
 					nodeReceiverType(c) == callerRecv {
 					e.To = c.ID
@@ -8292,7 +8335,7 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 			}
 			// Same receiver type, any directory.
 			for _, c := range candidates {
-				if c.Kind == graph.KindMethod && nodeReceiverType(c) == callerRecv {
+				if c.Kind == graph.KindMethod && notSelf(c) && nodeReceiverType(c) == callerRecv {
 					e.To = c.ID
 					e.Confidence = 0.8
 					stats.Resolved++
@@ -8331,8 +8374,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	methodCount := 0
 	// A Python attribute call on an object never lands on a free function
 	// (see pythonObjectReceiverCall); only a module-qualified call may. Nor does a
-	// Rust call that a save has parked and that led to a method (rustCallOnValue).
-	onObject := pythonObjectReceiverCall(e) || rustCallOnValue(e)
+	// Rust call that a save has parked and that led to a method (rustCallOnValue),
+	// nor a Go call beside a same-line call of its name that bound through
+	// its receiver type (graph.CoReceiverSplitMeta).
+	onObject := pythonObjectReceiverCall(e) || rustCallOnValue(e) || graph.CoReceiverSplit(e)
 	for _, c := range candidates {
 		// Extension methods are bound only by the type-directed extension
 		// rule above; a locality guess must never pick one, which would
@@ -8343,8 +8388,9 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		// A member call never locality-binds to the calling method itself:
 		// `x.Foo()` inside Foo is the facade shape wrapping a same-named
 		// member on x, not recursion — self-recursion through `this`
-		// carries receiver_type and resolves in the typed passes above.
-		if memberCall && c.ID == e.From {
+		// carries receiver_type and resolves in the typed passes above. Nor
+		// does a Go call split off beside a call of its name (see above).
+		if memberCall && c.ID == e.From || !notSelf(c) {
 			continue
 		}
 		switch c.Kind {

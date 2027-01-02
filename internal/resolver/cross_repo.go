@@ -2107,6 +2107,12 @@ func (u crossRepoEdgeUndo) restore() {
 
 func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, batch *[]graph.EdgeReindex) (demotedGoFile string, stitched bool) {
 	oldTo := e.To
+	if graph.CoReceivers(e) != nil {
+		// This pass binds a merged call for one receiver and does not split
+		// it (co_receivers.go): the bound row drops the others, as on a line
+		// with one call.
+		defer dropCoReceiversOnceBound(e)
+	}
 	if target, byName := graph.ReplacedTarget(e); target != "" {
 		// Read past the page's cache, and before the record below: a target
 		// missing because its replacement runs then always finds the record.
@@ -3151,8 +3157,9 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	}
 	// A Python attribute call on an object never lands on a free function
 	// (see pythonObjectReceiverCall); only a module-qualified call may. Nor does a
-	// Rust call that a save has parked and that led to a method (rustCallOnValue).
-	if pythonObjectReceiverCall(e) || rustCallOnValue(e) {
+	// Rust call that a save has parked and that led to a method (rustCallOnValue),
+	// nor a Go call beside one bound through its receiver type (graph.CoReceiverSplitMeta).
+	if pythonObjectReceiverCall(e) || rustCallOnValue(e) || graph.CoReceiverSplit(e) {
 		stats.Unresolved++
 		return
 	}

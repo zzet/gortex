@@ -190,3 +190,50 @@ func TestMatchCallableByFileLineUsesLiveGraphProjection(t *testing.T) {
 		})
 	}
 }
+
+// A rebind to a member of another type drops the receiver type, and the
+// dispatch it led to, from the call: the definition answered for another
+// call of the line. A target of the receiver's type or of a supertype keeps it.
+func TestDropForeignReceiverType(t *testing.T) {
+	nodes := []*graph.Node{
+		{ID: "Shape", Name: "Shape", Kind: graph.KindInterface},
+		{ID: "Square", Name: "Square", Kind: graph.KindType},
+		{ID: "Util", Name: "Util", Kind: graph.KindType},
+		{ID: "Embed", Name: "Embed", Kind: graph.KindType},
+		{ID: "Shape.area", Name: "area", Kind: graph.KindMethod},
+		{ID: "Util.area", Name: "area", Kind: graph.KindMethod},
+	}
+	edges := []*graph.Edge{
+		{From: "Shape.area", To: "Shape", Kind: graph.EdgeMemberOf},
+		{From: "Util.area", To: "Util", Kind: graph.EdgeMemberOf},
+		{From: "Square", To: "Shape", Kind: graph.EdgeImplements},
+		{From: "Embed", To: "Util", Kind: graph.EdgeComposes},
+	}
+	view := newLSPGraphView(nodes, edges)
+	for target, kept := range map[string]bool{"Util.area": false, "Shape.area": true} {
+		for _, recv := range []string{"Square", "org.x.Square", "Square<T>"} {
+			call := &graph.Edge{Kind: graph.EdgeCalls, Meta: map[string]any{"receiver_type": recv, "dispatch": "interface"}}
+			dropForeignReceiverType(view, call, view.nodesByID[target])
+			if _, has := call.Meta["receiver_type"]; has != kept {
+				t.Fatalf("%s on %s: receiver_type kept=%v, want %v", target, recv, has, kept)
+			}
+			if _, has := call.Meta["dispatch"]; has != kept {
+				t.Fatalf("%s on %s: dispatch kept=%v, want %v", target, recv, has, kept)
+			}
+		}
+	}
+	// A type that embeds the target's type has its members; a receiver type
+	// spelled with more than its name isn't looked up.
+	for _, recv := range []string{"Embed", "Square?", "Square[]", "Optional[Square]", "*Square"} {
+		call := &graph.Edge{Kind: graph.EdgeCalls, Meta: map[string]any{"receiver_type": recv}}
+		dropForeignReceiverType(view, call, view.nodesByID["Util.area"])
+		if call.Meta["receiver_type"] != recv {
+			t.Fatalf("Util.area on %s: receiver_type dropped", recv)
+		}
+	}
+	unknown := &graph.Edge{Kind: graph.EdgeCalls, Meta: map[string]any{"receiver_type": "Square"}}
+	dropForeignReceiverType(view, unknown, &graph.Node{ID: "loose", Name: "area", Kind: graph.KindFunction})
+	if unknown.Meta["receiver_type"] != "Square" {
+		t.Fatal("a target without a declaring type keeps the receiver type")
+	}
+}

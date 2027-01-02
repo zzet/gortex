@@ -720,6 +720,7 @@ func (g *Graph) ResolveMutex() *sync.Mutex {
 // Payloads are snapshotted before overwriting stored pointers, including live
 // caller edges.
 func (g *Graph) ReindexEdges(batch []EdgeReindex) {
+	DropCoReceiversOnBind(batch)
 	receiptActive := g.beginReceiptMutation()
 	if receiptActive {
 		defer g.endReceiptMutation()

@@ -1,10 +1,12 @@
 package tstypes
 
 import (
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1877,6 +1879,9 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 			if a.overrideOnly && (e.Origin != graph.OriginSpeculative || e.Meta["dispatch"] != "override") {
 				return true
 			}
+			if !a.overrideOnly {
+				e = a.takeOwnReceiver(e, outs, cf)
+			}
 			stamped := stampReceiverResults(e, through)
 			if a.confirmCall(e, strategy, confidence) {
 				res.EdgesConfirmed++
@@ -1888,6 +1893,46 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 	}
 	if a.overrideOnly {
 		return true // No matching dispatch candidate: do not retarget or create an edge.
+	}
+	// Open calls of one name on one line share a row (graph.CoReceiversMeta).
+	// When this call is one of a row's merged calls, it leaves the row for a
+	// row of its own, bound here, and the open row keeps the others, as a line
+	// without the merge stores them: binding the shared row would drop them.
+	if cf.recvIdent != "" && target.ID != caller.ID {
+		for _, e := range outs {
+			if e.Kind != graph.EdgeCalls || e.Line != cf.line || !isStubTarget(e.To) || !trailingNameMatches(e.To, cf.method) {
+				continue
+			}
+			entry, ok := takeMergedCall(e, cf.recvIdent)
+			if !ok {
+				continue
+			}
+			a.persistEdgeRow(e)
+			bound := a.addASTEdgeThrough(caller.ID, target.ID, graph.EdgeCalls, e.FilePath, cf.line, strategy, confidence, through)
+			if bound.Meta == nil {
+				bound.Meta = make(map[string]any, len(entry))
+			}
+			for k, v := range entry {
+				if _, set := bound.Meta[k]; !set {
+					bound.Meta[k] = v
+				}
+			}
+			a.persistEdgeRow(bound)
+			res.EdgesAdded++
+			return true
+		}
+	}
+	// A line can hold calls of this name on other receivers. The row whose
+	// receiver is this call's own is its row, ahead of the first by order.
+	if cf.recvIdent != "" {
+		for i, e := range outs {
+			if e.Kind == graph.EdgeCalls && e.Line == cf.line && trailingNameMatches(e.To, cf.method) && a.claimable(e) {
+				if name, _ := e.Meta["receiver_name"].(string); name == cf.recvIdent {
+					outs = append([]*graph.Edge{e}, slices.Delete(slices.Clone(outs), i, i+1)...)
+					break
+				}
+			}
+		}
 	}
 	for _, e := range outs {
 		if e.Kind != graph.EdgeCalls || e.Line != cf.line {
@@ -1913,6 +1958,90 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 		return true
 	}
 	return false
+}
+
+// takeMergedCall takes the call on receiver recv out of e, an open row that
+// shares its key with other calls (graph.CoReceiversMeta), and returns that
+// call's metadata. The row keeps the others: when the call was the row's own,
+// the first listed call becomes the row's own. A row without a list, or
+// without such a call, is left alone. e's Meta is replaced, not mutated.
+func takeMergedCall(e *graph.Edge, recv string) (map[string]any, bool) {
+	entries := graph.CoReceivers(e)
+	if len(entries) == 0 {
+		return nil, false
+	}
+	rest := func(list []map[string]any) map[string]any {
+		meta := maps.Clone(list[0])
+		if meta == nil {
+			meta = make(map[string]any, 1)
+		}
+		if len(list) > 1 {
+			meta[graph.CoReceiversMeta] = slices.Clone(list[1:])
+		}
+		return meta
+	}
+	if name, _ := e.Meta["receiver_name"].(string); name == recv {
+		own := maps.Clone(e.Meta)
+		delete(own, graph.CoReceiversMeta)
+		e.Meta = rest(entries)
+		return own, true
+	}
+	for k, entry := range entries {
+		if name, _ := entry["receiver_name"].(string); name != recv {
+			continue
+		}
+		meta := maps.Clone(e.Meta)
+		delete(meta, graph.CoReceiversMeta)
+		if others := append(slices.Clone(entries[:k]), entries[k+1:]...); len(others) > 0 {
+			meta[graph.CoReceiversMeta] = others
+		}
+		e.Meta = meta
+		return entry, true
+	}
+	return nil, false
+}
+
+// takeOwnReceiver returns the row of the call the fact is about, given e,
+// the call already bound to this fact's target on the line. A line can hold
+// calls of one name on several receivers, and the resolver may have bound
+// another receiver's call by name to the target (`a.hashCode()` beside
+// `Util.hashCode(a)`, the second left open). Then the open call of this
+// fact's receiver (`receiver_name`) takes the link and e goes back to that
+// call's open target: each row keeps its own metadata and origin, so the
+// confirmed row is the call that names the type and the other call stays
+// open to be decided again.
+func (a *applier) takeOwnReceiver(e *graph.Edge, outs []*graph.Edge, cf callFact) *graph.Edge {
+	if cf.recvIdent == "" {
+		return e
+	}
+	if name, _ := e.Meta["receiver_name"].(string); name == cf.recvIdent {
+		return e
+	}
+	for _, o := range outs {
+		if o == e || o.Kind != graph.EdgeCalls || o.Line != cf.line || !isStubTarget(o.To) || !trailingNameMatches(o.To, cf.method) {
+			continue
+		}
+		if name, _ := o.Meta["receiver_name"].(string); name != cf.recvIdent {
+			continue
+		}
+		target, stub := e.To, o.To
+		e.To, o.To = stub, target
+		e.Origin, o.Origin = o.Origin, e.Origin
+		e.Confidence, o.Confidence = o.Confidence, e.Confidence
+		e.ConfidenceLabel, o.ConfidenceLabel = o.ConfidenceLabel, e.ConfidenceLabel
+		e.Tier, o.Tier = o.Tier, e.Tier
+		// The two rows trade keys, so e passes through a key of its own:
+		// moved straight onto the stub, it would collide with o's row and
+		// one of the two would be lost.
+		parked := stub + "\x00" + cf.recvIdent
+		e.To = parked
+		a.reindexEdge(e, target)
+		a.reindexEdge(o, stub)
+		e.To = stub
+		a.reindexEdge(e, parked)
+		return o
+	}
+	return e
 }
 
 // stampReceiverResults records on a call edge the callables whose declared

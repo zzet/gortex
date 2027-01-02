@@ -1,11 +1,14 @@
 package tstypes
 
 import (
+	"path/filepath"
 	"testing"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // When a declared-supertype edge must change KIND (the C# base list emits
@@ -166,4 +169,83 @@ public class App {
 	}
 
 	_ = dir
+}
+
+// A line with calls of one name on two receivers: the resolver guessed a
+// method for the instance call and left the static call open. The fact for
+// the static call (`Util.area(s)`) claims the open row of its own receiver,
+// not the guess ahead of it, which stays as it was.
+func TestUpgradeCallClaimsTheRowOfItsReceiver(t *testing.T) {
+	g := graph.New()
+	caller := &graph.Node{ID: "App.java::App.run", Kind: graph.KindMethod, Name: "run", FilePath: "App.java"}
+	target := &graph.Node{ID: "Util.java::Util.area", Kind: graph.KindMethod, Name: "area", FilePath: "Util.java"}
+	guess := &graph.Node{ID: "Local.java::Local.area", Kind: graph.KindMethod, Name: "area", FilePath: "Local.java"}
+	for _, n := range []*graph.Node{caller, target, guess} {
+		g.AddNode(n)
+	}
+	g.AddEdge(&graph.Edge{From: caller.ID, To: guess.ID, Kind: graph.EdgeCalls, FilePath: "App.java", Line: 7, Confidence: 0.5,
+		Meta: map[string]any{"receiver_type": "Shape", "dispatch": "interface"}})
+	g.AddEdge(&graph.Edge{From: caller.ID, To: "unresolved::*.area", Kind: graph.EdgeCalls, FilePath: "App.java", Line: 7,
+		Meta: map[string]any{"receiver_name": "Util"}})
+	a := newApplier(g, JavaSpec(), "java-types")
+	a.loadAdjacency([]string{caller.ID, target.ID, guess.ID})
+	a.loadCalls([]string{caller.ID})
+	res := &semantic.EnrichResult{}
+	a.upgradeOrCreateCall(caller, target, callFact{line: 7, method: "area", recvIdent: "Util"}, nil, "App.java", res, strategyDirect, astConfidence)
+	linked := callEdgeTo(g, caller.ID, target.ID)
+	if linked == nil || linked.Meta["receiver_name"] != "Util" {
+		t.Fatalf("the static call's own row is not the linked one: %+v", linked)
+	}
+	if kept := callEdgeTo(g, caller.ID, guess.ID); kept == nil || kept.Meta["receiver_type"] != "Shape" {
+		t.Fatalf("the instance call's guess changed: %+v", kept)
+	}
+}
+
+// When the resolver bound the instance call to the static call's target, the
+// static call's open row takes the link and the instance call's row goes back
+// open with its own receiver, in either store.
+func TestUpgradeCallTradesTheRowsOfTwoReceivers(t *testing.T) {
+	for _, kind := range []string{"memory", "sqlite"} {
+		t.Run(kind, func(t *testing.T) {
+			var g graph.Store = graph.New()
+			if kind == "sqlite" {
+				s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "g.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = s.Close() })
+				g = s
+			}
+			caller := &graph.Node{ID: "App.java::App.run", Kind: graph.KindMethod, Name: "run", FilePath: "App.java"}
+			target := &graph.Node{ID: "Util.java::Util.area", Kind: graph.KindMethod, Name: "area", FilePath: "Util.java"}
+			g.AddNode(caller)
+			g.AddNode(target)
+			g.AddEdge(&graph.Edge{From: caller.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: "App.java", Line: 7, Confidence: 0.5,
+				Origin: graph.OriginASTInferred, Meta: map[string]any{"receiver_type": "Shape", "dispatch": "interface"}})
+			g.AddEdge(&graph.Edge{From: caller.ID, To: "unresolved::*.area", Kind: graph.EdgeCalls, FilePath: "App.java", Line: 7,
+				Meta: map[string]any{"receiver_name": "Util"}})
+			a := newApplier(g, JavaSpec(), "java-types")
+			a.loadAdjacency([]string{caller.ID, target.ID})
+			a.loadCalls([]string{caller.ID})
+			a.upgradeOrCreateCall(caller, target, callFact{line: 7, method: "area", recvIdent: "Util"}, nil, "App.java", &semantic.EnrichResult{}, strategyDirect, astConfidence)
+			var linked, open []*graph.Edge
+			for _, e := range g.GetOutEdges(caller.ID) {
+				switch {
+				case e.Kind != graph.EdgeCalls:
+				case e.To == target.ID:
+					linked = append(linked, e)
+				case e.To == "unresolved::*.area":
+					open = append(open, e)
+				default:
+					t.Fatalf("a row at %s", e.To)
+				}
+			}
+			if len(linked) != 1 || linked[0].Meta["receiver_name"] != "Util" {
+				t.Fatalf("the static call's row is not the linked one: %+v", linked)
+			}
+			if len(open) != 1 || open[0].Meta["receiver_type"] != "Shape" || open[0].Meta["receiver_name"] != nil {
+				t.Fatalf("the instance call's row is not open with its own receiver: %+v", open)
+			}
+		})
+	}
 }

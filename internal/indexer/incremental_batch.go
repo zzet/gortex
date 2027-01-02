@@ -74,6 +74,7 @@ type incrementalBatchStage struct {
 	// indexed with: its open references stay as they were (SetCarryOverFiles).
 	pythonReexportUnchanged bool
 	priorPending            []*graph.Edge
+	priorOpen               []*graph.Edge // open rows before the save, kept when priorPending is dropped
 	// rustMount records prior Rust #[path] mount edges observed in this
 	// stage's prior out-edges during the capture read.
 	rustMount bool
@@ -1224,6 +1225,10 @@ func (idx *Indexer) commitIncrementalStages(
 			),
 		)
 		stage.reexportWaits = takePythonReexportWaits(stage.graphPath, stage.reuse)
+		// The open rows before the save, for the merge of open member calls
+		// (openBeforeSave): a deletion importer's skip list is dropped below,
+		// but its open calls were still open before the save.
+		stage.priorOpen = stage.priorPending
 		// Prior mount edges are evidence this file's framework-owned
 		// rows must be re-derived after its reparse, even when the
 		// edit moved no derived fingerprint. Observed here, in the
@@ -1406,7 +1411,7 @@ func (idx *Indexer) commitIncrementalStages(
 		existing[id] = struct{}{}
 	}
 	for _, stage := range structural {
-		applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage))
+		stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage), stage.priorOpen)
 		carryPythonReexportWaits(stage.result.Edges, stage.reexportWaits)
 		keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 		if !idx.deferGlobalPasses.Load() {
@@ -1420,7 +1425,7 @@ func (idx *Indexer) commitIncrementalStages(
 			// only happen if an in-memory adapter mutated the snapshot concurrently.
 			stage.metadataOnly = false
 			structural = append(structural, stage)
-			applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage))
+			stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage), stage.priorOpen)
 			carryPythonReexportWaits(stage.result.Edges, stage.reexportWaits)
 			keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 			if !idx.deferGlobalPasses.Load() {
@@ -1709,6 +1714,15 @@ func captureIncrementalStateFromView(
 	return reuse, priorPending
 }
 
+// reuseAndMergeFromView is applyResolvedOutEdgesFromView, then the merge of
+// what is still open (reuseThenMergeOpenMemberCalls).
+func reuseAndMergeFromView(edges []*graph.Edge, reuse map[reuseKey]*reuseVal, existing map[string]struct{}, lines map[lineReuseKey]*reuseVal, priorOpen []*graph.Edge) []*graph.Edge {
+	edges, _ = reuseThenMergeOpenMemberCalls(edges, priorOpen, func(edges []*graph.Edge) int {
+		return applyResolvedOutEdgesFromView(edges, reuse, existing, lines)
+	})
+	return edges
+}
+
 func applyResolvedOutEdgesFromView(
 	edges []*graph.Edge,
 	reuse map[reuseKey]*reuseVal,
@@ -1833,7 +1847,7 @@ func prepareMetadataRefreshFromView(
 		stage.edgeRefreshes = nil
 		return true
 	}
-	applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing, nil)
+	stage.result.Edges = reuseAndMergeFromView(stage.result.Edges, stage.reuse, existing, nil, stage.priorOpen)
 	carryPythonReexportWaits(stage.result.Edges, stage.reexportWaits)
 	for _, edge := range stage.result.Edges {
 		if edge != nil && priorByID[edge.From] == nil {
@@ -1937,6 +1951,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.bindingWriteErr = err
 		return
 	}
+	// These moves go to the store with the file replacement, not through
+	// applyRestubMoves, so they get the same merge here.
+	moves = mergeRestubbedMemberCalls(idx.graph, moves)
 	var priorPartials []resolver.PriorCSharpPartial
 	for _, stage := range stages {
 		nodes = append(nodes, stage.sharedNodes...)
@@ -3169,6 +3186,7 @@ func planIncomingRestub(
 // applyRestubMoves parks the references a restub planned.
 func applyRestubMoves(g graph.Store, moves []graph.EdgeReindex, markerBatch *reparsePendingEnrichmentBatch) {
 	markerBatch.recordMethodOwners(moves)
+	moves = mergeRestubbedMemberCalls(g, moves)
 	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, moves))
 	recordParkedReferences(g, moves)
 }
