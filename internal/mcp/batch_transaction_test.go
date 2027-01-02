@@ -48,7 +48,7 @@ func TestBatchEditSchemaAdvertisesAtomicStatusProtocol(t *testing.T) {
 	if !strings.Contains(legacy.tool.Description, "restores all touched files") || !strings.Contains(legacy.tool.Description, "daemon restart") {
 		t.Fatalf("batch_edit description does not state atomic/durable behavior: %q", legacy.tool.Description)
 	}
-	for _, operation := range []string{"edit_symbol", "edit_file", "move_file", "delete_file"} {
+	for _, operation := range []string{"edit_symbol", "edit_file", "create_file", "move_file", "delete_file"} {
 		if !strings.Contains(legacy.tool.Description, operation) {
 			t.Fatalf("batch_edit description does not advertise %s: %q", operation, legacy.tool.Description)
 		}

@@ -189,6 +189,29 @@ func TestWorktreeBatchFacadeMoveAndDelete(t *testing.T) {
 	}
 }
 
+func TestWorktreeBatchFacadeCreate(t *testing.T) {
+	for _, checkout := range []string{"primary", "worktree"} {
+		t.Run(checkout, func(t *testing.T) {
+			f := newWorktreeBatchFixture(t)
+			root, other, name := f.worktree, f.primary, "New"
+			if checkout == "primary" {
+				root, other, name = f.primary, f.worktree, "Old"
+			}
+			content := "package repo\n\nfunc BatchCreated() { BatchChanged() }\n"
+			result := f.facade(t, root, "edit", worktreeBatchArgs([]any{
+				map[string]any{"op": "create_file", "path": "repo/created.go", "content": content},
+				map[string]any{"op": "edit_file", "path": "repo/edit.go", "old_string": "func " + name + "()", "new_string": "func BatchChanged()"},
+			}, "create-and-edit"))
+			require.Equal(t, "committed", lifecycleResultPayload(t, result)["status"])
+			requireWorktreeBatchFile(t, root, "created.go", content, 0o644)
+			requireWorktreeBatchFile(t, root, "edit.go", "package repo\n\nfunc BatchChanged() {}\n", 0o600)
+			require.NoFileExists(t, filepath.Join(other, "created.go"))
+			awaitWorktreeBatch(t, f, root, root, result)
+			requireWorktreeBatchGraph(t, f, root, root, "repo/edit.go::BatchChanged", "repo/created.go::BatchCreated")
+		})
+	}
+}
+
 func TestWorktreeBatchFacadeMixedSymbolAndFileEdit(t *testing.T) {
 	for _, checkout := range []string{"primary", "worktree"} {
 		t.Run(checkout, func(t *testing.T) {

@@ -103,7 +103,7 @@ func TestBatchLifecycleDestinationRefusesJunction(t *testing.T) {
 	srv := newReadGuardServer(t, repoRoot)
 	ctx := context.Background()
 
-	err := srv.guardBatchLifecycleDestination(ctx, filepath.Join(linkedParent, "destination.txt"))
+	err := srv.guardBatchLifecycleDestination(ctx, batchMoveDestination, filepath.Join(linkedParent, "destination.txt"))
 	require.ErrorContains(t, err, "move destination contains symlink component")
-	require.NoError(t, srv.guardBatchLifecycleDestination(ctx, filepath.Join(realParent, "destination.txt")))
+	require.NoError(t, srv.guardBatchLifecycleDestination(ctx, batchMoveDestination, filepath.Join(realParent, "destination.txt")))
 }

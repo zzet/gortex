@@ -713,10 +713,10 @@ func TestAtomicBatchLifecycleDestinationGuards(t *testing.T) {
 		repoRoot := t.TempDir()
 		s := newReadGuardServer(t, repoRoot)
 		elsewhere := filepath.Join(t.TempDir(), "elsewhere", "destination.txt")
-		if err := s.guardBatchLifecycleDestination(context.Background(), elsewhere); err == nil || !strings.Contains(err.Error(), "checkout") {
+		if err := s.guardBatchLifecycleDestination(context.Background(), batchMoveDestination, elsewhere); err == nil || !strings.Contains(err.Error(), "checkout") {
 			t.Fatalf("guard with known checkouts = %v, want a refusal naming the checkout", err)
 		}
-		if err := (&Server{}).guardBatchLifecycleDestination(context.Background(), elsewhere); err != nil {
+		if err := (&Server{}).guardBatchLifecycleDestination(context.Background(), batchMoveDestination, elsewhere); err != nil {
 			t.Fatalf("guard with no checkouts = %v, want nil", err)
 		}
 	})

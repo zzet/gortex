@@ -63,19 +63,23 @@ type batchFileBuffer struct {
 	existsAfter  bool
 	existenceSet bool
 	origin       *batchFileBuffer // first existing file a moved buffer's content came from
+	createdAs    string           // how a refusal names this path when the batch creates it
 }
 
 type batchTransactionFile struct {
-	Path              string      `json:"path"`
-	RelativePath      string      `json:"relative_path,omitempty"`
-	Mode              os.FileMode `json:"mode"`
-	BeforeSHA256      string      `json:"before_sha256,omitempty"`
-	AfterSHA256       string      `json:"after_sha256,omitempty"`
-	BeforeAbsent      bool        `json:"before_absent,omitempty"`
-	AfterAbsent       bool        `json:"after_absent,omitempty"`
-	Backup            string      `json:"backup,omitempty"`
-	ReindexReceipt    string      `json:"reindex_receipt,omitempty"`
-	ReindexGeneration uint64      `json:"reindex_generation,omitempty"`
+	Path         string      `json:"path"`
+	RelativePath string      `json:"relative_path,omitempty"`
+	Mode         os.FileMode `json:"mode"`
+	BeforeSHA256 string      `json:"before_sha256,omitempty"`
+	AfterSHA256  string      `json:"after_sha256,omitempty"`
+	BeforeAbsent bool        `json:"before_absent,omitempty"`
+	AfterAbsent  bool        `json:"after_absent,omitempty"`
+	// DestinationTaken marks a file that someone else put at a path this batch
+	// was about to create. The batch wrote nothing there, and never will.
+	DestinationTaken  bool   `json:"destination_taken,omitempty"`
+	Backup            string `json:"backup,omitempty"`
+	ReindexReceipt    string `json:"reindex_receipt,omitempty"`
+	ReindexGeneration uint64 `json:"reindex_generation,omitempty"`
 }
 
 // batchParseGateFile is one file's overridden parse-gate verdict, in the
@@ -274,7 +278,28 @@ func markBatchCommitFailure(results []batchEditResult, failedPath, message strin
 // isBatchLifecycleOp reports whether an op owns a whole file rather than a
 // fragment of one. The plan, the transaction, and the dry-run preflight all
 // branch on it, so it is spelled once.
-func isBatchLifecycleOp(op string) bool { return op == "move_file" || op == "delete_file" }
+func isBatchLifecycleOp(op string) bool {
+	return op == "create_file" || op == "move_file" || op == "delete_file"
+}
+
+// How a refusal names the path that an operation is about to create.
+const (
+	batchMoveDestination = "move destination"
+	batchCreatePath      = "create_file path"
+)
+
+// createdPath returns the path this operation brings into existence, its
+// relative spelling, and how a refusal names it. An operation that creates
+// nothing returns "".
+func (plan plannedBatchEdit) createdPath() (path, relPath, role string) {
+	switch plan.op {
+	case "create_file":
+		return plan.absPath, plan.file, batchCreatePath
+	case "move_file":
+		return plan.destinationPath, plan.destination, batchMoveDestination
+	}
+	return "", "", ""
+}
 
 func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem, resolvePaths bool) []plannedBatchEdit {
 	plans := make([]plannedBatchEdit, 0, len(edits))
@@ -333,6 +358,27 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 				}
 				plan.absPath, plan.file = sourcePath, sourceRel
 				plan.destinationPath, plan.destination = destinationPath, destinationRel
+			}
+		case "create_file":
+			plan.order = 2000
+			plan.file = edit.Path
+			switch {
+			case edit.Path == "":
+				plan.err = "create_file op requires path"
+			case edit.Content == nil:
+				// An empty file is a valid request, so absent content is
+				// refused rather than read as one.
+				plan.err = "create_file op requires content"
+			default:
+				absPath, relPath, err := s.resolveFilePath(ctx, edit.Path)
+				if err == nil {
+					err = guardGitMetadataMutation(ctx, absPath)
+				}
+				if err != nil {
+					plan.err = err.Error()
+				} else {
+					plan.absPath, plan.file = absPath, relPath
+				}
 			}
 		case "delete_file":
 			plan.order = 2000
@@ -444,6 +490,26 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 				break
 			}
 			owners[path] = pathOwner{index: i, lifecycle: lifecycle}
+		}
+	}
+	// A file the batch creates cannot also be a directory another item needs.
+	// The write would fail halfway and roll back, so refuse it here.
+	for i := range plans {
+		parent, _, role := plans[i].createdPath()
+		if parent == "" || plans[i].err != "" {
+			continue
+		}
+		for j := range plans {
+			child, _, _ := plans[j].createdPath()
+			if child == "" || (plans[i].op != "create_file" && plans[j].op != "create_file") {
+				continue
+			}
+			// Only what lies below it: two names for one path contain each
+			// other, and the duplicate-name check answers for those.
+			if pathContainedIn(child, parent) && !pathContainedIn(parent, child) {
+				plans[i].err = fmt.Sprintf("%s is a parent directory of the path batch item %d creates", role, plans[j].idx+1)
+				break
+			}
 		}
 	}
 
@@ -622,33 +688,34 @@ func (s *Server) batchLifecycleRoot(ctx context.Context, absPath string) (string
 	}
 }
 
-// guardBatchLifecycleDestination inspects every component of a move destination
-// strictly below the checkout root batchLifecycleRoot selects, Lstat-ing each
-// and refusing the destination when one is a symlink. The root itself is not
+// guardBatchLifecycleDestination inspects every component of a path the batch is
+// about to create strictly below the checkout root batchLifecycleRoot selects,
+// Lstat-ing each and refusing the path when one is a symlink. role says whether
+// it is a move destination or a create_file path. The root itself is not
 // inspected, which is what keeps a checkout under a symlinked system prefix
 // valid. A symlink can be the root only when it is a registered spelling of a
 // checkout or an alias that resolves into one; the write then still lands
 // inside that checkout, and every component below the alias is inspected.
 // General file resolution permits in-repo symlinks, which is correct for
-// reads, but a move destination must not redirect a transaction write through
+// reads, but a created path must not redirect a transaction write through
 // either a symlink leaf or a symlinked parent.
-func (s *Server) guardBatchLifecycleDestination(ctx context.Context, absPath string) error {
+func (s *Server) guardBatchLifecycleDestination(ctx context.Context, role, absPath string) error {
 	cleanPath := filepath.Clean(absPath)
 	root, known := s.batchLifecycleRoot(ctx, cleanPath)
 	if root == "" {
 		if !known {
 			return nil
 		}
-		// Path resolution admitted the destination, so its real location is
+		// Path resolution admitted the path, so its real location is
 		// inside some checkout — yet no spelling of one accounts for it.
 		// Skipping the walk here would leave whatever redirected the path
-		// uninspected, so the destination is refused instead.
-		return fmt.Errorf("move destination %s is not spelled under any indexed checkout", cleanPath)
+		// uninspected, so it is refused instead.
+		return fmt.Errorf("%s %s is not spelled under any indexed checkout", role, cleanPath)
 	}
 
 	rel, err := filepath.Rel(root, cleanPath)
 	if err != nil {
-		return fmt.Errorf("could not inspect move destination %s: %w", cleanPath, err)
+		return fmt.Errorf("could not inspect %s %s: %w", role, cleanPath, err)
 	}
 	current := root
 	for _, component := range strings.Split(rel, string(filepath.Separator)) {
@@ -661,33 +728,45 @@ func (s *Server) guardBatchLifecycleDestination(ctx context.Context, absPath str
 		case errors.Is(statErr, os.ErrNotExist):
 			return nil
 		case statErr != nil:
-			return fmt.Errorf("could not inspect move destination %s: %w", current, statErr)
+			return fmt.Errorf("could not inspect %s %s: %w", role, current, statErr)
 		case pathguard.IsLink(current, info):
-			return fmt.Errorf("move destination contains symlink component %s", current)
+			return fmt.Errorf("%s contains symlink component %s", role, current)
 		}
 	}
 	return nil
 }
 
 // errBatchDestinationExists is the single wording for a lifecycle destination
-// that is already taken. Three sites raise it — the dry-run preflight, the
-// pre-write create guard, and the plan application — and a dry run only
-// predicts the abort it names if all three spell it the same way.
+// that is already taken. Four sites raise it — the dry-run preflight, the
+// pre-write create guard, the create itself, and the plan application — and a
+// dry run only predicts the abort it names if all four spell it the same way.
 var errBatchDestinationExists = errors.New("destination already exists")
 
-func (s *Server) validateBatchCreateTarget(ctx context.Context, absPath, relPath string) error {
-	if err := s.guardBatchLifecycleDestination(ctx, absPath); err != nil {
+func (s *Server) validateBatchCreateTarget(ctx context.Context, role, absPath, relPath string) error {
+	if err := s.guardBatchLifecycleDestination(ctx, role, absPath); err != nil {
 		return err
 	}
-	_, err := os.Lstat(absPath)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return nil
-	case err != nil:
-		return fmt.Errorf("could not stat %s: %w", relPath, err)
-	default:
+	info, err := batchPathStat(absPath, relPath)
+	if err != nil {
+		return err
+	}
+	if info != nil {
 		return errBatchDestinationExists
 	}
+	return nil
+}
+
+// batchPathStat is the Lstat behind every batch path: nil when the path is
+// absent, and the refusal that aborts the batch when it cannot be inspected.
+func batchPathStat(path, relPath string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("could not stat %s: %w", relPath, err)
+	}
+	return info, nil
 }
 
 // batchPathBytes is the stat-then-read the transaction performs for one batch
@@ -696,12 +775,9 @@ func (s *Server) validateBatchCreateTarget(ctx context.Context, absPath, relPath
 // preflight runs the same function over the same fixture, which is what keeps
 // a reported conflict spelled exactly like the abort it predicts.
 func batchPathBytes(path, relPath string) (os.FileInfo, []byte, error) {
-	info, err := os.Lstat(path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return nil, nil, nil
-	case err != nil:
-		return nil, nil, fmt.Errorf("could not stat %s: %w", relPath, err)
+	info, err := batchPathStat(path, relPath)
+	if info == nil || err != nil {
+		return nil, nil, err
 	}
 	content, readErr := readRegularFile(path)
 	if readErr != nil {
@@ -731,14 +807,16 @@ func batchLifecycleSourceRefusal(exists bool, fileMode os.FileMode, content []by
 func (s *Server) readBatchBuffers(ctx context.Context, plans []plannedBatchEdit, physical *physicalBatchJournal) (map[string]*batchFileBuffer, []string, error) {
 	buffers := make(map[string]*batchFileBuffer)
 	paths := make([]string, 0)
-	add := func(path, relPath string) error {
+	// createdAs is set for a path the batch creates. A create_file path is only
+	// inspected, never read: whatever is already there refuses the operation.
+	add := func(path, relPath, createdAs string) error {
 		if _, exists := buffers[path]; exists {
 			return nil
 		}
 		if err := guardCheckoutMutationPath(ctx, path); err != nil {
 			return err
 		}
-		buffer := &batchFileBuffer{absPath: path, relPath: relPath, mode: 0o644, existenceSet: true}
+		buffer := &batchFileBuffer{absPath: path, relPath: relPath, mode: 0o644, existenceSet: true, createdAs: createdAs}
 		if physical != nil {
 			if err := s.guardPhysicalBatchPath(ctx, path); err != nil {
 				return err
@@ -756,7 +834,16 @@ func (s *Server) readBatchBuffers(ctx context.Context, plans []plannedBatchEdit,
 			paths = append(paths, path)
 			return nil
 		}
-		info, content, err := batchPathBytes(path, relPath)
+		var (
+			info    os.FileInfo
+			content []byte
+			err     error
+		)
+		if createdAs == batchCreatePath {
+			info, err = batchPathStat(path, relPath)
+		} else {
+			info, content, err = batchPathBytes(path, relPath)
+		}
 		if err != nil {
 			return err
 		}
@@ -781,14 +868,17 @@ func (s *Server) readBatchBuffers(ctx context.Context, plans []plannedBatchEdit,
 		return nil
 	}
 	for _, plan := range plans {
-		if err := add(plan.absPath, plan.file); err != nil {
-			return nil, nil, err
-		}
-		if plan.destinationPath != "" {
-			if err := s.guardBatchLifecycleDestination(ctx, plan.destinationPath); err != nil {
+		created, createdRel, role := plan.createdPath()
+		if plan.absPath != created {
+			if err := add(plan.absPath, plan.file, ""); err != nil {
 				return nil, nil, err
 			}
-			if err := add(plan.destinationPath, plan.destination); err != nil {
+		}
+		if created != "" {
+			if err := s.guardBatchLifecycleDestination(ctx, role, created); err != nil {
+				return nil, nil, err
+			}
+			if err := add(created, createdRel, role); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -1094,6 +1184,14 @@ func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuff
 			if err == nil {
 				buffer.content = content
 			}
+		case "create_file":
+			if buffer.existsAfter {
+				err = errBatchDestinationExists
+				break
+			}
+			// The buffer keeps the default mode it was collected with.
+			buffer.content = []byte(*plan.edit.Content)
+			buffer.existsAfter = true
 		case "move_file", "delete_file":
 			err = batchLifecycleSourceRefusal(buffer.existsAfter, buffer.fileMode, buffer.content, plan.edit.ExpectedSHA256)
 			if err == nil && plan.op == "move_file" {
@@ -1328,6 +1426,8 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		status, rollbackErr := s.rollbackBatchReceipt(receipt, ctx)
 		if rollbackErr != nil {
 			message += "; " + rollbackErr.Error()
+		} else if slices.ContainsFunc(receipt.Files, func(f batchTransactionFile) bool { return f.DestinationTaken }) {
+			message += "; that file was left as it is, and every other file was restored"
 		}
 		diskStatus := "rolled_back"
 		if status == "recovery_conflict" {
@@ -1349,14 +1449,18 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		if err := guardCheckoutMutationPath(ctx, path); err != nil {
 			return finishCommitFailure(buffer.relPath, err), nil
 		}
+		kind := batchForwardWrite
 		if !buffer.existsBefore {
-			if targetErr := s.validateBatchCreateTarget(ctx, path, buffer.relPath); targetErr != nil {
-				commitErr = targetErr
-			} else {
-				_, commitErr = s.commitFileMutation(ctx, "batch_edit", "", "", buffer.relPath, path, buffer.content, buffer.mode, sourceMutationOperation{kind: batchForwardWrite, observation: fileObservations[path]})
-			}
-		} else {
-			_, commitErr = s.commitFileMutation(ctx, "batch_edit", "", "", buffer.relPath, path, buffer.content, buffer.mode, sourceMutationOperation{kind: batchForwardWrite, observation: fileObservations[path]})
+			// This look refuses a link in the way and spares the write when the
+			// path is taken. The create itself refuses a file that appears later.
+			kind = batchForwardCreate
+			commitErr = s.validateBatchCreateTarget(ctx, buffer.createdAs, path, buffer.relPath)
+		}
+		if commitErr == nil {
+			_, commitErr = s.commitFileMutation(ctx, "batch_edit", "", "", buffer.relPath, path, buffer.content, buffer.mode, sourceMutationOperation{kind: kind, observation: fileObservations[path]})
+		}
+		if errors.Is(commitErr, errBatchDestinationExists) {
+			s.recordTakenBatchDestination(&receipt, path)
 		}
 		if commitErr != nil {
 			return finishCommitFailure(buffer.relPath, fmt.Errorf("could not commit %s: %w", buffer.relPath, commitErr)), nil

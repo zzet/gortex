@@ -962,6 +962,7 @@ const sourceWrite sourceMutationOperationKind = 0
 
 const (
 	batchForwardWrite sourceMutationOperationKind = iota + 1
+	batchForwardCreate
 	batchForwardRemove
 	batchRestoreWrite
 	batchRestoreRemove
@@ -1064,7 +1065,7 @@ func (s *Server) commitFileMutation(
 		// its existing commit boundary and must reach a durable terminal state.
 		ops := s.batchDurability()
 		switch operation.kind {
-		case batchForwardWrite:
+		case batchForwardWrite, batchForwardCreate:
 			// Planning confined this path; re-check at the write so a link
 			// swapped in between cannot carry the forward write outside. A
 			// refusal here is a failed write the batch already rolls back.
@@ -1076,6 +1077,9 @@ func (s *Server) commitFileMutation(
 				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
 			}
 			writer := ops.writeFile
+			if operation.kind == batchForwardCreate {
+				writer = ops.createFile
+			}
 			if s.batchWriteOverride != nil {
 				writer = s.batchWriteOverride
 			}

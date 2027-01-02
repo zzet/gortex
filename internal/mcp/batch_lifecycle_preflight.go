@@ -109,19 +109,25 @@ type batchLifecyclePreflight struct {
 }
 
 // annotate writes the preflight onto a dry-run plan entry. Only a lifecycle op
-// carries path state, and only a move has a destination, so only a move carries
-// the destination state and the absolute path it resolved to. The state objects
+// carries path state. A move has a source and a destination and carries both,
+// with the absolute path the destination resolved to. A create has only a
+// destination: its path state goes under `destination_state`, with the size of
+// the planned content so an empty file reads as one. The state objects
 // land under `source_state` and `destination_state` because every plan entry
 // already carries `destination` as the relative destination path: reusing that
 // key would give one key two types across the entries of a single array.
 func (preflight *batchLifecyclePreflight) annotate(entry map[string]any, plan plannedBatchEdit) {
 	entry["resolved_path"] = plan.absPath
-	if isBatchLifecycleOp(plan.op) {
+	switch plan.op {
+	case "create_file":
+		entry["destination_state"] = preflight.destination.payload()
+		entry["content_bytes"] = len(*plan.edit.Content)
+	case "move_file":
 		entry["source_state"] = preflight.source.payload()
-		if plan.op == "move_file" {
-			entry["resolved_destination"] = plan.destinationPath
-			entry["destination_state"] = preflight.destination.payload()
-		}
+		entry["resolved_destination"] = plan.destinationPath
+		entry["destination_state"] = preflight.destination.payload()
+	case "delete_file":
+		entry["source_state"] = preflight.source.payload()
 	}
 	if preflight.conflict != "" {
 		entry["status"] = "conflict: " + preflight.conflict
@@ -177,6 +183,12 @@ func (s *Server) preflightBatchLifecycle(ctx context.Context, plans []plannedBat
 				if _, read := refusals[end[0]]; read {
 					continue
 				}
+				if plan.op == "create_file" {
+					// The transaction only inspects this path, so only a
+					// failed Lstat is a refusal of its own.
+					_, refusals[end[0]] = batchPathStat(end[0], end[1])
+					continue
+				}
 				_, content, err := batchPathBytes(end[0], end[1])
 				contents[end[0]], refusals[end[0]] = content, err
 			}
@@ -193,13 +205,15 @@ func (s *Server) preflightBatchLifecycle(ctx context.Context, plans []plannedBat
 			}
 			continue
 		}
-		preflight := &batchLifecyclePreflight{
-			source: batchLifecyclePathState(
-				infos[plan.absPath], contents[plan.absPath], refusals[plan.absPath], gitState[plan.absPath], true),
+		preflight := &batchLifecyclePreflight{}
+		created, _, _ := plan.createdPath()
+		if plan.absPath != created {
+			preflight.source = batchLifecyclePathState(
+				infos[plan.absPath], contents[plan.absPath], refusals[plan.absPath], gitState[plan.absPath], true)
 		}
-		if plan.op == "move_file" {
+		if created != "" {
 			preflight.destination = batchLifecyclePathState(
-				infos[plan.destinationPath], nil, refusals[plan.destinationPath], gitState[plan.destinationPath], false)
+				infos[created], nil, refusals[created], gitState[created], false)
 		}
 		preflight.conflict = s.batchLifecycleConflict(ctx, plan, preflight, aliases)
 		preflights[i] = preflight
@@ -290,11 +304,13 @@ func batchLifecyclePathState(
 func (s *Server) batchLifecycleConflict(
 	ctx context.Context, plan plannedBatchEdit, preflight *batchLifecyclePreflight, aliases map[string]string,
 ) string {
-	if preflight.source.refusal != nil {
+	created, _, role := plan.createdPath()
+	hasSource := plan.absPath != created
+	if hasSource && preflight.source.refusal != nil {
 		return preflight.source.refusal.Error()
 	}
-	if plan.op == "move_file" {
-		if err := s.guardBatchLifecycleDestination(ctx, plan.destinationPath); err != nil {
+	if created != "" {
+		if err := s.guardBatchLifecycleDestination(ctx, role, created); err != nil {
 			return err.Error()
 		}
 		if preflight.destination.refusal != nil {
@@ -304,16 +320,16 @@ func (s *Server) batchLifecycleConflict(
 	if conflict := aliases[plan.absPath]; conflict != "" {
 		return conflict
 	}
-	if plan.op == "move_file" {
-		if conflict := aliases[plan.destinationPath]; conflict != "" {
-			return conflict
+	if conflict := aliases[created]; conflict != "" {
+		return conflict
+	}
+	if hasSource {
+		source := preflight.source
+		if err := batchLifecycleSourceRefusal(source.exists, source.fileMode, source.content, plan.edit.ExpectedSHA256); err != nil {
+			return err.Error()
 		}
 	}
-	source := preflight.source
-	if err := batchLifecycleSourceRefusal(source.exists, source.fileMode, source.content, plan.edit.ExpectedSHA256); err != nil {
-		return err.Error()
-	}
-	if plan.op == "move_file" && preflight.destination.exists {
+	if created != "" && preflight.destination.exists {
 		return errBatchDestinationExists.Error()
 	}
 	return ""

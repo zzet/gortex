@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/zzet/gortex/internal/daemon"
@@ -307,6 +308,11 @@ func readBatchBackup(receipt batchTransactionReceipt, file batchTransactionFile)
 
 func classifyBatchFiles(files []batchTransactionFile) (before, after, unknown []batchTransactionFile, err error) {
 	for _, file := range files {
+		if file.DestinationTaken {
+			// Whatever is there now, this batch left the path as it found it.
+			before = append(before, file)
+			continue
+		}
 		content, readErr := readRegularFile(file.Path)
 		if errors.Is(readErr, os.ErrNotExist) {
 			switch {
@@ -343,6 +349,22 @@ func classifyBatchFiles(files []batchTransactionFile) (before, after, unknown []
 		}
 	}
 	return before, after, unknown, err
+}
+
+// recordTakenBatchDestination notes that a create found its destination taken, so
+// that the rollback restores the other files and leaves that one alone. The
+// prepared journal learns it too, for a restart in the middle of the rollback.
+// Without that record a restart reports a conflict, as for any unknown file.
+func (s *Server) recordTakenBatchDestination(receipt *batchTransactionReceipt, path string) {
+	receipt.Files = slices.Clone(receipt.Files)
+	for i := range receipt.Files {
+		if receipt.Files[i].Path == path {
+			receipt.Files[i].DestinationTaken = true
+		}
+	}
+	journal := *receipt
+	journal.Status, journal.DiskStatus, journal.GraphStatus = "prepared", "unchanged", "not_started"
+	_ = s.persistBatchManifest(journal)
 }
 
 func (s *Server) rollbackBatchReceipt(receipt batchTransactionReceipt, ctx context.Context) (string, error) {

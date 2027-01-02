@@ -72,6 +72,15 @@ func ReplaceFile(oldpath, newpath string) error {
 	return replaceFileWith(func() error { return os.Rename(oldpath, newpath) }, newpath, classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
 }
 
+// MoveToNewFile moves oldpath to newpath only if nothing has that name yet. The
+// check and the move are one step of the filesystem, so a file that another
+// program creates at newpath is never replaced. The error then matches
+// os.ErrExist, and oldpath stays. Windows sharing failures retry as in
+// ReplaceFile.
+func MoveToNewFile(oldpath, newpath string) error {
+	return replaceFileWith(func() error { return moveToNewPath(oldpath, newpath) }, newpath, classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
 func replaceFileWith(op func() error, newpath string, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
 	return mutateFileWith("rename", newpath, nil, op, classify, budget, delay, maxDelay)
 }

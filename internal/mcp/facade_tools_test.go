@@ -1334,9 +1334,11 @@ func TestFacadeCapabilitiesRequestShapesUsePublicMutationFields(t *testing.T) {
 	}
 	// Every item kind batch_edit accepts must be visible in the shape; an
 	// agent reading only edit_file concludes whole-file lifecycle is missing.
-	require.ElementsMatch(t, []string{"edit_file", "edit_symbol", "move_file", "delete_file"}, batchOps)
+	require.ElementsMatch(t, []string{"edit_file", "edit_symbol", "create_file", "move_file", "delete_file"}, batchOps)
 	require.Equal(t, "<file>", byOp["edit_file"]["path"])
 	require.Equal(t, "<symbol>", byOp["edit_symbol"]["id"])
+	require.Equal(t, "<new file>", byOp["create_file"]["path"])
+	require.Equal(t, "<file content>", byOp["create_file"]["content"])
 	require.Equal(t, "<file>", byOp["move_file"]["source"])
 	require.Equal(t, "<destination file>", byOp["move_file"]["destination"])
 	require.Equal(t, "<file>", byOp["delete_file"]["path"])
@@ -1862,6 +1864,7 @@ func TestFacadeEditBatchDescriptionNamesEveryOp(t *testing.T) {
 	for _, fragment := range []string{
 		"edit_file{path,old_string,new_string,replace_all?}",
 		"edit_symbol{id,old_source,new_source}",
+		"create_file{path,content}",
 		"move_file{source,destination,expected_sha256?}",
 		"delete_file{path,expected_sha256?}",
 	} {
