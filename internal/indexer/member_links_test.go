@@ -338,6 +338,93 @@ func TestFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
 	}
 }
 
+// When a type moves in two saves (old file first), a field use in another
+// package that declares its own struct with the same field name must move back
+// to the relocated type's field, while the local struct's own use and a third
+// package's equally named type stay put.
+func TestMovedFieldUsesInAnotherPackageWithOwnStruct(t *testing.T) {
+	fieldUses := func(repo *linkRepo) []string {
+		return slices.DeleteFunc(repo.edges(), func(e string) bool {
+			return !slices.ContainsFunc([]string{" -reads-> ", " -writes-> ", " -references-> "}, func(k string) bool {
+				return strings.Contains(e, k)
+			})
+		})
+	}
+	t.Run("other package with own struct", func(t *testing.T) {
+		files := map[string]string{
+			"go.mod":                "module example.test/shapes\n\ngo 1.24\n",
+			"pkg/shapes/box.go":     movedFieldType,
+			"pkg/shapes/methods.go": movedFieldMethods,
+			"pkg/shapes/use.go":     "package shapes\n\nfunc Use(b *Box) int { return b.Size }\n",
+			"app/crate.go":          "package app\n\ntype Crate struct{ Size int }\n\nfunc Room(c Crate) int { return c.Size }\n",
+			"app/app.go":            "package app\n\nimport \"example.test/shapes/pkg/shapes\"\n\nfunc Run(b *shapes.Box) int { return b.Size }\n",
+		}
+		r := newLinkRepo(t, files)
+		r.save(map[string]string{movedFieldFrom: linkOther})
+		r.save(map[string]string{movedFieldTo: movedFieldType})
+		r.requireEdge("repo/app/app.go::Run -reads-> repo/pkg/shapes/moved.go::Box.Size")
+		r.requireEdge("repo/app/crate.go::Room -reads-> repo/app/crate.go::Crate.Size")
+		r.requireEdge("repo/pkg/shapes/methods.go::Box.Area -reads-> repo/pkg/shapes/moved.go::Box.Size")
+		r.requireEdge("repo/pkg/shapes/use.go::Use -reads-> repo/pkg/shapes/moved.go::Box.Size")
+		require.Equal(t, fieldUses(newLinkRepo(t, r.files)), fieldUses(r))
+	})
+	t.Run("third package keeps its own equally named type", func(t *testing.T) {
+		files := map[string]string{
+			"go.mod":                "module example.test/shapes\n\ngo 1.24\n",
+			"pkg/shapes/box.go":     movedFieldType,
+			"pkg/shapes/methods.go": movedFieldMethods,
+			"pkg/shapes/use.go":     "package shapes\n\nfunc Use(b *Box) int { return b.Size }\n",
+			"lib/boxes/box.go":      "package boxes\n\ntype Box struct{ Size int }\n\nfunc Width(b *Box) int { return b.Size }\n",
+		}
+		r := newLinkRepo(t, files)
+		r.save(map[string]string{movedFieldFrom: linkOther})
+		r.save(map[string]string{movedFieldTo: movedFieldType})
+		r.requireEdge("repo/lib/boxes/box.go::Width -reads-> repo/lib/boxes/box.go::Box.Size")
+		r.requireEdge("repo/pkg/shapes/methods.go::Box.Area -reads-> repo/pkg/shapes/moved.go::Box.Size")
+		r.requireEdge("repo/pkg/shapes/use.go::Use -reads-> repo/pkg/shapes/moved.go::Box.Size")
+		require.Equal(t, fieldUses(newLinkRepo(t, r.files)), fieldUses(r))
+	})
+}
+
+// Even when {"", "", name} widens the candidate set to same-named fields in
+// other packages, usesOfAddedFields orders candidates by ascending in-degree
+// and drops any field whose incoming links would push total reads past
+// maxAddedFieldLinks.
+func TestAddedFieldRespectsLinkBudgetForCommonName(t *testing.T) {
+	g := graph.New()
+	added := &graph.Node{
+		ID: "repo/pkg/shapes/moved.go::Box.Name", Name: "Name", Kind: graph.KindField,
+		Language: "go", RepoPrefix: "repo", FilePath: "repo/pkg/shapes/moved.go",
+		Meta: map[string]any{"receiver": "Box"},
+	}
+	local := &graph.Node{
+		ID: "repo/app/crate.go::Crate.Name", Name: "Name", Kind: graph.KindField,
+		Language: "go", RepoPrefix: "repo", FilePath: "repo/app/crate.go",
+		Meta: map[string]any{"receiver": "Crate"},
+	}
+	noisy := &graph.Node{
+		ID: "repo/noise/item.go::Item.Name", Name: "Name", Kind: graph.KindField,
+		Language: "go", RepoPrefix: "repo", FilePath: "repo/noise/item.go",
+		Meta: map[string]any{"receiver": "Item"},
+	}
+	g.AddNode(added)
+	g.AddNode(local)
+	g.AddNode(noisy)
+	g.AddEdge(&graph.Edge{
+		From: "repo/app/app.go::Run", To: local.ID, Kind: graph.EdgeReads,
+		FilePath: "repo/app/app.go", Line: 5, Meta: map[string]any{"receiver_type": "Box"},
+	})
+	for i := range maxAddedFieldLinks {
+		g.AddEdge(&graph.Edge{
+			From: fmt.Sprintf("repo/noise/use_%d.go::F", i), To: noisy.ID, Kind: graph.EdgeReads,
+			FilePath: fmt.Sprintf("repo/noise/use_%d.go", i), Line: 3, Meta: map[string]any{"receiver_type": "Box"},
+		})
+	}
+	moves := usesOfAddedFields(g, map[string]struct{}{}, []*graph.Node{added}, func(*graph.Edge) bool { return true })
+	require.Len(t, moves, 1, "low-degree local candidate must be moved while noisy field exceeding maxAddedFieldLinks is dropped")
+	require.Equal(t, local.ID, moves[0].OldTo)
+}
+
 // A use that the type check confirmed stays with its target when a save adds a
 // field that it may mean as well.
 func TestAddedFieldLeavesConfirmedUses(t *testing.T) {
