@@ -1000,7 +1000,7 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if !isBareNameCallTarget(j.oldTo) {
 			continue
 		}
-		if j.edge.Meta["rust_value_path"] != nil {
+		if j.edge.Meta["rust_value_path"] != nil || j.edge.Meta["resolution"] == "rust_use" {
 			continue // found along the written path, never by name alone
 		}
 		callerFile := r.edgeCallerFile(j.edge)
@@ -1330,7 +1330,7 @@ func (r *Resolver) targetImportReachable(callerFile string, callerNode, target *
 		return true
 	}
 	_, reachable := dirs[targetDir]
-	return reachable
+	return reachable || exactFileReachable(dirs, target.FilePath)
 }
 
 // scopePkgOf returns a node's stamped source package (scope_pkg Meta),
@@ -1532,9 +1532,13 @@ func (r *Resolver) buildImportClosureFiltered(repos map[string]struct{}) map[str
 		}
 		sort.Strings(repoPrefixes)
 	}
+	var rubyFiles []string
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, repoPrefixes) {
 		if file.FilePath != "" && inScope(file.ID) {
 			add(file.FilePath, filePathDir(file.FilePath))
+			if file.Language == "ruby" {
+				rubyFiles = append(rubyFiles, file.FilePath)
+			}
 		}
 	}
 	// Materialise metadata-free import projections and batch-load only the
@@ -1560,7 +1564,19 @@ func (r *Resolver) buildImportClosureFiltered(repos map[string]struct{}) map[str
 			ids[e.To] = struct{}{}
 		}
 	}
+	fileLinks, ordinaryFiles := r.fileLinkOnlyTargets(rubyFiles)
+	for file, hints := range ordinaryFiles {
+		for _, hint := range hints {
+			add(file, hint)
+		}
+	}
 	for e := range graph.EdgesLightSeq(r.graph, graph.EdgeImports) {
+		if exact := fileLinks[e.FilePath][e.To]; exact != "" {
+			if exact != exactFileReachabilityPrefix && inScope(e.From) {
+				add(e.FilePath, exact)
+			}
+			continue
+		}
 		// Skip imports still pointing at an unresolved placeholder or an
 		// out-of-repo stub — neither names an in-repo directory that a
 		// name-only call candidate could legitimately live in.
@@ -1697,7 +1713,29 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 	}
 	targets := make(map[string]struct{})
 	addImport := func(e *graph.Edge) {
-		if e == nil || importClosureSkipsTarget(e.To) {
+		if e == nil {
+			return
+		}
+		exact := e.To
+		if !strings.HasPrefix(exact, exactFileReachabilityPrefix) {
+			exact = r.exactFileReachability(e, e.FilePath)
+		}
+		if strings.HasPrefix(exact, exactFileReachabilityPrefix) {
+			if exact != exactFileReachabilityPrefix {
+				seed(e.FilePath)
+				if closure[e.FilePath] != nil {
+					closure[e.FilePath][exact] = struct{}{}
+				}
+			}
+			return
+		}
+		if hint := r.ordinaryRubyFileReachability(e, e.FilePath); hint != "" {
+			seed(e.FilePath)
+			if closure[e.FilePath] != nil {
+				closure[e.FilePath][hint] = struct{}{}
+			}
+		}
+		if importClosureSkipsTarget(e.To) {
 			return
 		}
 		imports = append(imports, e)
@@ -1714,14 +1752,35 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 		projected, complete = projector.ProjectImportAdjacency(wanted)
 	}
 	if complete {
+		r.filterFileLinkReachability(projected, r.nodeByID)
 		for _, file := range wanted {
 			for _, to := range projected[file] {
 				addImport(&graph.Edge{From: file, To: to, Kind: graph.EdgeImports, FilePath: file})
 			}
 		}
 	} else {
+		// Keep the same mixed ordinary/exact treatment as the projection.
+		var exactImports []*graph.Edge
+		ordinary := make(map[string]map[string]bool)
 		for row := range graph.EdgesInScopeSeq(r.graph, nil, wanted, graph.EdgeImports) {
-			addImport(row.Edge)
+			e := row.Edge
+			if e == nil {
+				continue
+			}
+			if isExactFileLink(e) {
+				exactImports = append(exactImports, e)
+				continue
+			}
+			if ordinary[e.FilePath] == nil {
+				ordinary[e.FilePath] = make(map[string]bool)
+			}
+			ordinary[e.FilePath][e.To] = true
+			addImport(e)
+		}
+		for _, e := range exactImports {
+			if !ordinary[e.FilePath][e.To] {
+				addImport(e)
+			}
 		}
 	}
 	if len(imports) == 0 {

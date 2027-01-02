@@ -6,8 +6,8 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// markdownLinkTarget returns the same-repository file a relative Markdown path link names, or "".
-func markdownLinkTarget(getNode func(string) *graph.Node, callerFile, callerRepo, target string) string {
+// relativeFileLinkTarget returns the same-repository file a relative path names, or "".
+func relativeFileLinkTarget(getNode func(string) *graph.Node, callerFile, callerRepo, target string) string {
 	if strings.HasPrefix(target, "/") {
 		return ""
 	}

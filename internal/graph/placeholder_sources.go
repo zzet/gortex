@@ -41,9 +41,35 @@ func PlaceholderSourceKind(kind EdgeKind) bool {
 	return kind == EdgeArgOf || kind == EdgeValueFlow
 }
 
+// PlaceholderSource returns the source that a dataflow edge at the site of an
+// unresolved reference has: its target, with the repository in front.
+func PlaceholderSource(ref *Edge) string {
+	if prefix := RepoPrefixOfID(ref.From); prefix != "" && strings.HasPrefix(ref.To, UnresolvedMarker) {
+		return prefix + "/" + ref.To
+	}
+	return ref.To
+}
+
+// RepointedSource returns the source that a dataflow edge waiting at the site of
+// r gets from it, or "" when it keeps waiting: the target that an unresolved
+// reference, or a Go import that had no repository (`dep::`), was bound to. A
+// link that was parked with its repository (ParkReplacedTarget) can also become
+// a reference by name.
+func RepointedSource(r EdgeReindex) string {
+	if r.Edge == nil || !IsUnresolvedTarget(r.OldTo) && !strings.HasPrefix(r.OldTo, "dep::") {
+		return ""
+	}
+	if !IsUnresolvedTarget(r.Edge.To) {
+		return r.Edge.To
+	}
+	if target, _ := ReplacedTarget(r.Edge); target != "" && r.OldTo == UnresolvedMarker+target {
+		return PlaceholderSource(r.Edge)
+	}
+	return ""
+}
+
 // PlaceholderSourceRepoints extracts the eligible repoints from a
-// resolution reindex batch: entries whose OldTo was an unresolved
-// placeholder and whose edge now carries a real target.
+// resolution reindex batch (RepointedSource).
 //
 // Two placeholder string conventions coexist for the SAME site: reference
 // targets stay in the bare `unresolved::X` form, while applyRepoPrefix
@@ -54,24 +80,22 @@ func PlaceholderSourceKind(kind EdgeKind) bool {
 func PlaceholderSourceRepoints(reindexes []EdgeReindex) []PlaceholderRepoint {
 	var out []PlaceholderRepoint
 	for _, r := range reindexes {
-		if r.Edge == nil || r.OldTo == "" {
-			continue
-		}
-		if !IsUnresolvedTarget(r.OldTo) || IsUnresolvedTarget(r.Edge.To) || r.Edge.To == "" {
+		newFrom := RepointedSource(r)
+		if newFrom == "" {
 			continue
 		}
 		out = append(out, PlaceholderRepoint{
 			OldFrom:  r.OldTo,
 			FilePath: r.Edge.FilePath,
 			Line:     r.Edge.Line,
-			NewFrom:  r.Edge.To,
+			NewFrom:  newFrom,
 		})
 		if prefix := RepoPrefixOfID(r.Edge.From); prefix != "" && strings.HasPrefix(r.OldTo, UnresolvedMarker) {
 			out = append(out, PlaceholderRepoint{
 				OldFrom:  prefix + "/" + r.OldTo,
 				FilePath: r.Edge.FilePath,
 				Line:     r.Edge.Line,
-				NewFrom:  r.Edge.To,
+				NewFrom:  newFrom,
 			})
 		}
 	}

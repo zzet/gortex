@@ -144,6 +144,13 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 					continue
 				}
 				key := refKey{from: node.ID, kind: edge.Kind, rel: edge.Line - node.StartLine}
+				// A reader of a changed Python re-export keeps its reuse, but
+				// one edge stood for several references of a line that spells
+				// a name the save parked or woke, so a binding carried there by
+				// position could belong to another of them.
+				if _, reread := stage.pythonReexportLines[pythonReexportSite{node.ID, now.StartLine + key.rel}]; reread {
+					continue
+				}
 				if edge.Meta[graph.JSBindingNameMeta] != nil || edge.Meta[graph.JSBindingModuleMeta] != nil {
 					// Remember the site: a bare call there must not take a
 					// same-line member call's binding instead.
@@ -365,7 +372,9 @@ var reuseSemanticMetaKeys = []string{"confirmed_from_origin", "semantic_source"}
 // verbatim, even when its confirmation provenance is dropped. go_import lets a
 // parked cross-module Go call relink when its provider returns, and go_selector
 // lets a proven same-module call re-enter the module binder after a restub.
-var reuseCarriedMetaKeys = []string{"go_import", "go_selector"}
+// The Python re-export stamps let a later change of the __init__.py the bind
+// went through park it again (#3062).
+var reuseCarriedMetaKeys = []string{"go_import", "go_selector", graph.PyReexportViaMeta, graph.PyReexportStubMeta}
 
 // reuseSemanticMeta is the confirmation provenance and binding markers of a
 // captured bind, nil when it carries neither. A confirmed bind's origin is

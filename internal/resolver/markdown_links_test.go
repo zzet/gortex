@@ -30,7 +30,7 @@ func TestMarkdownLinkTargetStaysInCallerRepo(t *testing.T) {
 		{"file of a nested repo", "repo/a.md", "repo", "nested/c.md", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, markdownLinkTarget(getNode, tc.caller, tc.repo, tc.target))
+			assert.Equal(t, tc.want, relativeFileLinkTarget(getNode, tc.caller, tc.repo, tc.target))
 		})
 	}
 }

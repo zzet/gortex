@@ -261,6 +261,9 @@ type Indexer struct {
 	// warmupWriteBoundary belongs only to a not-yet-published restored indexer.
 	// ReconcileRepoCtx clears it before publication; edits never inherit waits.
 	warmupWriteBoundary func() error
+	// oweStartupPasses has the same lifetime. It records durably that this
+	// repository needs the startup's shared passes (WithStartupPasses).
+	oweStartupPasses func() error
 	// Contract followups use accepted selected-view evidence exclusively. These
 	// fields are installed only on the private analysis Indexer, never the core
 	// publisher; a missing source callback is an incomplete analysis input.
@@ -749,6 +752,15 @@ type Indexer struct {
 	// of those added files by graph path (added_importers.go).
 	addedImporters map[string]struct{}
 	addedNodes     map[string][]*graph.Node
+	// pythonReexportReaders are the files whose references a save parked or
+	// woke for a Python re-export, by graph path, with the names and
+	// definitions of those references, until readersOfPythonReexports takes
+	// them (python_reexport_dependents.go). pythonReexportRereads are the
+	// readers taken so far in this pass (absolute, cleaned): such a reader
+	// keeps its reuse, except for what pythonReexportRereadDropFor drops. Both
+	// are set and cleared by the batch, under the repository lane.
+	pythonReexportReaders map[string]*pythonReexportReader
+	pythonReexportRereads map[string]*pythonReexportReader
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6272,7 +6284,7 @@ func (idx *Indexer) indexFile(
 	// reverse graph on a transient parse failure. A failure that yields no
 	// symbols is not the same as a symbol genuinely deleted from source.
 	var abSnap *affectedBySnapshot
-	var reuseIdx map[reuseKey]*reuseVal
+	var reuseIdx, reexportWaits map[reuseKey]*reuseVal
 	var priorUnresolved []*graph.Edge
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
@@ -6297,6 +6309,7 @@ func (idx *Indexer) indexFile(
 			}
 		}
 		reuseIdx, priorUnresolved, priorVis = captureIncrementalStateSrc(idx.graph, graphPath, captureSrc)
+		reexportWaits = takePythonReexportWaits(graphPath, reuseIdx)
 		if markerBatch != nil {
 			// The captured prior resolutions carry mount provenance for
 			// every mount edge reuse can represent; its presence is the
@@ -6397,6 +6410,11 @@ func (idx *Indexer) indexFile(
 	}
 
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
+	// After the prefix: the reuse keys name the prefixed callers.
+	if drop := idx.pythonReexportRereadDropFor(absPath, result.Edges); drop != nil {
+		drop.apply(reuseIdx)
+		priorUnresolved = pendingWithoutAddedNames(priorUnresolved, drop.pendingNames())
+	}
 	carryRustTestMountFiles(graphPath, priorNodes, result.Nodes)
 	evictExisting(result.Nodes)
 
@@ -6447,6 +6465,7 @@ func (idx *Indexer) indexFile(
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
+	carryPythonReexportWaits(result.Edges, reexportWaits)
 	keepMethodOwners(result.Edges, reuseIdx, func(ids []string) map[string]struct{} {
 		existing := graph.LookupExistingNodeIDs(idx.graph, ids)
 		for _, id := range ids {
@@ -6476,6 +6495,11 @@ func (idx *Indexer) indexFile(
 	idx.persistConstValues(graphPath, result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
+	}
+	if change, ok := pythonReexportChange(graphPath, priorNodes, result.Nodes); ok {
+		bindingCallers = append(bindingCallers, idx.parkPythonReexportDependents([]resolver.PythonReexportChange{change}, markerBatch)...)
+		woken, _ := idx.wakePythonReexportDependents([]resolver.PythonReexportChange{change}, markerBatch)
+		bindingCallers = append(bindingCallers, woken...)
 	}
 	bindingCallers = append(bindingCallers, idx.parkReturnedImports(graphPath, priorNodes, result.Nodes, markerBatch)...)
 	bindingCallers = append(bindingCallers, idx.filesOverridingAdded(graphPath, priorNodes, result.Nodes)...)
@@ -6693,7 +6717,7 @@ func (idx *Indexer) indexFile(
 	// the fileMtimes map and IsStale / TrackedFileState all key on the
 	// slash form.
 	fallbackObservation.next(patchMtimes)
-	if markerBatch != nil {
+	if markerBatch.readsBody(absPath) {
 		markerBatch.bodyRead = readVersion
 	}
 	if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
@@ -8318,10 +8342,12 @@ type incrementalPathMode struct {
 	stopped                func() bool
 	// hold lets a watcher point attempt park its catch-up (catchup_carry.go);
 	// nil runs it to the end. carried and overtaken are its per-apply halves:
-	// the parked evidence this apply joins, and whether a newer edit is queued.
+	// the parked evidence this apply joins, and whether a newer edit is queued,
+	// with the file the edit saved (absolute, cleaned).
 	hold      *catchupHold
 	carried   *reparsePendingEnrichmentBatch
 	overtaken func() bool
+	bodyPath  string
 }
 
 // indexedFilesAbsentFromDisk returns the repo-relative keys of files the graph
@@ -8922,6 +8948,13 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	newlyOwed := false
 	if slices.ContainsFunc(sourceStaleFiles, enriched) {
 		if newlyOwed, err = idx.oweFullEnrich(); err != nil {
+			return nil, err
+		}
+	}
+	// A startup resolves these files only after every repository is loaded.
+	// Record that before the first one is replaced, for the same reason.
+	if idx.oweStartupPasses != nil && len(staleFiles)+len(deletedFiles) > 0 {
+		if err := idx.oweStartupPasses(); err != nil {
 			return nil, err
 		}
 	}

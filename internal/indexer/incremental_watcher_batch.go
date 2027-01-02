@@ -48,6 +48,7 @@ func (idx *Indexer) incrementalReindexPathsWithReceiptMode(
 	mode incrementalPathMode,
 ) (result *IndexResult, receipt *graph.MutationReceipt, batch *reparsePendingEnrichmentBatch, err error) {
 	batch = &reparsePendingEnrichmentBatch{pointPublicationTarget: mode.pointPublicationTarget, deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, sourceEditReads: mode.sourceEditReads, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead, overtaken: mode.overtaken}
+	batch.bodyPath = mode.bodyPath
 	if p := mode.reconcilePublication; p != nil {
 		p.idx = idx
 		batch.reconcilePublication = p
@@ -431,7 +432,11 @@ func (idx *Indexer) persistRefFactsAndCertify(factFiles []string, batch *reparse
 
 func (idx *Indexer) runIncrementalWatcherSemantic(graphPaths []string) []string {
 	if idx == nil || idx.semanticMgr == nil || !idx.semanticMgr.Enabled() ||
-		!idx.semanticMgr.HasProviders() || !idx.semanticMgr.EnrichesOnWatch() {
+		!idx.semanticMgr.HasProviders() {
+		return nil
+	}
+	if !idx.semanticMgr.EnrichesOnWatch() {
+		idx.semanticMgr.ConfirmJavaOverrideCalls(idx.graph, idx.rootPath, graphPaths)
 		return nil
 	}
 	pendingFiles, _, _ := idx.deferredEnrichScope()
@@ -459,7 +464,11 @@ func (idx *Indexer) runIncrementalWatcherSemantic(graphPaths []string) []string 
 // in-process type providers can confirm the new edges before IndexFile returns.
 func (idx *Indexer) runIncrementalPointSemantic(graphPaths []string) []string {
 	if idx == nil || idx.semanticMgr == nil || !idx.semanticMgr.Enabled() ||
-		!idx.semanticMgr.HasProviders() || !idx.semanticMgr.EnrichesOnWatch() {
+		!idx.semanticMgr.HasProviders() {
+		return nil
+	}
+	if !idx.semanticMgr.EnrichesOnWatch() {
+		idx.semanticMgr.ConfirmJavaOverrideCalls(idx.graph, idx.rootPath, graphPaths)
 		return nil
 	}
 	paths := appendUniqueSorted(nil, graphPaths...)

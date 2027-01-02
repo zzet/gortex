@@ -358,3 +358,57 @@ end
 		"load_user " + c + "show", "load_user " + c + "update",
 	}, callbacks)
 }
+
+func TestRbExtractor_RequireRelativeLiteralPath(t *testing.T) {
+	src := []byte(`require "helper"
+require_relative "helper"
+require_relative "../shared.rb"
+require_relative "a.thing"
+require_relative "native.so"
+require_relative "prefix#{suffix}"
+custom.require_relative "custom"
+`)
+	result, err := NewRubyExtractor().Extract("lib/app.rb", src)
+	require.NoError(t, err)
+	paths := map[int]string{}
+	for _, edge := range result.Edges {
+		if edge.Kind == graph.EdgeImports {
+			if target := graph.RelativeFileLinkTarget(edge.Meta); target != "" {
+				paths[edge.Line] = target
+			}
+		}
+	}
+	assert.Equal(t, map[int]string{
+		2: "helper.rb", 3: "../shared.rb", 4: "a.thing.rb", 5: "native.so",
+	}, paths)
+}
+
+func TestRbExtractor_OrdinaryRequireEvidence(t *testing.T) {
+	src := []byte(`require "models/post"
+require "json"
+require "models/#{name}"
+custom.require "models/post"
+module Namespaced
+  class Post; end
+end
+class FirstPost; end
+`)
+	result, err := NewRubyExtractor().Extract("test/cases/example.rb", src)
+	require.NoError(t, err)
+	paths := map[int]string{}
+	for _, edge := range result.Edges {
+		if path, _ := edge.Meta[graph.RubyRequirePathMeta].(string); path != "" {
+			paths[edge.Line] = path
+			assert.Empty(t, graph.RelativeFileLinkTarget(edge.Meta))
+		}
+	}
+	assert.Equal(t, map[int]string{1: "models/post.rb"}, paths)
+	for _, node := range result.Nodes {
+		switch node.Name {
+		case "Post":
+			assert.Equal(t, true, node.Meta["ruby_nested_constant"])
+		case "FirstPost":
+			assert.NotContains(t, node.Meta, "ruby_nested_constant")
+		}
+	}
+}

@@ -1560,6 +1560,35 @@ func (m *Manager) EnrichFile(g graph.Store, repoRoot, filePath string) (*EnrichR
 	return m.EnrichFiles(g, nodes[0].RepoPrefix, repoRoot, nodes[0].Language, []string{filePath})
 }
 
+// ConfirmJavaOverrideCalls restores the built-in Java binder's proof for
+// newly dispatched call edges even when general watch enrichment is off.
+// It respects disabled providers and never calls a compiler or LSP.
+func (m *Manager) ConfirmJavaOverrideCalls(g graph.Store, repoRoot string, files []string) {
+	if !m.config.Enabled || !m.beginPass() {
+		return
+	}
+	defer m.endPass()
+	for _, p := range m.providers {
+		if p.Name() != "java-types" || !p.Available() || m.providerDisabled(p.Name()) {
+			continue
+		}
+		confirmer, ok := p.(interface {
+			ConfirmJavaOverrideCalls(graph.Store, string, string) error
+		})
+		if !ok {
+			continue
+		}
+		for _, file := range files {
+			if !strings.HasSuffix(file, ".java") || IsLowValueForEnrichment(file, m.config.ExcludeGlobs) {
+				continue
+			}
+			if err := confirmer.ConfirmJavaOverrideCalls(g, repoRoot, file); err != nil {
+				m.logger.Debug("java override confirmation failed", zap.String("file", file), zap.Error(err))
+			}
+		}
+	}
+}
+
 // EnrichFiles runs one provider call for a deduplicated, single-language file
 // frontier. Batch-capable providers receive every path together. A provider
 // without that capability gets one repository call for multi-file work, never

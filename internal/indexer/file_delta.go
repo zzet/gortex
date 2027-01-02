@@ -1047,6 +1047,7 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 	}
 
 	reuse, priorOpen, priorVis := captureIncrementalStateSrc(g, graphPath, priorCallSource(fileLinesUnchanged(priorNodes, freshNodes), src))
+	waits := takePythonReexportWaits(graphPath, reuse)
 	if priorVis != csharpVisibilityStampForNodes(freshNodes) {
 		// A using-stamp change re-prices visibility-narrowed resolutions —
 		// a metadata-only refresh could keep verdicts the new usings
@@ -1058,6 +1059,7 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 	freshEdges, _ = reuseThenMergeOpenMemberCalls(freshEdges, priorOpen, func(edges []*graph.Edge) int {
 		return applyResolvedOutEdges(memo, edges, reuse, newIDs)
 	})
+	carryPythonReexportWaits(freshEdges, waits)
 
 	for _, edge := range freshEdges {
 		if edge != nil && priorByID[edge.From] == nil {

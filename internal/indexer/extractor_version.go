@@ -43,7 +43,7 @@ var extractorVersions = map[string]int{
 	"cobol":      2,  // COPY, CALL and PERFORM in a comment are no imports or calls (was: unversioned, the implicit baseline 1)
 	"php":        10, // keep parent:: and self:: calls apart when reusing a target; a constructor parameter with only `readonly` or `final` is a promoted property (was: nullable types lose the leading `?` in full names (was: the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)))))
 	"csharp":     32, // attributes link to properties, fields, constructors and enum members
-	"rust":       19, // retain named Self and typed closure receivers
+	"rust":       20, // names of a grouped import no longer hide the functions of use super::* (was: retain named Self and typed closure receivers)
 	"vbnet":      3,  // a call through a receiver keeps its edge inside a member of the same name, as `_conn.Dispose()` inside `Dispose` (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"dfm":        2,  // a control after a collection with items keeps its parent instead of becoming a form of its own (was: unversioned, the implicit baseline 1)
 	"pascal":     2,  // a method whose class is declared in the same file has the lines of its implementation, so its body's constant reads and passed routines are linked (was: unversioned, the implicit baseline 1)
@@ -59,7 +59,7 @@ var extractorVersions = map[string]int{
 	"groovy":     2,  // a method is named by its own name, not by the return type before it, so `List<String> names()` is the function names (was: unversioned, the implicit baseline 1)
 	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
-	"ruby":       4,  // setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
+	"ruby":       5,  // record class_attribute default receiver types; preserve literal ordinary require and nested constant evidence; literal require_relative records its exact source-file path; setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
 	"perl":       3,  // quote-like operators such as `qw(a b)` and variables such as `$item` in `for my $item (@list)` are no calls (was: POD, comments and the text after `__END__` are no code, a package ends where the next one starts, and each keeps its own `new` (was: unversioned, the implicit baseline 1))
 	"tcl":        4,  // `package require -exact Foo 1.2` imports Foo, not "-exact" (was: a source command names only a literal file: no computed path, option or trailing text (was: a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)))
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
@@ -160,7 +160,7 @@ var extractorRestateVersions = map[string]int{
 	"go":     26, // re-derive Go local calls, hierarchy links and argument links (was: re-derive argument links from current Go type checking (was: re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again)))
 	"rust":   19, // re-derive receiver links using Self annotations and typed closure bindings
 	"php":    10, // drop calls on parent that an earlier save bound to self
-	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
+	"ruby":   5,  // re-resolve calls with literal require receiver evidence, class_attribute defaults and relative-import reachability (was: drop calls an earlier save bound to a method on a different constant)
 	"cpp":    12, // drop calls on temporaries and through aliases that ended at a method of another class
 	"pascal": 2,  // derive the calls anew that older resolver rules left open
 	"lua":    3,  // re-derive calls when the module registration is restored
@@ -206,7 +206,11 @@ var extractorSaltExtLang = map[string]string{
 	".ads":    "ada",
 	".gpr":    "ada",
 	".java":   "java",
-	".rb":     "ruby",
+
+	".rb":      "ruby",
+	".rake":    "ruby",
+	".gemspec": "ruby",
+
 	".pl":     "perl",
 	".pm":     "perl",
 	".t":      "perl",

@@ -20,3 +20,15 @@ func (b commitLayerBase) RecordedEdges() (graph.RecordedEdgeReader, bool) {
 }
 
 var _ graph.RecordedEdgeProvider = commitLayerBase{}
+
+// ExternalTargetTexts reads the shared symbol dictionary for a persisted
+// ancestry. The caller reads matching edges through the composed Reader, so
+// stale texts and texts from other generations cannot become dependents.
+func (b commitLayerBase) ExternalTargetTexts() []string {
+	if len(b.facts.handles) > 0 {
+		return b.facts.handles[0].ExternalTargetTexts()
+	}
+	return graph.ExternalImportTargets(b.Reader)
+}
+
+var _ graph.ExternalTargetReader = commitLayerBase{}
