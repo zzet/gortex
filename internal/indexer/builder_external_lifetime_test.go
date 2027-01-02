@@ -4,6 +4,9 @@ package indexer
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -101,6 +104,61 @@ func TestExternalLifetimeDirtyDeltaInertRestatement(t *testing.T) {
 	require.Nil(t, dw.GetNode(dead.ID))
 	require.Len(t, dw.GetOutEdges(live.ID), 2, "the restated flow and the membership survive")
 	require.Empty(t, dw.Unsupported())
+}
+
+// Both ways to build a working-tree layer must hide the nodes of a package that
+// the edited tree no longer calls.
+func TestUnusedExternalPackagesLeaveWorkingTreeLayers(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "checkout")
+	builderGit(t, dir, "init", "--initial-branch=main")
+	builderWriteTree(t, dir, externalPackageTree())
+	builderGit(t, dir, "add", "-A")
+	builderGit(t, dir, "commit", "-q", "-m", "base")
+	store := builderOpenStore(t, "packages-base")
+	builderIndex(t, store, dir)
+
+	changes := []LayerPathChange{{Path: "go.mod", Kind: LayerPathModified}}
+	for i, step := range externalPackageSteps[:4] {
+		kind := LayerPathModified
+		switch {
+		case step.content == "":
+			kind = LayerPathDeleted
+			require.NoError(t, os.Remove(filepath.Join(dir, step.file)))
+		case externalPackageTree()[step.file] == "":
+			kind = LayerPathAdded
+			fallthrough
+		default:
+			builderWriteFile(t, dir, step.file, step.content)
+		}
+		changes = append(changes, LayerPathChange{Path: step.file, Kind: kind})
+		clean := builderOpenStore(t, fmt.Sprintf("packages-clean-%d", i))
+		builderIndex(t, clean, dir)
+
+		recordLastEditDelta(nil)
+		generation, _, err := builderNewBuilder(store).BuildDirtyLayer(context.Background(), DirtyLayerRequest{
+			Identity: builderDirtyIdentity(), Base: store, CheckoutRoot: dir,
+			RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, LastEditDeltaReport())
+		externalPackageRequireFresh(t, step.name+", delta", builderComposed(t, store, generation), clean)
+
+		target, err := source.NewFilesystemSource(dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = target.Close() })
+		identity := builderDirtyIdentity()
+		identity.GenerationKind = DirtyLayerGenerationKind
+		recordLastEditDelta(nil)
+		generation, _, err = builderNewBuilder(store).buildWorkingTreeLayer(context.Background(), BuildRequest{
+			Identity: identity, Base: store, Target: target, RootPath: dir,
+			RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+			Changes: changes,
+		})
+		require.NoError(t, err)
+		require.Nil(t, LastEditDeltaReport(), "a changed go.mod must bypass the edit delta")
+		externalPackageRequireFresh(t, step.name+", sparse", builderComposed(t, store, generation), clean)
+	}
 }
 
 func externalLifetimeSymbol(pkg, name string) *graph.Node {

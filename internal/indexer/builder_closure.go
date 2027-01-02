@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -810,6 +811,7 @@ func (w *closureWalk) collectIntroduced(
 		w.extractInto(rel, &refs)
 	}
 	w.collectPlaceholderReferrers(refs.defines, dependents)
+	w.collectExternalCallReferrers(rels, refs.defines, dependents)
 	w.collectAddedRubyFileLinkReferrers(dependents)
 	if w.err != nil {
 		return semantic
@@ -1225,6 +1227,46 @@ func (w *closureWalk) collectPlaceholderReferrers(defines map[string]struct{}, o
 		for graphPath := range byFile {
 			if graphPath != "" {
 				out[graphPath] = struct{}{}
+			}
+		}
+	}
+}
+
+// collectExternalCallReferrers offers the files with a Go call that a changed
+// file now defines. While a package of the repository lacked the function, the
+// call landed on the package's external-call node, which keeps the function's
+// name only on the edge.
+func (w *closureWalk) collectExternalCallReferrers(rels []string, defines, out map[string]struct{}) {
+	if w.err != nil {
+		return
+	}
+	var module string
+	targets := make(map[string]string)
+	for _, rel := range rels {
+		if path.Ext(rel) != ".go" {
+			continue
+		}
+		if module == "" {
+			data, _, err := readSourceFile(w.req.Target, goModPath)
+			if module = modfile.ModulePath(data); err != nil || module == "" {
+				return
+			}
+		}
+		target := "dep::" + path.Join(module, path.Dir(rel)) + "::"
+		if call, ok := graph.ExternalPackageCallNode(target + "_"); ok {
+			targets[call] = target
+		}
+	}
+	for call, edges := range w.req.Base.GetInEdgesByNodeIDs(slices.Sorted(maps.Keys(targets))) {
+		for _, e := range edges {
+			if e == nil || e.FilePath == "" {
+				continue
+			}
+			function, _ := e.Meta["go_extern_target"].(string)
+			if name, ok := strings.CutPrefix(function, targets[call]); ok {
+				if _, defined := defines[name]; defined {
+					out[e.FilePath] = struct{}{}
+				}
 			}
 		}
 	}

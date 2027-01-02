@@ -1,6 +1,8 @@
 package indexer
 
 import (
+	"maps"
+	"slices"
 	"sync"
 
 	"go.uber.org/zap"
@@ -23,6 +25,9 @@ import (
 // are checked further, and only those with no edge left but their own
 // membership are removed, together with a module left without members
 // (graph.RetirableStdlibStubs).
+//
+// The nodes of packages outside the index go the same way once no call lands on
+// them (graph.RetirableExternalPackageNodes).
 
 // stdlibStubCandidates holds the stubs noted before eviction until the
 // mutation's resolution has run. The repository lane serialises mutations;
@@ -30,6 +35,7 @@ import (
 type stdlibStubCandidates struct {
 	mu    sync.Mutex
 	ids   map[string]struct{}
+	calls map[string]struct{} // nodes that calls into packages without an index land on
 	paths map[string]struct{}
 }
 
@@ -41,10 +47,12 @@ func (idx *Indexer) noteStdlibStubCandidates(view *incrementalPriorView, paths .
 	if idx == nil || len(paths) == 0 {
 		return
 	}
-	var ids []string
+	var ids, calls []string
 	owned := func(id string) {
 		if graph.IsStdlibStub(id) && graph.StubRepoPrefix(id) == idx.repoPrefix {
 			ids = append(ids, id)
+		} else if call, ok := graph.ExternalPackageCallNode(id); ok {
+			calls = append(calls, call)
 		}
 	}
 	if view != nil {
@@ -78,6 +86,12 @@ func (idx *Indexer) noteStdlibStubCandidates(view *incrementalPriorView, paths .
 			c.paths[p] = struct{}{}
 		}
 	}
+	if c.calls == nil {
+		c.calls = make(map[string]struct{})
+	}
+	for _, id := range calls {
+		c.calls[id] = struct{}{}
+	}
 	if len(ids) == 0 {
 		return
 	}
@@ -94,11 +108,10 @@ func (idx *Indexer) noteStdlibStubCandidates(view *incrementalPriorView, paths .
 func (idx *Indexer) stubEndpointsRecordedAt(paths []string) []string {
 	var ids []string
 	add := func(from, to string) {
-		if graph.IsStub(from) {
-			ids = append(ids, from)
-		}
-		if graph.IsStub(to) {
-			ids = append(ids, to)
+		for _, id := range [2]string{from, to} {
+			if _, external := graph.ExternalPackageCallNode(id); external || graph.IsStub(id) {
+				ids = append(ids, id)
+			}
 		}
 	}
 	if reader, ok := graph.EdgeEndpointsOf(idx.graph); ok {
@@ -150,15 +163,53 @@ func (idx *Indexer) retireUnreferencedStdlibStubs() (retired bool) {
 	}
 	c := &idx.stdlibStubs
 	c.mu.Lock()
-	candidates, paths := c.ids, c.paths
-	c.ids, c.paths = nil, nil
+	candidates, calls, paths := c.ids, c.calls, c.paths
+	c.ids, c.calls, c.paths = nil, nil, nil
 	c.mu.Unlock()
-	if len(candidates) == 0 {
-		return false
-	}
 	evicter, ok := idx.graph.(graph.PathlessNodeBatchEvicter)
 	if !ok {
 		return false
+	}
+	doomed := append(idx.unusedStdlibStubs(candidates, paths), idx.unusedExternalPackageNodes(calls, paths)...)
+	if len(doomed) == 0 {
+		return false
+	}
+	doomedNodes := idx.graph.GetNodesByIDs(doomed)
+	nodesRemoved, edgesRemoved := evicter.EvictPathlessNodesByIDs(doomed)
+	for _, id := range doomed {
+		idx.removeFromSearch(doomedNodes[id])
+	}
+	idx.deleteSymbolFTS(doomed)
+	return nodesRemoved+edgesRemoved > 0
+}
+
+// unusedExternalPackageNodes returns the nodes of the noted packages that no
+// call lands on any more. A package of the edited files counts too: calls to it
+// land on such nodes until it declares what they name.
+func (idx *Indexer) unusedExternalPackageNodes(calls, paths map[string]struct{}) []string {
+	noted := make(map[string]struct{}, len(calls))
+	maps.Copy(noted, calls)
+	for p := range paths {
+		if importPath := idx.resolver.GoImportPath(idx.repoPrefix, p); importPath != "" {
+			if call, ok := graph.ExternalPackageCallNode("dep::" + importPath + "::_"); ok {
+				noted[call] = struct{}{}
+			}
+		}
+	}
+	if len(noted) == 0 {
+		return nil
+	}
+	ids := slices.Collect(maps.Keys(noted))
+	if counter, ok := idx.graph.(graph.InDegreeForNodes); ok {
+		degree := counter.InDegreeForNodes(ids)
+		ids = slices.DeleteFunc(ids, func(id string) bool { return degree[id] > 0 })
+	}
+	return graph.RetirableExternalPackageNodes(idx.graph, ids, nil)
+}
+
+func (idx *Indexer) unusedStdlibStubs(candidates, paths map[string]struct{}) []string {
+	if len(candidates) == 0 {
+		return nil
 	}
 	ids := make([]string, 0, len(candidates))
 	for id := range candidates {
@@ -191,7 +242,7 @@ func (idx *Indexer) retireUnreferencedStdlibStubs() (retired bool) {
 		}
 	}
 	if len(ids) == 0 {
-		return false
+		return nil
 	}
 	nodes := idx.graph.GetNodesByIDs(ids)
 	symbols := ids[:0]
@@ -201,26 +252,16 @@ func (idx *Indexer) retireUnreferencedStdlibStubs() (retired bool) {
 		}
 	}
 	if len(symbols) == 0 {
-		return false
+		return nil
 	}
 	in, out := idx.graph.GetInEdgesByNodeIDs(symbols), idx.graph.GetOutEdgesByNodeIDs(symbols)
-	doomed := graph.RetirableStdlibStubs(idx.graph, symbols, in, out, nil)
-	if len(doomed) == 0 {
-		return false
-	}
-	doomedNodes := idx.graph.GetNodesByIDs(doomed)
-	nodesRemoved, edgesRemoved := evicter.EvictPathlessNodesByIDs(doomed)
-	for _, id := range doomed {
-		idx.removeFromSearch(doomedNodes[id])
-	}
-	idx.deleteSymbolFTS(doomed)
-	return nodesRemoved+edgesRemoved > 0
+	return graph.RetirableStdlibStubs(idx.graph, symbols, in, out, nil)
 }
 
 func (c *stdlibStubCandidates) pending() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.ids) > 0
+	return len(c.ids) > 0 || len(c.calls) > 0
 }
 
 // retireParkedStdlibStubs retires the candidates a warm reconcile parked:
