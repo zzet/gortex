@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -169,7 +170,13 @@ func captureCodexModelHint(event, cwd, model string) {
 
 func runCodexMutationPreToolUse(data []byte, mode CodexMode) {
 	var e codexBatchEvent
-	if !e.decode(data) || strings.TrimSpace(e.SessionID) == "" {
+	if !e.decode(data) {
+		return
+	}
+	if mode == CodexModeDeny && e.ToolName == "apply_patch" && denyCodexPatch(e.HookInput) {
+		return // a refused patch is never credited
+	}
+	if strings.TrimSpace(e.SessionID) == "" {
 		return
 	}
 	switch {
@@ -193,36 +200,72 @@ func runCodexMutationPreToolUse(data []byte, mode CodexMode) {
 	}
 }
 
-// Codex sends the patch as tool_input.command, including when a shell call
-// was intercepted. Only headers in column zero name targets; a diff line can
-// itself contain a header. A move changes both the source and destination.
+// denyCodexPatch refuses a patch that changes the contents of indexed source,
+// on the terms Edit gets in the generic deny posture. One such file refuses
+// the whole patch, because Codex applies it as one call. Deletions and new
+// files pass.
+func denyCodexPatch(input HookInput) bool {
+	started := time.Now()
+	daemonUp, denied := daemonReachableFn(), false
+	defer func() {
+		logHookEffectiveness("PreToolUse", denied, daemonUp, 0, time.Since(started))
+	}()
+	if !daemonUp {
+		return false
+	}
+	probe := sessionFileScopeProbe(input.SessionID)
+	for _, path := range codexPatchTargets(input, "*** Update File", "*** Add File") {
+		result := ModeDeny.enrichWithProbe(HookInput{
+			ToolName:  "Edit",
+			ToolInput: map[string]any{"file_path": path},
+			SessionID: input.SessionID,
+			CWD:       input.CWD,
+		}, 0, probe)
+		if result.deny {
+			denied = true
+			emitPreToolUse(HookOutput{HookSpecificOutput: &HookSpecificOutput{
+				HookEventName:            "PreToolUse",
+				PermissionDecision:       "deny",
+				PermissionDecisionReason: result.reason,
+			}})
+			return true
+		}
+	}
+	return false
+}
+
 func recordCodexPatch(input HookInput) {
-	patch, _ := input.ToolInput["command"].(string)
-	header, body, _ := strings.Cut(strings.TrimSpace(patch), "\n")
-	if strings.TrimSuffix(header, "\r") != "*** Begin Patch" || !strings.HasSuffix(body, "\n*** End Patch") {
-		return
-	}
-	var targets []string
-	for line := range strings.SplitSeq(body, "\n") {
-		kind, name, ok := strings.Cut(line, ": ")
-		if !ok {
-			continue
-		}
-		switch kind {
-		case "*** Add File", "*** Update File", "*** Delete File", "*** Move to":
-			if path, ok := hookAbsScopePath(name, input.CWD); ok {
-				appendCapped(&targets, path)
-			}
-		}
-		if len(targets) >= sessionWritePathsPerCall {
-			break
-		}
-	}
+	targets := codexPatchTargets(input, "*** Add File", "*** Update File", "*** Delete File", "*** Move to")
 	if len(targets) != 0 {
 		updateSessionState(input.SessionID, func(st *sessionState) bool {
 			return st.recordWrites(targets, strings.TrimSpace(input.AgentID) != "")
 		})
 	}
+}
+
+// Codex sends the patch as tool_input.command, including when a shell call
+// was intercepted. Only headers in column zero name targets; a diff line can
+// itself contain a header. A move changes both the source and destination.
+func codexPatchTargets(input HookInput, kinds ...string) []string {
+	patch, _ := input.ToolInput["command"].(string)
+	header, body, _ := strings.Cut(strings.TrimSpace(patch), "\n")
+	if strings.TrimSuffix(header, "\r") != "*** Begin Patch" || !strings.HasSuffix(body, "\n*** End Patch") {
+		return nil
+	}
+	var targets []string
+	for line := range strings.SplitSeq(body, "\n") {
+		kind, name, ok := strings.Cut(line, ": ")
+		if !ok || !slices.Contains(kinds, kind) {
+			continue
+		}
+		if path, ok := hookAbsScopePath(name, input.CWD); ok {
+			appendCapped(&targets, path)
+		}
+		if len(targets) >= sessionWritePathsPerCall {
+			break
+		}
+	}
+	return targets
 }
 
 func runCodexBashHardDeny(data []byte, port int) {

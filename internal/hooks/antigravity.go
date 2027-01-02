@@ -439,6 +439,7 @@ func antigravityPreToolUse(in antigravityInput, cwd string, port int, mode Mode)
 		}
 	}
 	updatedInput := localizationPreToolUpdatedInput(input, authToken, terminalTurn.ProblemStatement)
+	refused := false
 	if isBatchTool(input.ToolName, input.ToolInput) {
 		// Step indices can be reused. Only the native call ID can authorize
 		// a batch, even when older navigation hooks fall back to a step.
@@ -455,7 +456,12 @@ func antigravityPreToolUse(in antigravityInput, cwd string, port int, mode Mode)
 			}
 		}
 	} else {
-		recordSessionWriteTargets(input)
+		// Deferred so a write the policy below refuses is not credited.
+		defer func() {
+			if !refused {
+				recordSessionWriteTargets(input)
+			}
+		}()
 	}
 	overwrite := antigravityWrapOverwrite(name, args, updatedInput)
 
@@ -482,7 +488,7 @@ func antigravityPreToolUse(in antigravityInput, cwd string, port int, mode Mode)
 	// has no soft-context channel, so advisory context is dropped.
 	if daemonUp {
 		if result := mode.evaluateToolCall(input, isGortexTool, port); result.deny {
-			emitted = true
+			emitted, refused = true, true
 			out = marshalAntigravity(antigravityDecisionResponse{
 				Decision: "deny",
 				Reason:   result.reason,

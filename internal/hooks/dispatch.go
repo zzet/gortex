@@ -13,8 +13,9 @@ import (
 // integration. Two modes are supported:
 //
 //   - ModeDeny (default, "deny"): the PreToolUse hook actively denies
-//     whole-file Grep / Glob / Read of indexed source and points the
-//     agent at the equivalent Gortex graph tools. The agent learns by
+//     whole-file Grep / Glob / Read of indexed source, and Edit / Write /
+//     MultiEdit of it outside linked worktrees, and points the agent at
+//     the equivalent Gortex graph tools. The agent learns by
 //     friction. PostToolUse observes Gortex terminal and mutation results;
 //     it does not augment native read output in this mode.
 //

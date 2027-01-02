@@ -126,22 +126,28 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 	// refused call is never credited) but ahead of both gates below, because
 	// MultiEdit / NotebookEdit are outside preToolUsePolicyTools and every
 	// Gortex MCP write short-circuits at the auto-approve branch under a
-	// permissive permission mode. For a tool that writes nothing this returns
-	// before touching disk, so the no-op contract below still holds.
+	// permissive permission mode. It is deferred so a write the policy below
+	// refuses is not credited either. For a tool that writes nothing this
+	// returns before touching disk, so the no-op contract below still holds.
+	refused := false
 	if host == preToolUseClaude && isBatchTool(input.ToolName, input.ToolInput) {
 		updatedInput = prepareHookBatch("claude", input)
 		if updatedInput != nil {
 			host = preToolUseClaudeBatch
 		}
 	} else {
-		recordSessionWriteTargets(input)
+		defer func() {
+			if !refused {
+				recordSessionWriteTargets(input)
+			}
+		}()
 	}
 
 	// The installed matcher is deliberately broad so terminal state can stop
 	// any tool. With no marker, tools outside the historical access-policy
 	// matcher must be an immediate no-op: no daemon probe, classification,
 	// enrichment, or telemetry I/O beyond the write-target record above.
-	if !preToolUsePolicyTool(input.ToolName) {
+	if !mode.governsTool(input.ToolName) {
 		return
 	}
 
@@ -250,10 +256,9 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 	// report that no agent MCP session is registered for this workspace (or a
 	// cached one), not mere absence of an observed call — a normal session
 	// that simply has not called a Gortex tool yet keeps full enforcement.
-	// Stand down instead of hard-denying its native read/search fallbacks,
+	// Stand down instead of hard-denying its native file and search tools,
 	// mirroring the daemon-outage branch.
-	if result.deny &&
-		(input.ToolName == "Read" || input.ToolName == "Grep" || input.ToolName == "Glob") &&
+	if result.deny && nativeFileTool(input.ToolName) &&
 		input.SessionID != "" && sessionToolsAbsent(input.SessionID, input.CWD) {
 		hso := &HookSpecificOutput{HookEventName: "PreToolUse"}
 		if notice := toolsAbsentNoticeOnce(input.SessionID); notice != "" {
@@ -280,6 +285,7 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 	}
 
 	if result.deny {
+		refused = true
 		output.HookSpecificOutput.PermissionDecision = "deny"
 		output.HookSpecificOutput.PermissionDecisionReason = result.reason
 	} else {
@@ -637,8 +643,13 @@ func (mode Mode) enrichWithProbe(input HookInput, port int, probe fileScopeProbe
 		return enrichTask(input.ToolInput, port)
 	case "Bash":
 		return mode.enrichBashWithProbe(input.ToolInput, input.CWD, probe)
+	case "MultiEdit":
+		if path, _ := input.ToolInput["file_path"].(string); !lookup.blocksNativeWrite(mode, input.CWD, path) {
+			return enrichResult{}
+		}
+		return lookup.enrichNativeWrite(input.ToolName, input.ToolInput, input.CWD, probe, mode)
 	case "Edit", "Write":
-		return lookup.enrichNativeWrite(input.ToolName, input.ToolInput, input.CWD, probe)
+		return lookup.enrichNativeWrite(input.ToolName, input.ToolInput, input.CWD, probe, mode)
 	case gortexReadFileTool, gortexEditingContextTool, gortexCompactReadTool:
 		return enrichGortexRead(input.ToolName, input.ToolInput)
 	default:
@@ -1752,8 +1763,9 @@ func (mode Mode) enrichBashShellRead(c BashClassification, cwd string, probe fil
 // The shell is the write door that skips both the graph-aware edit tools and
 // the pre-write parse gate, and it used to be the one door that said nothing
 // at all — so an agent that fell back to `sed -i` once had no reason to ever
-// come back. It now gets the same answer Edit and Write get, at the same
-// strength.
+// come back. It now gets the same answer Edit and Write get. The posture
+// alone never blocks it, because the target is read out of a command line
+// rather than named by the call: that takes GORTEX_HOOK_BLOCK_EDIT.
 //
 // A path the daemon does not know is left alone, mirroring enrichWrite:
 // writing a new file is not a graph operation yet. The second return reports
@@ -1945,10 +1957,12 @@ func isGreedySourceGlob(pattern string) bool {
 }
 
 // editBlockingEnvVar gates how hard a write redirect lands, not whether
-// it happens. A false positive on a write stops the agent from making
-// progress at all, so blocking stays opt-in; but a write door that says
-// nothing is how the shell quietly became the default one, so every door
-// speaks in every posture and only the strength is gated.
+// it happens. A write door that says nothing is how the shell quietly
+// became the default one, so every door speaks in every posture and only
+// the strength is gated. Turned on, it blocks at every door in the postures
+// that deny. Left unset, ModeDeny still blocks the native edit tools on
+// indexed source in a primary checkout. An explicit off value keeps those
+// advisory too.
 const editBlockingEnvVar = "GORTEX_HOOK_BLOCK_EDIT"
 
 // editBlockingEnabled reports whether a write redirect blocks rather
@@ -1957,24 +1971,46 @@ func editBlockingEnabled() bool {
 	return envGateEnabled(editBlockingEnvVar)
 }
 
+// editBlockingDisabled reports an explicit off value, which an unset
+// variable is not.
+func editBlockingDisabled() bool {
+	return strings.TrimSpace(os.Getenv(editBlockingEnvVar)) != "" && !editBlockingEnabled()
+}
+
+// blocksNativeWrite reports whether the posture itself refuses a native
+// write of indexed source. A linked worktree stays open: native edits there
+// belong to the branch's own checkout.
+func (lookup *hookRepoLookup) blocksNativeWrite(mode Mode, cwd, filePath string) bool {
+	if mode != ModeDeny || editBlockingDisabled() {
+		return false
+	}
+	abs, ok := hookAbsScopePath(filePath, cwd)
+	return !ok || !lookup.linkedCheckout(abs).candidate
+}
+
 // writeRedirect renders the standard advice for mutations of indexed source.
 func writeRedirect(subject string, alternatives ...string) enrichResult {
+	return writeRedirectResult(writeRedirectBody(subject, alternatives...), editBlockingEnabled(),
+		"To bypass this redirect: unset GORTEX_HOOK_BLOCK_EDIT, or target a path outside the tracked repos.\n")
+}
+
+func writeRedirectBody(subject string, alternatives ...string) string {
 	var body strings.Builder
 	body.WriteString(subject)
 	body.WriteString("\n")
 	for _, alternative := range alternatives {
 		fmt.Fprintf(&body, "  - %s\n", alternative)
 	}
-	return writeRedirectResult(body.String(), "To bypass this redirect: unset GORTEX_HOOK_BLOCK_EDIT, or target a path outside the tracked repos.\n")
+	return body.String()
 }
 
-// writeRedirectResult applies the same opt-in blocking policy to standard
-// and worktree redirects. Edit, Write, and shell writes share it so no
-// door can drift into being the quiet one.
-func writeRedirectResult(body, hint string) enrichResult {
+// writeRedirectResult renders standard and worktree redirects alike. Edit,
+// Write, and shell writes share it so no door can drift into being the
+// quiet one.
+func writeRedirectResult(body string, block bool, hint string) enrichResult {
 	body += "\n" + toolref.MCPRequiredLine()
 	advisory := "[Gortex] " + body
-	if !editBlockingEnabled() {
+	if !block {
 		return enrichResult{context: advisory}
 	}
 	// The advisory text rides along with the deny. A posture that downgrades
@@ -2001,14 +2037,14 @@ func envGateEnabled(name string) bool {
 
 // enrichEdit redirects whole-file edits of indexed source to the
 // Gortex MCP edit tools, which don't require a prior Read and update the
-// graph atomically. Advisory by default and a hard block under
-// GORTEX_HOOK_BLOCK_EDIT.
+// graph atomically. It carries no posture of its own, so it is advisory
+// unless GORTEX_HOOK_BLOCK_EDIT is on.
 func enrichEdit(toolInput map[string]any, cwd string) enrichResult {
 	return enrichEditWithProbe(toolInput, cwd, queryFileIndexScope)
 }
 
 func enrichEditWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
-	return newHookRepoLookup().enrichNativeWrite("Edit", toolInput, cwd, probe)
+	return newHookRepoLookup().enrichNativeWrite("Edit", toolInput, cwd, probe, ModeEnrich)
 }
 
 // enrichWrite mirrors enrichEdit for whole-file Write. New files
@@ -2019,10 +2055,10 @@ func enrichWrite(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichWriteWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
-	return newHookRepoLookup().enrichNativeWrite("Write", toolInput, cwd, probe)
+	return newHookRepoLookup().enrichNativeWrite("Write", toolInput, cwd, probe, ModeEnrich)
 }
 
-func (lookup *hookRepoLookup) enrichNativeWrite(tool string, toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
+func (lookup *hookRepoLookup) enrichNativeWrite(tool string, toolInput map[string]any, cwd string, probe fileScopeProbe, mode Mode) enrichResult {
 	filePath, _ := toolInput["file_path"].(string)
 	if filePath == "" || !looksLikeSourceFile(filePath) {
 		return enrichResult{}
@@ -2037,28 +2073,45 @@ func (lookup *hookRepoLookup) enrichNativeWrite(tool string, toolInput map[strin
 	if root := lookup.worktreeRemedyRoot(cwd, filePath); root != "" {
 		// A linked checkout can be in scope with only its primary configured.
 		// Show the supported file operation in the target's exact view.
-		operation := "file"
+		operation, calls := "file", "Edits"
 		if tool == "Write" {
-			operation = "write"
+			operation, calls = "write", "Writes"
 		}
 		var body strings.Builder
-		fmt.Fprintf(&body, "%s of %s (indexed source). %s require an exact worktree view.\n", tool, hookLabel(filePath), tool+"s")
+		fmt.Fprintf(&body, "%s of %s (indexed source). %s require an exact worktree view.\n", tool, hookLabel(filePath), calls)
 		body.WriteString(worktreeViewNote(root, st.View))
 		fmt.Fprintf(&body, "  - `edit(operation:%q, target:{file:\"<absolute path>\"}, %s)`\n", operation, worktreeViewSelector(root))
-		return writeRedirectResult(body.String(), "To return to advisory mode, unset GORTEX_HOOK_BLOCK_EDIT.\n")
+		return writeRedirectResult(body.String(), editBlockingEnabled(), "To return to advisory mode, unset GORTEX_HOOK_BLOCK_EDIT.\n")
 	}
-	if tool == "Edit" {
-		return writeRedirect(
-			fmt.Sprintf("Edit of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", hookLabel(filePath)),
+	redirect := writeRedirect
+	if lookup.blocksNativeWrite(mode, cwd, filePath) {
+		redirect = func(subject string, alternatives ...string) enrichResult {
+			return writeRedirectResult(writeRedirectBody(subject, alternatives...), true,
+				"The deny posture blocks native edits of indexed source. Set GORTEX_HOOK_BLOCK_EDIT=0 to make them advisory.\n")
+		}
+	}
+	if tool != "Write" {
+		return redirect(
+			fmt.Sprintf("%s of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", tool, hookLabel(filePath)),
 			"choose `edit` operation `symbol`, `file`, or `batch`; for example `edit(operation:\"file\", target:{file:\"<path>\"})`",
 			"`refactor(operation:\"rename\")` for a coordinated rename",
 		)
 	}
-	return writeRedirect(
+	return redirect(
 		fmt.Sprintf("Write of %s (indexed source — would overwrite existing tracked file). Use:", hookLabel(filePath)),
 		"`edit(operation:\"write\")` for a whole-file write",
 		"`edit(operation:\"file\")` for a guarded replacement",
 	)
+}
+
+// nativeFileTool reports whether tool is a native tool that names a file or
+// search path of its own.
+func nativeFileTool(tool string) bool {
+	switch tool {
+	case "Read", "Grep", "Glob", "Edit", "Write", "MultiEdit":
+		return true
+	}
+	return false
 }
 
 func looksLikeSourceFile(path string) bool {
