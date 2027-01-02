@@ -374,6 +374,10 @@ func (cr *CrossRepoResolver) moveGoModuleSources(batch []graph.EdgeReindex) bool
 			continue
 		}
 		spec := goModuleEdgeSpec(row.Edge)
+		if spec == "" {
+			// A call into its own module records its import here instead.
+			spec, _ = row.Edge.Meta[goSelectorMeta].(string)
+		}
 		sep := strings.LastIndex(spec, "::")
 		if sep < 0 {
 			continue

@@ -836,3 +836,17 @@ func goModuleReplacementFor(replacements map[string][]GoModuleReplacement, calle
 	}
 	return selected, found
 }
+
+// GoImportPath returns the import path of the package that a file of the graph
+// belongs to, or "" when its module isn't known.
+func (r *Resolver) GoImportPath(repo, file string) string {
+	if path.Ext(file) != ".go" {
+		return ""
+	}
+	dir := filePathDir(file)
+	folder, module := goModuleOf(r.GoModules(), repo, dir)
+	if module == "" {
+		return ""
+	}
+	return path.Join(module, strings.TrimPrefix(dir, folder))
+}

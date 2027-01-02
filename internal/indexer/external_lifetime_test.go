@@ -251,3 +251,41 @@ func TestExternalLifetimeIncrementalFallback(t *testing.T) {
 		})
 	}
 }
+
+// The nodes of a package outside the index stay only while something calls it,
+// whether the last call went away or found its function in the repository.
+func TestUnusedExternalPackagesLeaveAfterASave(t *testing.T) {
+	dir := builderTempDir(t, "packages")
+	builderWriteTree(t, dir, externalPackageTree())
+	store := builderOpenStore(t, "packages")
+	idx := newTestIndexer(store)
+	t.Cleanup(idx.Close)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	for _, pkg := range []string{"dep::example.com/m/b", "dep::example.com/dep/y", "dep::example.com/dep/z"} {
+		require.NotNil(t, store.GetNode("external-call::"+pkg), pkg)
+	}
+	for i, step := range externalPackageSteps {
+		path := filepath.Join(dir, step.file)
+		if step.content == "" {
+			require.NoError(t, os.Remove(path))
+		} else {
+			bumpMtime(t, path, step.content)
+		}
+		_, err := idx.IncrementalReindexPaths(dir, []string{path})
+		require.NoError(t, err)
+		clean := builderOpenStore(t, fmt.Sprintf("packages-clean-%d", i))
+		_, err = newTestIndexer(clean).Index(dir)
+		require.NoError(t, err)
+		externalPackageRequireFresh(t, step.name, store, clean)
+	}
+}
+
+func TestUnusedExternalPackagesLeaveAfterATrackedRepositorySave(t *testing.T) {
+	r := newLinkRepo(t, externalPackageTree())
+	require.NotNil(t, r.store.GetNode("external-call::stdlib::numpy"))
+	for _, step := range externalPackageSteps {
+		r.save(map[string]string{step.file: step.content})
+		externalPackageRequireFresh(t, step.name, r.store, newLinkRepo(t, r.files).store)
+	}
+}

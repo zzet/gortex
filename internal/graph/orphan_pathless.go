@@ -1,6 +1,9 @@
 package graph
 
-import "sort"
+import (
+	"slices"
+	"sort"
+)
 
 // Orphaned pathless stubs.
 //
@@ -24,7 +27,8 @@ import "sort"
 //
 // A Go stdlib symbol stub also qualifies when its only other edge is its own
 // module membership (RetirableStdlibStubs), and its module goes with it when
-// it was the last member the layer leaves.
+// it was the last member the layer leaves. The nodes of a package outside the
+// index go once no call lands on it (RetirableExternalPackageNodes).
 //
 // Only such stubs are returned; a pathless node that still has an edge
 // anywhere is left alone, which keeps the rule to exactly the identities a
@@ -64,6 +68,7 @@ func OrphanedPathlessStubs(below Reader, covered map[string]struct{}, payloadNod
 		}
 	}
 	candidateSet := make(map[string]struct{})
+	var externalCalls []string
 	for _, edges := range below.GetOutEdgesByNodeIDs(sourceIDs) {
 		for _, e := range edges {
 			if e == nil || e.To == "" {
@@ -75,7 +80,15 @@ func OrphanedPathlessStubs(below Reader, covered map[string]struct{}, payloadNod
 			if _, kept := keep[e.To]; kept {
 				continue
 			}
+			if _, seen := candidateSet[e.To]; seen {
+				continue
+			}
 			candidateSet[e.To] = struct{}{}
+			if call, external := ExternalPackageCallNode(e.To); external {
+				if _, kept := keep[call]; !kept {
+					externalCalls = append(externalCalls, call)
+				}
+			}
 		}
 	}
 	if len(candidateSet) == 0 {
@@ -93,8 +106,19 @@ func OrphanedPathlessStubs(below Reader, covered map[string]struct{}, payloadNod
 			pathless = append(pathless, id)
 		}
 	}
+	gone := func(e *Edge) bool {
+		_, atCovered := covered[e.FilePath]
+		return atCovered
+	}
+	var orphans, stdlib []string
+	slices.Sort(externalCalls)
+	for _, id := range RetirableExternalPackageNodes(below, slices.Compact(externalCalls), gone) {
+		if _, kept := keep[id]; !kept {
+			orphans = append(orphans, id)
+		}
+	}
 	if len(pathless) == 0 {
-		return nil
+		return orphans
 	}
 	in := below.GetInEdgesByNodeIDs(pathless)
 	out := below.GetOutEdgesByNodeIDs(pathless)
@@ -109,7 +133,6 @@ func OrphanedPathlessStubs(below Reader, covered map[string]struct{}, payloadNod
 		}
 		return true
 	}
-	var orphans, stdlib []string
 	for _, id := range pathless {
 		if allCovered(in[id]) && allCovered(out[id]) {
 			orphans = append(orphans, id)
@@ -121,16 +144,12 @@ func OrphanedPathlessStubs(below Reader, covered map[string]struct{}, payloadNod
 	// at no file; that edge goes with the stub, and so does the module when
 	// the stub was its last member.
 	if len(stdlib) > 0 {
-		gone := func(e *Edge) bool {
-			_, atCovered := covered[e.FilePath]
-			return atCovered
-		}
 		for _, id := range RetirableStdlibStubs(below, stdlib, in, out, gone) {
 			if _, kept := keep[id]; !kept {
 				orphans = append(orphans, id)
 			}
 		}
-		sort.Strings(orphans)
 	}
-	return orphans
+	slices.Sort(orphans)
+	return slices.Compact(orphans)
 }
