@@ -230,3 +230,73 @@ func TestVerifyWaitRecordsItsCancellation(t *testing.T) {
 	require.Equal(t, freshReasonInterrupted, outcome.reason)
 	require.GreaterOrEqual(t, outcome.waited, freshnessPollMS*time.Millisecond)
 }
+
+// A repo-relative spelling resolves in the wait and in the handler; the
+// final proof must answer for that canonical ID, not the raw spelling,
+// or it reports unknown for an answer that was waited for and proven.
+func TestVerifyRelativeIDProofUsesCanonicalSpelling(t *testing.T) {
+	s, _, _ := explicitFreshnessFixture(t)
+	root, known := s.multiIndexer.RepoRoot("repo")
+	require.True(t, known)
+	ctx := WithSessionCWD(t.Context(), root)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "verify_change"
+	req.Params.Arguments = map[string]any{
+		"changes":         `[{"symbol_id":"target.go::Target","new_signature":"func Target(x int)"}]`,
+		"format":          "json",
+		"require_fresh":   true,
+		"freshness_scope": "relations",
+		"wait_deadline":   time.Now().Add(20 * time.Second).Format(time.RFC3339Nano),
+	}
+	res, err := s.wrapToolHandler(s.handleVerifyChange)(ctx, req)
+	require.NoError(t, err)
+	fields := requireFreshLabels(t, res)
+	require.Equal(t, true, fields["fresh"], "%v", fields)
+	require.Equal(t, "fresh", fields["graph_freshness"], "%v", fields)
+}
+
+// With a degraded watcher the tier evidence is unknown. A TOON verdict
+// carries that line in its body, and _meta must carry the same evidence
+// instead of the route wait's fresh:true.
+func TestVerifyTOONUnknownTierReachesMeta(t *testing.T) {
+	s, _, _ := explicitFreshnessFixture(t)
+	s.currentWatcher().(*explicitTierWatcher).enabled = false
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "verify_change"
+	req.Params.Arguments = map[string]any{
+		"changes":         `[{"symbol_id":"` + freshLabelTarget + `","new_signature":"func Target(x int)"}]`,
+		"format":          "toon",
+		"require_fresh":   true,
+		"freshness_scope": "relations",
+		"wait_deadline":   time.Now().Add(20 * time.Second).Format(time.RFC3339Nano),
+	}
+	res, err := s.wrapToolHandler(s.handleVerifyChange)(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, resultText(res))
+	require.Contains(t, resultText(res), "relations: unknown")
+	meta, _ := res.Meta.AdditionalFields["freshness"].(map[string]any)
+	require.NotNil(t, meta, resultText(res))
+	require.Equal(t, false, meta["fresh"], "%v", meta)
+	require.Equal(t, "unknown", meta["graph_freshness"], "%v", meta)
+}
+
+// The same canonicalization covers edit_plan and tests, whose waits
+// resolve the relative spelling before their handlers run.
+func TestEditPlanAndTestsRelativeIDProofUsesCanonicalSpelling(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	for name, args := range map[string]map[string]any{
+		"edit_plan": {"operation": "edit_plan", "target": map[string]any{"symbol": "target.go::Target"}},
+		"tests":     {"operation": "tests", "target": map[string]any{"symbol": "target.go::Target"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, _ := explicitFreshnessFixture(t)
+			root, known := s.multiIndexer.RepoRoot("repo")
+			require.True(t, known)
+			ctx := WithSessionCWD(t.Context(), root)
+			res := callFacadeThroughMiddleware(t, s, ctx, "change", freshLabelArgs(args, 20*time.Second))
+			fields := requireFreshLabels(t, res)
+			require.Equal(t, true, fields["fresh"], "%v", fields)
+			require.Equal(t, "fresh", fields["graph_freshness"], "%v", fields)
+		})
+	}
+}

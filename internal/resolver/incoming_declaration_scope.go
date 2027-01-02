@@ -232,11 +232,13 @@ func (r *Resolver) InheritIncrementalEvidence(from *Resolver) {
 		r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = nil, nil, nil
 		r.priorParentBindings = nil
 		r.priorCSharpPartials = nil
+		r.carryOverFiles = nil
 		return
 	}
 	r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = from.priorDeclarations, from.incrementalSkip, from.incrementalTerminals
 	r.priorParentBindings = from.priorParentBindings
 	r.priorCSharpPartials = from.priorCSharpPartials
+	r.carryOverFiles = from.carryOverFiles
 	r.evidenceScopingOff = from.evidenceScopingOff
 }
 
@@ -291,6 +293,18 @@ func (r *Resolver) incomingCarryFor(paths []string, nodesByFile map[string][]*gr
 			continue
 		}
 		carry.evidenceFiles++
+		if _, same := r.carryOverFiles[path]; same {
+			// A carry-over (SetCarryOverFiles) was read with the bytes it was
+			// indexed with, only for a re-export it reads: what it declares
+			// is what it declared, though the pass metadata in its digests
+			// differs. Its names stay carried unless another file changed them.
+			for key := range current {
+				if key != rustGlobSurfaceKey {
+					carry.keys[key] = struct{}{}
+				}
+			}
+			continue
+		}
 		for key, digest := range current {
 			if key == rustGlobSurfaceKey {
 				continue

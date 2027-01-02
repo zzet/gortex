@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -516,12 +517,29 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 	if asObj["content"] == nil || asObj[budgetTruncatedKey] == true {
 		delete(rider, "content_freshness")
 	}
+	// Completeness is a top-level sibling of the freshness block in this
+	// body, so a rider claiming fresh must be reconciled against it here,
+	// where the body is already parsed, rather than against the rider alone.
+	bodyIncomplete := false
+	if complete, ok := asObj["complete"].(bool); ok && !complete {
+		bodyIncomplete = true
+	}
 	if existing, ok := asObj["freshness"].(map[string]any); ok {
 		for key, value := range rider {
 			existing[key] = value
 		}
+		if bodyIncomplete {
+			if fresh, ok := existing["fresh"].(bool); ok && fresh {
+				existing["complete"] = false
+			}
+		}
 		reconcileFreshnessConsistency(existing)
 	} else {
+		if bodyIncomplete {
+			if fresh, ok := rider["fresh"].(bool); ok && fresh {
+				rider["complete"] = false
+			}
+		}
 		reconcileFreshnessConsistency(rider)
 		asObj["freshness"] = rider
 	}
@@ -541,6 +559,10 @@ func reconcileFreshnessConsistency(fields map[string]any) {
 	if len(fields) == 0 {
 		return
 	}
+	// Only an actual incomplete tier verdict flips the claim: a bare
+	// graph_freshness on a file/text rider must never downgrade a
+	// source-only fresh:true (an exact file read can be fresh over a
+	// pending graph by design). Tier verdicts carry complete:false.
 	complete, hasComplete := fields["complete"].(bool)
 	if !hasComplete || complete {
 		return
@@ -630,7 +652,17 @@ func freshnessLineText(fields map[string]any) string {
 
 func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
 	reconcileFreshnessConsistency(fields)
-	if looksLikeRenderedTextReadOrSearch(res) {
+	// Tier verdicts (complete:false) must reach _meta in every format,
+	// not only in the rendered-text shapes: a TOON/GCX verdict line saying
+	// relations:unknown must not sit beside a fresh:true route outcome.
+	// File/text riders carry no complete:false and stay unmerged here.
+	tierVerdict := false
+	if complete, ok := fields["complete"].(bool); ok && !complete {
+		if state := freshnessGraphState(fields); state != "" && state != "fresh" {
+			tierVerdict = true
+		}
+	}
+	if looksLikeRenderedTextReadOrSearch(res) || tierVerdict {
 		res = mergeFreshnessResultMeta(res, fields)
 	}
 	line := freshnessLineText(fields)
@@ -715,31 +747,33 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		generation uint64
 	}
 	states := make(map[string]pathState)
+	// Test reader ownership before scanning pending bytes for a target
+	// name. A narrowed BASE cannot read a sibling; AUTO still covers it.
+	base := baseNarrowedRepoPrefix(requestViewFromContext(ctx))
 	scopedKey := func(path string) (string, bool) {
-		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, path), prefix+"/") {
-				return "", false
-			}
-		}
-		if len(ids)+len(files) > 0 && !inScope(path) {
+		key := s.repoRelativeForRequest(ctx, path)
+		if base != "" && !strings.HasPrefix(key, base+"/") || len(ids)+len(files) > 0 && !inScope(path) {
 			return "", false
 		}
-		if scope == "file" && s.hasRequestProjectionFact(ctx, path) {
-			return "", false
-		}
-		return s.repoRelativeForRequest(ctx, path), true
+		return key, true
 	}
-	put := func(path, state string, generation uint64) {
+	unprojectedKey := func(path string) (string, bool) {
 		key, ok := scopedKey(path)
+		return key, ok && (scope != "file" || !s.hasRequestProjectionFact(ctx, path))
+	}
+	put := func(path, state string, generation uint64) bool {
+		key, ok := unprojectedKey(path)
 		if !ok {
-			return
+			return false
 		}
 		if prior, exists := states[key]; !exists || generation >= prior.generation {
 			states[key] = pathState{state, generation}
+			return true
 		}
+		return false
 	}
 	putReconcile := func(path, state string) {
-		if key, ok := scopedKey(path); ok {
+		if key, ok := unprojectedKey(path); ok {
 			prior := states[key]
 			if prior.state != "failed" {
 				states[key] = pathState{state, prior.generation}
@@ -754,13 +788,8 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 	}
 	for file, reason := range deferredFiles {
 		if reason == "watcher_unavailable" {
-			if len(ids)+len(files) > 0 && !inScope(file) {
+			if _, ok := scopedKey(file); !ok {
 				continue
-			}
-			if len(ids)+len(files) == 0 {
-				if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
-					continue
-				}
 			}
 			label.backgroundMissing = true
 			put(file, "pending", 0)
@@ -772,15 +801,10 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		}
 	}
 	for _, file := range storeBusyFiles {
-		if len(ids)+len(files) > 0 && !inScope(file) {
+		key, ok := scopedKey(file)
+		if !ok {
 			continue
 		}
-		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
-				continue
-			}
-		}
-		key := s.repoRelativeForRequest(ctx, file)
 		prior := states[key]
 		if prior.state != "failed" {
 			states[key] = pathState{"pending", prior.generation}
@@ -801,8 +825,11 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		} else if at.IsZero() || scope == "derived" && tiers.Partial {
 			state = "pending"
 		}
-		if state != "" {
-			put(path, state, tiers.Generation)
+		if state == "" || !put(path, state, tiers.Generation) {
+			return
+		}
+		if state == "pending" && scope == "relations" && label.changed == nil {
+			label.changed = tiers.RelationsChanged
 		}
 	}
 	if len(snapshots) > 0 {
@@ -1107,8 +1134,40 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 		inScope := func(file string) bool {
 			return slices.ContainsFunc(witness.prefixes, func(prefix string) bool { return strings.HasPrefix(file, prefix+"/") })
 		}
+		// Canonicalize once, here where the IDs are validated, and only
+		// IDs not already in a witnessed prefix: a repo-relative spelling
+		// carries no prefix, so the in-scope check would fail it as
+		// unknown even though the waits resolved it. The caller's slice
+		// is never mutated.
+		needsResolve := false
+		for _, id := range ids {
+			if id == "" || slices.ContainsFunc(witness.prefixes, func(prefix string) bool { return strings.HasPrefix(id, prefix+"/") }) {
+				continue
+			}
+			needsResolve = true
+			break
+		}
+		if needsResolve {
+			resolved := slices.Clone(ids)
+			for i, id := range resolved {
+				if id == "" || slices.ContainsFunc(witness.prefixes, func(prefix string) bool { return strings.HasPrefix(id, prefix+"/") }) {
+					continue
+				}
+				resolved[i] = s.resolveSymbolID(ctx, id)
+			}
+			ids = resolved
+		}
 		for _, id := range ids {
 			file := graph.IDFile(id)
+			if file == "" {
+				// A partial file impact can walk a bound file node. Its ID
+				// is the path itself, not a path::symbol handle.
+				if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil {
+					if node := s.readerFor(ctx).GetNode(id); node != nil && node.Kind == graph.KindFile {
+						file = node.FilePath
+					}
+				}
+			}
 			if file == "" || !inScope(file) {
 				return label
 			}
@@ -1164,6 +1223,25 @@ func (s *Server) proveConsumerFreshness(ctx context.Context, req mcp.CallToolReq
 	return mergeFreshnessResultMeta(res, proof)
 }
 
+// labelConsumerFreshness is proveConsumerFreshness's pending/failed
+// counterpart: a consumer that waited for its relation scope and still lags
+// reports the real tier, reason and wait duration in its nested freshness
+// proof and in _meta, instead of leaving the selection-time route outcome
+// (fresh_reason committed_base_advance_unimplemented, selection waited_ms)
+// standing beside a pending top-level label. It never claims fresh.
+func (s *Server) labelConsumerFreshness(label relationFreshness, waited time.Duration, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if label.state == "" || label.state == "fresh" || res == nil || res.IsError {
+		return res
+	}
+	fields := make(map[string]any)
+	label.apply(fields)
+	fields["fresh"] = false
+	fields["fresh_reason"] = "graph_" + label.state
+	fields["waited_ms"] = waited.Milliseconds()
+	res = decorateResultWithFreshness(res, fields)
+	return mergeFreshnessResultMeta(res, fields)
+}
+
 // applyProvenFreshness replaces the "nothing here can be waited for" outcome
 // of a committed base with the proof the answer itself carries.
 func applyProvenFreshness(res *mcp.CallToolResult, fields map[string]any) {
@@ -1178,6 +1256,53 @@ func applyProvenFreshness(res *mcp.CallToolResult, fields map[string]any) {
 	delete(fields, "fresh_reason")
 	if waited, ok := proof["waited_ms"]; ok {
 		fields["waited_ms"] = waited
+	}
+}
+
+// applyHandlerTierVerdict preserves a handler-stage tier verdict merged
+// into _meta during the read (a pending/unknown consumer proof, in any
+// wire format): it is later than the selection-time route outcome in
+// fields, so the real tier, reason and duration win instead of the
+// selection values (fresh:true, or
+// committed_base_advance_unimplemented with the selection wait). Only
+// actual tier verdicts (complete:false) qualify — a source-only
+// file/text rider reporting a pending graph is not relations-tier
+// evidence and must never downgrade a source-only fresh claim.
+func applyHandlerTierVerdict(res *mcp.CallToolResult, fields map[string]any) {
+	if res == nil || res.Meta == nil {
+		return
+	}
+	prior, ok := res.Meta.AdditionalFields["freshness"].(map[string]any)
+	if !ok {
+		return
+	}
+	if complete, ok := prior["complete"].(bool); !ok || complete {
+		return
+	}
+	state := freshnessGraphState(prior)
+	if state == "" || state == "fresh" {
+		return
+	}
+	fields["graph_freshness"] = state
+	if fresh, hasFresh := fields["fresh"].(bool); hasFresh {
+		fields["fresh"] = false
+		// A proof carrying its own reason wins; bare tier evidence only
+		// replaces a fresh claim, never a specific non-fresh outcome
+		// reason such as deadline_exceeded.
+		if reason, _ := prior["fresh_reason"].(string); reason != "" {
+			fields["fresh_reason"] = reason
+		} else if fresh {
+			fields["fresh_reason"] = "graph_" + state
+		}
+	}
+	if waited, ok := prior["waited_ms"]; ok {
+		fields["waited_ms"] = waited
+	}
+	if count, ok := prior["pending_file_count"]; ok {
+		fields["pending_file_count"] = count
+	}
+	if files, ok := prior["pending_files"]; ok {
+		fields["pending_files"] = files
 	}
 }
 
@@ -1216,6 +1341,10 @@ func (s *Server) canonicalFreshnessPrefixes(ctx context.Context) []string {
 // Whether the answer can carry the label (compact text cannot) is decided
 // where the label is claimed: compact is not an option of every tool.
 func (s *Server) captureExplicitFreshness(ctx context.Context, req mcp.CallToolRequest) (context.Context, func()) {
+	// A nested facade must not reset the beginning of a strict read.
+	if view := requestViewFromContext(ctx); view != nil && view.dedicatedRead != nil && ctx.Value(explicitFreshnessPinKey{}) != nil {
+		return ctx, nil
+	}
 	if !requestBoolArg(&req, requireFreshArgName) || s.materializer == nil || s.materializer.Leases == nil || s.multiIndexer == nil {
 		return ctx, nil
 	}
@@ -2138,6 +2267,7 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 			hook()
 		}
 		select {
+		case <-label.changed:
 		case <-ticker.C:
 		case <-ctx.Done():
 			return end(label)
@@ -2267,4 +2397,34 @@ func attachMutationFileTier(payload map[string]any, exact bool) {
 		states["file"] = "fresh"
 	}
 	payload["tier_state"] = states
+}
+
+// freshnessRefusalResult renders a strict refusal as a tool result with
+// its public text unchanged — first content block, error code prefix and
+// all. The deadline-exceeded and publication-failed outcomes additionally
+// carry additive _meta.freshness evidence (graph_freshness, fresh_reason,
+// and the wait's own deadline/elapsed when known) so a client on a
+// transport that preserves _meta can classify on fields instead of
+// prose; every other error keeps exactly the plain result it had.
+func freshnessRefusalResult(err error) *mcp.CallToolResult {
+	res := mcp.NewToolResultError(err.Error())
+	var refusal *freshnessRefusalError
+	if !errors.As(err, &refusal) {
+		return res
+	}
+	fields := map[string]any{"waited_ms": refusal.waited.Milliseconds()}
+	switch refusal.reason {
+	case freshReasonDeadlineExceeded:
+		fields["graph_freshness"] = "pending"
+		fields["fresh_reason"] = refusal.reason
+		if !refusal.waitDeadline.IsZero() {
+			fields["wait_deadline"] = refusal.waitDeadline.UTC().Format(time.RFC3339)
+		}
+	case freshReasonPublicationFailed:
+		fields["graph_freshness"] = "failed"
+		fields["fresh_reason"] = refusal.reason
+	default:
+		return res
+	}
+	return mergeFreshnessResultMeta(res, fields)
 }

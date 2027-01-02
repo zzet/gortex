@@ -19,7 +19,8 @@ var guideCmd = &cobra.Command{
 	Long: `Prints the Gortex reference guide — the on-demand home for detail that is
 not pre-paid in the installed CLAUDE.md: the LLM-provider matrix, the
 non-obvious capabilities catalog, the token-economy deep-dive, the MCP
-resources list, and the analyze / search_ast catalogs.
+resources list, the worktree/branch views section, and the analyze /
+search_ast catalogs.
 
 With no argument the full guide is printed with a topic index. Pass a topic
 to print just that section:
@@ -27,6 +28,7 @@ to print just that section:
   gortex guide providers
   gortex guide capabilities
   gortex guide tokens
+  gortex guide views
   gortex guide analyze
   gortex guide search_ast
   gortex guide resources

@@ -167,15 +167,16 @@ type detectComputeInput struct {
 
 // detectComputation is the shared part's answer.
 type detectComputation struct {
-	diff       *analysis.DiffResult
-	unjoined   []string // files the symbol join did not reach
-	impactIDs  []string // tracked structural IDs selected for the shared walk
-	impact     *analysis.ImpactResult
-	enrichment diffEnrichment
-	walkLabel  relationFreshness // canonical lane: the walk's own relation wait
-	cutShort   bool              // a graph publication held the walk to its deadline
-	waitCut    bool              // a caller answered before the shared computation finished
-	readErr    error             // a graph read failed in the shared computation
+	diff         *analysis.DiffResult
+	unjoined     []string // files the symbol join did not reach
+	impactIDs    []string // tracked structural IDs selected for the shared walk
+	impact       *analysis.ImpactResult
+	enrichment   diffEnrichment
+	walkLabel    relationFreshness // canonical lane: the walk's own relation wait
+	derivedLabel relationFreshness // canonical lane: requested derived-tier wait (require_fresh only)
+	cutShort     bool              // a graph publication held the walk to its deadline
+	waitCut      bool              // a caller answered before the shared computation finished
+	readErr      error             // a graph read failed in the shared computation
 }
 
 // detectCompute joins the diff to symbols, waits (canonical lane) for edits
@@ -198,6 +199,16 @@ func (s *Server) detectCompute(ctx context.Context, budget *detectBudget, in det
 		comp.walkLabel = s.awaitRelationFreshness(ctx, change.impactIDs, in.keys, budget.bound(in.relationsBy))
 		if in.freshness.requireFresh && comp.walkLabel.state != "" {
 			return comp, nil // the caller refuses; there is no walk to share
+		}
+		// Honor a requested derived tier under the same deadline the
+		// relations waits already share; without this the proof at
+		// response time is an instant check that withholds a derived
+		// answer the caller waited for relations alone.
+		if in.freshness.requireFresh && in.freshness.scope == "derived" {
+			comp.derivedLabel = s.awaitScopedFreshness(ctx, "derived", change.impactIDs, in.keys, budget.bound(in.relationsBy))
+			if comp.derivedLabel.state != "" {
+				return comp, nil // the caller refuses on the derived tier
+			}
 		}
 	}
 	walkCtx, waits := withImpactCoordinationWaits(impactWalkContext(ctx, in.freshness))

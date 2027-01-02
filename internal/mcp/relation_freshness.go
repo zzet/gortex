@@ -31,6 +31,8 @@ const maxLabelledPendingFiles = 16
 // relationFreshness labels an answer read from graph relations while edits in
 // its scope are still being published. The zero value is a fresh scope.
 type relationFreshness struct {
+	changed <-chan struct{} // pending watcher hint; always recheck the full scope
+
 	backgroundMissing bool   // this request could not obtain background admission
 	projected         bool   // current request served an exact file-local projection
 	storeBusy         bool   // selected store sections were unavailable
@@ -107,36 +109,41 @@ func (s *Server) awaitScopedFreshnessMode(ctx context.Context, scope string, ids
 	defer ticker.Stop()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
+wait:
 	for {
 		if hook := s.freshnessWaitHook; hook != nil {
 			hook()
 		}
+		polled := false
 		select {
+		case <-label.changed:
+			// Publication may have completed before this select, or another
+			// edit may now own the path. Only a new scope observation decides.
 		case <-ticker.C:
-			// Optional impact reads may answer with the last observed pending
-			// label. Do not start another scope walk once their budget expired.
-			if partialOnDeadline && !time.Now().Before(deadline) {
-				break
-			}
-			label = s.freshnessFor(ctx, scope, ids, files)
-			if label.state != "" && label.state != "failed" {
-				// An optional partial need not wait for a timer after its last
-				// useful poll. Keep this observed label when another full poll
-				// interval would reach or pass the absolute wait cap.
-				if partialOnDeadline && !time.Now().Add(pollInterval).Before(deadline) {
-					break
-				}
-				continue
-			}
+			polled = true // fallback for startup, repairs and other watchers
 		case <-timer.C:
 			if !partialOnDeadline {
 				label = s.freshnessFor(ctx, scope, ids, files)
 			}
+			break wait
 		case <-ctx.Done():
+			break wait
 		}
-		label.waited = time.Since(started)
-		return label
+		if partialOnDeadline && !time.Now().Before(deadline) {
+			break
+		}
+		label = s.freshnessFor(ctx, scope, ids, files)
+		if label.state == "" || label.state == "failed" {
+			break
+		}
+		// Keep the last useful poll for optional reads, but never cut the
+		// wait short because an unrelated watcher notification arrived.
+		if polled && partialOnDeadline && !time.Now().Add(pollInterval).Before(deadline) {
+			break
+		}
 	}
+	label.waited = time.Since(started)
+	return label
 }
 
 // releaseDispatchSlot is a test seam for daemon.ReleaseMCPDispatchSlot.

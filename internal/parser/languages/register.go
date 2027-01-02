@@ -4,6 +4,21 @@ import "github.com/zzet/gortex/internal/parser"
 
 // RegisterAll registers all available language extractors.
 func RegisterAll(reg *parser.Registry) {
+	reg.RegisterBuiltins(registerAll)
+}
+
+// HasBuiltinPolicy certifies only the stock registry. Java's Temporal
+// invokers can be configured in place, without another registration.
+func HasBuiltinPolicy(reg *parser.Registry) bool {
+	if !reg.OnlyBuiltinRegistrations() {
+		return false
+	}
+	ext, _ := reg.GetByLanguage("java")
+	java, ok := ext.(*JavaExtractor)
+	return ok && len(java.javaInvokers) == 0
+}
+
+func registerAll(reg *parser.Registry) {
 	reg.Register(NewGoExtractor())
 	reg.Register(NewTypeScriptExtractor())
 	reg.Register(NewJavaScriptExtractor())

@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,6 +17,7 @@ type introducedName struct {
 	files   []string               // the referrer files, sorted
 	edges   []*graph.Edge          // the bound references to park and decide again
 	targets map[string]*graph.Node // the declarations they are bound to, by ID
+	unread  bool                   // left alone by the row budget with calls unread
 }
 
 // introducedNameReferrers looks up, for every added method name, the other
@@ -38,20 +40,34 @@ type introducedName struct {
 // declaration elsewhere doesn't make it doubtful, and once parked it could
 // come back only as a guess (#3029).
 //
-// The lookup applies the step's own cap while it reads. It keeps whole names
-// while the files they add, beyond those already in the catch-up (taken), fit
-// in maxFiles; a name whose files don't fit is left alone entirely, never cut
-// part way, since moving the first callers of a common name and not the rest
-// would leave them split between two targets. A name's calls are read a chunk
-// of declarations at a time, and the reading stops once its files pass what
-// is left of the cap, so a common name costs at most about the cap to drop.
+// The lookup applies the step's own cap while it reads, taking the names in
+// name order. It keeps whole names while the files they add, beyond those
+// already in the catch-up (taken), fit in maxFiles; a name whose files don't
+// fit is left alone entirely, never cut part way, since moving the first
+// callers of a common name and not the rest would leave them split between
+// two targets. A name's calls are read a chunk of declarations at a time, and
+// the reading stops once its files pass what is left of the cap, so a common
+// name costs at most about the cap to drop.
+//
+// The calls the filters drop (typed ones, ones a language server confirmed)
+// add no files, so the reading is also bounded in rows: every call row read,
+// kept or not, counts against introducedNameRowBudget(maxFiles), shared by
+// all the names. Once the rows read reach it, a name with declarations left
+// unread is left alone whole the same way, and every later name is left
+// alone unread; a name read to its end is decided as usual. Only when the
+// budget leaves a name unread are the names read again by ascending
+// declaration count, then by name, so a name with many declarations can't
+// leave a cheap one unread by sorting before it. The file cap still takes
+// the names read in name order, and the calls already read are not read
+// from the store again. Under the budget, the result is the lookup without
+// it.
+//
 // It returns the kept names and the names left alone, both sorted by name;
 // a name left alone holds only the files read before it stopped. maxFiles
 // <= 0 keeps everything.
 func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, taken map[string]struct{}, maxFiles int) (kept, cut []introducedName) {
 	// The receivers and languages of the added methods, by name.
-	type addedMethods struct{ receivers, languages map[string]struct{} }
-	byName := make(map[string]*addedMethods)
+	byName := make(map[string]*introducedAdded)
 	languages := make(map[string]struct{})
 	for _, d := range added {
 		if d.name == "" || d.kind != graph.KindMethod {
@@ -59,7 +75,7 @@ func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, 
 		}
 		a := byName[d.name]
 		if a == nil {
-			a = &addedMethods{receivers: make(map[string]struct{}), languages: make(map[string]struct{})}
+			a = &introducedAdded{receivers: make(map[string]struct{}), languages: make(map[string]struct{})}
 			byName[d.name] = a
 		}
 		a.receivers[d.receiver] = struct{}{}
@@ -79,7 +95,9 @@ func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, 
 		langs = sortedStringKeys(languages)
 	}
 	nodes := graph.FindNodesByNamesInRepoLanguages(idx.graph, names, idx.repoPrefix, langs)
-	used := make(map[string]struct{})
+	// Each name's declarations: methods of the name that a call bound to
+	// them may now mean the added one instead.
+	declared := make(map[string]introducedDeclared, len(names))
 	for _, name := range names {
 		a := byName[name]
 		_, anyLanguage := a.languages[""]
@@ -104,14 +122,163 @@ func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, 
 			}
 		}
 		sort.Strings(ids)
+		declared[name] = introducedDeclared{targets: targets, ids: ids}
+	}
+	// A declaration's calls are read from the store once: the second order
+	// below reuses what the first one read.
+	read := make(map[string][]*graph.Edge)
+	callsOf := func(chunk []string) map[string][]*graph.Edge {
+		var missing []string
+		for _, id := range chunk {
+			if _, ok := read[id]; !ok {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) > 0 {
+			calls := graph.InEdgesByNodeIDsOfKinds(idx.graph, missing, []graph.EdgeKind{graph.EdgeCalls})
+			for _, id := range missing {
+				read[id] = calls[id]
+			}
+		}
+		return read
+	}
+	maxRows := introducedNameRowBudget(maxFiles)
+	// The names are read in name order first, applying the cap as they are
+	// read. Unless the row budget left a name unread, that is the whole result.
+	kept, cut = idx.introducedNamesInNameOrder(names, byName, declared, callsOf, batchFiles, taken, maxFiles, maxRows)
+	if !anyUnread(cut) {
+		return kept, cut
+	}
+	// The budget ran out. The names with the fewest declarations are read
+	// first then, so a name with many declarations can't leave a cheap one
+	// unread just by sorting before it; the file cap still takes the names
+	// read in name order.
+	order := slices.Clone(names)
+	sort.SliceStable(order, func(i, j int) bool {
+		return len(declared[order[i]].ids) < len(declared[order[j]].ids)
+	})
+	groups := make(map[string]*introducedName, len(names))
+	// A name whose own files beyond taken pass the cap is left alone whatever
+	// the names before it keep, so its reading stops there.
+	tooMany := make(map[string]bool)
+	rows := 0 // call rows read in this order, kept or not
+	for _, name := range order {
+		a := byName[name]
+		targets, ids := declared[name].targets, declared[name].ids
+		group := &introducedName{name: name, targets: make(map[string]*graph.Node)}
+		groups[name] = group
+		if len(ids) > 0 && maxRows > 0 && rows >= maxRows {
+			group.unread = true // the budget ran out before this name
+			continue
+		}
+		files := make(map[string]struct{})
+		fresh := 0 // files beyond taken
+		for start := 0; start < len(ids); start += introducedNameReadChunk {
+			chunk := ids[start:min(start+introducedNameReadChunk, len(ids))]
+			calls := callsOf(chunk)
+			for _, id := range chunk {
+				rows += len(calls[id])
+				for _, e := range calls[id] {
+					if !idx.introducedNameCall(e, targets[id], a.receivers, batchFiles) {
+						continue
+					}
+					group.edges = append(group.edges, e)
+					group.targets[id] = targets[id]
+					if _, seen := files[e.FilePath]; seen {
+						continue
+					}
+					files[e.FilePath] = struct{}{}
+					if _, already := taken[e.FilePath]; !already {
+						fresh++
+					}
+				}
+			}
+			if maxFiles > 0 && fresh > maxFiles {
+				tooMany[name] = true
+				break
+			}
+			// At the row budget, a name with chunks left unread is left alone;
+			// one read to its end is decided as usual.
+			if maxRows > 0 && rows >= maxRows && start+introducedNameReadChunk < len(ids) {
+				group.unread = true
+				break
+			}
+		}
+		group.files = sortedStringKeys(files)
+	}
+	kept, cut = nil, nil
+	used := make(map[string]struct{})
+	for _, name := range names {
+		group := groups[name]
+		if group.unread || tooMany[name] {
+			group.edges = nil
+			cut = append(cut, *group)
+			continue
+		}
+		if len(group.edges) == 0 {
+			continue
+		}
+		fresh := 0 // files beyond taken and the names kept so far
+		for _, f := range group.files {
+			_, already := taken[f]
+			_, kept := used[f]
+			if !already && !kept {
+				fresh++
+			}
+		}
+		if maxFiles > 0 && len(used)+fresh > maxFiles {
+			group.edges = nil
+			cut = append(cut, *group)
+			continue
+		}
+		for _, f := range group.files {
+			if _, already := taken[f]; !already {
+				used[f] = struct{}{}
+			}
+		}
+		sort.Slice(group.edges, func(i, j int) bool { return edgeOrderKey(group.edges[i]) < edgeOrderKey(group.edges[j]) })
+		kept = append(kept, *group)
+	}
+	return kept, cut
+}
+
+// introducedAdded holds the receivers and languages of the methods a save
+// added under one name.
+type introducedAdded struct{ receivers, languages map[string]struct{} }
+
+// introducedDeclared holds a name's declarations whose calls the lookup reads:
+// methods of the name that a call bound to them may now mean the added one
+// instead, by ID and sorted.
+type introducedDeclared struct {
+	targets map[string]*graph.Node
+	ids     []string
+}
+
+// introducedNamesInNameOrder reads the names in name order and applies the
+// cap as it reads: a name is read a chunk of declarations at a time until its
+// files beyond taken and the names kept before it pass maxFiles, and a name
+// with chunks left once maxRows rows are read is left alone unread, as is
+// every name after it. Without the row budget this is the whole lookup.
+func (idx *Indexer) introducedNamesInNameOrder(names []string, byName map[string]*introducedAdded, declared map[string]introducedDeclared, callsOf func([]string) map[string][]*graph.Edge, batchFiles, taken map[string]struct{}, maxFiles, maxRows int) (kept, cut []introducedName) {
+	used := make(map[string]struct{})
+	rows := 0 // call rows read so far, kept or not
+	for _, name := range names {
+		a := byName[name]
+		targets, ids := declared[name].targets, declared[name].ids
 		group := introducedName{name: name, targets: make(map[string]*graph.Node)}
+		if len(ids) > 0 && maxRows > 0 && rows >= maxRows {
+			group.unread = true // the budget ran out before this name
+			cut = append(cut, group)
+			continue
+		}
 		files := make(map[string]struct{})
 		fresh := 0 // files beyond taken and the names kept so far
-		over := false
+		over, unread := false, false
 		for start := 0; start < len(ids) && !over; start += introducedNameReadChunk {
 			chunk := ids[start:min(start+introducedNameReadChunk, len(ids))]
-			calls := graph.InEdgesByNodeIDsOfKinds(idx.graph, chunk, []graph.EdgeKind{graph.EdgeCalls})
+			calls := callsOf(chunk)
 			for _, id := range chunk {
+				rows += len(calls[id])
 				for _, e := range calls[id] {
 					if !idx.introducedNameCall(e, targets[id], a.receivers, batchFiles) {
 						continue
@@ -130,13 +297,17 @@ func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, 
 				}
 			}
 			over = maxFiles > 0 && len(used)+fresh > maxFiles
+			// At the row budget, a name with chunks left unread is left alone;
+			// one read to its end is decided as usual.
+			unread = maxRows > 0 && rows >= maxRows && start+introducedNameReadChunk < len(ids)
+			over = over || unread
 		}
-		if len(group.edges) == 0 {
+		if len(group.edges) == 0 && !over {
 			continue
 		}
 		group.files = sortedStringKeys(files)
 		if over {
-			group.edges = nil
+			group.edges, group.unread = nil, unread
 			cut = append(cut, group)
 			continue
 		}
@@ -149,6 +320,30 @@ func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, 
 		kept = append(kept, group)
 	}
 	return kept, cut
+}
+
+// anyUnread reports whether the row budget left one of the names unread.
+func anyUnread(cut []introducedName) bool {
+	for _, g := range cut {
+		if g.unread {
+			return true
+		}
+	}
+	return false
+}
+
+// introducedNameRowsPerFile sets the lookup's row budget from its file cap:
+// the call rows read, kept or filtered out, may come to this many per file of
+// the cap.
+const introducedNameRowsPerFile = 20
+
+// introducedNameRowBudget is how many call rows the lookup reads, across all
+// the names, before it leaves the rest alone. maxFiles <= 0 reads everything.
+func introducedNameRowBudget(maxFiles int) int {
+	if maxFiles <= 0 {
+		return 0
+	}
+	return maxFiles * introducedNameRowsPerFile
 }
 
 // introducedNameReadChunk is how many declarations of a name one in-edge read
@@ -393,7 +588,10 @@ func parkIntroducedReference(e *graph.Edge, target *graph.Node) (graph.EdgeReind
 
 // reportIntroducedNamesCut reports the files of the names left alone the way
 // the affected-by bound reports its cut. A name left alone holds only the files
-// read before the lookup stopped, so Considered is a lower bound.
+// read before the lookup stopped, so Considered is a lower bound. A name the
+// row budget left with calls unread may name no file at all (its calls read so
+// far were all typed or confirmed); it counts as one dropped file without a
+// name, so the cut still marks the derived fan-out incomplete.
 func (idx *Indexer) reportIntroducedNamesCut(kept, cut []introducedName, taken map[string]struct{}, maxFiles int) {
 	considered := make(map[string]struct{})
 	keptFiles := make(map[string]struct{})
@@ -406,7 +604,9 @@ func (idx *Indexer) reportIntroducedNamesCut(kept, cut []introducedName, taken m
 		}
 	}
 	dropped := make(map[string]struct{})
+	unnamed := 0
 	for _, group := range cut {
+		named := false
 		for _, f := range group.files {
 			if _, already := taken[f]; already {
 				continue
@@ -414,11 +614,15 @@ func (idx *Indexer) reportIntroducedNamesCut(kept, cut []introducedName, taken m
 			considered[f] = struct{}{}
 			if _, ok := keptFiles[f]; !ok {
 				dropped[f] = struct{}{}
+				named = true
 			}
+		}
+		if group.unread && !named {
+			unnamed++
 		}
 	}
 	idx.reportAffectedByTruncation("introduced_names", affectedByTruncation{
-		Truncated: true, Cap: maxFiles, Considered: len(considered), Dropped: sortedStringKeys(dropped),
+		Truncated: true, Cap: maxFiles, Considered: len(considered), Dropped: sortedStringKeys(dropped), Unnamed: unnamed,
 	})
 }
 

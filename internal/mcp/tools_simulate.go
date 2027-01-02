@@ -156,6 +156,9 @@ func (s *Server) handlePreviewEdit(ctx context.Context, req mcp.CallToolRequest)
 	label := s.labelRelations(ctx, gaps, step.impactSeeds, step.graphPaths)
 	label.apply(result)
 	res := mcp.NewToolResultText(jsonOK(result))
+	if freshness.requireFresh && label.state != "" {
+		res = s.labelConsumerFreshness(label, waited, res)
+	}
 	if freshness.requireFresh && label.state == "" && step.issues == 0 {
 		res = s.proveConsumerFreshness(ctx, req, freshness, step.impactSeeds, step.graphPaths, waited, res)
 	}

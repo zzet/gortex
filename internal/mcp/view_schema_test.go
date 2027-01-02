@@ -328,6 +328,86 @@ func TestFacadeCapabilitySchemasPublishRequestFreshnessControls(t *testing.T) {
 	require.Greater(t, checked, 100, "the exhaustive freshness schema contract must cover the public catalog")
 }
 
+// change.impact, change.verify and change.guards publish no options
+// container of their own, yet dispatch accepts a freshness-only options
+// envelope on them. Both capability details must therefore publish that
+// closed envelope — and only for those three operations.
+func TestChangeCapabilitySchemasPublishFreshnessOnlyOptions(t *testing.T) {
+	if !acceptsFreshnessOnlyOptions(facadeOperationSpec{Facade: "change", Operation: "impact"}) ||
+		!acceptsFreshnessOnlyOptions(facadeOperationSpec{Facade: "change", Operation: "verify"}) ||
+		!acceptsFreshnessOnlyOptions(facadeOperationSpec{Facade: "change", Operation: "guards"}) {
+		t.Fatal("impact, verify and guards must accept freshness-only options")
+	}
+	for _, operation := range []string{"detect", "tests", "contract", "api_impact"} {
+		require.False(t, acceptsFreshnessOnlyOptions(facadeOperationSpec{Facade: "change", Operation: operation}),
+			"%s must not grow a freshness-only options container", operation)
+	}
+
+	srv, _ := setupTestServer(t)
+	deadline := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	knobs := map[string]any{
+		requireExactArgName:   true,
+		requireFreshArgName:   true,
+		freshnessScopeArgName: "relations",
+		waitDeadlineArgName:   deadline,
+	}
+	for _, operation := range []string{"impact", "verify", "guards"} {
+		spec, ok := srv.capabilityOperation("change", operation)
+		require.True(t, ok, "change.%s is not registered", operation)
+		if _, available := srv.facades.legacy(spec.Legacy); !available {
+			t.Skipf("change.%s legacy tool unavailable", operation)
+		}
+		for _, detail := range []string{"schema", capabilityFullSchema} {
+			t.Run(operation+"/"+detail, func(t *testing.T) {
+				capability := srv.facadeCapability(spec, detail)
+				schema := facadeSchemaMapForTest(t, capability["input_schema"])
+				properties, _ := schema["properties"].(map[string]any)
+				options, ok := properties["options"].(map[string]any)
+				require.True(t, ok, "capability schema omitted the freshness-only options container")
+				require.Equal(t, false, options["additionalProperties"], "options must stay closed")
+				optionsProperties, _ := options["properties"].(map[string]any)
+				require.NotNil(t, optionsProperties, "options properties missing")
+				for name := range requestFreshnessArgKeys {
+					property, ok := optionsProperties[name].(map[string]any)
+					require.True(t, ok, "options missing freshness %q", name)
+					require.NotContains(t, property, "description", "options.%s must stay bare", name)
+				}
+				request := facadeSchemaMapForTest(t, capability["request_shape"])
+				container, _ := request["options"].(map[string]any)
+				if container == nil {
+					container = map[string]any{}
+				}
+				for field, value := range knobs {
+					container[field] = value
+				}
+				request["options"] = container
+				require.NoError(t, validateFacadeSchema(schema, request, "$"),
+					"schema must accept the freshness-only options envelope dispatch accepts")
+				container["not_a_freshness_control"] = true
+				require.Error(t, validateFacadeSchema(schema, request, "$"),
+					"options must not open to arbitrary keys")
+			})
+		}
+	}
+}
+
+// The full view schema names strict-pair support from the actual per-spec
+// allowlist instead of a generic symbol-relations claim repeated everywhere.
+func TestViewSelectorFullSchemaNamesStrictSupportPerOperation(t *testing.T) {
+	render := func(spec facadeOperationSpec) string {
+		raw, err := json.Marshal(viewSelectorSchemaFor(spec, true))
+		require.NoError(t, err)
+		return string(raw)
+	}
+	supported := render(facadeOperationSpec{Facade: "relations", Operation: "callers", Legacy: "get_callers"})
+	require.Contains(t, supported, "relations.callers")
+	require.Contains(t, supported, "can pair require_fresh with require_exact")
+	unsupported := render(facadeOperationSpec{Facade: "read", Operation: "file", Legacy: "read_file"})
+	require.Contains(t, unsupported, "not supported for this operation")
+	require.NotContains(t, unsupported, "relations.callers")
+	require.NotContains(t, unsupported, "symbol relation")
+}
+
 func TestRequestFreshnessSchemaPropertiesMatchDispatchAllowlist(t *testing.T) {
 	for _, withDescriptions := range []bool{true, false} {
 		properties := requestFreshnessSchemaProperties(withDescriptions)

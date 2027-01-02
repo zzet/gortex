@@ -61,6 +61,73 @@ func TestStructuralReplaceGateIsPerFile(t *testing.T) {
 	require.Nil(t, idle)
 }
 
+func TestBaseReplaceScopeExcludesOnlyProvenDisjointWindows(t *testing.T) {
+	owner := &Indexer{repoPrefix: "repo"}
+	sibling := &Indexer{repoPrefix: "repo-two"}
+	third := &Indexer{repoPrefix: "third"}
+	mi := &MultiIndexer{indexers: map[string]*Indexer{"repo": owner, "repo-two": sibling, "third": third}}
+	scope := mi.BaseReplaceScope("repo", []*Indexer{owner, sibling, third})
+	for _, tc := range []struct {
+		name  string
+		paths []string
+		block bool
+	}{
+		{"sibling only", []string{"repo-two/f.go"}, false},
+		{"other endpoint", []string{"repo-two/f.go", "third/g.go"}, false},
+		{"base endpoint", []string{"repo-two/f.go", "repo/g.go"}, true},
+		{"no owner", []string{"repo-two/f.go", "g.go"}, true},
+		{"unknown prefix", []string{"unknown/g.go"}, true},
+		{"global", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start, _ := scope.StructuralState(sibling)
+			end := sibling.structuralReplace.begin(tc.paths...)
+			_, wake := scope.StructuralState(sibling)
+			require.Equal(t, tc.block, wake != nil, "open window")
+			end()
+			require.Equal(t, tc.block, scope.StructuralTouchedSince(sibling, start), "completed window")
+		})
+	}
+
+	start, _ := scope.StructuralState(sibling)
+	for range replaceEventRing {
+		sibling.structuralReplace.begin("repo-two/f.go")()
+	}
+	require.True(t, scope.StructuralTouchedSince(sibling, start), "lost history cannot prove disjointness")
+
+	replacement := &Indexer{repoPrefix: "repo-two"}
+	mi.indexers["repo-two"] = replacement
+	replacement.structuralReplace.begin("repo-two/h.go")()
+	require.False(t, scope.InstalledIndexerTouched())
+	replacement.structuralReplace.begin("repo-two/h.go", "repo/g.go")()
+	require.True(t, scope.InstalledIndexerTouched(), "the new indexer already touched a base endpoint")
+}
+
+func TestBaseReindexEpochIncludesUnknownAndGlobalRebuilds(t *testing.T) {
+	mi := &MultiIndexer{}
+	scope := mi.BaseReplaceScope("repo", []*Indexer{{repoPrefix: "repo"}, {repoPrefix: "sibling"}})
+	start, _ := mi.BaseReindexState(scope)
+	end := mi.repositoryReindex.begin("sibling")
+	_, busy := mi.BaseReindexState(scope)
+	require.False(t, busy)
+	_, active := mi.RepositoryReindexState()
+	require.Equal(t, []string{"sibling"}, active, "unscoped readers still see the rebuild")
+	end()
+	after, _ := mi.BaseReindexState(scope)
+	require.Equal(t, start, after, "a completed sibling rebuild cannot void the read")
+
+	for _, prefix := range []string{"", "unknown", "repo"} {
+		before, _ := mi.BaseReindexState(scope)
+		end := mi.repositoryReindex.begin(prefix)
+		_, busy := mi.BaseReindexState(scope)
+		require.True(t, busy, "open rebuild of %q", prefix)
+		end()
+		after, busy := mi.BaseReindexState(scope)
+		require.False(t, busy)
+		require.NotEqual(t, before, after, "completed rebuild of %q", prefix)
+	}
+}
+
 func TestOutgoingEndpointFilesNameCallees(t *testing.T) {
 	out := map[string][]*graph.Edge{
 		"caller.go::Remote": {

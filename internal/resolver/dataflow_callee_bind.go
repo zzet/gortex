@@ -235,10 +235,10 @@ func bindDataflowCalleeEdge(e *graph.Edge, idx *calleeIndex) string {
 		// Method-call callee: reuse the target the call resolver bound for a
 		// calls/references edge at the same call site.
 		method := name[2:]
-		if method == "" || strings.ContainsAny(method, ".*:#") {
+		if method == "" || strings.ContainsAny(method, ".*:#") || e.Meta[graph.MetaArgSharedLine] == true {
 			return ""
 		}
-		chosen = uniqueSiteCallee(idx.bySite[siteKey(e.FilePath, e.Line)], "."+method, "::"+method)
+		chosen = idx.methodAtSite(e, method)
 	case name == "" || strings.ContainsAny(name, ".*:#"):
 		// Qualified (a::b), extern, or per-binding (#...) shape — owned by
 		// other passes.
@@ -263,6 +263,33 @@ func bindDataflowCalleeEdge(e *graph.Edge, idx *calleeIndex) string {
 	oldTo := e.To
 	e.To = chosen
 	return oldTo
+}
+
+// methodAtSite returns the method that the calls at the site of e lead to.
+func (idx *calleeIndex) methodAtSite(e *graph.Edge, method string) string {
+	return uniqueSiteCallee(idx.bySite[siteKey(e.FilePath, e.Line)], "."+method, "::"+method)
+}
+
+// rebindSharedLineArgument sends an argument of a line with several calls back
+// to the method it was passed to, if a call there still reaches it. Like
+// bindDataflowCalleeEdge it returns the old target, or "".
+func rebindSharedLineArgument(e *graph.Edge, was string, idx *calleeIndex) string {
+	method, ok := strings.CutPrefix(graph.UnresolvedName(e.To), "*.")
+	if !ok || was == "" || e.Meta[graph.MetaArgSharedLine] != true {
+		return ""
+	}
+	callee := idx.methodAtSite(e, method)
+	if function, _, _ := strings.Cut(was, "#"); callee == "" || callee != function {
+		return ""
+	}
+	open := e.To
+	e.To = callee
+	return open
+}
+
+// isMethodArgument reports an open argument of a method call.
+func isMethodArgument(e *graph.Edge) bool {
+	return e.Kind == graph.EdgeArgOf && strings.HasPrefix(graph.UnresolvedName(e.To), "*.")
 }
 
 // dataflowCalleeTargetShape is the edge-only admission predicate shared by

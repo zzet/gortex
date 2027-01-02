@@ -33,7 +33,10 @@ const dedicatedBasePublicationsSchemaSQL = `CREATE TABLE IF NOT EXISTS dedicated
 	layer_id TEXT NOT NULL DEFAULT '',
 	lower_view_fingerprint TEXT NOT NULL DEFAULT '',
 	expected_active_generation_id INTEGER NOT NULL DEFAULT 0,
-	error TEXT NOT NULL DEFAULT ''
+	error TEXT NOT NULL DEFAULT '',
+	release_epoch INTEGER NOT NULL DEFAULT 0,
+	released_head_tree TEXT NOT NULL DEFAULT '',
+	released_head_epoch INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID`
 
 // DedicatedBaseIdentity is the semantic identity of a complete committed view.
@@ -152,6 +155,11 @@ type DedicatedBasePublication struct {
 	Desire              DedicatedBaseDesire
 	Claim               DedicatedBaseBuildClaim
 	AttemptState, Error string
+	// A release preserves the adopted head fence without pinning its payload.
+	// Keep it across failed attempts until the next successful adoption.
+	ReleaseEpoch      int64
+	ReleasedHeadTree  string
+	ReleasedHeadEpoch int64
 }
 
 const maxDedicatedBaseAncestry = 64
@@ -163,7 +171,7 @@ const dedicatedBasePublicationColumns = `graph_id, owner_checkout_id, owner_inca
 	authority_epoch, authority_token, desired_epoch, tree_oid, config_hash,
 	extractor_versions, resolver_version, dependency_revision, attempt_token, attempt_state,
 	generation_id, base_generation_id, layer_id, lower_view_fingerprint,
-	expected_active_generation_id, error`
+	expected_active_generation_id, error, release_epoch, released_head_tree, released_head_epoch`
 
 type dedicatedBaseQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -177,7 +185,8 @@ func dedicatedBasePublicationRow(ctx context.Context, q dedicatedBaseQuerier, gr
 		&a.GraphID, &a.Owner.CheckoutID, &a.Owner.Incarnation, &a.GenerationFloor, &a.RepoPrefix, &a.FamilyID, &a.Epoch, &a.Token,
 		&p.Desire.Epoch, &i.TreeOID, &i.ConfigHash, &i.ExtractorVersions, &i.ResolverVersion, &i.DependencyRevision,
 		&p.Claim.AttemptToken, &p.AttemptState, &p.Claim.GenerationID, &p.Claim.BaseGenerationID,
-		&p.Claim.LayerID, &p.Claim.LowerViewFingerprint, &p.Claim.ExpectedActiveGenerationID, &p.Error)
+		&p.Claim.LayerID, &p.Claim.LowerViewFingerprint, &p.Claim.ExpectedActiveGenerationID, &p.Error,
+		&p.ReleaseEpoch, &p.ReleasedHeadTree, &p.ReleasedHeadEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DedicatedBasePublication{}, false, nil
 	}
@@ -361,10 +370,7 @@ func validateDedicatedBaseChainTx(ctx context.Context, tx *sql.Tx, desire Dedica
 		if err != nil {
 			return ViewGeneration{}, err
 		}
-		servableState := g.State == ViewGenerationReady || g.State == ViewGenerationSuperseded || (depth == 0 && allowBuildingCandidate && g.State == ViewGenerationBuilding)
-		if g.OwnerKind != "dedicated_graph" || g.GenerationKind != "dedicated" || g.GraphID != desire.Authority.GraphID ||
-			g.CheckoutID != desire.Authority.Owner.CheckoutID || !servableState || g.TreeOID == "" ||
-			g.ConfigHash != desire.Identity.ConfigHash || g.ExtractorVersions != desire.Identity.ExtractorVersions || g.ResolverVersion != desire.Identity.ResolverVersion || g.BaseGenerationID < 0 {
+		if !desire.matchesBaseLayer(&g, depth == 0 && allowBuildingCandidate) {
 			return ViewGeneration{}, fmt.Errorf("%w: generation %d has incompatible ownership, policy or state", ErrDedicatedBaseCandidate, id)
 		}
 		// The output candidate must always match current dependency inputs, and
@@ -523,9 +529,17 @@ func (c *Catalog) ClaimDedicatedBaseBuild(ctx context.Context, req ClaimDedicate
 		out = DedicatedBaseBuildClaim{Desire: req.Desire, AttemptToken: req.AttemptToken, ExpectedActiveGenerationID: active}
 		// Metadata-only bounded lookup; no payload scan. Close rows before ancestry
 		// queries so the same transaction never depends on concurrent row cursors.
-		rows, err := tx.QueryContext(ctx, `SELECT generation_id FROM view_generations WHERE generation_id>? AND owner_kind='dedicated_graph'
+		const candidates = `SELECT generation_id FROM view_generations WHERE generation_id>? AND owner_kind='dedicated_graph'
 			AND generation_kind='dedicated' AND graph_id=? AND checkout_id=? AND tree_oid=? AND config_hash=?
-			AND extractor_versions=? AND resolver_version=? AND dependency_revision=? AND state IN ('ready','superseded') ORDER BY generation_id DESC LIMIT ?`,
+			AND extractor_versions=? AND resolver_version=? AND dependency_revision=? AND state IN ('ready','superseded')`
+		const newest = ` ORDER BY generation_id DESC LIMIT ?`
+		query := candidates + newest
+		if active == 0 && req.BaseGenerationID == 0 && req.LayerID == "" && req.LowerViewFingerprint == "" {
+			// A released delta can still be readable, but the initial publisher
+			// has no lower view. Never bind a claim it cannot finish.
+			query = candidates + ` AND base_generation_id IS NULL AND layer_id IS NULL AND lower_view_fingerprint=''` + newest
+		}
+		rows, err := tx.QueryContext(ctx, query,
 			req.Desire.Authority.GenerationFloor, req.Desire.Authority.GraphID, req.Desire.Authority.Owner.CheckoutID, req.Desire.Identity.TreeOID,
 			req.Desire.Identity.ConfigHash, req.Desire.Identity.ExtractorVersions, req.Desire.Identity.ResolverVersion, req.Desire.Identity.DependencyRevision, maxDedicatedBaseReuseCandidates)
 		if err != nil {
@@ -654,7 +668,8 @@ func (c *Catalog) AdoptDedicatedBaseGeneration(ctx context.Context, req AdoptDed
 		if err := execGuardedTx(ctx, tx, "dedicated base active pointer", `UPDATE dedicated_graphs SET active_generation_id=? WHERE graph_id=? AND COALESCE(active_generation_id,0)=?`, claim.GenerationID, claim.Desire.Authority.GraphID, claim.ExpectedActiveGenerationID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE dedicated_base_publications SET attempt_state='adopted',error='' WHERE graph_id=?`, claim.Desire.Authority.GraphID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE dedicated_base_publications SET attempt_state='adopted',error='',
+			release_epoch=0,released_head_tree='',released_head_epoch=0 WHERE graph_id=?`, claim.Desire.Authority.GraphID); err != nil {
 			return err
 		}
 		adopted, err := dedicatedBaseGenerationTx(ctx, tx, claim.GenerationID)
@@ -851,18 +866,21 @@ func dedicatedBaseAncestorTx(ctx context.Context, tx *sql.Tx, head, candidate in
 // A head that does not match the active generation's tree was not published by
 // the standing adoption, and the fence has nothing to hold: 0 means "an
 // ordinary observation put this head here", which any later observation may
-// move. An owner with no dedicated graph, or a graph with no active generation,
-// is the same answer for the same reason.
+// move. When the last consumer left, the release transaction saved this same
+// clock and tree on the publication. A never-published graph has neither.
 func adoptedHeadEpochTx(ctx context.Context, tx *sql.Tx, checkoutID, storedHeadTree string) (int64, error) {
 	if storedHeadTree == "" {
 		return 0, nil
 	}
 	var epoch int64
 	err := tx.QueryRowContext(ctx, `
-SELECT g.created_at
+SELECT CASE WHEN d.active_generation_id IS NULL THEN p.released_head_epoch ELSE g.created_at END
   FROM dedicated_graphs d
-  JOIN view_generations g ON g.generation_id = d.active_generation_id
- WHERE d.owner_checkout_id = ? AND g.tree_oid = ?`, checkoutID, storedHeadTree).Scan(&epoch)
+  LEFT JOIN view_generations g ON g.generation_id = d.active_generation_id
+  LEFT JOIN dedicated_base_publications p ON d.active_generation_id IS NULL AND p.graph_id = d.graph_id
+       AND p.owner_checkout_id = d.owner_checkout_id AND p.release_epoch > 0
+       AND p.owner_incarnation = (SELECT incarnation FROM checkouts WHERE checkout_id = d.owner_checkout_id)
+ WHERE d.owner_checkout_id = ? AND COALESCE(g.tree_oid, p.released_head_tree) = ?`, checkoutID, storedHeadTree).Scan(&epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}

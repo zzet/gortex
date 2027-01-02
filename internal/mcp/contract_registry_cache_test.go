@@ -86,7 +86,7 @@ func TestOptionalContractImpactReusesUnchangedRegistryAcrossRequests(t *testing.
 	require.Zero(t, fake.waits.Load())
 }
 
-func TestOptionalContractImpactReloadsAfterCoreSourceMutation(t *testing.T) {
+func TestOptionalContractImpactRechecksOwnersAfterCoreSourceMutation(t *testing.T) {
 	f := newContractConsumerFixture(t)
 	f.publish(t, nil, "", "/current")
 	installForbiddenContractRuntime(t, f.srv)
@@ -103,7 +103,8 @@ func TestOptionalContractImpactReloadsAfterCoreSourceMutation(t *testing.T) {
 	second := runOptionalContractImpact(t, f, false, changed...)
 	require.NoError(t, second.validErr)
 	require.Equal(t, first, second)
-	require.Equal(t, int64(4), loads.Load(), "a core write invalidates every repository's registry")
+	require.Equal(t, runOptionalContractImpact(t, f, true, changed...), second)
+	require.Equal(t, int64(2), loads.Load(), "unrelated edits should recheck source ownership without rebuilding the registries")
 
 	// Removing an owner's current declaration leaves the attachment and its
 	// inputs unchanged, but the checked projection now refuses. A reused
@@ -114,9 +115,25 @@ func TestOptionalContractImpactReloadsAfterCoreSourceMutation(t *testing.T) {
 	require.Nil(t, removed.records)
 	require.ErrorIs(t, removed.readErr, graph.ErrContractProjectionIncomplete)
 	require.ErrorIs(t, removed.validErr, graph.ErrContractProjectionIncomplete)
-	require.Equal(t, int64(6), loads.Load())
 	uncached := runOptionalContractImpact(t, f, true, changed...)
 	require.Equal(t, uncached, removed)
+}
+
+func TestOptionalContractImpactRechecksOwnerKind(t *testing.T) {
+	f := newContractConsumerFixture(t)
+	f.publish(t, nil, "", "/current")
+	installForbiddenContractRuntime(t, f.srv)
+	const response = "repo/types.go::Response"
+	before := runOptionalContractImpact(t, f, false, response)
+	require.NoError(t, before.validErr)
+	require.NotNil(t, before.impact)
+	// The ID and repository still match but a core contract row cannot own
+	// an attachment's route in place of its original declaration.
+	require.NoError(t, f.store.AddBatchChecked([]*graph.Node{{ID: "repo/handler.go::Handle", Name: "Handle", Kind: graph.KindContractBridge, FilePath: "repo/handler.go", RepoPrefix: "repo"}}, nil))
+	after := runOptionalContractImpact(t, f, false, response)
+	require.Nil(t, after.impact)
+	require.ErrorIs(t, after.validErr, graph.ErrContractProjectionIncomplete)
+	require.Equal(t, runOptionalContractImpact(t, f, true, response), after)
 }
 
 func TestOptionalContractImpactReloadsForNewAttachment(t *testing.T) {
@@ -156,26 +173,26 @@ func TestContractRegistryCacheBoundsSlotsMostRecentlyUsedFirst(t *testing.T) {
 	registries := make([]*contracts.Registry, contractRegistryCacheSlots+1)
 	for i := range registries {
 		registries[i] = contracts.NewRegistry()
-		cache.store(key(i), identity, registries[i])
+		cache.store(contractRegistryCacheEntry{key: key(i), identity: identity, registry: registries[i]})
 		if i == contractRegistryCacheSlots-1 {
 			// Reading the oldest slot keeps it past the next store.
-			got, hit := cache.lookup(key(0), identity)
+			got, hit := cache.lookup(key(0))
 			require.True(t, hit)
-			require.Same(t, registries[0], got)
+			require.Same(t, registries[0], got.registry)
 		}
 	}
 	require.Len(t, cache.entries, contractRegistryCacheSlots)
-	_, hit := cache.lookup(key(1), identity)
+	_, hit := cache.lookup(key(1))
 	require.False(t, hit, "the least recently used slot is dropped")
-	got, hit := cache.lookup(key(0), identity)
+	got, hit := cache.lookup(key(0))
 	require.True(t, hit)
-	require.Same(t, registries[0], got)
+	require.Same(t, registries[0], got.registry)
 
 	// A namespace keeps only its latest load.
 	replacement := contracts.NewRegistry()
-	cache.store(key(0), identity, replacement)
+	cache.store(contractRegistryCacheEntry{key: key(0), identity: identity, registry: replacement})
 	require.Len(t, cache.entries, contractRegistryCacheSlots)
-	got, hit = cache.lookup(key(0), identity)
+	got, hit = cache.lookup(key(0))
 	require.True(t, hit)
-	require.Same(t, replacement, got)
+	require.Same(t, replacement, got.registry)
 }

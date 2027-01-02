@@ -15,6 +15,8 @@ type Registry struct {
 	// convention — Dockerfile.perf, Dockerfile.ci, Makefile.am — that the
 	// exact-basename map cannot express.
 	stemMap map[string]string
+
+	builtinsOnly bool
 }
 
 // NewRegistry creates an empty registry.
@@ -25,6 +27,19 @@ func NewRegistry() *Registry {
 		nameMap:    make(map[string]string),
 		stemMap:    make(map[string]string),
 	}
+}
+
+// RegisterBuiltins records the built-in set only when installed into an
+// empty registry. Earlier registrations can leave extension mappings behind.
+func (r *Registry) RegisterBuiltins(install func(*Registry)) {
+	empty := len(r.extractors) == 0
+	install(r)
+	r.builtinsOnly = empty
+}
+
+// OnlyBuiltinRegistrations reports whether the built-in set is still intact.
+func (r *Registry) OnlyBuiltinRegistrations() bool {
+	return r != nil && r.builtinsOnly
 }
 
 // Register adds an extractor and maps its extensions. Each entry in
@@ -39,6 +54,8 @@ func NewRegistry() *Registry {
 //     registered extension (Dockerfile.perf, but not Dockerfile.md).
 //     The stem may be a dotfile name (".env.*" matches .env.example).
 func (r *Registry) Register(e Extractor) {
+	// Even a same-name replacement can install a different extraction policy.
+	r.builtinsOnly = false
 	lang := e.Language()
 	r.extractors[lang] = e
 	for _, s := range e.Extensions() {

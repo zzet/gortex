@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -342,9 +343,10 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 		match := matchPythonModuleNode(candidates, func(fp string) bool {
 			return fp == stem+".py" || fp == stem+"/__init__.py"
 		}, callerRepo)
+		var via []string
 		if match == nil {
 			if inits := r.pythonInitsAtStem(stem); len(inits) != 0 {
-				match = r.pythonReexportedNode(e, inits, symbol, callerRepo)
+				match, via = r.pythonReexportedNode(e, inits, symbol, callerRepo)
 			} else if e.Meta["py_import_attr"] == true && r.cachedGetNode(stem+".py") == nil {
 				// With no submodule or package, `from . import Config`
 				// can name a class declared in the parent __init__.py.
@@ -357,7 +359,7 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 		if match == nil {
 			stats.Unresolved++
 		} else {
-			r.bindPythonModuleExtern(e, match, callerRepo, stats)
+			r.bindPythonReexport(e, match, via, callerRepo, stats)
 			// The import names the module, so the link is no guess.
 			stampLocalFunctionPick(e, 1)
 		}
@@ -398,8 +400,8 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 	}
 	for _, rd := range readings {
 		inits := r.pythonPackageInits(rd.module, callerRepo)
-		if match := r.pythonReexportedNode(e, inits, rd.name, callerRepo); match != nil {
-			r.bindPythonModuleExtern(e, match, callerRepo, stats)
+		if match, via := r.pythonReexportedNode(e, inits, rd.name, callerRepo); match != nil {
+			r.bindPythonReexport(e, match, via, callerRepo, stats)
 			return true
 		}
 	}
@@ -414,6 +416,24 @@ func (r *Resolver) bindPythonModuleExtern(e *graph.Edge, match *graph.Node, call
 	stats.Resolved++
 }
 
+// bindPythonReexport binds e to a definition reached through re-exports and
+// stamps it with the __init__ files the lookup read (via) and its unresolved
+// target, so a save that changes those re-exports can park it again (#3062).
+func (r *Resolver) bindPythonReexport(e *graph.Edge, match *graph.Node, via []string, callerRepo string, stats *ResolveStats) {
+	stub := e.To
+	r.bindPythonModuleExtern(e, match, callerRepo, stats)
+	if len(via) == 0 {
+		return
+	}
+	if e.Meta == nil {
+		e.Meta = make(map[string]any, 2)
+	}
+	e.Meta[graph.PyReexportViaMeta] = strings.Join(via, "\n")
+	if graph.IsUnresolvedTarget(stub) {
+		e.Meta[graph.PyReexportStubMeta] = stub
+	}
+}
+
 // pythonReexportMaxDepth bounds how many packages a re-export is followed
 // through (`pkg/__init__.py` → `pkg/sub/__init__.py` → definition is two).
 const pythonReexportMaxDepth = 8
@@ -423,10 +443,24 @@ const pythonReexportMaxDepth = 8
 // module-level function or class they bind, through further packages up to
 // pythonReexportMaxDepth. It binds only on one definition: packages that
 // match the module but disagree, or a source module with several candidates,
-// give nil, as does a name no package re-exports.
-func (r *Resolver) pythonReexportedNode(e *graph.Edge, inits []*graph.Node, name, callerRepo string) *graph.Node {
+// give nil, as does a name no package re-exports. With a definition it also
+// returns, sorted, the IDs of every __init__ node it read on the way: a change
+// to any of them can change the answer.
+func (r *Resolver) pythonReexportedNode(e *graph.Edge, inits []*graph.Node, name, callerRepo string) (*graph.Node, []string) {
 	seen := map[string]bool{}
+	read := map[string]struct{}{}
+	found := func(match *graph.Node) (*graph.Node, []string) {
+		via := make([]string, 0, len(read))
+		for id := range read {
+			via = append(via, id)
+		}
+		sort.Strings(via)
+		return match, via
+	}
 	for depth := 0; depth < pythonReexportMaxDepth && len(inits) > 0; depth++ {
+		for _, init := range inits {
+			read[init.ID] = struct{}{}
+		}
 		source, orig := "", ""
 		var from *graph.Node
 		for _, init := range inits {
@@ -434,7 +468,7 @@ func (r *Resolver) pythonReexportedNode(e *graph.Edge, inits []*graph.Node, name
 			if _, star := reexports[graph.PyReexportStar]; star && len(inits) > 1 {
 				// A star import may bind the name too, so a package that
 				// doesn't record it may still have it: the match isn't unique.
-				return nil
+				return nil, nil
 			}
 			v, _ := reexports[name].(string)
 			src, o, ok := strings.Cut(v, "#")
@@ -442,22 +476,22 @@ func (r *Resolver) pythonReexportedNode(e *graph.Edge, inits []*graph.Node, name
 				continue
 			}
 			if source != "" && (src != source || o != orig) {
-				return nil // packages matching the module disagree
+				return nil, nil // packages matching the module disagree
 			}
 			source, orig, from = src, o, init
 		}
 		if from == nil {
-			return nil
+			return nil, nil
 		}
 		key := from.ID + "#" + name
 		if seen[key] {
-			return nil
+			return nil, nil
 		}
 		seen[key] = true
 
 		candidates, err := r.cachedFindExternNodesByName(orig, e)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		if stem, ok := strings.CutPrefix(source, graph.PyRelativeReexportSource); ok {
 			if from.RepoPrefix != "" {
@@ -466,20 +500,20 @@ func (r *Resolver) pythonReexportedNode(e *graph.Edge, inits []*graph.Node, name
 			if match := matchPythonModuleNode(candidates, func(fp string) bool {
 				return fp == stem+".py" || fp == stem+"/__init__.py"
 			}, callerRepo); match != nil {
-				return match
+				return found(match)
 			}
 			inits = r.pythonInitsAtStem(stem)
 		} else {
 			if match := matchPythonModuleNode(candidates, func(fp string) bool {
 				return pythonModuleFileMatches(fp, source)
 			}, callerRepo); match != nil {
-				return match
+				return found(match)
 			}
 			inits = r.pythonPackageInits(source, from.RepoPrefix)
 		}
 		name = orig
 	}
-	return nil
+	return nil, nil
 }
 
 // pythonPackageInits returns the __init__.py file nodes of the dotted

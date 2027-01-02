@@ -1067,14 +1067,18 @@ func (mi *MultiIndexer) resolveReplacedReferences(ctx context.Context, repo stri
 		}
 		return nil
 	}
-	for edge, err := range unresolvedEdgesWithMeta(ctx, mi.graph, graph.ReplacedTargetMeta) {
+	for edges, err := range unresolvedEdgesWithMeta(ctx, mi.graph, graph.ReplacedTargetMeta) {
 		if err != nil {
 			return changed, err
 		}
-		if target, _ := graph.ReplacedTarget(edge); graph.RepoPrefixOfID(target) != repo {
-			continue
+		for _, edge := range edges {
+			if target, _ := graph.ReplacedTarget(edge); graph.RepoPrefixOfID(target) == repo {
+				page = append(page, edge)
+			}
 		}
-		if page = append(page, edge); len(page) == 2048 {
+		// Only between the reads: a flush can move the source of an edge that was
+		// read with this page.
+		if len(page) >= 2048 {
 			if err := flush(); err != nil {
 				return changed, err
 			}
@@ -1097,21 +1101,23 @@ func (idx *Indexer) rebindAfterFailedReplacement(cause error) error {
 }
 
 // unresolvedEdgesWithMeta streams the unresolved edges whose metadata holds
-// key. An error ends the stream.
-func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq2[*graph.Edge, error] {
-	return func(yield func(*graph.Edge, error) bool) {
+// key, those of one read together. An error ends the stream.
+func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq2[[]*graph.Edge, error] {
+	return func(yield func([]*graph.Edge, error) bool) {
 		has := func(e *graph.Edge) bool { return e != nil && e.Meta != nil && e.Meta[key] != nil }
 		pager, ok := store.(graph.UnresolvedEdgePager)
 		if !ok {
+			var edges []*graph.Edge
 			for e := range store.EdgesWithUnresolvedTarget() {
 				if err := ctx.Err(); err != nil {
 					yield(nil, err)
 					return
 				}
-				if has(e) && !yield(e, nil) {
-					return
+				if has(e) {
+					edges = append(edges, e)
 				}
 			}
+			yield(edges, nil)
 			return
 		}
 		scan, err := pager.BeginUnresolvedEdgeScan(ctx)
@@ -1127,10 +1133,9 @@ func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string)
 				yield(nil, err)
 				return
 			}
-			for _, e := range page.Edges {
-				if has(e) && !yield(e, nil) {
-					return
-				}
+			edges := slices.DeleteFunc(page.Edges, func(e *graph.Edge) bool { return !has(e) })
+			if !yield(edges, nil) {
+				return
 			}
 			if page.Exhausted || page.NextID <= afterID {
 				return

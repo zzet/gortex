@@ -106,14 +106,14 @@ func refViewGenerationParams(ids []int64, tail ...any) (string, []any, error) {
 	return strings.TrimSuffix(strings.Repeat("?,", len(ids)), ","), append(args, tail...), nil
 }
 
-// ListRefViewPointersByGenerations returns the active ref-view pointer for each
-// positive generationID in one bounded readPool() query (at most
-// maxViewGenerationListing IDs). If multiple views ever name one generation,
-// the most recently selected view (tie-broken by smallest RefViewID) wins.
+// ListRefViewPointersByGenerations returns every active selector on a page of
+// at most maxViewGenerationListing generation IDs. The active-generation index
+// supplies the same descending order as ListRefViewRetentionPage, so callers
+// can group selectors without a map or an allocation per generation.
 func (c *Catalog) ListRefViewPointersByGenerations(
 	ctx context.Context,
 	generationIDs []int64,
-) (map[int64]RefViewPointer, error) {
+) ([]RefViewPointer, error) {
 	if len(generationIDs) == 0 {
 		return nil, nil
 	}
@@ -124,24 +124,104 @@ func (c *Catalog) ListRefViewPointersByGenerations(
 	rows, err := c.store.readPool().QueryContext(ctx, `
 SELECT ref_view_id, active_generation_id, route_epoch, last_selected
   FROM ref_views
- WHERE active_generation_id IN (`+placeholders+`)`, args...)
+ WHERE active_generation_id IN (`+placeholders+`)
+ ORDER BY active_generation_id DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[int64]RefViewPointer, len(generationIDs))
+	var out []RefViewPointer
+	var ptr RefViewPointer
 	for rows.Next() {
-		var ptr RefViewPointer
 		if err := rows.Scan(&ptr.RefViewID, &ptr.GenerationID, &ptr.RouteEpoch, &ptr.LastSelected); err != nil {
 			return nil, err
 		}
-		if prev, ok := out[ptr.GenerationID]; !ok ||
-			ptr.LastSelected > prev.LastSelected ||
-			(ptr.LastSelected == prev.LastSelected && ptr.RefViewID < prev.RefViewID) {
-			out[ptr.GenerationID] = ptr
+		if out == nil {
+			out = make([]RefViewPointer, 0, len(generationIDs))
 		}
+		out = append(out, ptr)
 	}
 	return out, rows.Err()
+}
+
+const noLiveRefViewBuildSQL = `NOT EXISTS (
+     SELECT 1 FROM ref_view_builds
+      WHERE ref_view_id = ref_views.ref_view_id
+        AND state = 'building'
+        AND last_progress >= ?
+   )`
+
+// UnbuiltRefView is an inactive selector snapshot, not a payload candidate.
+type UnbuiltRefView struct {
+	RefViewID    string
+	routeEpoch   int64
+	lastSelected int64
+	lastResolved int64
+}
+
+// ListInactiveUnbuiltRefViews pages selectors that generation inventory cannot
+// see. Failed resolutions refresh last_resolved but not last_selected.
+func (c *Catalog) ListInactiveUnbuiltRefViews(
+	ctx context.Context, after string, inactiveBefore, activeBuildSince int64, limit int,
+) ([]UnbuiltRefView, error) {
+	if activeBuildSince <= 0 || limit < 0 {
+		return nil, ErrCatalogInvalidValue
+	}
+	if limit == 0 || limit > maxViewGenerationListing {
+		limit = maxViewGenerationListing
+	}
+	rows, err := c.store.readPool().QueryContext(ctx, `
+SELECT ref_view_id, route_epoch, last_selected, last_resolved
+  FROM ref_views
+ WHERE ref_view_id > ? AND active_generation_id IS NULL
+   AND last_selected < ? AND last_resolved < ?
+   AND `+noLiveRefViewBuildSQL+`
+ ORDER BY ref_view_id LIMIT ?`, after, inactiveBefore, inactiveBefore, activeBuildSince, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UnbuiltRefView
+	for rows.Next() {
+		var view UnbuiltRefView
+		if err := rows.Scan(&view.RefViewID, &view.routeEpoch, &view.lastSelected, &view.lastResolved); err != nil {
+			return nil, err
+		}
+		out = append(out, view)
+	}
+	return out, rows.Err()
+}
+
+// ExpireUnbuiltRefView forgets only the observed selector. Legacy pending
+// rows have no clock: give them one full window from first observation.
+func (c *Catalog) ExpireUnbuiltRefView(ctx context.Context, view UnbuiltRefView, now, activeBuildSince int64) (bool, error) {
+	if now <= 0 || activeBuildSince <= 0 {
+		return false, ErrCatalogInvalidValue
+	}
+	const guard = `
+ WHERE ref_view_id = ? AND active_generation_id IS NULL
+   AND route_epoch = ? AND last_selected = ? AND last_resolved = ?
+   AND ` + noLiveRefViewBuildSQL
+	if view.lastSelected == 0 && view.lastResolved == 0 {
+		_, err := c.exec(ctx, `UPDATE ref_views SET last_selected = ?`+guard,
+			now, view.RefViewID, view.routeEpoch, 0, 0, activeBuildSince)
+		return false, err
+	}
+	result, err := c.exec(ctx, `DELETE FROM ref_views`+guard,
+		view.RefViewID, view.routeEpoch, view.lastSelected, view.lastResolved, activeBuildSince)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+// RenewUnresolvedRefView keeps an unresolved selector registered while a
+// retry samples its base and resolves the name. Never rewrite a newer desire.
+func (c *Catalog) RenewUnresolvedRefView(ctx context.Context, id string, selected int64) error {
+	return c.execGuarded(ctx, "ref view "+id, `
+UPDATE ref_views SET last_selected = MAX(last_selected, ?)
+ WHERE ref_view_id = ? AND active_generation_id IS NULL AND desired_build_fingerprint = ''`, selected, id)
 }
 
 // RefViewGenerationDisposition describes the payload independently of whether
@@ -238,6 +318,9 @@ func (c *Catalog) UnheldRefViewGenerations(
 func (c *Catalog) supersedeUnreferencedRefViewGenerationTx(
 	ctx context.Context, tx *sql.Tx, generationID, activeBuildSince int64,
 ) (bool, error) {
+	if c.store.refFlights.hold(generationID) {
+		return false, nil
+	}
 	result, err := tx.StmtContext(ctx, c.store.stmtSupersedeRefView).ExecContext(ctx,
 		string(ViewGenerationSuperseded), generationID, refViewGenerationOwnerKind, string(ViewGenerationReady),
 		generationID, generationID, generationID, generationID, generationID, generationID, generationID,
@@ -340,18 +423,16 @@ func (c *Catalog) ReleaseRefViewGeneration(
 	var outcome ReleaseRefViewGenerationOutcome
 	var transitioned bool
 	err := c.withTx(ctx, func(tx *sql.Tx) error {
+		if c.store.refFlights.selecting(req.RefViewID) {
+			return nil
+		}
 		result, err := tx.ExecContext(ctx, `
 DELETE FROM ref_views
  WHERE ref_view_id = ?
    AND active_generation_id = ?
    AND route_epoch = ?
    AND last_selected = ?
-   AND NOT EXISTS (
-     SELECT 1 FROM ref_view_builds
-      WHERE ref_view_id = ref_views.ref_view_id
-        AND state = 'building'
-        AND last_progress >= ?
-   )`,
+   AND `+noLiveRefViewBuildSQL,
 			req.RefViewID, req.GenerationID, req.ExpectedRouteEpoch, req.ExpectedLastSelected,
 			req.ActiveBuildSince,
 		)

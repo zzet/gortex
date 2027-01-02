@@ -80,6 +80,7 @@ type freshReadGuard struct {
 	files map[*indexer.Indexer]uint64
 	repos map[repositoryReindexer]uint64
 	paths []string
+	base  *indexer.BaseReplaceScope
 }
 
 // freshReadDependencyFiles is the graph files a relation answer about ids
@@ -88,6 +89,9 @@ type freshReadGuard struct {
 // already evicted is not among them; the check after the read catches it once
 // its rows are back.
 func (s *Server) freshReadDependencyFiles(ctx context.Context, ids, files []string) []string {
+	if len(ids) == 0 && len(files) == 0 {
+		return nil
+	}
 	seen := make(map[string]struct{}, len(ids)+len(files))
 	var out []string
 	add := func(path string) {
@@ -138,11 +142,12 @@ func repoCoversAny(repo string, paths []string) bool {
 }
 
 // awaitQuietReplace returns what the read observed once no window over paths
-// (every file when paths is empty) and no whole-repository re-index of their
+// (every file in baseRepo for a dedicated BASE read; every file when both
+// are empty) and no whole-repository re-index of their
 // repositories is in flight, waiting until deadline. Windows over other files
 // do not delay it. A nil guard with a refusal means the wait expired; with
 // neither, nothing is guarded (no indexer).
-func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time, paths []string) (*freshReadGuard, *mcp.CallToolResult, error) {
+func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time, paths []string, baseRepo string) (*freshReadGuard, *mcp.CallToolResult, error) {
 	indexers, repoReindexers := s.reindexSources()
 	if len(indexers) == 0 && len(repoReindexers) == 0 {
 		return nil, nil, nil
@@ -157,14 +162,23 @@ func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time, path
 			ticker.Stop()
 		}
 	}()
+	guard := &freshReadGuard{
+		files: make(map[*indexer.Indexer]uint64, len(indexers)),
+		repos: make(map[repositoryReindexer]uint64, len(repoReindexers)),
+		paths: paths,
+	}
+	if baseRepo != "" {
+		guard.base = s.multiIndexer.BaseReplaceScope(baseRepo, indexers)
+	}
 	for {
-		guard := &freshReadGuard{
-			files: make(map[*indexer.Indexer]uint64, len(indexers)),
-			repos: make(map[repositoryReindexer]uint64, len(repoReindexers)),
-			paths: paths,
-		}
 		repoBusy := false
 		for _, r := range repoReindexers {
+			if guard.base != nil {
+				seq, busy := r.BaseReindexState(guard.base)
+				guard.repos[r] = seq
+				repoBusy = repoBusy || busy
+				continue
+			}
 			seq, inFlight := r.RepositoryReindexState()
 			guard.repos[r] = seq
 			for _, repo := range inFlight {
@@ -175,7 +189,9 @@ func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time, path
 		for _, idx := range indexers {
 			var seq uint64
 			var wake <-chan struct{}
-			if len(paths) == 0 {
+			if guard.base != nil {
+				seq, wake = guard.base.StructuralState(idx)
+			} else if len(paths) == 0 {
 				seq, wake = idx.StructuralReplaceState()
 			} else {
 				var open bool
@@ -223,6 +239,19 @@ func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time, path
 // paths (the files the answer depends on after the read), began or ended
 // since the guard was taken, or a whole-repository re-index of them did.
 func (g *freshReadGuard) overlapped(paths []string) bool {
+	if g.base != nil {
+		for idx, seq := range g.files {
+			if g.base.StructuralTouchedSince(idx, seq) {
+				return true
+			}
+		}
+		for r, seq := range g.repos {
+			if now, _ := r.BaseReindexState(g.base); now != seq {
+				return true
+			}
+		}
+		return g.base.InstalledIndexerTouched()
+	}
 	all := append(append([]string(nil), g.paths...), paths...)
 	for idx, seq := range g.files {
 		if len(g.paths) == 0 {

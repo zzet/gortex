@@ -27,17 +27,102 @@ func isLuaRequireEdge(e *graph.Edge) bool {
 // `<leaf>.luau` file in the repo, refusing on ambiguity. Luau require-by-string
 // paths (`./X`, `../X`, `@self/X`) bind relative to the requiring file.
 func (r *Resolver) resolveLuaRequire(e *graph.Edge, repo, spec string) string {
-	files := luaRepoFiles{byBase: r.luaByBase, repo: repo}
+	return r.luaFiles(repo).required(e, spec)
+}
+
+func (f luaRepoFiles) required(e *graph.Edge, spec string) string {
+	if _, isRoblox := e.Meta["roblox_path"]; isRoblox {
+		return resolveLuaRobloxRequire(f, spec)
+	}
+	if isLuauPathRequire(spec) {
+		return resolveLuauPathRequire(f, strings.TrimPrefix(e.FilePath, f.prefix), spec)
+	}
+	return resolveLuaModuleRequire(f, spec)
+}
+
+// resolveLuaModuleCall decides a call whose receiver is a required module
+// (`local x = require("m")`, then `x.name(…)`) and reports whether it did. The
+// call goes to the function that the module's file declares. If the repository
+// has no file that the module could be, the function is a library's: the call goes to
+// the one that the repository puts into that library, if any, or stays open. If it
+// has several files, or an alias hides which, the name decides. A file
+// that doesn't declare the name often passes on the function of another file, so
+// the rules for names go on from there.
+func (r *Resolver) resolveLuaModuleCall(e *graph.Edge, name string, stats *ResolveStats) bool {
+	spec, _ := e.Meta[graph.LuaModuleMeta].(string)
+	if spec == "" || e.Kind != graph.EdgeCalls {
+		return false
+	}
+	r.ensurePendingDirIndex()
+	repo := r.callerRepoPrefix(e)
+	file := r.resolveLuaRequire(e, repo, spec)
+	if file == "" {
+		if r.luaFiles(repo).mayHave(e, spec) {
+			return false
+		}
+		if target := r.luaLibraryMember(e, repo, spec, name); target != "" {
+			e.To, e.Origin, e.Confidence = target, graph.OriginASTInferred, 0.8
+			stats.Resolved++
+			return true
+		}
+		stats.Unresolved++
+		return true
+	}
+	target := ""
+	for _, c := range r.cachedFindNodesByNameInRepoForEdge(name, repo, e) {
+		if c.FilePath != file || c.Kind != graph.KindMethod && c.Kind != graph.KindFunction || c.ID == target {
+			continue
+		}
+		if target != "" {
+			return false // two tables of the file have the name
+		}
+		target = c.ID
+	}
+	if target == "" {
+		return false
+	}
+	e.To, e.Origin, e.Confidence = target, graph.OriginASTResolved, 0.95
+	stats.Resolved++
+	return true
+}
+
+// luaLibraryMember returns the one function of the repository that is put into the
+// library as name, as in `local lfs = require("lfs")` and `lfs.chdir = function(d) …`.
+// A require of the library elsewhere returns the same table.
+func (r *Resolver) luaLibraryMember(e *graph.Edge, repo, spec, name string) string {
+	if _, isRoblox := e.Meta["roblox_path"]; isRoblox || isLuauPathRequire(spec) {
+		return ""
+	}
+	member := ""
+	for _, c := range r.cachedFindNodesByNameInRepoForEdge(name, repo, e) {
+		if into, _ := c.Meta[graph.LuaModuleMeta].(string); into != spec || c.ID == member {
+			continue
+		}
+		if member != "" {
+			return ""
+		}
+		member = c.ID
+	}
+	return member
+}
+
+// luaModuleMayBeOwn reports whether the module that a Lua call's receiver requires
+// (see resolveLuaModuleCall) is, or could be, a file of the caller's repository.
+func (cr *CrossRepoResolver) luaModuleMayBeOwn(e *graph.Edge, spec string) bool {
+	files := newLuaRepoFiles(cr.luaByBase, cr.callerRepoPrefix(e))
+	return files.required(e, spec) != "" || files.mayHave(e, spec)
+}
+
+func (r *Resolver) luaFiles(repo string) luaRepoFiles {
+	return newLuaRepoFiles(r.luaByBase, repo)
+}
+
+func newLuaRepoFiles(byBase map[string][]graph.FileNodeIdentity, repo string) luaRepoFiles {
+	files := luaRepoFiles{byBase: byBase, repo: repo}
 	if repo != "" {
 		files.prefix = repo + "/"
 	}
-	if _, isRoblox := e.Meta["roblox_path"]; isRoblox {
-		return resolveLuaRobloxRequire(files, spec)
-	}
-	if isLuauPathRequire(spec) {
-		return resolveLuauPathRequire(files, strings.TrimPrefix(e.From, files.prefix), spec)
-	}
-	return resolveLuaModuleRequire(files, spec)
+	return files
 }
 
 // luaRepoFiles looks up the Lua files of one repository by their path in it.
@@ -53,6 +138,36 @@ func (f luaRepoFiles) at(p string) string {
 		}
 	}
 	return ""
+}
+
+// mayHave reports whether the repository has a file that the module could be,
+// for a module that resolveLuaRequire bound to none: several files match, or the
+// path starts at an alias or an instance that only a config file places.
+func (f luaRepoFiles) mayHave(e *graph.Edge, spec string) bool {
+	anywhere, modPath := true, strings.Trim(strings.ReplaceAll(spec, ".", "/"), "/")
+	if _, isRoblox := e.Meta["roblox_path"]; isRoblox {
+		modPath = spec
+	} else if isLuauPathRequire(spec) {
+		var ok bool
+		if modPath, ok = luauRequireModulePath(strings.TrimPrefix(e.FilePath, f.prefix), spec); ok {
+			anywhere = false
+		} else if !strings.HasPrefix(spec, "@") {
+			return false // outside the repository
+		} else {
+			_, modPath, _ = strings.Cut(spec, "/")
+		}
+	}
+	for _, p := range luaFileCandidates(modPath) {
+		if f.at(p) != "" {
+			return true
+		}
+		for _, file := range f.byBase[path.Base(p)] {
+			if anywhere && file.RepoPrefix == f.repo && strings.HasSuffix(file.FilePath, "/"+p) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // uniqueSuffix returns the one file whose path ends with `/`+p, or "". A pass can

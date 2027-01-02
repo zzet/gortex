@@ -329,12 +329,20 @@ func (b *reparsePendingEnrichmentBatch) recordCatchupErr(err error) {
 }
 
 type reparsePendingEnrichmentBatch struct {
-	manifests map[string]*manifestSave
+	// readsNoFiles marks an explicit eviction (evictFileIncrementalRaw),
+	// which reads no file again: the Python re-export park, whose files only
+	// a pass reads again, is left out of it (python_reexport_dependents.go).
+	readsNoFiles bool
+	manifests    map[string]*manifestSave
 	// overtaken and bodyOvertaken serve a point attempt whose file changed
 	// again before its version check (incrementalPathMode.overtaken).
 	overtaken     func() bool
 	bodyOvertaken bool
-	bodyRead      fileReadVersion // of the last single-file apply
+	bodyRead      fileReadVersion // of the last single-file apply of bodyPath
+	// bodyPath is the file the point attempt saved (catchupLanding.path,
+	// cleaned). Another file the batch reads, such as the importer of an
+	// added file or the reader of a changed re-export, is not its body.
+	bodyPath string
 	// csharpDependentsResolved is set once reresolveCSharpGlobalUsingDependents
 	// ran a pass over the changed files too, before their catch-up.
 	csharpDependentsResolved bool
@@ -343,6 +351,7 @@ type reparsePendingEnrichmentBatch struct {
 
 	pointPublicationTarget    string
 	pointPublicationCommitted bool
+	reconcilePublication      *reconcilePublication
 
 	pointPreparation   *watcherPointPreparation
 	publication        *PublicationStamps // optional local canonical attempt; never a live record
@@ -397,9 +406,20 @@ type reparsePendingEnrichmentBatch struct {
 	// deletedNames are the stub keys of what each deleted file declared
 	// (withDeletedNames).
 	deletedNames map[string]resolver.DeclarationSurface
+	// pythonReexportAdded holds the names a reference can spell for what
+	// this mutation's __init__.py files re-export or define anew
+	// (wakePythonReexportDependents), and those of the references it parks
+	// for a changed or deleted re-export (parkPythonReexportDependents): an
+	// open reference to one is no carry-over, so the deferred catch-up does
+	// not skip it.
+	pythonReexportAdded map[string]struct{}
 	// First structural observation is independent of declaration eligibility:
 	// a C# visibility change or an empty pending set must still mark the file.
 	deferredResolverFiles map[string]struct{}
+	// deferredCarryOverFiles are the recorded files staged only as unchanged
+	// readers of a changed re-export (pythonReexportUnchangedReaders), for the
+	// catch-up's SetCarryOverFiles.
+	deferredCarryOverFiles map[string]struct{}
 	// deferredPriorBindings are the forward leg's carried bindings
 	// (edit_delta_prior_bindings.go); dropped when the batch deletes files.
 	deferredPriorBindings map[string]resolver.PriorBinding

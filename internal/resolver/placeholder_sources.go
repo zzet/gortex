@@ -23,8 +23,12 @@ type placeholderSourceIndex struct {
 	// (applyDeferredForScopeApplied). retargeted maps the census identity of a
 	// placeholder-sourced dataflow edge the pass itself re-targeted to its
 	// current identity, so the deferred move finds it.
-	deferred       []graph.PlaceholderRepoint
-	retargeted     map[graph.EdgeIdentity]graph.EdgeIdentity
+	deferred   []graph.PlaceholderRepoint
+	retargeted map[graph.EdgeIdentity]graph.EdgeIdentity
+	// passRepos are the repositories whose references this pass bound. A scoped
+	// pass also binds the references other repositories have into its scope, and
+	// no later pass would make the moves that belong to those.
+	passRepos      map[string]struct{}
 	needsDedup     bool
 	guardPruned    bool // fail-safe: false means pruneSitesMulti must run against pendingGuardReverts
 	hasUniformRepo bool
@@ -116,10 +120,8 @@ func DedupPlaceholderRepoints(repoints []graph.PlaceholderRepoint) []graph.Place
 func repointsFromReindexes(reindexes []graph.EdgeReindex, repoForEdge func(*graph.Edge) string) []graph.PlaceholderRepoint {
 	var out []graph.PlaceholderRepoint
 	for _, ri := range reindexes {
-		if ri.Edge == nil || ri.OldTo == "" {
-			continue
-		}
-		if !graph.IsUnresolvedTarget(ri.OldTo) || graph.IsUnresolvedTarget(ri.Edge.To) || ri.Edge.To == "" {
+		newFrom := graph.RepointedSource(ri)
+		if newFrom == "" {
 			continue
 		}
 		repo := ""
@@ -130,7 +132,7 @@ func repointsFromReindexes(reindexes []graph.EdgeReindex, repoForEdge func(*grap
 			OldFrom:    ri.OldTo,
 			FilePath:   ri.Edge.FilePath,
 			Line:       ri.Edge.Line,
-			NewFrom:    ri.Edge.To,
+			NewFrom:    newFrom,
 			RepoPrefix: repo,
 		})
 		if prefix := graph.RepoPrefixOfID(ri.Edge.From); prefix != "" && strings.HasPrefix(ri.OldTo, graph.UnresolvedMarker) {
@@ -138,12 +140,18 @@ func repointsFromReindexes(reindexes []graph.EdgeReindex, repoForEdge func(*grap
 				OldFrom:    prefix + "/" + ri.OldTo,
 				FilePath:   ri.Edge.FilePath,
 				Line:       ri.Edge.Line,
-				NewFrom:    ri.Edge.To,
+				NewFrom:    newFrom,
 				RepoPrefix: repo,
 			})
 		}
 	}
 	return out
+}
+
+// waitingSource reports whether a dataflow edge from this source waits for the
+// reference at its site.
+func waitingSource(from string) bool {
+	return strings.Contains(from, graph.UnresolvedMarker) || strings.HasPrefix(from, "dep::")
 }
 
 func (idx *placeholderSourceIndex) ensure(g graph.Store) {
@@ -152,7 +160,7 @@ func (idx *placeholderSourceIndex) ensure(g graph.Store) {
 	}
 	idx.built = true
 	for e := range graph.EdgesLightSeq(g, graph.EdgeArgOf, graph.EdgeValueFlow) {
-		if e == nil || !strings.Contains(e.From, graph.UnresolvedMarker) {
+		if e == nil || !waitingSource(e.From) {
 			continue
 		}
 		if idx.bySite == nil {
@@ -403,12 +411,69 @@ func (idx *placeholderSourceIndex) deferRepoints(g graph.Store, reindexes []grap
 		return
 	}
 	idx.ensure(g)
+	idx.noteRetargeted(reindexes)
+	if len(idx.bySite) == 0 {
+		return
+	}
 	for _, ri := range reindexes {
 		e := ri.Edge
-		if e == nil || !graph.PlaceholderSourceKind(e.Kind) || !strings.Contains(e.From, graph.UnresolvedMarker) {
+		newFrom := graph.RepointedSource(ri)
+		if newFrom == "" {
 			continue
 		}
-		// A census edge the pass re-targeted: remember where it went.
+		bareSite := placeholderSourceSite{from: ri.OldTo, filePath: e.FilePath, line: e.Line}
+		bareHit := len(idx.bySite[bareSite]) != 0
+		var prefixedOld string
+		prefixedHit := false
+		if prefix := graph.RepoPrefixOfID(e.From); prefix != "" && strings.HasPrefix(ri.OldTo, graph.UnresolvedMarker) {
+			prefixedOld = prefix + "/" + ri.OldTo
+			prefixedHit = len(idx.bySite[placeholderSourceSite{from: prefixedOld, filePath: e.FilePath, line: e.Line}]) != 0
+		}
+		if !bareHit && !prefixedHit {
+			continue
+		}
+		repo := ""
+		if repoForEdge != nil {
+			repo = repoForEdge(e)
+		}
+		if bareHit {
+			idx.deferred = append(idx.deferred, graph.PlaceholderRepoint{
+				OldFrom:    ri.OldTo,
+				FilePath:   e.FilePath,
+				Line:       e.Line,
+				NewFrom:    newFrom,
+				RepoPrefix: repo,
+			})
+		}
+		if prefixedHit {
+			idx.deferred = append(idx.deferred, graph.PlaceholderRepoint{
+				OldFrom:    prefixedOld,
+				FilePath:   e.FilePath,
+				Line:       e.Line,
+				NewFrom:    newFrom,
+				RepoPrefix: repo,
+			})
+		}
+		if _, seen := idx.passRepos[repo]; !seen {
+			if idx.passRepos == nil {
+				idx.passRepos = make(map[string]struct{})
+			}
+			idx.passRepos[repo] = struct{}{}
+		}
+		idx.guardPruned = false
+		idx.hasUniformRepo = false
+		idx.uniformRepo = ""
+	}
+}
+
+// noteRetargeted remembers where the census edges went that the pass itself
+// re-targeted.
+func (idx *placeholderSourceIndex) noteRetargeted(reindexes []graph.EdgeReindex) {
+	for _, ri := range reindexes {
+		e := ri.Edge
+		if e == nil || !graph.PlaceholderSourceKind(e.Kind) || !waitingSource(e.From) {
+			continue
+		}
 		oldKind := ri.OldKind
 		if oldKind == "" {
 			oldKind = e.Kind
@@ -436,54 +501,6 @@ func (idx *placeholderSourceIndex) deferRepoints(g graph.Store, reindexes []grap
 			idx.retargeted = make(map[graph.EdgeIdentity]graph.EdgeIdentity)
 		}
 		idx.retargeted[before] = after
-	}
-	if len(idx.bySite) == 0 {
-		return
-	}
-	for _, ri := range reindexes {
-		e := ri.Edge
-		if e == nil || ri.OldTo == "" {
-			continue
-		}
-		if !graph.IsUnresolvedTarget(ri.OldTo) || graph.IsUnresolvedTarget(e.To) || e.To == "" {
-			continue
-		}
-		bareSite := placeholderSourceSite{from: ri.OldTo, filePath: e.FilePath, line: e.Line}
-		bareHit := len(idx.bySite[bareSite]) != 0
-		var prefixedOld string
-		prefixedHit := false
-		if prefix := graph.RepoPrefixOfID(e.From); prefix != "" && strings.HasPrefix(ri.OldTo, graph.UnresolvedMarker) {
-			prefixedOld = prefix + "/" + ri.OldTo
-			prefixedHit = len(idx.bySite[placeholderSourceSite{from: prefixedOld, filePath: e.FilePath, line: e.Line}]) != 0
-		}
-		if !bareHit && !prefixedHit {
-			continue
-		}
-		repo := ""
-		if repoForEdge != nil {
-			repo = repoForEdge(e)
-		}
-		if bareHit {
-			idx.deferred = append(idx.deferred, graph.PlaceholderRepoint{
-				OldFrom:    ri.OldTo,
-				FilePath:   e.FilePath,
-				Line:       e.Line,
-				NewFrom:    e.To,
-				RepoPrefix: repo,
-			})
-		}
-		if prefixedHit {
-			idx.deferred = append(idx.deferred, graph.PlaceholderRepoint{
-				OldFrom:    prefixedOld,
-				FilePath:   e.FilePath,
-				Line:       e.Line,
-				NewFrom:    e.To,
-				RepoPrefix: repo,
-			})
-		}
-		idx.guardPruned = false
-		idx.hasUniformRepo = false
-		idx.uniformRepo = ""
 	}
 }
 
@@ -682,10 +699,11 @@ func (idx *placeholderSourceIndex) applyDeferredApplied(g graph.Store) (int, boo
 }
 
 // applyDeferredForScopeApplied applies deferred repoints matching allowedRepo
-// (all when nil), preferring direct exact-site probes for small queues when no
-// whole-graph census has been built yet, and clearing them only once the store
-// confirms every write landed. Every exit resets the pass census so a reused
-// resolver never consults a stale or depleted bySite map.
+// or passRepos (all when allowedRepo is nil), preferring direct exact-site
+// probes for small queues when no whole-graph census has been built yet, and
+// clearing them only once the store confirms every write landed. Every exit
+// resets the pass census so a reused resolver never consults a stale or
+// depleted bySite map.
 func (idx *placeholderSourceIndex) applyDeferredForScopeApplied(
 	g graph.Store,
 	allowedRepo func(graph.PlaceholderRepoint) bool,
@@ -697,9 +715,13 @@ func (idx *placeholderSourceIndex) applyDeferredForScopeApplied(
 	matched := idx.deferred
 	var kept []graph.PlaceholderRepoint
 	if allowedRepo != nil {
+		allowed := func(rp graph.PlaceholderRepoint) bool {
+			_, bound := idx.passRepos[rp.RepoPrefix]
+			return bound || allowedRepo(rp)
+		}
 		matchedCount := 0
 		for _, rp := range idx.deferred {
-			if allowedRepo(rp) {
+			if allowed(rp) {
 				matchedCount++
 			}
 		}
@@ -711,7 +733,7 @@ func (idx *placeholderSourceIndex) applyDeferredForScopeApplied(
 			matched = make([]graph.PlaceholderRepoint, 0, matchedCount)
 			kept = make([]graph.PlaceholderRepoint, 0, len(idx.deferred)-matchedCount)
 			for _, rp := range idx.deferred {
-				if allowedRepo(rp) {
+				if allowed(rp) {
 					matched = append(matched, rp)
 				} else {
 					kept = append(kept, rp)
@@ -889,7 +911,11 @@ func reconcilePlaceholderSourcesWithWindow(g graph.Store, idx *placeholderSource
 	if idx != nil {
 		idx.ensure(g)
 		if finder, ok := g.(graph.EdgeIdentityBatchFinder); ok {
-			moved, ok := reconcileIndexedPlaceholderSourcesAppliedWithWindow(g, finder, idx.take(repoints), maxWait)
+			moves := idx.take(repoints)
+			for i := range moves {
+				moves[i].identity = idx.currentIdentity(moves[i].identity)
+			}
+			moved, ok := reconcileIndexedPlaceholderSourcesAppliedWithWindow(g, finder, moves, maxWait)
 			if !ok {
 				idx.beginPass()
 			}

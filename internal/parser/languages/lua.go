@@ -431,6 +431,8 @@ func (e *LuaExtractor) extractCalls(
 	root *sitter.Node, src []byte, filePath string,
 	result *parser.ExtractionResult, funcRanges []funcRange,
 ) {
+	modules := luaReceiverModules(root, src)
+	modules.markMembers(result, filePath)
 	walkNodes(root, func(node *sitter.Node) {
 		if node.Type() != "function_call" {
 			return
@@ -467,10 +469,10 @@ func (e *LuaExtractor) extractCalls(
 			}
 			if idx := strings.LastIndex(text, sep); idx > 0 {
 				methodName := text[idx+len(sep):]
-				result.Edges = append(result.Edges, &graph.Edge{
+				addLuaMethodCall(result, &graph.Edge{
 					From: callerID, To: "unresolved::*." + methodName,
 					Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
-				})
+				}, modules.calls[fn.EndByte()])
 			}
 		}
 	})

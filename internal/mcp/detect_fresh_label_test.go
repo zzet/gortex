@@ -179,3 +179,49 @@ func TestDetectClaimsNoFreshnessWithoutProof(t *testing.T) {
 		requireDetectNotFresh(t, fields)
 	})
 }
+
+// A derived-tier request waits for the derived tier under the same
+// deadline, not relations alone: relations are already published here,
+// derived publishes during the wait, and the proof must be granted
+// rather than withheld by an instant derived check.
+func TestDetectDerivedScopeWaitsForDerivedTier(t *testing.T) {
+	s, watcher, edited, _ := detectLabelFixture(t)
+	state := indexer.MutationTierState{Generation: 1, AckAt: time.Now(), FileGraphAt: time.Now(), RelationsAt: time.Now()}
+	watcher.mu.Lock()
+	watcher.paths = map[string]indexer.MutationTierState{edited: state}
+	watcher.mu.Unlock()
+	onFreshnessWait(s, func() {
+		watcher.mu.Lock()
+		defer watcher.mu.Unlock()
+		state.DerivedAt = time.Now()
+		watcher.paths[edited] = state
+	})
+	_, fields := callDetectLabel(t, s, map[string]any{
+		"require_fresh": true, "freshness_scope": "derived",
+		"wait_deadline": time.Now().Add(20 * time.Second).Format(time.RFC3339Nano),
+	})
+	require.Equal(t, true, fields["fresh"], "%v", fields)
+	require.Equal(t, "fresh", fields["graph_freshness"], "%v", fields)
+	require.Equal(t, "derived", fields["freshness_scope"], "%v", fields)
+	require.GreaterOrEqual(t, fields["waited_ms"], float64(freshnessPollMS), "%v", fields)
+}
+
+// The derived wait is bounded by the same deadline: when derived never
+// publishes the request refuses on the derived tier at the deadline
+// instead of answering with a relations-only proof withheld.
+func TestDetectDerivedScopeRefusesAtDeadline(t *testing.T) {
+	s, watcher, edited, _ := detectLabelFixture(t)
+	state := indexer.MutationTierState{Generation: 1, AckAt: time.Now(), FileGraphAt: time.Now(), RelationsAt: time.Now()}
+	watcher.mu.Lock()
+	watcher.paths = map[string]indexer.MutationTierState{edited: state}
+	watcher.mu.Unlock()
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "detect_changes"
+	req.Params.Arguments = map[string]any{"format": "json", "repo": "repo",
+		"require_fresh": true, "freshness_scope": "derived",
+		"wait_deadline": time.Now().Add(250 * time.Millisecond).Format(time.RFC3339Nano)}
+	res, err := s.wrapToolHandler(s.handleDetectChanges)(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, res.IsError, resultText(res))
+	require.Contains(t, resultText(res), "derived: pending")
+}

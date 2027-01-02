@@ -65,7 +65,7 @@ func (r *Resolver) possibleParent(e *graph.Edge, name, repo string, best *graph.
 	} else {
 		inits = r.pythonInitsAtStem(stem)
 	}
-	parent := r.pythonReexportedNode(e, inits, name, repo)
+	parent, _ := r.pythonReexportedNode(e, inits, name, repo)
 	if parent == nil || parent.Kind != graph.KindType || parent.ID == e.From {
 		return nil
 	}

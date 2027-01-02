@@ -1541,6 +1541,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}
 		usePlan.packages[pkgIndex] = nil
 	}
+	result.LinkedCalls = usePlan.calls
 	usePlan.release()
 
 	// Stitch the externals counters into the standard result. NodesEnriched
@@ -2697,6 +2698,7 @@ func projectGoUsesAndReleaseCompilerStateWithPaths(
 		}
 		sortResolvedGoUses(packageUses)
 		plan.setPackage(pkgIndex, packageUses)
+		plan.addCalls(pkg, fset, paths, funcIndex, objToNode, externals)
 		releaseGoPackageCompilerState(pkg)
 		pkgs[pkgIndex] = nil
 	}

@@ -56,7 +56,7 @@ func resolveRailsRefs(g graph.Store, cands *frameworkPassCandidates) int {
 		stream = frameworkEdgeSeq(cands.calls)
 	}
 	models := railsModelClassSet(g)
-	methodsByClass := railsClassMethodIndex(g)
+	var methodsByClass map[string]map[string]string
 	resolved := 0
 	var reindex []graph.EdgeReindex
 	for e := range stream {
@@ -82,6 +82,11 @@ func resolveRailsRefs(g graph.Store, cands *frameworkPassCandidates) int {
 		}
 		if isModel && !models[classID] {
 			continue // bare PascalCase that isn't an ActiveRecord model
+		}
+		// Most Ruby constants are not Rails targets. Only a qualifying class
+		// needs the graph-wide membership and declaration scans.
+		if methodsByClass == nil {
+			methodsByClass = railsClassMethodIndex(g)
 		}
 		target := classID
 		if m := methodsByClass[classID][method]; m != "" {

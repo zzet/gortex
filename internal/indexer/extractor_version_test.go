@@ -17,6 +17,12 @@ import (
 // only their language, while a missing or behind global epoch restages every
 // real current language. An empty baseline remains fail-inert.
 func TestStaleLangsDetection(t *testing.T) {
+	t.Run("go_bare_parent_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"go": 24})
+		if got, want := ExtractorVersionStaleLangs(old), []string{"go"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous Go hierarchy extraction must restage only Go: got %v, want %v", got, want)
+		}
+	})
 	t.Run("zero_initialized_go_declaration_upgrade", func(t *testing.T) {
 		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"go": 3})); !reflect.DeepEqual(got, []string{"go"}) {
 			t.Fatalf("previous Go extraction must restage only Go: %v", got)
@@ -62,6 +68,13 @@ func TestStaleLangsDetection(t *testing.T) {
 		old := snapshotJSON(t, map[string]int{"rust": 4})
 		if got, want := ExtractorVersionStaleLangs(old), []string{"rust"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("previous standard Arc extraction must restage Rust: got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("rust_parameter_receiver_upgrade", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"rust": 16})
+		if got, want := ExtractorVersionStaleLangs(old), []string{"rust"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("previous Rust parameter extraction must restage Rust: got %v, want %v", got, want)
 		}
 	})
 
@@ -348,10 +361,10 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
 		}
-		if got, want := merkleSaltFor("script.lua"), policySalt+"|lua@2"; got != want {
+		if got, want := merkleSaltFor("script.lua"), policySalt+"|lua@3"; got != want {
 			t.Errorf("Lua extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("script.luau"), policySalt+"|luau@2"; got != want {
+		if got, want := merkleSaltFor("script.luau"), policySalt+"|luau@3"; got != want {
 			t.Errorf("Luau extractor salt = %q, want %q", got, want)
 		}
 		// Stores from before the two had a version of their own.
@@ -361,8 +374,13 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@5"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@4"; got != want {
-			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
+		for _, path := range []string{"model.rb", "task.rake", "project.gemspec"} {
+			if got, want := merkleSaltFor(path), policySalt+"|ruby@5"; got != want {
+				t.Errorf("Ruby extractor salt for %s = %q, want %q", path, got, want)
+			}
+		}
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"ruby": 4})); !reflect.DeepEqual(got, []string{"ruby"}) {
+			t.Errorf("snapshot without literal relative-link evidence = %v, want [ruby]", got)
 		}
 		// Unchanged files also need the import binding on their parent edges.
 		previous := snapshotJSON(t, map[string]int{
