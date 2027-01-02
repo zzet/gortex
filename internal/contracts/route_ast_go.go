@@ -34,6 +34,9 @@ func detectGoRoutesAST(root *sitter.Node, src []byte, filePath, repoPrefix strin
 	var out []goRouteMatch
 	walkGoCallExprs(root, func(call *sitter.Node) {
 		if m, ok := goRouteFromCall(call, src, filePath, repoPrefix, store); ok {
+			if isSyncMapDelete(call.ChildByFieldName("function"), root, src) {
+				return
+			}
 			out = append(out, m)
 		}
 	})
