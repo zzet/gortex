@@ -445,3 +445,68 @@ func TestNewFirstIndexForgetsAnEarlierEnd(t *testing.T) {
 		t.Fatalf("state = %+v, %v, want the running index to count as incomplete", state, err)
 	}
 }
+
+// A store can also be opened with a file: URI. Its marks lie next to the file,
+// and a rebuild removes that file.
+func TestFirstIndexOfAStoreOpenedByURI(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "with space # and 100%")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "a store #1 50%.sqlite")
+	uri := sqliteDSN(path, "mode=rwc")
+	load := func(nodeCount int) *Store {
+		t.Helper()
+		store, err := Open(uri, WithRebuild())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.stopCheckpointLoop()
+		if !store.BeginCoordinatedBulkLoad() {
+			t.Fatal("the coordinated load was refused")
+		}
+		nodes, edges := bulkFixture(nodeCount, 100)
+		store.AddBatch(nodes, edges)
+		requireFirstLoadMark(t, path, true)
+		return store
+	}
+
+	// The files of a process that was killed during the load.
+	store := load(50)
+	killed := map[string][]byte{}
+	for _, suffix := range []string{"", "-wal", firstLoadMarkSuffix} {
+		content, err := os.ReadFile(path + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		killed[suffix] = content
+	}
+	if err := store.EndCoordinatedBulkLoad(); err != nil {
+		t.Fatal(err)
+	}
+	requireFirstLoadMark(t, path, false)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeStoreFiles(uri); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+		t.Fatalf("files left after the removal: %v, %v", left, err)
+	}
+
+	for suffix, content := range killed {
+		if err := os.WriteFile(path+suffix, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	simulateReboot(t)
+	if _, err := Open(uri); !errors.Is(err, ErrFirstLoadLost) {
+		t.Fatalf("open after a restart of the machine = %v, want ErrFirstLoadLost", err)
+	}
+	rebuilt := load(20)
+	if got := rebuilt.NodeCount(); got != 20 {
+		t.Fatalf("nodes after the rebuild = %d, want the 20 of the new index", got)
+	}
+}

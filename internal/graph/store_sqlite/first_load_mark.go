@@ -45,8 +45,15 @@ const (
 	firstLoadUnknownBoot = "unknown"
 )
 
-func firstLoadMarkPath(dbPath string) string { return dbPath + firstLoadMarkSuffix }
-func firstLoadDonePath(dbPath string) string { return dbPath + firstLoadDoneSuffix }
+// The files lie next to the database file, also if the store was opened with a
+// file: URI. Open needs them before there is a connection to ask for the path.
+func firstLoadMarkPath(dbPath string) string {
+	return sqliteWALFallbackPath(dbPath) + firstLoadMarkSuffix
+}
+
+func firstLoadDonePath(dbPath string) string {
+	return sqliteWALFallbackPath(dbPath) + firstLoadDoneSuffix
+}
 
 // markFirstLoad puts the mark on disk. It holds the boot and the schema version,
 // since a damaged store may not be able to tell its own.
@@ -88,7 +95,7 @@ func removeFirstLoadMark(dbPath string) error {
 	if err := removeIfPresent(firstLoadMarkPath(dbPath)); err != nil {
 		return err
 	}
-	if err := syncDir(filepath.Dir(dbPath)); err != nil {
+	if err := syncDir(filepath.Dir(firstLoadMarkPath(dbPath))); err != nil {
 		return err
 	}
 	return removeIfPresent(firstLoadDonePath(dbPath))

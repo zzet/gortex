@@ -1717,12 +1717,14 @@ func (u *schemaUpgrade) transaction(db *sql.DB, run func(*sql.Tx) error) error {
 }
 
 // removeStoreFiles deletes the SQLite database and its companions. A missing
-// file is not an error. Never called for ":memory:".
+// file is not an error. Never called for ":memory:". A file: URI stands for the
+// file it names.
 //
 // The suffix list covers the files the DSN's journal_mode(WAL) produces (-wal,
 // -shm) plus the rollback -journal a non-WAL fallback would use; keep it in
 // sync if the journal_mode in Open's DSN ever changes.
 func removeStoreFiles(path string) error {
+	path = sqliteWALFallbackPath(path)
 	// The close-checkpoint progress and rate sidecars (close_progress.go)
 	// describe the store being removed and go with it. The mark of a first index
 	// goes last and its end first: until everything is gone, the store then
