@@ -240,9 +240,11 @@ type workflowJobs struct {
 		Group string `yaml:"group"`
 	} `yaml:"concurrency"`
 	Jobs map[string]struct {
-		Name  string    `yaml:"name"`
-		If    string    `yaml:"if"`
-		Needs yaml.Node `yaml:"needs"`
+		Name  string            `yaml:"name"`
+		Uses  string            `yaml:"uses"`
+		With  map[string]string `yaml:"with"`
+		If    string            `yaml:"if"`
+		Needs yaml.Node         `yaml:"needs"`
 		Steps []struct {
 			If   string            `yaml:"if"`
 			Uses string            `yaml:"uses"`
@@ -342,10 +344,81 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 	if gate.If != "${{ !cancelled() }}" || len(gate.Steps) < 2 || gate.Steps[0].If != "${{ !("+ciLabelGate+") }}" {
 		t.Fatalf("gate job must run and announce skipped label runs: %+v", gate)
 	}
-	for i, step := range gate.Steps[1:] {
-		if step.If != ciLabelGate {
-			t.Errorf("gate step %d runs for unrelated labels: if=%q", i+1, step.If)
+	if len(gate.Steps) < 3 || gate.Steps[1].If != "("+ciLabelGate+") && needs.security-preflight.result != 'success'" {
+		t.Fatal("the aggregate must refuse failed security before running candidate code")
+	}
+	for i, step := range gate.Steps[2:] {
+		if step.If != "("+ciLabelGate+") && needs.security-preflight.result == 'success'" {
+			t.Errorf("gate step %d must follow security and skip unrelated labels: if=%q", i+2, step.If)
 		}
+	}
+}
+
+func TestTestWorkflowsRequireSecurityPreflight(t *testing.T) {
+	executors := map[string][]string{
+		"ci.yml":             {"plan", "parser-stress"},
+		"skill-drift.yml":    {"skill-drift"},
+		"init-smoke.yml":     {"dry-run"},
+		"install-script.yml": {"posix-syntax", "powershell-syntax"},
+		"homebrew-cask.yml":  {"validate"},
+		"perf-gate.yml":      {"readiness", "smoke", "nightly-reference", "nightly-mac"},
+		"perf-main.yml":      {"main-linux-arm64"},
+		"edit-loop-gate.yml": {"smoke", "nightly"},
+		"bench-arm.yml":      {"bench-arm64", "bench-amd64", "performance", "acceptance-helpers", "acceptance-native", "acceptance-native-windows"},
+	}
+	for name, jobs := range executors {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var workflow workflowJobs
+			if err := yaml.Unmarshal(data, &workflow); err != nil {
+				t.Fatal(err)
+			}
+			if got := workflow.Jobs["security-preflight"].Uses; got != "./.github/workflows/test-security-preflight.yml" {
+				t.Errorf("preflight workflow = %q", got)
+			}
+			for _, key := range jobs {
+				if got := workflow.Jobs[key].Needs.Value; got != "security-preflight" {
+					t.Errorf("%s needs %q, want security-preflight", key, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRevisionComparisonRequiresSecurityOnBothInputs(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "prefix-bench-arm.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow workflowJobs
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	var goVersion string
+	for _, step := range workflow.Jobs["compare"].Steps {
+		if strings.HasPrefix(step.Uses, "actions/setup-go@") {
+			goVersion = step.With["go-version"]
+		}
+	}
+	if goVersion == "" {
+		t.Fatal("comparison must pin its Go version")
+	}
+	for _, side := range []string{"before", "after"} {
+		job := workflow.Jobs["security-"+side]
+		if job.Uses != "./.github/workflows/test-security-preflight.yml" || job.With["revision"] != "${{ inputs."+side+"_sha }}" {
+			t.Errorf("the %s revision must go through security", side)
+		}
+		if job.With["go_version"] != goVersion {
+			t.Errorf("the %s revision must use Go %s for security and comparison", side, goVersion)
+		}
+	}
+	var needs []string
+	requirements := workflow.Jobs["compare"].Needs
+	if err := requirements.Decode(&needs); err != nil || !slices.Equal(needs, []string{"security-before", "security-after"}) {
+		t.Fatalf("comparison must wait for both security checks: needs=%v err=%v", needs, err)
 	}
 }
 

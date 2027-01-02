@@ -33,7 +33,11 @@ env:
   CGO_CXXFLAGS: -O2 -g -fno-strict-aliasing
 
 jobs:
+  security-preflight:
+    uses: ./.github/workflows/test-security-preflight.yml
+
   dry-run:
+    needs: security-preflight
     # The image of ci.yml's Linux jobs, so that its build cache fits.
     runs-on: ubuntu-24.04
     steps:

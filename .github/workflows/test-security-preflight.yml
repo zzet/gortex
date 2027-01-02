@@ -1,0 +1,89 @@
+name: Test security preflight
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: Full commit SHA for checks that use an explicit revision
+        type: string
+        required: false
+      go_version:
+        description: Common toolchain for checks that compare historical revisions
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  SECURITY_REVISION: ${{ inputs.revision || github.sha }}
+
+jobs:
+  scan:
+    name: Scan tracked source and dependency locks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require an immutable revision
+        shell: bash
+        run: '[[ "$SECURITY_REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SECURITY_REVISION }}
+          path: candidate
+          persist-credentials: false
+
+      # Download only the fixed scanner. Candidate package scripts and build
+      # tools must not execute until this job passes.
+      - name: Scan the exact workflow revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$SECURITY_REVISION"
+          scanner="$RUNNER_TEMP/trivy"
+          archive="$RUNNER_TEMP/trivy_0.70.0_Linux-64bit.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 \
+            'https://github.com/aquasecurity/trivy/releases/download/v0.70.0/trivy_0.70.0_Linux-64bit.tar.gz' \
+            -o "$archive"
+          printf '%s  %s\n' 8b4376d5d6befe5c24d503f10ff136d9e0c49f9127a4279fd110b727929a5aa9 "$archive" | sha256sum --check -
+          tar -xOzf "$archive" trivy > "$scanner"
+          chmod 0755 "$scanner"
+          printf '{}\n' > "$RUNNER_TEMP/trivy-config.yaml"
+          candidate="$GITHUB_WORKSPACE/candidate"
+          cd "$RUNNER_TEMP"
+          "$scanner" --config "$RUNNER_TEMP/trivy-config.yaml" fs \
+            --offline-scan --cache-dir "$RUNNER_TEMP/trivy-db" \
+            --ignorefile /dev/null --secret-config "$RUNNER_TEMP/trivy-config.yaml" \
+            --scanners vuln,secret --ignore-unfixed --severity HIGH,CRITICAL \
+            --no-progress --exit-code 1 --format json --output "$RUNNER_TEMP/security-preflight.json" \
+            "$candidate"
+
+  go-vulnerabilities:
+    name: Check reachable Go vulnerabilities
+    needs: scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SECURITY_REVISION }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go_version }}
+          go-version-file: ${{ !inputs.go_version && 'candidate/go.mod' || '' }}
+          cache: false
+      - name: Check the exact workflow revision with govulncheck
+        shell: bash
+        env:
+          GOENV: "off"
+          GOFLAGS: -mod=readonly
+          GOTOOLCHAIN: local
+          GOWORK: "off"
+          GOBIN: ${{ runner.temp }}/security-tools
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$SECURITY_REVISION"
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$GOBIN/govulncheck" -C candidate ./...

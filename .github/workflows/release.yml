@@ -178,7 +178,7 @@ jobs:
             -v "$PWD":/go/src/gortex \
             -v "$RUNNER_TEMP/go-build":/go-build \
             -w /go/src/gortex \
-            -e GOCACHE=/go-build \
+            -e GOCACHE=/go-build -e GOTOOLCHAIN=auto \
             -e GOOS=linux -e GOARCH=${{ matrix.goarch }} \
             ghcr.io/goreleaser/goreleaser-cross:v1.27 \
             build --snapshot --clean --single-target
@@ -301,14 +301,14 @@ jobs:
         # homebrew cask is assembled in the "Publish homebrew cask" step below,
         # once every platform's tarball hash exists.
         #
-        # Image tag is pinned to the Go major.minor; bump together with
-        # go.mod and the setup-go step elsewhere in the workflows.
+        # go.mod selects the minimum security-patched Go version. Allow the
+        # cross-build image to fetch it if its bundled Go is older.
         run: |
           docker run --rm --privileged \
             -v "$PWD":/go/src/gortex \
             -v "$RUNNER_TEMP/go-build":/go-build \
             -w /go/src/gortex \
-            -e GOCACHE=/go-build \
+            -e GOCACHE=/go-build -e GOTOOLCHAIN=auto \
             -e GITHUB_TOKEN \
             ghcr.io/goreleaser/goreleaser-cross:v1.27 \
             release --clean

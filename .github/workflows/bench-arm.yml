@@ -18,7 +18,11 @@ permissions:
   contents: read
 
 jobs:
+  security-preflight:
+    uses: ./.github/workflows/test-security-preflight.yml
+
   bench-arm64:
+    needs: security-preflight
     if: inputs.suite == 'benchmarks'
     name: Benchmark (ARM64)
     runs-on: ubuntu-24.04-arm
@@ -60,6 +64,7 @@ jobs:
           echo "Benchmark results uploaded. Compare manually with benchstat."
 
   bench-amd64:
+    needs: security-preflight
     if: inputs.suite == 'benchmarks'
     name: Benchmark (AMD64 baseline)
     runs-on: ubuntu-latest
@@ -94,6 +99,7 @@ jobs:
           retention-days: 90
 
   performance:
+    needs: security-preflight
     if: inputs.suite == 'performance'
     name: Tagged performance measurements
     runs-on: ubuntu-latest
@@ -123,6 +129,7 @@ jobs:
           retention-days: 90
 
   acceptance-helpers:
+    needs: security-preflight
     if: inputs.suite == 'acceptance-helpers'
     name: Acceptance harness self-tests (no native acceptance claim)
     runs-on: ubuntu-latest
@@ -137,6 +144,7 @@ jobs:
         run: go test -tags acceptance -run '^Test(SustainedIO|E2EMatrix|Issue767)' -count=1 -timeout=20m -v ./cmd/gortex
 
   acceptance-native:
+    needs: security-preflight
     if: inputs.suite == 'acceptance-native'
     name: Native acceptance on owned temporary fixtures
     runs-on: ubuntu-latest
@@ -177,6 +185,7 @@ jobs:
           retention-days: 90
 
   acceptance-native-windows:
+    needs: security-preflight
     if: inputs.suite == 'acceptance-native-windows'
     name: Native Windows worktree restart edits (10 repetitions)
     runs-on: windows-latest

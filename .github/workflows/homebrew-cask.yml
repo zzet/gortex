@@ -39,7 +39,11 @@ permissions:
   contents: read
 
 jobs:
+  security-preflight:
+    uses: ./.github/workflows/test-security-preflight.yml
+
   validate:
+    needs: security-preflight
     runs-on: macos-15
     permissions:
       contents: read
