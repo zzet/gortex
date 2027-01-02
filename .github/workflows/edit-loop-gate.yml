@@ -34,7 +34,12 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  security-preflight:
+    uses: ./.github/workflows/test-security-preflight.yml
+    if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.lane == 'smoke' && vars.EDIT_GATE_REFERENCE_SMOKE_ENABLED == 'true') || (vars.EDIT_GATE_REFERENCE_NIGHTLY_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.lane == 'nightly'))))
+
   smoke:
+    needs: security-preflight
     # This does not provision a runner or enable a repository variable. A
     # missing/unreviewed host/config is unavailable, never a hosted substitute.
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.lane == 'smoke' && vars.EDIT_GATE_REFERENCE_SMOKE_ENABLED == 'true'
@@ -93,6 +98,7 @@ jobs:
           if-no-files-found: error
 
   nightly:
+    needs: security-preflight
     if: github.ref == 'refs/heads/main' && vars.EDIT_GATE_REFERENCE_NIGHTLY_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.lane == 'nightly'))
     runs-on: [self-hosted, perf-reference-linux]
     timeout-minutes: 1440

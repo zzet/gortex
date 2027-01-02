@@ -29,7 +29,11 @@ permissions:
   contents: read
 
 jobs:
+  security-preflight:
+    uses: ./.github/workflows/test-security-preflight.yml
+
   posix-syntax:
+    needs: security-preflight
     # Cheap pre-check: catch bashisms before we spin up the full matrix.
     runs-on: ubuntu-latest
     steps:
@@ -92,6 +96,7 @@ jobs:
           test "$count" = "1"
 
   powershell-syntax:
+    needs: security-preflight
     # Parse-check install.ps1 — the PowerShell counterpart of the
     # posix-syntax job. A full install can only run once a release ships
     # Windows artifacts, so this validates that the script parses without

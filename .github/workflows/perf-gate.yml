@@ -53,7 +53,11 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  security-preflight:
+    uses: ./.github/workflows/test-security-preflight.yml
+
   readiness:
+    needs: security-preflight
     name: Performance readiness (not acceptance)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
@@ -81,6 +85,7 @@ jobs:
           if-no-files-found: error
 
   smoke:
+    needs: security-preflight
     name: Hosted performance measurement (report-only)
     if: (github.event_name == 'pull_request' && vars.PERF_PR_SMOKE_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.run_smoke)
     # Keep the checker strict and retain failed evidence without failing a PR.
@@ -198,6 +203,7 @@ jobs:
   # host inventory, neutral artifact paths, pinned standalone controls and
   # exact formal observations exist. Do not execute PR code on these hosts.
   nightly-reference:
+    needs: security-preflight
     name: Reference nightly measurement
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.run_smoke) && vars.PERF_REFERENCE_NIGHTLY_ENABLED == 'true'
     runs-on: [self-hosted, perf-reference-linux]
@@ -232,6 +238,7 @@ jobs:
           if-no-files-found: error
 
   nightly-mac:
+    needs: security-preflight
     name: Apple Silicon nightly measurement (when owned host is available)
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.run_smoke) && vars.PERF_MAC_NIGHTLY_ENABLED == 'true'
     runs-on: [self-hosted, perf-apple-silicon]

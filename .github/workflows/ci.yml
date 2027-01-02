@@ -43,7 +43,12 @@ env:
 # still declares bsearch, which collides with the C23 glibc macro (#1114).
 # Upstream tree-sitter-perl PR220 fixes the name; forest has no fixed release yet.
 jobs:
+  security-preflight:
+    uses: ./.github/workflows/test-security-preflight.yml
+    if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
+
   plan:
+    needs: security-preflight
     # Label gate: on a label event, only ci:macos and ci:full do work. The
     # product jobs need the plan, so they skip with it.
     if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
@@ -183,6 +188,7 @@ jobs:
           retention-days: 7
 
   parser-stress:
+    needs: security-preflight
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -469,7 +475,7 @@ jobs:
     # of a pull request starts only when the cancelled one has ended, and with
     # always() that one would wait for a machine first.
     if: ${{ !cancelled() }}
-    needs: [plan, test, smoke, build-native, lint, edit-loop, build-linux-static, build-onnx, benchmark, parser-stress]
+    needs: [security-preflight, plan, test, smoke, build-native, lint, edit-loop, build-linux-static, build-onnx, benchmark, parser-stress]
     runs-on: ubuntu-24.04
     # actions: read lets the gate list this run's jobs, to tell a macOS row
     # GitHub never gave a runner from one that ran and failed.
@@ -480,15 +486,20 @@ jobs:
       - name: Skip a label that does not change CI
         if: ${{ !((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full') }}
         run: echo "This label does not change CI. The pull request's CI result comes from its push or ci:* label run."
+      - name: Refuse CI when the security preflight fails
+        if: ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full') && needs.security-preflight.result != 'success'
+        run: |
+          echo "::error::Security preflight did not pass. Build and test jobs were skipped."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
+        if: ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full') && needs.security-preflight.result == 'success'
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
+        if: ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full') && needs.security-preflight.result == 'success'
         with:
           go-version-file: go.mod
           cache: false # This small tool needs only the standard library.
       - name: Require the planned jobs and verify intentional skips
-        if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
+        if: ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full') && needs.security-preflight.result == 'success'
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
           GITHUB_TOKEN: ${{ github.token }}

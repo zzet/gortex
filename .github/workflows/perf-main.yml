@@ -19,7 +19,12 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  security-preflight:
+    uses: ./.github/workflows/test-security-preflight.yml
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.PERF_MAIN_ARTIFACT_ENABLED == 'true'
+
   main-linux-arm64:
+    needs: security-preflight
     # Build-only artifact plumbing needs no reference-capacity claim. Leave
     # disabled until the owner approves extra hosted scheduling. Dispatch is
     # not publishable provenance and is deliberately excluded.

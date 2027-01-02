@@ -20,7 +20,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  security-before:
+    uses: ./.github/workflows/test-security-preflight.yml
+    with:
+      revision: ${{ inputs.before_sha }}
+      go_version: '1.27.5'
+
+  security-after:
+    uses: ./.github/workflows/test-security-preflight.yml
+    with:
+      revision: ${{ inputs.after_sha }}
+      go_version: '1.27.5'
+
   compare:
+    needs: [security-before, security-after]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     env:
@@ -35,6 +48,8 @@ jobs:
       GOMEMLIMIT: 4GiB
       GOGC: '100'
       GOFLAGS: -p=2
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
     steps:
       - name: Require explicit immutable source pair
         shell: bash
@@ -64,7 +79,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
 
       - name: Bind sources, host and identical benchmark definitions
@@ -77,7 +92,6 @@ jobs:
             git -C "prefix-$side" status --porcelain=v1 > "$PAIR_ROOT/$side.status"
             test ! -s "$PAIR_ROOT/$side.status"
             git -C "prefix-$side" rev-parse HEAD HEAD^{tree} > "$PAIR_ROOT/$side.source"
-            grep -qx 'go 1.27.3' "prefix-$side/go.mod"
             test "$(git -C "prefix-$side" rev-parse HEAD:internal/indexer/prefix_latency_bench_test.go)" = ec77d09000b9496cc85aa2a9e6111d0b3e029b5f
             test "$(git -C "prefix-$side" rev-parse HEAD:cmd/gortex/prefix_daemon_bench_test.go)" = 547f35397cbd4fe17c443a127a8f8b98de9d49b7
             cp "prefix-$side/go.mod" "$PAIR_ROOT/$side.go.mod"
