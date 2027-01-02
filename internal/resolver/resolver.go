@@ -517,10 +517,16 @@ type Resolver struct {
 	// or while the guard checks one batch of calls.
 	cppIncludeMemo sync.Map // file path -> cppIncludeSet
 	cppFileMemo    sync.Map // file path -> bool
+	// What each file includes, see includedBy.
+	includedMemo      sync.Map // file path -> *includedFiles
+	directIncludeMemo sync.Map // file path -> directIncludes
+	cppAliasMemo      sync.Map // file path -> map[string][]cppAlias, see cppAliasesOf
+	includedCount     atomic.Int64
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
 	luaByBase            map[string][]graph.FileNodeIdentity
+	includesByBase       map[string][]graph.FileNodeIdentity // see indexPathInclude
 	buildPendingDirIndex func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
@@ -548,10 +554,14 @@ type Resolver struct {
 	cppIncludeDirs map[string][]string
 	// cppFallbackDirs is the heuristic include-root search path used when a
 	// repo has no compile_commands.json: conventional dirs (include/src/inc/
-	// api/lib) plus top-level header dirs, in priority order. The ordered
-	// probe runs against it so collisions break deterministically even with
-	// no compile DB. Populated by the indexer via SetCppFallbackIncludeDirs.
+	// api/lib) plus top-level header dirs. A header in more than one of them
+	// is ambiguous. Populated by the indexer via SetCppFallbackIncludeDirs.
 	cppFallbackDirs []string
+	// cppIncludePathLookup gives the include folders of a repository when the two above are
+	// empty, and cppIncludePaths keeps the folders of each repository for one pass.
+	cppIncludePathLookup func(repo string) (perFile map[string][]string, likely []string)
+	cppIncludePathMu     sync.Mutex
+	cppIncludePaths      map[string]cppIncludePath
 	// providesForIdx maps `provides_for: AbstractName` (from @Module
 	// useClass entries) → the set of concrete class names bound to it.
 	// Populated once at the start of ResolveAll; consulted in O(1) by
@@ -1111,6 +1121,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.declSpansByFile.Clear()
 	r.cppIncludeMemo.Clear()
 	r.cppFileMemo.Clear()
+	r.forgetIncludedFiles()
 	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
@@ -3660,12 +3671,14 @@ func (r *Resolver) scopedFiles() []string {
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
 	r.luaByBase = nil
+	r.includesByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.pythonInitMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
 		r.indexLuaModule(file)
+		r.indexPathInclude(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -3686,6 +3699,8 @@ func (r *Resolver) clearDirIndexes() {
 	r.lastDirIndex = nil
 	r.pythonInitMemo = nil
 	r.luaByBase = nil
+	r.includesByBase = nil
+	r.forgetCppIncludePaths()
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
 }
@@ -4157,6 +4172,7 @@ func (r *Resolver) clearPassIndexes() {
 	r.declSpansByFile.Clear()
 	r.cppIncludeMemo.Clear()
 	r.cppFileMemo.Clear()
+	r.forgetIncludedFiles()
 	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
@@ -6255,6 +6271,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// argument for the caller. bindDataflowCalleeRefs sends it where the
 		// call at its site goes.
 		stats.Unresolved++
+	case e.Meta[graph.CppMemberCallMeta] == true:
+		r.resolveMethodCall(e, target, stats)
 	case strings.HasPrefix(target, "*."):
 		// Method call or method-value reference (e.g. h.handleHealth)
 		r.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
@@ -6584,6 +6602,14 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		return
 	}
 	callerRepo := r.callerRepoPrefix(e)
+	if linked, onlyFile := r.resolvePathInclude(e, importPath, callerRepo); linked {
+		stats.Resolved++
+		return
+	} else if onlyFile {
+		e.To = "external::" + importPath
+		stats.External++
+		return
+	}
 	callerWorkspace := r.callerWorkspaceID(e)
 	goOwnership := r.goImportGateForEdge(e, importPath)
 	ambiguousQualName := false
@@ -7131,6 +7157,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 	own = cppTakingArgs(args, own)
+	if len(own) == 0 {
+		candidates = r.preferIncluded(e, candidates, false)
+	}
 
 	// Per-language scope-based static resolver. Consulted before the
 	// generic locality cascade so C file-static / C++ namespace +
@@ -8054,12 +8083,16 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		return
 	}
 
+	if r.resolveCppMemberCall(e, rawCandidates, stats) {
+		return
+	}
+
 	// Pass 0: import-reachability filter. Drop candidates whose package
 	// the caller's file does not import (or sit in). This collapses
 	// most cross-package name collisions before any later pass has to
 	// guess. The filter is conservative — when the index is missing or
 	// would empty the list, the original candidates pass through.
-	candidates := r.filterByReachability(e.FilePath, rawCandidates)
+	candidates := r.reachableCandidates(e, rawCandidates)
 
 	// #559: consult applicability before any pick. C# call edges carry
 	// arg_count / type_arg_count and candidates carry parameter stamps,
@@ -8592,15 +8625,17 @@ func (r *Resolver) clearProvidesForIndex() { r.providesForIdx = nil }
 // resolver on its suffix-unique heuristic.
 func (r *Resolver) SetCppIncludeDirs(perFile map[string][]string) {
 	r.cppIncludeDirs = perFile
+	r.forgetCppIncludePaths()
 }
 
 // SetCppFallbackIncludeDirs installs the heuristic include-root search path
 // used for repos with no compile_commands.json (conventional dirs plus
-// top-level header dirs, in priority order). Consulted by the ordered probe
-// only when no per-file / compile-DB dirs exist. The indexer calls this before
-// ResolveAll; a nil/empty slice leaves the resolver on its suffix-unique net.
+// top-level header dirs). Consulted only when no per-file / compile-DB dirs
+// exist. The indexer calls this before ResolveAll; a nil/empty slice leaves the
+// resolver on its suffix-unique net.
 func (r *Resolver) SetCppFallbackIncludeDirs(dirs []string) {
 	r.cppFallbackDirs = dirs
+	r.forgetCppIncludePaths()
 }
 
 // buildReachabilityIndex walks all EdgeImports edges once and records,
@@ -9166,7 +9201,8 @@ func (r *Resolver) dirFor(path string) string {
 // filterByReachability narrows candidates to those whose defining file
 // sits in a package reachable from the caller file. "Reachable" means:
 // (a) same directory as the caller (same package), or (b) directory of
-// a file imported via EdgeImports. Returns the original list when the
+// a file imported via EdgeImports, unless only an include leads there,
+// which brings in that file alone (see preferIncluded). Returns the original list when the
 // reachability index is unavailable (e.g. resolveEdge invoked outside
 // a Resolve* pass) or when no candidate is reachable — better to keep
 // candidates and let downstream passes handle them than to drop the
@@ -9179,9 +9215,12 @@ func (r *Resolver) filterByReachability(callerFileID string, candidates []*graph
 	if !ok || len(reachable) == 0 {
 		return candidates
 	}
+	included := r.includedBy(callerFileID)
 	out := candidates[:0:0]
 	for _, c := range candidates {
-		if _, ok := reachable[r.dirFor(c.FilePath)]; ok || exactFileReachable(reachable, c.FilePath) {
+		dir := r.dirFor(c.FilePath)
+		_, ok := reachable[dir]
+		if ok && !included.onlyIncludesFrom(callerFileID, dir) || exactFileReachable(reachable, c.FilePath) {
 			out = append(out, c)
 		}
 	}

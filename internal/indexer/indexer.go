@@ -747,8 +747,10 @@ type Indexer struct {
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
 	addedFiles []string
+	// deletedFiles are the graph paths that the batch deletes, for the same use.
+	deletedFiles []string
 	// addedImporters are the unchanged files (absolute, cleaned) that the batch
-	// reads again because they import an added file, and addedNodes are the nodes
+	// reads again because of added and deleted files, and addedNodes are the nodes
 	// of those added files by graph path (added_importers.go).
 	addedImporters map[string]struct{}
 	addedNodes     map[string][]*graph.Node
@@ -963,6 +965,12 @@ func New(g graph.Store, reg *parser.Registry, cfg config.IndexConfig, logger *za
 	idx.resolver.SetWorkspaceMembership(idx.indexerWorkspaceMembership)
 	idx.resolver.SetGoPackageOwnershipInventoryFactory(idx.prepareGoPackageOwnership)
 	idx.resolver.SetGoModuleLookup(idx.ownGoModules)
+	idx.resolver.SetCppIncludePathLookup(func(repo string) (map[string][]string, []string) {
+		if repo != idx.repoPrefix {
+			return nil, nil
+		}
+		return idx.cppIncludeSearchPath()
+	})
 	idx.resolver.SetEvidenceScoping(cfg.ResolverEvidenceScopeEnabled())
 	return idx
 }
@@ -2091,22 +2099,29 @@ func (idx *Indexer) populateCppIncludeDirs(forceReload bool) {
 	if idx.resolver == nil || idx.rootPath == "" {
 		return
 	}
-	tree := idx.manifestTree()
-	if tree.sourced() && !idx.graphHasCFamilyFiles() {
-		// Only C-family include resolution consumes these dirs, and the
-		// resolver's own pass is gated on the same question
-		// (resolveRelativeImports returns immediately for a graph with no
-		// c / cpp / objc). On the working copy the probe is a handful of
-		// stats; through a source it is a snapshot enumeration, so a tree
-		// with no C-family file must not pay for an answer nothing reads.
-		installCppIncludeSearchPath(idx, nil, nil)
-		return
-	}
-	if forceReload && !tree.sourced() {
+	if forceReload && !idx.manifestTree().sourced() {
 		// The cache holds working-copy answers keyed by root. A source-backed
 		// load neither reads nor writes it, so dropping the checkout's entry
 		// on its behalf would only cost the live index a re-read.
 		clearCppIncludeDirCache(idx.rootPath)
+	}
+	perFile, fallback := idx.cppIncludeSearchPath()
+	installCppIncludeSearchPath(idx, perFile, fallback)
+}
+
+// cppIncludeSearchPath returns the include folders of each file in the
+// compile_commands.json of the repository, or its likely ones if it has none.
+func (idx *Indexer) cppIncludeSearchPath() (perFile map[string][]string, fallback []string) {
+	if idx.rootPath == "" {
+		return nil, nil
+	}
+	tree := idx.manifestTree()
+	if tree.sourced() && !idx.graphHasCFamilyFiles() {
+		// Only C-family include resolution consumes these dirs. On the working
+		// copy the probe is a handful of stats; through a source it is a
+		// snapshot enumeration, so a tree with no C-family file must not pay
+		// for an answer nothing reads.
+		return nil, nil
 	}
 	prefix := ""
 	if idx.repoPrefix != "" {
@@ -2124,16 +2139,14 @@ func (idx *Indexer) populateCppIncludeDirs(forceReload bool) {
 	}
 	tus := loadCompileCommands(tree)
 	if len(tus) == 0 {
-		// No compile DB: fall back to the conventional include-root heuristic
-		// so the ordered probe still runs for repos without a compile DB.
-		installCppIncludeSearchPath(idx, nil, prefixDirs(heuristicIncludeDirs(tree)))
-		return
+		// No compile DB: fall back to the conventional include roots.
+		return nil, prefixDirs(heuristicIncludeDirs(tree))
 	}
-	perFile := make(map[string][]string, len(tus))
+	perFile = make(map[string][]string, len(tus))
 	for f, tu := range tus {
 		perFile[prefix+f] = prefixDirs(tu.includeDirs)
 	}
-	installCppIncludeSearchPath(idx, perFile, nil)
+	return perFile, nil
 }
 
 // ResolveFilePath maps a graph file path (repo-relative in single-repo mode)
@@ -6569,7 +6582,7 @@ func (idx *Indexer) indexFile(
 		if resolveStats != nil && len(resolveStats.RebindPartialNames) > 0 {
 			markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(resolveStats.RebindPartialNames, []string{idx.repoPrefix}))
 		}
-		if idx.isDeletionImporter(absPath) && languages.IsPHPSourcePath(graphPath) {
+		if (idx.isDeletionImporter(absPath) || idx.isAddedImporter(absPath)) && languages.IsPHPSourcePath(graphPath) {
 			idx.dispatchDeletionImporterPHPFiles([]string{graphPath})
 		}
 		// A global-using edit changes every dependent file's visibility

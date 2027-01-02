@@ -931,6 +931,7 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 	}
 	r.cppIncludeMemo.Clear()
 	r.cppFileMemo.Clear()
+	r.forgetIncludedFiles()
 	var liveJobs resolveJobLiveness
 	if r.validateLiveness {
 		edges := make([]*graph.Edge, 0, len(jobs))
@@ -1021,7 +1022,9 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 			continue
 		}
 		if !another && r.targetImportReachable(callerFile, callerNode, target, closure) {
-			continue
+			if _, known := closure[callerFile]; !known || !r.includedBy(callerFile).onlyIncludesFrom(callerFile, filePathDir(target.FilePath)) {
+				continue
+			}
 		}
 		// A member call whose only in-repo definition of the name is this
 		// target is not a cross-package mis-guess — there is nowhere else the
@@ -1053,7 +1056,8 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if r.goRootPackageGuardKeep(j.edge, target) {
 			continue
 		}
-		if r.cppQualifierGuardKeep(j.edge, target) {
+		if r.cppQualifierGuardKeep(j.edge, target) || r.includedBy(callerFile).sees(target.FilePath) ||
+			r.prototypeSeen(j.edge, callerFile, target) {
 			continue
 		}
 		// Not reachable — revert to the unresolved placeholder and

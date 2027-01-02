@@ -896,7 +896,71 @@ func (w *closureWalk) collectIntroduced(
 	for _, graphPath := range w.pythonStemFiles(refs.pythonStems) {
 		out[graphPath] = struct{}{}
 	}
+	for _, graphPath := range w.includedFiles(refs.includes) {
+		out[graphPath] = struct{}{}
+	}
 	return semantic
+}
+
+// closureInclude is an import that can name a file by its path: an include in a C family file, or
+// a require in a PHP file.
+type closureInclude struct {
+	importer string // its path in the repository
+	language string // that of the importer, as resolver.IncludeLanguage gives it
+	spec     string
+	system   bool // #include <...>
+}
+
+// includedFiles places the files that these imports can mean by the rules of
+// resolver.resolvePathInclude. The file next to the importer comes first for the resolver, except
+// for a system include. Behind that are the include folders and the only file whose path ends with
+// the specifier. This walk does not know those folders, so it places every file with that end.
+func (w *closureWalk) includedFiles(includes []closureInclude) []string {
+	if len(includes) == 0 {
+		return nil
+	}
+	w.buildDirIndexes()
+	byBase := map[string][]string{}
+	for file := range w.fileIndex {
+		if resolver.IncludeLanguageNamed(w.fileLanguage[file]) != "" {
+			byBase[path.Base(file)] = append(byBase[path.Base(file)], file)
+		}
+	}
+	var out []string
+	for _, include := range includes {
+		end := strings.TrimLeft(path.Clean("/"+include.spec), "/")
+		if end == "" {
+			continue
+		}
+		language := include.language
+		names := []string{end}
+		if language == "php" {
+			names = append(names, end+".php")
+		} else if path.Ext(end) == "" {
+			names = append(names, end+".h", end+".hpp", end+".hh", end+".hxx")
+		}
+		beside := closureJoinRelative(path.Dir(builderGraphPath(w.req.RepoPrefix, include.importer)), include.spec)
+		if _, ok := w.fileIndex[beside]; ok && !include.system && !w.isDeleted(beside) && resolver.IncludeLanguageNamed(w.fileLanguage[beside]) == language {
+			out = append(out, beside)
+			continue
+		}
+		for _, name := range names {
+			for _, file := range byBase[path.Base(name)] {
+				if resolver.IncludeLanguageNamed(w.fileLanguage[file]) == language && strings.HasSuffix("/"+file, "/"+name) {
+					out = append(out, file)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// isDeleted reports whether the change deletes the file with this graph path.
+func (w *closureWalk) isDeleted(graphPath string) bool {
+	rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
+	_, gone := w.deleted[rel]
+	return owned && gone
 }
 
 // collectAddedRubyFileLinkReferrers revisits unchanged callers whose exact
@@ -2621,6 +2685,8 @@ type closureRefs struct {
 	// pythonStems holds the stems of relative Python imports. They are graph
 	// paths: extractInto parses under the prefixed path.
 	pythonStems map[string]struct{}
+	// includes are the imports that includedFiles places.
+	includes []closureInclude
 	// goNames holds, per Go file, every name its references carry and how they
 	// spell it, the receiver types of its method calls included.
 	goNames map[string]map[string]closureNameUse
@@ -2761,6 +2827,16 @@ func (r *closureRefs) collect(result *parser.ExtractionResult) {
 		}
 		if receiver, _ := edge.Meta["receiver_type"].(string); receiver != "" {
 			r.addGoName(closureBareName(receiver), closureNameAny)
+		}
+		if spec, ok := strings.CutPrefix(edge.To, graph.UnresolvedMarker+"import::"); ok {
+			language := resolver.IncludeLanguage(r.current)
+			if from := nodes[edge.From]; from != nil && from.Language != "" {
+				language = resolver.IncludeLanguageNamed(from.Language)
+			}
+			if language != "" {
+				kind, _ := edge.Meta["include_kind"].(string)
+				r.includes = append(r.includes, closureInclude{importer: r.current, language: language, spec: spec, system: kind == "system"})
+			}
 		}
 		if target := graph.RelativeFileLinkTarget(edge.Meta); target != "" && !strings.HasPrefix(target, "/") && r.relativeFileLinks != nil {
 			if rel := closureJoinRelative(path.Dir(r.current), target); rel != "" {
@@ -2951,12 +3027,9 @@ func closureBareName(raw string) string {
 //     resolver actually binds.
 //
 //     Only that arm suppresses the cascade. The relative joins for the other
-//     languages — a C include (relative_imports.go:95-110), a PHP include
-//     (:258-286), a Python/Dart relative import (:24-33) — live in
-//     `resolveRelativeImports`, a serial pass that runs AFTER the whole
-//     resolve loop and therefore after `resolveImport` has already run its
-//     cascade for that edge. So a non-JS/TS importer's join is placement
-//     evidence only, never suppression evidence; conflating the two DROPPED
+//     languages are placement evidence only, never suppression evidence: a
+//     C-family or PHP include that finds no file runs the cascade, and Python
+//     and Dart relative imports are joined elsewhere. Conflating the two DROPPED
 //     every cascade candidate behind a `.py`/`.rb`/`.h` sibling.
 //
 //     The join is a FIRST TRY, though, not a terminal arm: `resolveImport`
@@ -3004,25 +3077,9 @@ func closureBareName(raw string) string {
 // and does not come here: the resolver binds it to the file of its stem, and
 // pythonStemFiles places that file.
 //
-// resolveRelativeImports' own arms (relative_imports.go) are deliberately NOT
-// mirrored, and the reason is measured rather than assumed. That pass runs after
-// the resolve loop has already put every `unresolved::import::…` edge through
-// resolveImport, which ends by stamping `e.To = "external::" + importPath`. The
-// C-family and PHP arms both test for the `unresolved::import::` prefix the
-// rewrite has already destroyed, so on the whole-index path they bind nothing at
-// all. Measured on the parity fixture, indexed by the real indexer and resolved
-// by the real resolver:
-//
-//	csame/main.cpp   #include "sibling.h"          -> external::sibling.h
-//	native/main.cpp  #include "helper.h"           -> external::helper.h
-//	phpdir/app.php   require __DIR__ . '/lib.php'  -> external::/lib.php
-//
-// Mirroring an arm that binds nothing is cost with no no-drop benefit, so the
-// closure places nothing for those shapes — and the differential is the alarm
-// rather than a comment: TestClosureLeavesTheRelativeImportPassShapesUnplaced
-// runs the real build over those shapes and requires the composed reader to
-// equal a whole index WITHOUT them. The day that pass reaches those edges, it
-// goes red and names the mirror that then has to be written.
+// An include in the C family and a PHP require of a path can still bind to a
+// directory here when no file fits, but the file that it names is placed by
+// includedFiles.
 func (w *closureWalk) importedFiles(importPath string, callers []string) []string {
 	if importPath == "" {
 		return nil

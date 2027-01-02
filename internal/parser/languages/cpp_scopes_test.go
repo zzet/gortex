@@ -168,7 +168,7 @@ struct Padding {
 };
 int after() { return 1; }
 `,
-			[]string{"method Outer.Outer", "method Outer.size", "method Padding.own"},
+			[]string{"function after", "method Outer.Outer", "method Outer.size", "method Padding.own"},
 			[]string{"Padding.own in Padding"},
 		},
 		{

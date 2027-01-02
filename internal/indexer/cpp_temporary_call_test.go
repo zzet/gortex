@@ -65,7 +65,7 @@ func TestCppCallOnATemporaryEndsInItsClass(t *testing.T) {
 		{name: "function", code: "Writer open(int to) { return Writer(to); }\nint run() { return open(1).size(); }\n", want: writer},
 		{name: "function with the name of a class", code: "Writer Reader(int to) { return Writer(to); }\nint run() { return Reader(1).size(); }\n", want: writer},
 		{name: "template parameter", code: "template <typename Reader>\nint run() { return Reader(1).size(); }\n", want: open},
-		{name: "variable", code: "int run(Reader& other) { return other.size(); }\n", want: open},
+		{name: "variable", code: "int run(Reader& other) { return other.size(); }\n", want: reader},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := map[string]string{
@@ -109,6 +109,45 @@ func TestCppCallOnATemporaryAfterSavesMatchesAFreshIndex(t *testing.T) {
 		fresh, _, _ := indexCppFiles(t, files)
 		assert.Equal(t, save.want, cppCallsFrom(fresh, "main.cc::run")[4].To, "fresh index")
 		assert.Equal(t, save.want, cppCallsFrom(g, "main.cc::run")[4].To, "after the save")
+	}
+}
+
+// Two calls of one name on a line are the same link until they are resolved. A file that a later
+// index reads anew is stored before that, as all are after an upgrade (#3640).
+func TestCppCallsOfOneNameOnALineAfterALaterIndexMatchAFreshIndex(t *testing.T) {
+	const reader, writer = "reader.h::Reader.size", "writer.h::Writer.size"
+	for _, tc := range []struct {
+		code string
+		want []string // of the calls that are resolved
+	}{
+		{"int run(std::string s, Reader& r) { return s.size() == r.size(); }\n", []string{reader}},
+		{"int run(std::string s, Reader& r) { return r.size() == s.size(); }\n", []string{reader}},
+		{"int run(Reader& r, Writer* w) { return r.size() == w->size(); }\n", []string{reader, writer}},
+		{"int run(Writer* w) { return Reader(1).size() == w->size() + w->size(); }\n", []string{reader, writer}},
+		{"int run(Writer* w) { return w->size() + w->size() == Reader(1).size(); }\n", []string{reader, writer}},
+		{"int run(Reader& r, Writer& w) { return r.size() + w.size() + r.size() + w.size(); }\n", []string{reader, writer}},
+		{"int run(Reader& r, Writer& w) { return open().size() + r.size() + w.size(); }\n", []string{reader, writer}},
+		{"int run(Reader& r, Writer& w) { return r.size() + w.size() + open().size(); }\n", []string{reader, writer}},
+		{"int size() { return 3; }\nint run(Reader& r) { return size() == r.size(); }\n", []string{"main.cc::size", reader}},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			files := map[string]string{"reader.h": cppReaderHeader, "writer.h": cppWriterHeader}
+			g, idx, dir := indexCppFiles(t, files)
+			files["main.cc"] = "#include \"reader.h\"\n#include \"writer.h\"\n" + tc.code
+			writeCppFiles(t, dir, files)
+			_, err := idx.IncrementalReindexPaths(dir, []string{"main.cc"})
+			require.NoError(t, err)
+			fresh, _, _ := indexCppFiles(t, files)
+			for name, g := range map[string]*graph.Graph{"fresh index": fresh, "later index": g} {
+				var found []string
+				for _, e := range g.GetOutEdges("main.cc::run") {
+					if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+						found = append(found, e.To)
+					}
+				}
+				assert.ElementsMatch(t, tc.want, found, name)
+			}
+		})
 	}
 }
 

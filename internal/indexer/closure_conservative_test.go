@@ -320,28 +320,11 @@ func TestClosureCarriesAQualifiedNameBindingAcrossLanguages(t *testing.T) {
 		builderRenderEdges(c.composed.AllEdges()), builderRenderEdges(c.flat.AllEdges()))
 }
 
-// TestClosureLeavesTheRelativeImportPassShapesUnplaced is the measurement that
-// stands in for a mirror of resolveRelativeImports, and the alarm that fires if
-// the measurement ever stops holding.
-//
-// The pass (relative_imports.go) is often described as binding four families
-// whose specifiers carry no `./` prefix: Python stems, Dart URIs, C-family
-// quoted includes and PHP literal includes. On the whole-index path only the
-// first two are reachable. The pass keys on what `e.To` still is when it runs
-// (:171-253) and it runs at resolver.go:1808, AFTER the resolve loop has put
-// every `unresolved::import::…` edge through resolveImport — which ends by
-// stamping `e.To = "external::" + importPath` (resolver.go:4123). The C-family
-// arm (:204-241) and the PHP arm (:242-249) both test for the
-// `unresolved::import::` prefix that rewrite destroyed, so neither ever fires.
-// A relative Python import binds its file, so the closure carries that one.
-//
-// The closure places nothing for the other shapes, and this case is what keeps
-// that honest: it builds the real commit layer for all three, requires the
-// closure NOT to carry the C and PHP targets (the cost bound), and requires the composed
-// reader to equal a whole index anyway (the correctness bound). If the resolver
-// is ever fixed to reach those edges, the reader comparison goes red and names
-// the mirror that then has to be written.
-func TestClosureLeavesTheRelativeImportPassShapesUnplaced(t *testing.T) {
+// TestClosureCarriesFilesNamedByPath builds a commit that adds imports naming a
+// file by its path: a quoted include, a relative Python import and a PHP require.
+// Nothing else leads to these files, so without them the composed reader has the
+// imports parked where a whole index binds the files.
+func TestClosureCarriesFilesNamedByPath(t *testing.T) {
 	treeA := map[string]string{
 		"csame/main.cpp":    "int csame() { return 0; }\n",
 		"csame/sibling.h":   "#pragma once\nint closureOnlySibling();\n",
@@ -360,36 +343,23 @@ func TestClosureLeavesTheRelativeImportPassShapesUnplaced(t *testing.T) {
 	treeB["phpdir/app.php"] = "<?php\nrequire_once __DIR__ . '/lib.php';\n"
 
 	c := buildClosureCase(t, treeA, treeB)
-	for _, unwanted := range []string{"csame/sibling.h", "phpdir/lib.php"} {
-		if slices.Contains(c.report.ClosurePaths, unwanted) {
-			t.Errorf("the closure carries %q, but the relative-import pass binds nothing for that "+
-				"shape (the include edge stays external:: — resolver.go:4123 rewrote it before "+
-				"relative_imports.go:204-249 could test its prefix); it carries %v",
-				unwanted, c.report.ClosurePaths)
-		}
-	}
-	if !slices.Contains(c.report.ClosurePaths, "pypkg/leaf.py") {
-		t.Errorf("the closure lacks pypkg/leaf.py, which the relative Python import binds; it carries %v",
-			c.report.ClosurePaths)
+	for _, want := range []string{"csame/sibling.h", "pypkg/leaf.py", "phpdir/lib.php"} {
+		assertClosureCarries(t, c.report, want)
 	}
 	builderAssertReadersAgree(t, c.composed, c.flat)
 }
 
-// TestClosureRelativePassShapesStayExternalInAWholeIndex is the measurement the
-// case above rests on, isolated so a change in the resolver shows up as a
-// failure HERE — where the evidence is — rather than as an unexplained
-// divergence in a composed reader.
-func TestClosureRelativePassShapesStayExternalInAWholeIndex(t *testing.T) {
+// TestWholeIndexBindsFilesNamedByPath is what the case above rests on.
+func TestWholeIndexBindsFilesNamedByPath(t *testing.T) {
 	store, _ := importParityCase(t, importParityFixture)
 
 	for _, tc := range []struct {
 		importer string
 		want     string
 	}{
-		{"csame/main.cpp", "external::sibling.h"},
-		{"native/main.cpp", "external::helper.h"},
-		{"phpdir/app.php", "external::/lib.php"},
-		// Not external: the closure places this one (pythonStemFiles).
+		{"csame/main.cpp", builderGraphPath(builderRepoPrefix, "csame/sibling.h")},
+		{"native/main.cpp", builderGraphPath(builderRepoPrefix, "native/helper.h")},
+		{"phpdir/app.php", builderGraphPath(builderRepoPrefix, "phpdir/lib.php")},
 		{"pypkg/app.py", builderGraphPath(builderRepoPrefix, "pypkg/leaf.py")},
 	} {
 		t.Run(tc.importer, func(t *testing.T) {
@@ -402,10 +372,7 @@ func TestClosureRelativePassShapesStayExternalInAWholeIndex(t *testing.T) {
 			}
 			sort.Strings(targets)
 			if !slices.Contains(targets, tc.want) {
-				t.Errorf("the resolver now binds %s's import somewhere other than %q (targets %v). "+
-					"resolveRelativeImports has started reaching this family, so the closure needs "+
-					"the mirror builder_closure.go's importedFiles doc says it does not",
-					tc.importer, tc.want, targets)
+				t.Errorf("%s imports %v, want %q", tc.importer, targets, tc.want)
 			}
 		})
 	}

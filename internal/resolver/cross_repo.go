@@ -2173,6 +2173,8 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 			*e = before
 			e.To = oldTo
 		}
+	case e.Meta[graph.CppMemberCallMeta] == true:
+		cr.resolveMethodCall(e, target, stats)
 	case strings.HasPrefix(target, "*."):
 		cr.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
 	case e.Meta["rust_value_path"] != nil && (e.Kind == graph.EdgeInstantiates || e.Kind == graph.EdgeReferences):
@@ -3031,6 +3033,12 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 			return
 		}
 		candidates = named
+	}
+	if caller := cr.cachedGetNode(e.From); caller != nil && caller.Language == "cpp" &&
+		slices.ContainsFunc(candidates, func(c *graph.Node) bool { return c.Kind == graph.KindMethod && c.RepoPrefix == callerRepo }) {
+		// The main resolver has left the call open: see resolveCppMemberCall.
+		stats.Unresolved++
+		return
 	}
 	callerWS := cr.callerWorkspaceID(e)
 	receiverType := edgeReceiverType(e)

@@ -252,10 +252,12 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// deletion chunk notes them before the pass that reads them, and one that
 	// fails returns before it.
 	defer func(prior map[string]struct{}) {
-		idx.forcedReparse, idx.addedFiles, idx.passMustRead = prior, nil, nil
+		idx.forcedReparse, idx.passMustRead = prior, nil
+		idx.addedFiles, idx.deletedFiles = nil, nil
 		idx.addedImporters, idx.addedNodes = nil, nil
 		idx.endPythonReexportRereads()
 	}(idx.forcedReparse)
+	idx.deletedFiles = idx.graphFilePaths(deletedFiles)
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
@@ -495,6 +497,7 @@ func (idx *Indexer) reindexIncrementalStalePass(
 			if !withImporters {
 				withImporters = true
 				more := idx.importersOfAddedFiles(append(read, files...))
+				idx.noteDeletionImporterPHP(markerBatch, more)
 				if len(cargoBefore) != 0 {
 					more = appendUniqueSorted(more, idx.cargoExampleImporters(cargoBefore)...)
 				}

@@ -60,6 +60,9 @@ func (e *CppExtractor) emitOutOfLineMember(fnNode *sitter.Node, startLine, endLi
 		meta["return_type"] = rt
 	}
 	stampCppSignature(meta, fnNode, src)
+	if scope, _ := splitCppQualified(decl.Content(src)); owner == "" && strings.HasSuffix(scope, ">") {
+		meta["cpp_template_scope"] = true // formatter<Point>::format, perhaps of a specialization
+	}
 
 	kind := graph.KindFunction
 	if owner != "" {

@@ -1138,10 +1138,7 @@ type cppSearchPathRecord struct {
 // recordCppSearchPaths swaps the install seam for the test's lifetime and
 // returns a reader over everything a build installed while it was in place.
 // This is how a REAL build's include search path is observed: the resolver
-// exposes no reader for what it was handed, and — see
-// TestCppIncludeEdgesStayStubsBeforeTheSearchPathIsRead — the pass that would
-// consume it does not run in a whole index today, so the built generation's
-// own include edges cannot tell two compile databases apart.
+// exposes no reader for what it was handed.
 func recordCppSearchPaths(t *testing.T) func() []cppSearchPathRecord {
 	t.Helper()
 	var mu sync.Mutex
@@ -1278,12 +1275,11 @@ func TestCommitLayerCppIncludeSearchPathComesFromTheCommittedTree(t *testing.T) 
 	assert.NotEqual(t, onDisk.perFile, built.perFile,
 		"the checkout's compile database is what the build must NOT have read")
 
-	// The generation's own include edges are equal too — but see
-	// TestCppIncludeEdgesStayStubsBeforeTheSearchPathIsRead for why that
-	// equality is not, today, evidence about the compile database.
-	assert.Equal(t,
-		cppIncludeEdgeTargets(t, builderComposed(t, store, generationID)),
-		cppIncludeEdgeTargets(t, freshStore.AtGeneration(0)))
+	// Both folders have the header, so the links tell which database was read.
+	assert.Equal(t, []string{"repo/inc/proj/api.h|repo/inc"}, cppIncludeEdgeTargets(t, store.AtGeneration(0)))
+	inTreeB := []string{"repo/include/proj/api.h|repo/include"}
+	assert.Equal(t, inTreeB, cppIncludeEdgeTargets(t, freshStore.AtGeneration(0)))
+	assert.Equal(t, inTreeB, cppIncludeEdgeTargets(t, builderComposed(t, store, generationID)))
 }
 
 // cppIncludeEdgeTargets returns every C-include import edge out of src/main.c
@@ -1302,35 +1298,4 @@ func cppIncludeEdgeTargets(t *testing.T, r graph.Reader) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// TestCppIncludeEdgesStayStubsBeforeTheSearchPathIsRead is a CANARY, not an
-// endorsement. It records a PRE-EXISTING defect this item measured and does
-// not cause: in a whole index, a C-family `#include` edge is stubbed to
-// `external::<path>` by resolveImport (resolver.go, the `import::` arm of the
-// per-edge cascade) during the main resolve loop, which runs BEFORE
-// resolveRelativeImports — and that pass's C branch only fires for a target
-// still carrying the `unresolved::import::` prefix (relative_imports.go). The
-// reconstructed `-I` search path therefore reaches no consumer in the whole
-// index path, and no include edge is ever stamped with include_dir /
-// resolved_via.
-//
-// The consequence for THIS item: a built generation's include edges cannot
-// tell two compile databases apart, so the compile-database oracle above has
-// to observe the search path the build installed instead.
-//
-// If this test fails, the include pass has become reachable — which is good
-// news. Upgrade TestCommitLayerCppIncludeSearchPathComesFromTheCommittedTree
-// to assert the composed generation's include_dir meta directly, and delete
-// this canary.
-func TestCppIncludeEdgesStayStubsBeforeTheSearchPathIsRead(t *testing.T) {
-	dir := builderTempDir(t, "cstub")
-	builderWriteTree(t, dir, cppSideChannelTree("include", "0"))
-	t.Cleanup(func() { clearCppIncludeDirCache(dir) })
-	store := builderOpenStore(t, "cstub")
-	builderIndex(t, store, dir)
-
-	assert.Equal(t, []string{"external::proj/api.h|"}, cppIncludeEdgeTargets(t, store.AtGeneration(0)),
-		"a whole index still stubs C includes before the -I search path is consulted; "+
-			"if this now resolves, upgrade the compile-database oracle and drop this canary")
 }

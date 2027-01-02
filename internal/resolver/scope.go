@@ -30,8 +30,7 @@ const (
 
 	// MetaScopeReadNamespace is the namespace of a C++ definition as the braces of
 	// its file say, when code that the parser can't read makes scope_ns differ. A
-	// comma and the visible one follow if that is another. Only qualified calls
-	// use it.
+	// comma and the visible one follow if that is another.
 	MetaScopeReadNamespace = "scope_ns_read"
 
 	// MetaScopeSpecialization is the class template that a C++ function belongs
@@ -375,12 +374,11 @@ func (r *Resolver) cppClassMethods(e *graph.Edge, name, ns string, candidates []
 	for dir := range r.reachableDirsByFile[e.FilePath] {
 		nearDirs[dir] = true
 	}
-	type classRef struct{ name, ns string }
-	level := []classRef{{name, ns}}
-	seen := map[classRef]bool{}
+	level := []cppClassRef{{name, ns}}
+	seen := map[cppClassRef]bool{}
 	for hops := 0; hops < 8 && len(level) > 0; hops++ {
 		var found []*graph.Node
-		var bases []classRef
+		var bases []cppClassRef
 		for _, class := range level {
 			if class.name == "" || seen[class] {
 				continue
@@ -389,13 +387,7 @@ func (r *Resolver) cppClassMethods(e *graph.Edge, name, ns string, candidates []
 			classes, methods := r.cppClass(e, class.name, class.ns, candidates, nearDirs)
 			found = append(found, methods...)
 			for _, n := range classes {
-				for _, base := range strings.Split(scopeMetaString(n.Meta, MetaScopeBases), ",") {
-					ns, name := splitQualifiedFunctionName(base)
-					if ns == "" {
-						ns = scopeMetaString(n.Meta, MetaScopeNamespace)
-					}
-					bases = append(bases, classRef{name, ns})
-				}
+				bases = append(bases, r.cppBases(e, n)...)
 			}
 		}
 		if len(found) > 0 {
@@ -404,6 +396,27 @@ func (r *Resolver) cppClassMethods(e *graph.Edge, name, ns string, candidates []
 		level = bases
 	}
 	return nil
+}
+
+// cppClassRef is the name of a class and the namespace where it is looked for.
+type cppClassRef struct{ name, ns string }
+
+// cppBases returns the direct bases of a class. One like `Find<int>::type` is
+// the class that the alias in Find stands for.
+func (r *Resolver) cppBases(e *graph.Edge, class *graph.Node) []cppClassRef {
+	var bases []cppClassRef
+	for _, base := range strings.Split(scopeMetaString(class.Meta, MetaScopeBases), ",") {
+		ns, name := splitQualifiedFunctionName(base)
+		if ns == "" {
+			ns = scopeMetaString(class.Meta, MetaScopeNamespace)
+		}
+		ref := cppClassRef{name, ns}
+		if outer, _, ok := strings.Cut(base, "::"); ok && outer != "std" {
+			ref = r.cppAliasIn(e, class, ref)
+		}
+		bases = append(bases, ref)
+	}
+	return bases
 }
 
 // cppClass returns the definitions of the class that name means in the file of
@@ -460,9 +473,20 @@ func isCppSourceFile(file string) bool {
 // cppMayShareNamespace reports whether n can be in the namespace ns. A file
 // that opens a namespace with `using` or a macro names less of it than another,
 // and so does the user of an inline namespace, so a missing part is no proof of
-// a different one.
+// a different one. Where a macro hides a part, as in Abseil, the namespace that
+// the file reads as counts too: `container_internal::Table` names a class there.
 func cppMayShareNamespace(n *graph.Node, ns string) bool {
-	short, long := scopeMetaString(n.Meta, MetaScopeNamespace), ns
+	if read := scopeMetaString(n.Meta, MetaScopeReadNamespace); read != "" {
+		for read := range strings.SplitSeq(read, ",") {
+			if cppNamespacesAgree(read, ns) {
+				return true
+			}
+		}
+	}
+	return cppNamespacesAgree(scopeMetaString(n.Meta, MetaScopeNamespace), ns)
+}
+
+func cppNamespacesAgree(short, long string) bool {
 	if len(short) > len(long) {
 		short, long = long, short
 	}

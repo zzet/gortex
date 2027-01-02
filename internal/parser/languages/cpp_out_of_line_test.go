@@ -292,3 +292,35 @@ struct Slot : Key {
 	assert.Equal(t, "Base,ns::Other,Holder,a::b::List", byID["key.h::Key"].Meta["scope_bases"])
 	assert.Equal(t, "Key", byID["key.h::Slot"].Meta["scope_bases"])
 }
+
+// A base can be written as an alias: one of the file is replaced, and the aliases that a class has
+// inside are kept for the classes of other files that name them.
+func TestCppExtractor_RecordsBasesNamedByAnAlias(t *testing.T) {
+	src := []byte(`template <typename Policy, typename... Params>
+class Table;
+template <typename Policy>
+struct Find {
+  using type = typename Apply<Table, List<void, int>, List<Policy>>::type;
+  using Other = ns::Base;
+  using Count = int;
+};
+template <typename T, typename U> class Impl {};
+template <typename T> using Type = Impl<T, int>;
+template <typename T>
+class Layout : public Type<T> {
+  int depth;
+};
+template <typename Type>
+class Holder : public Type {
+  int depth;
+};
+`)
+	res, err := NewCppExtractor().Extract("find.h", src)
+	require.NoError(t, err)
+	byID := cppNodeByID(res)
+
+	assert.Equal(t, "type=Table,Other=ns::Base", byID["find.h::Find"].Meta["cpp_type_aliases"])
+	assert.NotContains(t, byID["find.h::Impl"].Meta, "cpp_type_aliases")
+	assert.Equal(t, "Impl", byID["find.h::Layout"].Meta["scope_bases"])
+	assert.Equal(t, "Type", byID["find.h::Holder"].Meta["scope_bases"])
+}

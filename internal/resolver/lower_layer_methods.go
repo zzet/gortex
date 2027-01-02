@@ -53,7 +53,7 @@ func (r *Resolver) withMethodsBelow(e *graph.Edge, name string, candidates []*gr
 		return candidates
 	}
 	methods := 0
-	for _, c := range r.filterByReachability(e.FilePath, candidates) {
+	for _, c := range r.reachableCandidates(e, candidates) {
 		if c.Kind == graph.KindMethod {
 			methods++
 		}

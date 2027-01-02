@@ -44,25 +44,26 @@ const qCppAll = `
   ; whole definition: no node, and every call in the body went with it for
   ; want of an enclosing function range. emitOutOfLineMember reads the
   ; qualifier off the node; the capture stays the plain-name fast path.
+  ; A field_identifier is a method, but behind an error also a free function.
   (function_definition
     declarator: (function_declarator
-      declarator: [(identifier) (qualified_identifier)] @func.name)) @func.def
+      declarator: [(identifier) (qualified_identifier) (field_identifier)] @func.name)) @func.def
 
   (function_definition
     declarator: (pointer_declarator
       declarator: (function_declarator
-        declarator: [(identifier) (qualified_identifier)] @func.name))) @func.def
+        declarator: [(identifier) (qualified_identifier) (field_identifier)] @func.name))) @func.def
 
   (function_definition
     declarator: (pointer_declarator
       declarator: (pointer_declarator
         declarator: (function_declarator
-          declarator: [(identifier) (qualified_identifier)] @func.name)))) @func.def
+          declarator: [(identifier) (qualified_identifier) (field_identifier)] @func.name)))) @func.def
 
   (function_definition
     declarator: (reference_declarator
       (function_declarator
-        declarator: [(identifier) (qualified_identifier)] @func.name))) @func.def
+        declarator: [(identifier) (qualified_identifier) (field_identifier)] @func.name))) @func.def
 
   (template_declaration
     (function_definition) @tmplfn.inner) @tmplfn.def
@@ -153,6 +154,7 @@ type cppDeferredCall struct {
 	scopes    []string
 	startByte uint32
 	receiver  string
+	object    cppReceiver
 	argTypes  []string
 }
 
@@ -194,11 +196,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				e.emitNamespace(m, filePath, fileID, result, seen)
 
 			case m.Captures["class.def"] != nil:
-				e.emitClass(m, "class", filePath, fileID, src, scopes, result, seen)
+				e.emitClass(m, "class", filePath, fileID, src, scopes, aliases, result, seen)
 				aliases.addType(m.Captures["class.name"].Text, m.Captures["class.def"].Node, src)
 
 			case m.Captures["struct.def"] != nil:
-				e.emitClass(m, "struct", filePath, fileID, src, scopes, result, seen)
+				e.emitClass(m, "struct", filePath, fileID, src, scopes, aliases, result, seen)
 				aliases.addType(m.Captures["struct.name"].Text, m.Captures["struct.def"].Node, src)
 
 			case m.Captures["enum.def"] != nil:
@@ -228,6 +230,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 					receiver:  cppCallReceiverText(expr.Node, src),
 					scopes:    cppTemporaryType(expr.Node, src),
 					startByte: expr.Node.StartByte(),
+					object:    cppReceiverOf(expr.Node, src),
 					argTypes:  extractCppCallArgTypes(expr.Node, src),
 				})
 
@@ -297,11 +300,28 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		emitCppReferenceForms(root, src, filePath, fileID, funcRanges, result)
 	})
 
+	var variables cppVariables
+	root.WithScratch(func() {
+		var nested []string
+		variables, nested = collectCppVariables(root, src)
+		for key, list := range map[string][]string{"cpp_nested_members": nested, "cpp_aliases": aliases.ofFile()} {
+			if len(list) == 0 {
+				continue
+			}
+			if fileNode.Meta == nil {
+				fileNode.Meta = map[string]any{}
+			}
+			fileNode.Meta[key] = strings.Join(list, ",")
+		}
+	})
+
 	methods := make(map[string]bool)
+	classes := make(map[string]string)
 	namespaces := make(map[string]string)
 	for _, n := range result.Nodes {
 		if n.Kind == graph.KindMethod {
 			methods[n.ID] = true
+			classes[n.ID], _ = n.Meta["receiver"].(string)
 		}
 		if ns, _ := n.Meta["scope_ns_read"].(string); ns != "" {
 			namespaces[n.ID], _, _ = strings.Cut(ns, ",")
@@ -309,6 +329,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 			namespaces[n.ID] = ns
 		}
 	}
+	firstCall := len(result.Edges)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -354,9 +375,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		}
 		if c.isMember && c.receiver != "" {
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, nil, result))
+			stampCppReceiver(edge, c.object, c.startByte, classes[callerID], variables)
 		}
 		result.Edges = append(result.Edges, edge)
 	}
+	result.Edges = append(result.Edges[:firstCall], separateCppMemberCalls(result.Edges[firstCall:])...)
 
 	captureCFnPointerDispatch(result, root, filePath, src, false)
 	root.WithScratch(func() {
@@ -392,7 +415,7 @@ func (e *CppExtractor) emitNamespace(m parser.QueryResult, filePath, fileID stri
 // The inline body walk replaces legacy extractClassMethods and catches
 // declarators the outer function_definition query misses
 // (field_identifier, destructor_name, qualified_identifier).
-func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID string, src []byte, scopes *cppScopes, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID string, src []byte, scopes *cppScopes, aliases cppScopeAliases, result *parser.ExtractionResult, seen map[string]bool) {
 	className := m.Captures[flavor+".name"].Text
 	def := m.Captures[flavor+".def"]
 	classID := filePath + "::" + className
@@ -401,7 +424,10 @@ func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID 
 	if parent := extractCppParentClass(def.Node, src); parent != "" {
 		meta["scope_parent"] = parent
 	}
-	stampCppBases(meta, def.Node, src)
+	stampCppBases(meta, def.Node, src, aliases)
+	stampCppTypeAliases(meta, def.Node, src, aliases)
+	stampCppOuterClass(meta, def.Node, src)
+	stampCppMemberTypes(meta, def.Node, src)
 	if !emitCppTypeNode(def.Node, classID, className, filePath, fileID, def.StartLine+1, def.EndLine+1, meta, result, seen) {
 		return
 	}
@@ -645,15 +671,21 @@ func (e *CppExtractor) addMethodFromNode(funcNode *sitter.Node, src []byte, file
 }
 
 // cppReturnType returns the base return type of a C++ function/method node (its
-// `type` field), stripping reference/pointer/const/template decoration to the
-// bare type name — the seed for chained-factory receiver inference
-// (`Foo::make().x()`).
+// `type` field, or what stands behind its `->`), stripping
+// reference/pointer/const/template decoration to the bare type name — the seed
+// for chained-factory receiver inference (`Foo::make().x()`).
 func cppReturnType(node *sitter.Node, src []byte) string {
 	t := node.ChildByFieldName("type")
 	if t == nil {
 		return ""
 	}
 	rt := strings.TrimSpace(t.Content(src))
+	for d := node.ChildByFieldName("declarator"); d != nil; d = d.ChildByFieldName("declarator") {
+		if behind, _ := cppTrailingReturn(d, src); behind != "" {
+			rt = behind // `auto make() -> Widget`
+			break
+		}
+	}
 	// Unwrap a smart-pointer / optional return (`unique_ptr<Widget>` → Widget)
 	// so a chained factory call (`make_widget()->draw()`) infers the pointee as
 	// the receiver, not the wrapper.
@@ -698,10 +730,21 @@ func (e *CppExtractor) emitFunction(m parser.QueryResult, filePath, fileID strin
 	if cppTemplateOwnsDefinition(def.Node) {
 		return
 	}
+	name := m.Captures["func.name"].Text
+	if m.Captures["func.name"].Node.Type() == "field_identifier" {
+		if cppInsideTypeBody(def.Node) {
+			return // walkClassBody emits the methods of a class
+		}
+		if e.scopes != nil {
+			if owner := e.scopes.typeAround(int(def.Node.StartByte())); owner != "" {
+				e.addMethodFromNode(def.Node, src, filePath, fileID, owner, filePath+"::"+owner, seen, result)
+				return
+			}
+		}
+	}
 	if e.emitOutOfLineMember(def.Node, startLine, def.EndLine+1, filePath, fileID, src, result, seen) {
 		return
 	}
-	name := m.Captures["func.name"].Text
 	if strings.Contains(name, " ") {
 		// `EXPORT std::string to_str() {}` reads like a qualified name.
 		if own := extractFuncName(def.Node, src); own != "" {
@@ -1021,9 +1064,10 @@ func extractCppParentClass(classNode *sitter.Node, src []byte) string {
 }
 
 // stampCppBases records every direct base of a class or struct, qualified as
-// written and without template arguments (`ns::Base<int>` → `ns::Base`).
+// written and without template arguments (`ns::Base<int>` → `ns::Base`), or what
+// it stands for if it is an alias of the file.
 // scope_parent holds only the first one that is no template.
-func stampCppBases(meta map[string]any, typeNode *sitter.Node, src []byte) {
+func stampCppBases(meta map[string]any, typeNode *sitter.Node, src []byte, aliases cppScopeAliases) {
 	var bases []string
 	for i, _nc := 0, int(typeNode.NamedChildCount()); i < _nc; i++ {
 		clause := typeNode.NamedChild(i)
@@ -1040,7 +1084,8 @@ func stampCppBases(meta map[string]any, typeNode *sitter.Node, src []byte) {
 				base = base.ChildByFieldName("name")
 			}
 			if base != nil && (base.Type() == "type_identifier" || base.Type() == "template_type") {
-				bases = append(bases, strings.Join(append(parts, cppScopeSegment(base, src)), "::"))
+				parts = append(parts, cppScopeSegment(base, src))
+				bases = append(bases, strings.Join(aliases.expandType(parts, typeNode.StartByte()), "::"))
 			}
 		}
 	}
@@ -1101,6 +1146,14 @@ func cppArgTypeHint(arg *sitter.Node, src []byte) string {
 		}
 		return "int"
 	case "string_literal", "raw_string_literal", "concatenated_string":
+		switch text := arg.Content(src); {
+		case strings.HasPrefix(text, "L"):
+			return "wstring"
+		case strings.HasPrefix(text, "U"):
+			return "u32string"
+		case strings.HasPrefix(text, "u") && !strings.HasPrefix(text, "u8"):
+			return "u16string"
+		}
 		return "string"
 	case "char_literal":
 		return "char"

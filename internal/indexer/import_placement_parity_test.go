@@ -83,6 +83,11 @@ func TestImportPlacementParityWithResolverCascade(t *testing.T) {
 				placed[f] = struct{}{}
 				flat = append(flat, f)
 			}
+			// So are the files that an include or a require names.
+			for _, f := range walk.includedFiles(refs.includes) {
+				placed[f] = struct{}{}
+				flat = append(flat, f)
+			}
 			sort.Strings(flat)
 			t.Logf("resolver binds=%v (dirs %v)", oracleFiles, sortedKeys(oracleDirs))
 			t.Logf("closure places=%v", flat)
@@ -386,15 +391,8 @@ func TestImportPlacementRefusesUnbindableSameNamedDirectory(t *testing.T) {
 		want:    []string{"repo/packages/app/barrel/index.ts", "repo/packages/app/barrel/write.ts"},
 	}, {
 		// A quoted include of a sibling header names no directory at all, so
-		// neither cascade key offers a candidate — and the relative-import
-		// pass, which is the arm that WOULD bind it, never reaches the edge:
-		// resolveImport has already stamped `external::helper.h` on it
-		// (resolver.go:4123) by the time resolveRelativeImports tests for the
-		// `unresolved::import::` prefix its C-family arm requires
-		// (relative_imports.go:204-241). Measured — the indexed fixture carries
-		// `imports repo/native/main.cpp -> external::helper.h`, pinned by
-		// TestClosureRelativePassShapesStayExternalInAWholeIndex — so placing
-		// the header would be cost with nothing behind it.
+		// neither cascade key offers a candidate. The header itself is placed
+		// by includedFiles, not here.
 		name:    "quoted include that names no directory places nothing",
 		spec:    "helper.h",
 		callers: []string{"native/main.cpp"},
@@ -837,7 +835,7 @@ func importParityOracle(t *testing.T, store *store_sqlite.Store, graphPath strin
 // directory's last component (resolver.go:2098-2109), resolveImport reads
 // exactly those two keys (:3809, :3816), and the relative arm ahead of the
 // cascade joins the specifier onto the importer's own directory
-// (jsts_imports.go:132-148, relative_imports.go:95-110).
+// (jsts_imports.go:132-148).
 //
 // A placement is SPECIFIER-scoped, not importer-scoped: importedFiles is
 // handed the whole importer set (builder_closure.go:374 passes
@@ -878,11 +876,10 @@ func importParityCandidateDir(walk *closureWalk, spec string, callers []string, 
 //
 //   - resolveJSTSImportTarget opens with `if !isJSTSPath(callerFile) { return
 //     "" }` (jsts_imports.go:99-101), so for a NON-JS/TS importer the arm can
-//     never terminate resolveImport and the cascade is always reached. The
-//     relative joins the other languages get (relative_imports.go — C
-//     includes, PHP includes, Python/Dart relative imports) belong to
-//     `resolveRelativeImports`, a separate pass that runs AFTER the resolve
-//     loop, so they do not suppress this cascade.
+//     never terminate resolveImport and the cascade is always reached. A C
+//     or PHP include that finds its file does (resolver.resolvePathInclude),
+//     but one that doesn't reaches it, and Python/Dart relative imports are
+//     bound by a separate pass AFTER the resolve loop.
 //   - probeJSTSFile (jsts_imports.go:156-200) probes ONLY jsTSImportExts plus
 //     the emitted-JS source counterparts and `index.<ext>` barrels — never
 //     `.py`/`.php`/`.rb`/`.dart`/`.h…`/`__init__.py`. Its single-file-component
@@ -962,14 +959,9 @@ func importParityRelativeArmAnswers(walk *closureWalk, module string, callers []
 // `import … from 'Service/logger'` binds the Kubernetes resource node in
 // k8s/svc.yaml, a file no cascade key names.
 //
-// resolveRelativeImports' arms are deliberately absent. Its C-family and PHP
-// arms test for an `unresolved::import::` prefix resolveImport has already
-// overwritten with `external::` (resolver.go:4123) by the time the pass runs
-// (resolver.go:1808), and its python arm probes an unprefixed stem against
-// repository-prefixed node IDs — so in this harness they bind nothing, which
-// TestClosureRelativePassShapesStayExternalInAWholeIndex pins directly and the
-// NO DROP half below re-checks for every importer. An oracle that described
-// those arms anyway would be authorising placements no measurement backs.
+// The files that a C-family include or a PHP require names by path are not here:
+// they are placed by includedFiles, not by importedFiles. Nor is the Python arm of
+// resolveRelativeImports, which pythonStemFiles places.
 func importParityQualNameOffers(walk *closureWalk, spec string) map[string]struct{} {
 	out := map[string]struct{}{}
 	for _, node := range importParityQualNameNodes(walk, spec) {
