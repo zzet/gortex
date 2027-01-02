@@ -24,7 +24,8 @@ var hookCmd = &cobra.Command{
 	Short:  "Agent hook handler (Claude Code by default; --agent for Codex / Copilot CLI / Kimi / Hermes / Pi / Oh My Pi / OpenCode / Gemini / Antigravity)",
 	Hidden: true, // Not for direct user invocation.
 	Run: func(cmd *cobra.Command, args []string) {
-		mode, warning := resolveHookMode(hookMode, cmd.Flags().Changed("mode"), hookFromPlugin(args), os.Getenv(hookModeEnv), hookAgent)
+		setting, value := pluginHookModeSetting()
+		mode, warning := resolveHookMode(hookMode, cmd.Flags().Changed("mode"), hookFromPlugin(args), setting, value, hookAgent)
 		if warning != "" {
 			fmt.Fprintln(os.Stderr, warning)
 		}
@@ -103,6 +104,22 @@ var hookCmd = &cobra.Command{
 // pick one.
 const hookModeEnv = "GORTEX_HOOK_MODE"
 
+// hookModeOptionEnv is where Claude Code puts the plugin's hook_mode option
+// (userConfig in plugin.json) for the plugin's hooks.
+const hookModeOptionEnv = "CLAUDE_PLUGIN_OPTION_HOOK_MODE"
+
+// pluginHookModeSetting returns the variable a plugin hook takes its posture
+// from, and its value. GORTEX_HOOK_MODE wins: it predates the option, so a value
+// people already export keeps working.
+func pluginHookModeSetting() (setting, value string) {
+	if value = os.Getenv(hookModeEnv); strings.TrimSpace(value) == "" {
+		if option := os.Getenv(hookModeOptionEnv); option != "" {
+			return hookModeOptionEnv, option
+		}
+	}
+	return hookModeEnv, value
+}
+
 // hookPluginEnv is set by the wrapper script that older versions of the plugin
 // run their hooks through. An installed plugin can be older than the binary, so
 // keep it for a release or two.
@@ -119,14 +136,15 @@ func hookFromPlugin(args []string) bool {
 }
 
 // resolveHookMode returns the posture `gortex hook` runs with. An explicit
-// `--mode` always wins, and GORTEX_HOOK_MODE is only consulted for the plugin
-// invocation. There it is used when it names a posture the agent accepts; an
-// unrecognised value is dropped with a warning so the default posture applies.
-func resolveHookMode(flagValue string, flagSet, fromPlugin bool, envValue, agent string) (string, string) {
+// `--mode` always wins, and the plugin's setting (pluginHookModeSetting) is only
+// consulted for the plugin invocation. There it is used when it names a posture
+// the agent accepts; an unrecognised value is dropped with a warning so the
+// default posture applies.
+func resolveHookMode(flagValue string, flagSet, fromPlugin bool, setting, settingValue, agent string) (string, string) {
 	if flagSet || !fromPlugin {
 		return flagValue, ""
 	}
-	value := strings.ToLower(strings.TrimSpace(envValue))
+	value := strings.ToLower(strings.TrimSpace(settingValue))
 	if value == "" {
 		return flagValue, ""
 	}
@@ -142,15 +160,15 @@ func resolveHookMode(flagValue string, flagSet, fromPlugin bool, envValue, agent
 		}
 	}
 	if agent == "codex" {
-		return flagValue, fmt.Sprintf("gortex hook: ignoring %s=%q: Codex accepts enrich|deny|rewrite|suppress; using the default posture", hookModeEnv, envValue)
+		return flagValue, fmt.Sprintf("gortex hook: ignoring %s=%q: Codex accepts enrich|deny|rewrite|suppress; using the default posture", setting, settingValue)
 	}
-	return flagValue, fmt.Sprintf("gortex hook: ignoring %s=%q: expected deny|enrich|consult-unlock|nudge; using the default posture", hookModeEnv, envValue)
+	return flagValue, fmt.Sprintf("gortex hook: ignoring %s=%q: expected deny|enrich|consult-unlock|nudge; using the default posture", setting, settingValue)
 }
 
 func init() {
 	hookCmd.Flags().IntVar(&hookPort, "port", 8765, "Gortex web server port")
 	hookCmd.Flags().StringVar(&hookMode, "mode", "",
-		"hook posture: Claude defaults to deny and accepts deny|enrich|consult-unlock|nudge; Codex defaults to enrich and accepts enrich|deny|rewrite|suppress. When unset, the Claude Code plugin's hooks use "+hookModeEnv)
+		"hook posture: Claude defaults to deny and accepts deny|enrich|consult-unlock|nudge; Codex defaults to enrich and accepts enrich|deny|rewrite|suppress. When unset, the Claude Code plugin's hooks use "+hookModeEnv+", then the plugin's hook_mode option")
 	hookCmd.Flags().StringVar(&hookAgent, "agent", "",
 		"hook wire protocol: empty/'claude' (Claude Code lifecycle hooks), 'codex' (Codex Bash/MCP/apply_patch hooks), 'copilot-cli' (GitHub Copilot CLI hooks), 'kimi' (Kimi Code CLI hooks), 'hermes' (NousResearch hermes-agent hooks), 'pi' (Pi extension bridge), 'omp'/'oh-my-pi' (Oh My Pi plugin bridge), 'opencode' (OpenCode plugin bridge), 'antigravity' (Google Antigravity hooks), or 'gemini'. Default (empty) is Claude Code.")
 	hookCmd.Flags().StringVar(&hookEvent, "event", "",

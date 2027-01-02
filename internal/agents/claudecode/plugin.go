@@ -59,15 +59,57 @@ const (
 // or Homebrew), and `--proxy` auto-detects the daemon and falls back
 // to spawning a local MCPServer when no daemon is reachable.
 //
+// The tools_preset option goes in PluginToolsEnv rather than GORTEX_TOOLS. The
+// latter would replace a value the user exports, and a daemon this server
+// starts would inherit it and apply it to every client.
+//
 // Indentation matches Claude Code's reference plugins (2 spaces, no
 // trailing newline beyond the final brace's).
 const pluginMCPJSON = `{
   "gortex": {
     "command": "gortex",
-    "args": ["mcp"]
+    "args": ["mcp"],
+    "env": {
+      "` + PluginToolsEnv + `": "${user_config.tools_preset}"
+    }
   }
 }
 `
+
+// PluginToolsEnv carries the plugin's tools_preset option to `gortex mcp`.
+const PluginToolsEnv = "GORTEX_PLUGIN_TOOLS"
+
+// PluginToolsDefault is the tools_preset value that expresses no preference.
+const PluginToolsDefault = "default"
+
+// PluginToolsPresets are the values of the tools_preset option.
+var PluginToolsPresets = []string{PluginToolsDefault, "core", "full"}
+
+// pluginUserConfig declares the settings Claude Code asks for when the plugin
+// is enabled. Only settings that belong to one session are here. The LLM
+// provider and telemetry belong to the shared daemon, which keeps the
+// environment it was started with, so an option could not change them.
+//
+// The values are listed in the descriptions rather than in an "options" key,
+// which would give a picker. Claude Code before 2.1.271 refuses a manifest with
+// that key, so updating the plugin there would stop it from loading. gortex
+// checks the values instead and falls back to the default.
+func pluginUserConfig() map[string]any {
+	return map[string]any{
+		"tools_preset": map[string]any{
+			"type":        "string",
+			"title":       "Tool preset",
+			"description": "MCP tools Claude sees: default, core or full. default: your Gortex config, or the compact 21-tool surface. core: the everyday development tools. full: every tool, at a higher token cost.",
+			"default":     PluginToolsDefault,
+		},
+		"hook_mode": map[string]any{
+			"type":        "string",
+			"title":       "Hook posture",
+			"description": "How hooks steer Claude from file reads and searches to the graph: deny, enrich, consult-unlock or nudge. deny: block and redirect. enrich: never block, add graph context. consult-unlock: block until the graph has been used. nudge: block once after a run of them.",
+			"default":     "deny",
+		},
+	}
+}
 
 // PluginHookMarker is the extra argument that tells `gortex hook` the plugin
 // started it. A binary older than the marker ignores it, where an unknown flag
@@ -206,18 +248,28 @@ don't need Git Bash. This needs Claude Code 2.1.139 or newer: older versions run
 plain ` + "`gortex`" + ` instead of ` + "`gortex hook`" + `, so the hooks do nothing and the help
 text ends up in the session. If ` + "`gortex`" + ` is not on PATH, Claude Code shows a hook
 error and carries on. Update the plugin and the binary together: an older binary
-ignores ` + "`GORTEX_HOOK_MODE`" + ` when a newer plugin starts it.
+ignores the settings of a newer plugin.
 
-## Hook posture
+## Settings
 
-The plugin's hooks run in the default ` + "`deny`" + ` posture. To pick another, set
-` + "`GORTEX_HOOK_MODE`" + ` to ` + "`deny`" + `, ` + "`enrich`" + `, ` + "`consult-unlock`" + ` or ` + "`nudge`" + `
-(the same postures as ` + "`gortex install --hook-mode`" + `), for example in the
-` + "`env`" + ` block of Claude Code's ` + "`settings.json`" + `:
+Claude Code asks for these when you enable the plugin in a session;
+` + "`claude plugin install`" + ` keeps the defaults. To change them, open ` + "`/plugin`" + `, select
+the plugin and choose **Configure options**, then run ` + "`/reload-plugins`" + `.
 
-` + "```json\n{ \"env\": { \"GORTEX_HOOK_MODE\": \"enrich\" } }\n```" + `
+| Option | Values | Overridden by |
+|--------|--------|---------------|
+| ` + "`tools_preset`" + ` | ` + "`default`" + `, ` + "`core`" + `, ` + "`full`" + ` | ` + "`GORTEX_TOOLS`" + ` |
+| ` + "`hook_mode`" + ` | ` + "`deny`" + ` (default), ` + "`enrich`" + `, ` + "`consult-unlock`" + `, ` + "`nudge`" + ` | ` + "`GORTEX_HOOK_MODE`" + ` |
 
-An unrecognised value is ignored with a warning and the default applies.
+With ` + "`default`" + ` the plugin asks for no preset: your ` + "`mcp.tools`" + ` config or
+instruction profile applies, or else the compact 21-tool surface. The hook
+postures are those of ` + "`gortex install --hook-mode`" + `. The environment variables
+win, so a value you already export keeps working. Type a value as it is listed:
+one that gortex does not recognise is ignored with a warning and the default
+applies.
+
+The LLM provider and telemetry are not plugin options, because the shared daemon
+reads them. Set them in the Gortex config and with ` + "`gortex telemetry`" + `.
 
 ## What this plugin adds
 
@@ -310,7 +362,8 @@ func EmitPluginBundle(spec PluginBundleSpec) ([]string, error) {
 			"name":  pluginAuthorName,
 			"email": pluginAuthorEmail,
 		},
-		"homepage": pluginHomepage,
+		"homepage":   pluginHomepage,
+		"userConfig": pluginUserConfig(),
 	}
 	manifestJSON, err := marshalJSONStable(manifest)
 	if err != nil {

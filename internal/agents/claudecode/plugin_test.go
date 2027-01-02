@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -122,6 +124,66 @@ func TestEmitPluginBundle_MCPJSONShape(t *testing.T) {
 	args, ok := gx["args"].([]any)
 	if !ok || len(args) != 1 || args[0] != "mcp" {
 		t.Errorf(".mcp.json args = %v, want [mcp]", args)
+	}
+	// GORTEX_TOOLS here would replace the user's own value, and a daemon this
+	// server starts would inherit it and apply it to every client.
+	env, _ := gx["env"].(map[string]any)
+	if len(env) != 1 || env[PluginToolsEnv] != "${user_config.tools_preset}" {
+		t.Errorf(".mcp.json env = %v, want only %s from the tools_preset option", env, PluginToolsEnv)
+	}
+}
+
+// TestEmitPluginBundle_UserConfig checks the rules Claude Code loads a plugin
+// by. A reference to an undeclared option is an error. So is any field key that
+// the running version does not know, and "options" is newer than the oldest
+// version the plugin supports: with it, updating there breaks a working plugin.
+func TestEmitPluginBundle_UserConfig(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := EmitPluginBundle(PluginBundleSpec{TargetDir: dir, Version: "0.18.2"}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, PluginManifestPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		UserConfig map[string]map[string]string `json:"userConfig"`
+	}
+	if err := json.Unmarshal(body, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	// The first value is the default.
+	want := map[string][]string{
+		"tools_preset": PluginToolsPresets,
+		"hook_mode":    {"deny", "enrich", "consult-unlock", "nudge"},
+	}
+	if len(manifest.UserConfig) != len(want) {
+		t.Errorf("userConfig = %v, want the options %v", manifest.UserConfig, want)
+	}
+	for key, values := range want {
+		got := manifest.UserConfig[key]
+		if keys := sortedKeys(got); !slices.Equal(keys, []string{"default", "description", "title", "type"}) {
+			t.Errorf("userConfig.%s has the keys %v", key, keys)
+		}
+		if got["type"] != "string" || got["title"] == "" || got["default"] != values[0] {
+			t.Errorf("userConfig.%s = %v, want a titled string that defaults to %q", key, got, values[0])
+		}
+		// It is free text, so the description has to name every value.
+		for _, value := range values {
+			if !strings.Contains(got["description"], value+":") {
+				t.Errorf("userConfig.%s does not describe %q: %s", key, value, got["description"])
+			}
+		}
+	}
+
+	mcpJSON, err := os.ReadFile(filepath.Join(dir, PluginMCPPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range regexp.MustCompile(`\$\{user_config\.(\w+)\}`).FindAllStringSubmatch(string(mcpJSON), -1) {
+		if _, ok := manifest.UserConfig[ref[1]]; !ok {
+			t.Errorf(".mcp.json references undeclared option %q", ref[1])
+		}
 	}
 }
 

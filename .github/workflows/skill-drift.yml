@@ -2,7 +2,7 @@ name: Skill drift
 
 # Fences every agent integration's generated output against what is
 # checked in — across all platforms (not Claude-only), on every PR (not
-# release-only). Three complementary checks run:
+# release-only). Four complementary checks run:
 #
 #   1. The all-platform render golden (go test) byte-compares every
 #      adapter's rendered MCP config / instructions / hooks / routing
@@ -11,6 +11,8 @@ name: Skill drift
 #      registration.
 #   3. `make claude-plugin-check` generates the Claude Code plugin
 #      marketplace and validates it with `claude plugin validate --strict`.
+#   4. TestPluginOnClaudeCode installs and updates the plugin on an older
+#      Claude Code version, and starts a session.
 #
 # All build the pure-Go CLI (no -tags llama), so the gate runs on a
 # stock runner. When a check fails on an intended change, regenerate and
@@ -29,6 +31,7 @@ on:
       - '.github/workflows/skill-drift.yml'
       - '.github/workflows/publish-claude-plugin.yml'
       - 'tools/claude-cli/**'
+      - 'tools/claude-cli-min/**'
   workflow_dispatch:
 
 # A new push to a pull request cancels the run for its older commit.
@@ -98,3 +101,15 @@ jobs:
       # the bundle the same way and then validates it with --strict.
       - name: Claude Code plugin bundle validates
         run: make claude-plugin-check
+
+      # The validator above is the newest CLI, so it accepts manifest keys that
+      # older versions refuse. An update to such a manifest reports success and
+      # then stops the installed plugin from loading. tools/claude-cli-min pins
+      # the oldest version without a published security advisory. That is newer
+      # than the 2.1.139 the plugin supports, which this step does not run.
+      # The test needs no sign-in and calls no model.
+      - name: Claude Code plugin installs and updates on an older version
+        run: |
+          npm ci --prefix tools/claude-cli-min --no-audit --no-fund
+          GORTEX_TEST_CLAUDE_CLI="$GITHUB_WORKSPACE/tools/claude-cli-min/node_modules/.bin/claude" \
+            go test ./internal/agents/claudecode -run TestPluginOnClaudeCode -count=1 -v

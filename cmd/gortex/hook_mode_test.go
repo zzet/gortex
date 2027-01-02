@@ -43,7 +43,7 @@ func TestResolveHookMode(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, warning := resolveHookMode(tc.flag, tc.flagSet, !tc.notPlugin, tc.env, tc.agent)
+			got, warning := resolveHookMode(tc.flag, tc.flagSet, !tc.notPlugin, hookModeEnv, tc.env, tc.agent)
 			if got != tc.want {
 				t.Errorf("mode = %q, want %q", got, tc.want)
 			}
@@ -80,9 +80,46 @@ func TestHookModeEnvIsReadForPluginHooksOnly(t *testing.T) {
 			t.Setenv(hookModeEnv, "enrich")
 			t.Setenv("GORTEX_HOOK_PLUGIN", tc.wrapper)
 			t.Setenv("CLAUDE_PLUGIN_ROOT", tc.pluginRoot)
-			mode, warning := resolveHookMode("", false, hookFromPlugin(tc.args), os.Getenv(hookModeEnv), "")
+			mode, warning := resolveHookMode("", false, hookFromPlugin(tc.args), hookModeEnv, os.Getenv(hookModeEnv), "")
 			if mode != tc.want || warning != "" {
 				t.Errorf("mode = %q, warning = %q; want mode %q", mode, warning, tc.want)
+			}
+		})
+	}
+}
+
+// TestPluginHookModeSetting checks which setting a plugin hook takes its
+// posture from. GORTEX_HOOK_MODE predates the plugin's hook_mode option, so a
+// value people already export has to win.
+func TestPluginHookModeSetting(t *testing.T) {
+	cases := []struct {
+		name, env, option, wantSetting, wantMode string
+		wantWarning                              bool
+	}{
+		{name: "neither", wantSetting: hookModeEnv},
+		{name: "option", option: "enrich", wantSetting: hookModeOptionEnv, wantMode: "enrich"},
+		{name: "variable wins over the option", env: "nudge", option: "deny", wantSetting: hookModeEnv, wantMode: "nudge"},
+		{name: "blank variable leaves the option", env: "  ", option: "enrich", wantSetting: hookModeOptionEnv, wantMode: "enrich"},
+		{name: "invalid option warns by its own name", option: "bogus", wantSetting: hookModeOptionEnv, wantWarning: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(hookModeEnv, tc.env)
+			t.Setenv(hookModeOptionEnv, tc.option)
+			setting, value := pluginHookModeSetting()
+			if setting != tc.wantSetting {
+				t.Errorf("setting = %q, want %q", setting, tc.wantSetting)
+			}
+			mode, warning := resolveHookMode("", false, true, setting, value, "")
+			if mode != tc.wantMode {
+				t.Errorf("mode = %q, want %q", mode, tc.wantMode)
+			}
+			if tc.wantWarning != strings.Contains(warning, tc.wantSetting) {
+				t.Errorf("warning = %q, want one naming %s: %v", warning, tc.wantSetting, tc.wantWarning)
+			}
+			// A hook written by `gortex install` ignores both.
+			if mode, warning := resolveHookMode("", false, false, setting, value, ""); mode != "" || warning != "" {
+				t.Errorf("installed hook: mode = %q, warning = %q; want neither", mode, warning)
 			}
 		})
 	}
