@@ -103,7 +103,7 @@ func (s *Server) handleMutationStatus(ctx context.Context, req mcp.CallToolReque
 	var records []*mutationCommitRecord
 	for _, record := range s.mutationCommits.recent(maxMutationCommits) {
 		if mutationCommitInScope(ctx, record) {
-			s.refreshPendingSourceRecord(record)
+			s.refreshAndReconcilePendingSourceRecord(record)
 			records = append(records, record)
 			if len(records) == maxMutationCommitListing {
 				break
@@ -216,7 +216,7 @@ func (s *Server) mutationStatusPayload(record *mutationCommitRecord) map[string]
 	if !record.isPhysicalCommit() {
 		return map[string]any{"found": false, "reason": "not_physical_commit"}
 	}
-	s.refreshPendingSourceRecord(record)
+	s.refreshAndReconcilePendingSourceRecord(record)
 	snap := record.snapshot()
 	payload := map[string]any{
 		"ack_mode":     snap.AckMode,
@@ -260,6 +260,8 @@ func (s *Server) mutationStatusPayload(record *mutationCommitRecord) map[string]
 	s.attachRecordDerivedFanout(payload, record, snap)
 	if snap.Reason == "receipt_lost" {
 		payload["graph_note"] = "publication outcome is unavailable because its freshness receipt was lost; this does not establish graph freshness"
+	} else if snap.Reason == "reconciled_from_graph" {
+		payload["graph_note"] = "freshness receipt is no longer retained; on-disk bytes and indexed graph content hash match the committed record"
 	} else if note := mutationGraphStatusNote(snap.GraphStatus, snap.GraphRecorded, snap.CheckoutID); note != "" {
 		payload["graph_note"] = note
 	}

@@ -34,7 +34,7 @@ func (s *Server) expireMutationReceipt(receipt *mutationReceipt) {
 		matches := record.reindexReceipt == receipt.id
 		record.mu.RUnlock()
 		if matches {
-			s.refreshPendingSourceRecord(record)
+			s.refreshAndReconcilePendingSourceRecord(record)
 		}
 	}
 }
