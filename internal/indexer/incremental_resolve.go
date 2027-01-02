@@ -191,6 +191,84 @@ func notePythonImport(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
 	}
 }
 
+// pythonReexportWaitQualifier keys, in the reuse map, the re-export stamps of
+// a reference parked off a re-export (#3062). No binding qualifier spells it.
+const pythonReexportWaitQualifier = "\x00py_reexport_wait"
+
+func pythonReexportWaitKey(from string, kind graph.EdgeKind, placeholder string) reuseKey {
+	return reuseKey{from: from, kind: kind, qualifier: pythonReexportWaitQualifier, name: placeholder}
+}
+
+// notePythonReexportWait records the stamps of a reference that waits for a
+// re-export (graph.PyReexportWaits) under its caller, kind and placeholder.
+func notePythonReexportWait(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
+	stub, via := stringMeta(e.Meta, graph.PyReexportStubMeta), stringMeta(e.Meta, graph.PyReexportViaMeta)
+	if stub == "" || via == "" || !graph.PyReexportWaits(e.To) {
+		return
+	}
+	reuse[pythonReexportWaitKey(e.From, e.Kind, stub)] = &reuseVal{
+		semanticMeta: map[string]any{graph.PyReexportViaMeta: via, graph.PyReexportStubMeta: stub},
+	}
+}
+
+// carryPythonReexportWaits gives a freshly extracted reference still on the
+// placeholder of one that waited for a re-export that reference's stamps, so a
+// caller saved, or reparsed, while the re-export is missing still wakes when
+// it comes back.
+func carryPythonReexportWaits(edges []*graph.Edge, waits map[reuseKey]*reuseVal) {
+	if len(waits) == 0 {
+		return
+	}
+	for _, e := range edges {
+		if e == nil || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.PyReexportViaMeta] != nil {
+			continue
+		}
+		v := waits[pythonReexportWaitKey(e.From, e.Kind, e.To)]
+		if v == nil {
+			continue
+		}
+		if e.Meta == nil {
+			e.Meta = make(map[string]any, len(v.semanticMeta))
+		}
+		for k, val := range v.semanticMeta {
+			e.Meta[k] = val
+		}
+	}
+}
+
+// takePythonReexportWaits removes the re-export stamps notePythonReexportWait
+// recorded from reuse and returns them, right after capture: they record no
+// binding, so they stay out of the reuse a save may drop, and are handed to
+// carryPythonReexportWaits on their own. A file that isn't Python has none.
+func takePythonReexportWaits(graphPath string, reuse map[reuseKey]*reuseVal) map[reuseKey]*reuseVal {
+	if !pythonSourcePath(graphPath) {
+		return nil
+	}
+	var waits map[reuseKey]*reuseVal
+	for key, val := range reuse {
+		if key.qualifier == pythonReexportWaitQualifier {
+			if waits == nil {
+				waits = make(map[reuseKey]*reuseVal)
+			}
+			waits[key] = val
+			delete(reuse, key)
+		}
+	}
+	return waits
+}
+
+// hasReuseCarriedMeta reports whether e carries one of the markers in
+// reuseCarriedMetaKeys, which a reused bind keeps even when the confirmation
+// provenance is left out.
+func hasReuseCarriedMeta(e *graph.Edge) bool {
+	for _, key := range reuseCarriedMetaKeys {
+		if e.Meta[key] != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // recordReuseEdge records one resolved out-edge under its reuse keys.
 // includeSemanticMeta keeps the bind's confirmation provenance; only a
 // caller that later strips or prunes it per stage passes true.
@@ -198,8 +276,7 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	var semMeta map[string]any
 	if includeSemanticMeta {
 		semMeta = reuseSemanticMeta(e)
-	} else if e.Meta["via"] == "rust_test_mount" ||
-		strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
+	} else if e.Meta["via"] == "rust_test_mount" || hasReuseCarriedMeta(e) {
 		semMeta = reuseSemanticMeta(e)
 		for _, key := range reuseSemanticMetaKeys {
 			delete(semMeta, key)
@@ -310,7 +387,7 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 // what looks like one of them, by name and whatever stands before it: an open
 // `s.get()` would keep a `requests.get()` open whose link dropReuse has just
 // dropped.
-func pendingWithoutAddedNames(pending []*graph.Edge, added map[string][]goTypeKey) []*graph.Edge {
+func pendingWithoutAddedNames[V any](pending []*graph.Edge, added map[string]V) []*graph.Edge {
 	if len(added) == 0 {
 		return pending
 	}
@@ -441,8 +518,18 @@ func otherGoForm(e *graph.Edge, target *graph.Node) bool {
 	return false
 }
 
-// applyReuseVal points a pending edge at a captured resolution.
+// applyReuseVal points a pending edge at a captured resolution. The re-export
+// stamps a bind carries are those of the reference its edge stood for: one
+// edge stands for the references of a line that land on one definition. They
+// stay only on the reference that waits on the same placeholder.
 func applyReuseVal(e *graph.Edge, v *reuseVal) {
+	spelled := e.To
+	defer func() {
+		if stub := stringMeta(e.Meta, graph.PyReexportStubMeta); stub != "" && stub != spelled {
+			delete(e.Meta, graph.PyReexportStubMeta)
+			delete(e.Meta, graph.PyReexportViaMeta)
+		}
+	}()
 	e.To = v.to
 	e.Confidence = v.confidence
 	e.ConfidenceLabel = v.confLabel
@@ -873,6 +960,7 @@ func captureIncrementalStateSrc(g graph.Store, graphPath string, src []byte) (re
 				continue
 			}
 			notePythonImport(reuse, e)
+			notePythonReexportWait(reuse, e)
 			if graph.IsUnresolvedTarget(e.To) {
 				prior := *e
 				priorUnresolved = append(priorUnresolved, &prior)

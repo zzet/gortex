@@ -394,7 +394,23 @@ const (
 	PyLoopStartMeta          = "py_loop_start"
 	PyRelativeReexportSource = "./"
 	PyReexportStar           = "*"
+	// PyReexportViaMeta names the edge metadata a Python call or import
+	// binding carries when it was bound through re-exports: the IDs of the
+	// __init__ file nodes the lookup read, sorted and joined by "\n". A save
+	// that changes one of their re-exports finds the edges by it (#3062).
+	// PyReexportStubMeta keeps the edge's unresolved target, so the save can
+	// park it as it was extracted.
+	PyReexportViaMeta  = "py_reexport_via"
+	PyReexportStubMeta = "py_reexport_stub"
 )
+
+// PyReexportWaits reports whether a reference on target to is bound to no
+// definition: still on its placeholder, or on an external terminal or
+// external-call node. One parked off a re-export keeps its stamps while it
+// waits, so a save that puts the re-export back finds it (#3062).
+func PyReexportWaits(to string) bool {
+	return IsUnresolvedTarget(to) || isExternalTargetID(to)
+}
 
 // AppendJSBinding encodes one identifier pair. Unrenamed bindings need only
 // one identifier; JS identifiers cannot contain whitespace or a colon.

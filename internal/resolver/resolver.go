@@ -827,6 +827,8 @@ type Resolver struct {
 	// single-file index path. nil on every batch/whole-graph pass.
 	incrementalSkip      map[string]struct{}
 	incrementalTerminals map[graph.EdgeIdentity]*graph.Edge
+	// carryOverFiles: see SetCarryOverFiles. Same lifetime as incrementalSkip.
+	carryOverFiles map[string]struct{}
 	// phpDispatchFiles, when set, limits a PHP override-dispatch pass to
 	// calls recorded in those files. A deletion importer is re-resolved
 	// without the whole-graph tail, and its untyped calls have to fan out
@@ -5721,6 +5723,69 @@ func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, declared []n
 	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats, detached...)
 }
 
+// SetCarryOverFiles names the files of the next pass whose references the
+// incoming leg leaves as the outgoing leg did when they are on the skip list:
+// files read again with the bytes they were indexed with, whose open
+// references nothing in the file itself can have changed. nil clears it.
+func (r *Resolver) SetCarryOverFiles(paths []string) {
+	r.carryOverFiles = nil
+	if len(paths) == 0 {
+		return
+	}
+	r.carryOverFiles = make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		r.carryOverFiles[path] = struct{}{}
+	}
+}
+
+// carryOverChangedKeys returns the stub keys whose declarations the pass's
+// files changed, added or removed, against the prior declaration surfaces, or
+// nil when no carry-over file is named or the pass's files are not known. A
+// carry-over file has its indexed bytes, so its declarations count as
+// unchanged (their digests can still differ by metadata a pass adds); another
+// file without prior evidence counts every key it declares, and a file with
+// evidence outside the pass (deleted) every key it declared.
+func (r *Resolver) carryOverChangedKeys() map[string]struct{} {
+	if len(r.carryOverFiles) == 0 || len(r.incomingFiles) == 0 || r.graph == nil {
+		return nil
+	}
+	nodesByFile := r.graph.GetFileNodesByPaths(r.incomingFiles)
+	changed := make(map[string]struct{})
+	read := make(map[string]struct{}, len(r.incomingFiles))
+	for _, path := range r.incomingFiles {
+		read[path] = struct{}{}
+		if _, same := r.carryOverFiles[path]; same {
+			continue
+		}
+		current := DeclarationSurfaceOf(nodesByFile[path])
+		prior, known := r.priorDeclarations[path]
+		if !known {
+			for key := range current {
+				changed[key] = struct{}{}
+			}
+			continue
+		}
+		for key, digest := range current {
+			if before, had := prior[key]; !had || before != digest {
+				changed[key] = struct{}{}
+			}
+		}
+		for key := range prior {
+			if _, still := current[key]; !still {
+				changed[key] = struct{}{}
+			}
+		}
+	}
+	for path, prior := range r.priorDeclarations {
+		if _, ok := read[path]; !ok {
+			for key := range prior {
+				changed[key] = struct{}{}
+			}
+		}
+	}
+	return changed
+}
+
 // resolveIncomingStubEdgesLocked is resolveIncomingStubKeysLocked over a
 // caller-supplied incoming-edge batch, for callers that already materialized
 // the frontier (the names-pass probe). Caller holds r.mu.
@@ -5827,15 +5892,29 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 		edge *graph.Edge
 	}
 	var arguments []argument
+	changedKeys := r.carryOverChangedKeys()
 	for _, key := range stubKeys {
 		for _, edge := range inByStub[key] {
-			switch {
-			case edge == nil || !graph.IsUnresolvedTarget(edge.To):
-			case isMethodArgument(edge):
-				arguments = append(arguments, argument{key, edge})
-			default:
-				attempt(key, edge, nil)
+			if edge == nil || !graph.IsUnresolvedTarget(edge.To) {
+				continue
 			}
+			// The outgoing leg of this pass kept a reference of one of its own
+			// files open as a carry-over: open before the save, with the same
+			// shape and no name declared anew. The incoming leg leaves it so as
+			// well when nothing in the pass changed a declaration of its name.
+			// Its file's imports may be bound only by that leg, after the
+			// reachability this leg reads was taken, so a name-only pick here
+			// could see one candidate where a fresh index sees several.
+			if _, own := r.carryOverFiles[edge.FilePath]; own && changedKeys != nil && r.incrementalSkipped(edge) {
+				if _, changed := changedKeys[key]; !changed {
+					continue
+				}
+			}
+			if isMethodArgument(edge) {
+				arguments = append(arguments, argument{key, edge})
+				continue
+			}
+			attempt(key, edge, nil)
 		}
 	}
 	legs.lap("resolve_edges")
@@ -6008,6 +6087,27 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	// Resolution processes the edge now, whichever path binds it or leaves
 	// it unresolved: it no longer waits as a parked reference.
 	graph.ClearParkedPrevTo(e)
+	// A reference parked off a re-export keeps the re-export's stamps while
+	// it waits (graph.PyReexportWaits), so a save that puts the re-export
+	// back finds it (#3062). A bind through re-exports stamps its own; a bind
+	// to a definition any other way drops them.
+	if via, ok := e.Meta[graph.PyReexportViaMeta].(string); ok && graph.IsUnresolvedTarget(e.To) {
+		stub := e.Meta[graph.PyReexportStubMeta]
+		delete(e.Meta, graph.PyReexportViaMeta)
+		delete(e.Meta, graph.PyReexportStubMeta)
+		defer func() {
+			if !graph.PyReexportWaits(e.To) {
+				return
+			}
+			if e.Meta == nil {
+				e.Meta = make(map[string]any, 2)
+			}
+			e.Meta[graph.PyReexportViaMeta] = via
+			if stub != nil {
+				e.Meta[graph.PyReexportStubMeta] = stub
+			}
+		}()
+	}
 	var priorBinding, priorModule string
 	if e.Meta != nil {
 		if v, ok := e.Meta[graph.JSPendingBindingMeta]; ok {
