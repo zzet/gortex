@@ -123,6 +123,33 @@ func rustMountTargetCandidates(decl *graph.Node, scope string) []string {
 	return out
 }
 
+// While both foo.rs and foo/mod.rs exist, callers can be open with no
+// in-edge to either file. When one goes, include the surviving file in
+// the resolver frontier so its declarations reach those pending uses.
+func (idx *Indexer) rustModuleSurvivors(deleted map[string][]*graph.Node) []string {
+	var candidates []string
+	for file, nodes := range deleted {
+		if len(nodes) == 0 || !strings.HasSuffix(file, ".rs") {
+			continue
+		}
+		if dir, ok := strings.CutSuffix(file, "/mod.rs"); ok {
+			candidates = append(candidates, dir+".rs")
+		} else {
+			candidates = append(candidates, strings.TrimSuffix(file, ".rs")+"/mod.rs")
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	var files []string
+	for _, n := range idx.graph.GetNodesByIDs(candidates) {
+		if n != nil && n.Kind == graph.KindFile && n.Language == "rust" && n.RepoPrefix == idx.repoPrefix {
+			files = append(files, n.FilePath)
+		}
+	}
+	return files
+}
+
 // rustPathThroughModule reports whether a written path passes through
 // module (scope-qualified): its segments appear contiguously with at
 // least one segment (a submodule or the leaf) after them, under any

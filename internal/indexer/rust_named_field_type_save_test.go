@@ -88,8 +88,42 @@ func TestRustNamedFieldTypeFollowsQualifierOnSave(t *testing.T) {
 			files = w.saveRustSteps(t, files, []map[string]string{{caller: source("right")}}, how)
 			require.Equal(t, "app/src/right.rs::Row", target(), "binding after qualifier save")
 
-			files = w.saveRustSteps(t, files, []map[string]string{{caller: source("left")}}, how)
+			w.saveRustSteps(t, files, []map[string]string{{caller: source("left")}}, how)
 			require.Equal(t, "app/src/left.rs::Row", target(), "binding after saving back")
+		})
+	}
+}
+
+// Start with competing files, not a previously bound caller: no link to
+// the file being removed can bring this consumer back into the save.
+func TestRustModuleRemovalRebindsPendingFieldAndCall(t *testing.T) {
+	const caller = "app/src/calls.rs"
+	const model = "pub struct Row;\npub fn helper() {}\n"
+	layouts := []string{"app/src/model.rs", "app/src/model/mod.rs"}
+	for i, removed := range layouts {
+		t.Run(removed, func(t *testing.T) {
+			files := unrelatedRustFiles()
+			files["app/src/lib.rs"] = "mod model;\nmod calls;\n"
+			files[caller] = "use crate::model::{helper, Row};\npub struct Holder { pub row: Row }\npub fn call() { helper(); }\n"
+			files[layouts[0]], files[layouts[1]] = model, model
+			w := newStartWorkspace(t, files, languages.NewRustExtractor())
+			target := func(from string, kind graph.EdgeKind) string {
+				t.Helper()
+				var targets []string
+				for _, e := range w.store.GetOutEdges(caller + "::" + from) {
+					if e.Kind == kind {
+						targets = append(targets, e.To)
+					}
+				}
+				require.Len(t, targets, 1)
+				return targets[0]
+			}
+			require.True(t, graph.IsUnresolvedTarget(target("Holder.row", graph.EdgeTypedAs)))
+			require.True(t, graph.IsUnresolvedTarget(target("call", graph.EdgeCalls)))
+			w.saveRustSteps(t, files, []map[string]string{{removed: ""}}, "together")
+			survivor := layouts[1-i]
+			require.Equal(t, survivor+"::Row", target("Holder.row", graph.EdgeTypedAs))
+			require.Equal(t, survivor+"::helper", target("call", graph.EdgeCalls))
 		})
 	}
 }

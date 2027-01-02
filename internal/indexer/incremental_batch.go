@@ -4117,6 +4117,7 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 				}
 			}
 		}
+		parked = append(parked, idx.rustModuleSurvivors(nodesByFile)...)
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
 		for _, stage := range stages {
 			parked = append(parked, stage.bindingCallers...)
