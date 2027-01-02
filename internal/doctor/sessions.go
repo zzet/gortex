@@ -61,6 +61,7 @@ type SessionRow struct {
 // comes from the invocation log alone.
 type Adoption struct {
 	Root        string         `json:"root"`
+	OtherRoots  []string       `json:"other_roots,omitempty"` // counted together with Root
 	FilesFound  int            `json:"files_found"`
 	InWindow    int            `json:"sessions_in_window"`
 	GortexCalls int            `json:"gortex_calls"`
@@ -102,6 +103,7 @@ const maxSessionFiles = 200
 
 // ScanCodexSessions tallies tool calls across Codex rollout transcripts
 // (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl, one JSON object per line).
+// The sessions of otherHomes are counted together with those of codexHome.
 // Sessions with no tool calls are skipped: they say nothing about tool choice
 // and would dilute the ratio.
 //
@@ -109,10 +111,9 @@ const maxSessionFiles = 200
 // directory means Codex was never run, and an unreadable or half-written
 // rollout is skipped. Neither should take down a diagnostic whose whole job
 // is to work on a broken machine.
-func ScanCodexSessions(codexHome string, since time.Time, limit int) Adoption {
-	root := filepath.Join(codexHome, "sessions")
+func ScanCodexSessions(codexHome string, since time.Time, limit int, otherHomes ...string) Adoption {
 	out := Adoption{
-		Root:        root,
+		Root:        filepath.Join(codexHome, "sessions"),
 		Tools:       map[string]int{},
 		Models:      map[string]int{},
 		CLIVersions: map[string]int{},
@@ -126,7 +127,7 @@ func ScanCodexSessions(codexHome string, since time.Time, limit int) Adoption {
 		mod  time.Time
 	}
 	var files []candidate
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	collect := func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // unreadable subtree: skip, don't abort
 		}
@@ -139,7 +140,13 @@ func ScanCodexSessions(codexHome string, since time.Time, limit int) Adoption {
 		}
 		files = append(files, candidate{path: path, mod: info.ModTime()})
 		return nil
-	})
+	}
+	_ = filepath.WalkDir(out.Root, collect)
+	for _, home := range otherHomes {
+		root := filepath.Join(home, "sessions")
+		out.OtherRoots = append(out.OtherRoots, root)
+		_ = filepath.WalkDir(root, collect)
+	}
 	out.FilesFound = len(files)
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
 	if len(files) > maxSessionFiles {

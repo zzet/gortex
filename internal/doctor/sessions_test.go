@@ -381,3 +381,25 @@ func TestScanAntigravitySessionsClassifiesToolCalls(t *testing.T) {
 		t.Errorf("session row=%+v", got.Sessions)
 	}
 }
+
+func TestScanCodexSessionsCountsEveryHomeTogether(t *testing.T) {
+	first, second, now := t.TempDir(), t.TempDir(), time.Now()
+	rollout(t, first, "2026/07/20", "rollout-a.jsonl", []map[string]any{
+		call("mcp__gortex__", "explore", "{}"),
+	}, now.Add(-2*time.Hour))
+	rollout(t, second, "2026/07/20", "rollout-b.jsonl", []map[string]any{
+		call("mcp__gortex__", "search", "{}"),
+		call("", "exec_command", `{"cmd":"rg foo"}`),
+	}, now.Add(-time.Hour))
+
+	got := ScanCodexSessions(first, now.Add(-24*time.Hour), 1, second, filepath.Join(t.TempDir(), "absent"))
+	if got.FilesFound != 2 || got.InWindow != 2 || got.GortexCalls != 2 || got.ShellReads != 1 {
+		t.Fatalf("got %+v, want both sessions counted", got)
+	}
+	if len(got.Sessions) != 1 || got.Sessions[0].Shell != 1 {
+		t.Errorf("sessions = %+v, want the newest one, from the second home", got.Sessions)
+	}
+	if got.Root != filepath.Join(first, "sessions") || len(got.OtherRoots) != 2 {
+		t.Errorf("roots = %q and %q", got.Root, got.OtherRoots)
+	}
+}

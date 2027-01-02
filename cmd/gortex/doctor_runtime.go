@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -50,12 +51,15 @@ type doctorRuntime struct {
 // has always been partitioned per agent, and only the rendering singled Codex
 // out.
 type doctorAgentRuntime struct {
-	Agent      string                         `json:"agent"`
-	Install    doctorAgentInstall             `json:"install"`
-	HookEvents []string                       `json:"hook_events"`
-	Activity   map[string]hooks.EventActivity `json:"activity"`
-	Adoption   doctor.Adoption                `json:"adoption"`
-	Findings   []doctor.Finding               `json:"findings"`
+	Agent   string             `json:"agent"`
+	Install doctorAgentInstall `json:"install"`
+	// OtherInstalls are further config folders of the same agent. Codex has
+	// one for each CODEX_HOME.
+	OtherInstalls []doctorAgentInstall           `json:"other_installs,omitempty"`
+	HookEvents    []string                       `json:"hook_events"`
+	Activity      map[string]hooks.EventActivity `json:"activity"`
+	Adoption      doctor.Adoption                `json:"adoption"`
+	Findings      []doctor.Finding               `json:"findings"`
 }
 
 // doctorAgentInstall is the shape both adapters' Inspect calls lower into, so
@@ -164,25 +168,35 @@ func doctorAgentProbes(home string) []agentProbe {
 	return []agentProbe{
 		{agent: codex.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := codex.Inspect(home)
+			homes := codex.Homes(home, doctor.CodexHome())
+			if len(homes) == 0 {
+				homes = []string{doctor.CodexHome()}
+			}
+			var others []codex.InstallState
+			var otherInstalls []doctorAgentInstall
+			for _, dir := range homes {
+				if other := codex.InspectHome(dir); other.ConfigPath != state.ConfigPath {
+					others = append(others, other)
+					otherInstalls = append(otherInstalls, codexInstall(other))
+				}
+			}
 			report := buildAgentRuntime(agentRuntimeInput{
-				agent:      codex.Name,
-				hookEvents: codex.HookEvents,
-				install: doctorAgentInstall{
-					ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
-					MCPServer: state.MCPServer, MCPStanza: state.MCPStanza, Hooks: state.Hooks,
-					HookSources: codexHookSources(state), HooksDisabled: state.HooksDisabled,
-					InstructionsPath: state.InstructionsPath, InstructionsWired: state.InstructionsWired,
-					ShadowedBy: state.ShadowedBy,
-				},
+				agent:         codex.Name,
+				hookEvents:    codex.HookEvents,
+				install:       codexInstall(state),
+				otherInstalls: otherInstalls,
 				// Codex is the one harness that gates hook execution on an
 				// explicit per-hook approval.
 				requiresTrust:       true,
 				trustRemedy:         codex.TrustRemedy,
 				hooksDisabledRemedy: codex.HooksDisabledRemedy,
-				adoption:            doctor.ScanCodexSessions(doctor.CodexHome(), since, 10),
+				adoption:            doctor.ScanCodexSessions(homes[0], since, 10, homes[1:]...),
 			}, activity, now)
-			if finding, ok := codexMCPStanzaFinding(state.MCPStanza); ok {
+			if finding, ok := codexMCPStanzaFinding(state.MCPStanza, "~/.codex/config.toml"); ok {
 				report.Findings = append(report.Findings, finding)
+			}
+			for _, other := range others {
+				report.Findings = append(report.Findings, codexOtherHomeFindings(other)...)
 			}
 			return report
 		}},
@@ -312,27 +326,70 @@ func doctorAgentProbes(home string) []agentProbe {
 	}
 }
 
+// codexInstall lowers the adapter's state of one Codex folder into the
+// renderer's shape.
+func codexInstall(state codex.InstallState) doctorAgentInstall {
+	return doctorAgentInstall{
+		ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
+		MCPServer: state.MCPServer, MCPStanza: state.MCPStanza, Hooks: state.Hooks,
+		HookSources: codexHookSources(state), HooksDisabled: state.HooksDisabled,
+		InstructionsPath: state.InstructionsPath, InstructionsWired: state.InstructionsWired,
+		ShadowedBy: state.ShadowedBy,
+	}
+}
+
+// codexOtherHomeFindings checks a Codex folder other than ~/.codex. The rules
+// that compare hooks with the invocation log are left to ~/.codex, because the
+// log doesn't say which folder a run belongs to. `gortex install` writes only
+// to ~/.codex, so it is not a remedy on its own here.
+func codexOtherHomeFindings(state codex.InstallState) []doctor.Finding {
+	config := doctorPath(state.ConfigPath)
+	remedy := "run `gortex install --agents=codex`, then copy the gortex entries from ~/.codex to " + doctorPath(filepath.Dir(state.ConfigPath))
+	if !state.Installed() {
+		return []doctor.Finding{{
+			Severity: doctor.SeverityWarn,
+			Summary:  config + " has no gortex entry, so sessions that use this CODEX_HOME run without Gortex",
+			Remedy:   remedy,
+		}}
+	}
+	var out []doctor.Finding
+	if finding, ok := codexMCPStanzaFinding(state.MCPStanza, config); ok {
+		if finding.Remedy != "" {
+			finding.Remedy = remedy
+		}
+		out = append(out, finding)
+	}
+	if state.HooksDisabled {
+		out = append(out, doctor.Finding{
+			Severity: doctor.SeverityWarn,
+			Summary:  config + " turns hook execution off",
+			Remedy:   "set `hooks = true` under `[features]` in that file",
+		})
+	}
+	return out
+}
+
 // codexMCPStanzaFinding turns a Codex MCP entry that is not what this binary
 // installs into a finding. A missing entry is already reported by the
 // "mcp server registered" line.
-func codexMCPStanzaFinding(stanza string) (doctor.Finding, bool) {
+func codexMCPStanzaFinding(stanza, config string) (doctor.Finding, bool) {
 	switch stanza {
 	case codex.MCPStanzaStale:
 		return doctor.Finding{
 			Severity: doctor.SeverityWarn,
-			Summary:  "the gortex entry in ~/.codex/config.toml differs from what this binary installs",
+			Summary:  "the gortex entry in " + config + " differs from what this binary installs",
 			Remedy:   codex.MCPStanzaRemedy,
 		}, true
 	case codex.MCPStanzaStaleCommandMissing:
 		return doctor.Finding{
 			Severity: doctor.SeverityBlocker,
-			Summary:  "the gortex entry in ~/.codex/config.toml runs a command that no longer exists, so Codex cannot start the server",
+			Summary:  "the gortex entry in " + config + " runs a command that no longer exists, so Codex cannot start the server",
 			Remedy:   codex.MCPStanzaRemedy,
 		}, true
 	case codex.MCPStanzaForeign:
 		return doctor.Finding{
 			Severity: doctor.SeverityInfo,
-			Summary:  "the gortex entry in ~/.codex/config.toml was not written by Gortex; it is left as it is",
+			Summary:  "the gortex entry in " + config + " was not written by Gortex; it is left as it is",
 		}, true
 	}
 	return doctor.Finding{}, false
@@ -436,16 +493,24 @@ type agentRuntimeInput struct {
 	hooksDisabledRemedy string
 	hooksMissingRemedy  string
 	adoption            doctor.Adoption
+	otherInstalls       []doctorAgentInstall
+}
+
+func redactInstall(in *doctorAgentInstall) {
+	in.ConfigPath = doctorPath(in.ConfigPath)
+	in.HooksDisabledPath = doctorPath(in.HooksDisabledPath)
+	in.InstructionsPath = doctorPath(in.InstructionsPath)
+	in.ShadowedBy = doctorPath(in.ShadowedBy)
+	for i := range in.HookSources {
+		in.HookSources[i].Path = doctorPath(in.HookSources[i].Path)
+	}
 }
 
 func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 	if doctorRedact {
-		in.install.ConfigPath = doctorPath(in.install.ConfigPath)
-		in.install.HooksDisabledPath = doctorPath(in.install.HooksDisabledPath)
-		in.install.InstructionsPath = doctorPath(in.install.InstructionsPath)
-		in.install.ShadowedBy = doctorPath(in.install.ShadowedBy)
-		for i := range in.install.HookSources {
-			in.install.HookSources[i].Path = doctorPath(in.install.HookSources[i].Path)
+		redactInstall(&in.install)
+		for i := range in.otherInstalls {
+			redactInstall(&in.otherInstalls[i])
 		}
 		// A fresh slice: the caller's sources stay as built.
 		redacted := make([]string, len(in.stopScopeSources))
@@ -455,11 +520,12 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		in.stopScopeSources = redacted
 	}
 	out := doctorAgentRuntime{
-		Agent:      in.agent,
-		Install:    in.install,
-		HookEvents: in.hookEvents,
-		Activity:   activity.ForAgent(in.agent),
-		Adoption:   in.adoption,
+		Agent:         in.agent,
+		Install:       in.install,
+		OtherInstalls: in.otherInstalls,
+		HookEvents:    in.hookEvents,
+		Activity:      activity.ForAgent(in.agent),
+		Adoption:      in.adoption,
 	}
 	duplicateEvents, duplicateFiles := duplicateHookDeclarations(in.install.HookSources)
 	if in.agent == hooks.AgentClaudeCode {
@@ -542,6 +608,9 @@ func collectSavings(since time.Time) doctorSavings {
 // always left intact — redacting them would defeat the point of sharing it.
 func redactAdoption(a doctor.Adoption) doctor.Adoption {
 	a.Root = doctorPath(a.Root)
+	for i := range a.OtherRoots {
+		a.OtherRoots[i] = doctorPath(a.OtherRoots[i])
+	}
 	for i := range a.Sessions {
 		a.Sessions[i].CWD = doctorPath(a.Sessions[i].CWD)
 		a.Sessions[i].Branch = redactName(a.Sessions[i].Branch)
@@ -636,6 +705,10 @@ func printAgentRuntime(w io.Writer, a doctorAgentRuntime, summary hooks.Effectiv
 		fmt.Fprintf(w, "    %s shadowed by %s\n", glyphWarn, a.Install.ShadowedBy)
 	}
 
+	for _, other := range a.OtherInstalls {
+		fmt.Fprintf(w, "    %s also uses %s (mcp server %s, %d hooks)\n", glyphAbsent, other.ConfigPath, mark(other.MCPServer), countHooks(other.Hooks))
+	}
+
 	fmt.Fprintf(w, "\n  %s — hook activity\n", a.Agent)
 	if !summary.Present {
 		fmt.Fprintf(w, "    no %s — no hook has ever run on this machine\n", summary.Path)
@@ -664,10 +737,14 @@ func printAgentRuntime(w io.Writer, a doctorAgentRuntime, summary hooks.Effectiv
 	}
 
 	fmt.Fprintf(w, "\n  %s — adoption (what the model actually called)\n", a.Agent)
+	roots := joinComma(append([]string{a.Adoption.Root}, a.Adoption.OtherRoots...))
 	if a.Adoption.FilesFound == 0 {
-		fmt.Fprintf(w, "    no session transcripts under %s\n", a.Adoption.Root)
+		fmt.Fprintf(w, "    no session transcripts under %s\n", roots)
 	} else {
 		fmt.Fprintf(w, "    sessions with tool calls   %d of %d in window\n", a.Adoption.InWindow, a.Adoption.FilesFound)
+		if len(a.Adoption.OtherRoots) > 0 {
+			fmt.Fprintf(w, "      counted in %s\n", roots)
+		}
 		fmt.Fprintf(w, "    gortex MCP calls           %d\n", a.Adoption.GortexCalls)
 		fmt.Fprintf(w, "    other MCP calls            %d\n", a.Adoption.OtherMCP)
 		fmt.Fprintf(w, "    native read/shell calls    %d (%d read/search shaped)\n", a.Adoption.ShellCalls, a.Adoption.ShellReads)
@@ -764,12 +841,15 @@ func doctorTruncate(s string, n int) string {
 // anyHookConfigured reports whether the agent declares at least one Gortex
 // hook, regardless of which file (if any) that declaration lives in.
 func anyHookConfigured(hooks map[string]int) bool {
+	return countHooks(hooks) > 0
+}
+
+func countHooks(hooks map[string]int) int {
+	total := 0
 	for _, n := range hooks {
-		if n > 0 {
-			return true
-		}
+		total += n
 	}
-	return false
+	return total
 }
 
 func mark(ok bool) string {

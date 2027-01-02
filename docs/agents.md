@@ -510,6 +510,12 @@ in `/hooks` after consolidating. `gortex doctor` shows where hooks are declared
 and warns about Gortex events declared in both files. It also reports when
 `[features] hooks = false` disables all hook execution.
 
+Codex keeps its config and sessions in `~/.codex`, or in the folder that
+`CODEX_HOME` names. `gortex doctor` reads every one it finds: `~/.codex`, the
+active `CODEX_HOME`, and each other `~/.codex*` folder with a Gortex MCP entry
+or hook. It counts their sessions together and checks each config. `gortex
+install` writes only to `~/.codex`.
+
 `gortex doctor` also checks the `[mcp_servers.gortex]` entry itself, as
 `mcp_stanza` in the agent's `install` object of `--json`: `current` (installing
 from this binary would change nothing), `stale` (an upgrade changed what the
