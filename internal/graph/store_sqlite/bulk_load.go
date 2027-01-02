@@ -492,7 +492,14 @@ func (s *Store) beginBulkLoadLocked() (outcome, reason string) {
 	}
 
 	// synchronous=OFF drops crash durability for the load window —
-	// acceptable only because a crash on a fresh index just re-indexes.
+	// acceptable only because a crash on a fresh index just re-indexes. The
+	// mark tells the next Open to do that.
+	if err := markFirstLoad(s.dbPath); err != nil {
+		_ = conn.Close()
+		log.Printf("store_sqlite: first load mark: %v", err)
+		return outcome, "first_load_mark"
+	}
+	s.firstLoadMarked.Store(true)
 	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous = OFF"); err != nil {
 		_ = conn.Close()
 		return
@@ -982,6 +989,9 @@ type bulkWindowExit struct {
 	// repairDenseIndexes: the window closed with its seal still owed, so it
 	// recorded missing dense indexes and the maintenance lane owes a repair.
 	repairDenseIndexes bool
+	// complete: the caller ended the load without an error, so a first index
+	// has everything once no window is open any more.
+	complete bool
 }
 
 // finishBulkWindowExit runs what exit owes after writeMu is released, in the
@@ -990,12 +1000,21 @@ type bulkWindowExit struct {
 // bulk connection is still pinned, so neither step may move under the gate.
 func (s *Store) finishBulkWindowExit(exit bulkWindowExit) error {
 	s.notifyBulkQueryReady()
+	var err error
+	if exit.complete {
+		s.markFirstLoadFinished()
+	}
+	if exit.durabilityCheckpoint {
+		if err = s.checkpointBulkWAL(); err == nil {
+			s.settleFirstLoadWithin("TRUNCATE")
+		}
+	} else {
+		s.settleFirstLoadWithin("PASSIVE")
+	}
+	// After the sync, or the drain would run beside it and find readers that are
+	// about to leave.
 	if exit.residueBoundary != "" {
 		s.scheduleWALDrainAboveLine(exit.residue, exit.residueBoundary)
-	}
-	var err error
-	if exit.durabilityCheckpoint {
-		err = s.checkpointBulkWAL()
 	}
 	if exit.repairDenseIndexes {
 		s.scheduleDenseIndexRepair()
@@ -1010,6 +1029,7 @@ func (s *Store) finishBulkWindowExit(exit bulkWindowExit) error {
 // for a second writer slot while the bulk connection is still pinned.
 func (s *Store) FlushBulk() error {
 	exit, err := s.flushBulkLocked()
+	exit.complete = err == nil
 	return errors.Join(err, s.finishBulkWindowExit(exit))
 }
 
@@ -1063,6 +1083,7 @@ func (s *Store) flushBulkLocked() (bulkWindowExit, error) {
 // rebuild happen even when one repository failed or panicked.
 func (s *Store) EndCoordinatedBulkLoad() error {
 	exit, err := s.endCoordinatedBulkLoadLocked()
+	exit.complete = err == nil
 	return errors.Join(err, s.finishBulkWindowExit(exit))
 }
 
