@@ -41,11 +41,11 @@ jobs:
           set -euo pipefail
           test "$(git -C candidate rev-parse HEAD)" = "$SECURITY_REVISION"
           scanner="$RUNNER_TEMP/trivy"
-          archive="$RUNNER_TEMP/trivy_0.70.0_Linux-64bit.tar.gz"
+          archive="$RUNNER_TEMP/trivy_0.77.0_Linux-64bit.tar.gz"
           curl --fail --silent --show-error --location --retry 2 \
-            'https://github.com/aquasecurity/trivy/releases/download/v0.70.0/trivy_0.70.0_Linux-64bit.tar.gz' \
+            'https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz' \
             -o "$archive"
-          printf '%s  %s\n' 8b4376d5d6befe5c24d503f10ff136d9e0c49f9127a4279fd110b727929a5aa9 "$archive" | sha256sum --check -
+          printf '%s  %s\n' c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 "$archive" | sha256sum --check -
           tar -xOzf "$archive" trivy > "$scanner"
           chmod 0755 "$scanner"
           printf '{}\n' > "$RUNNER_TEMP/trivy-config.yaml"
