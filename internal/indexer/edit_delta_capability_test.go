@@ -40,6 +40,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"indexer.aliasStateStore":           "the delta pins the build's resolution inputs and refuses a base digest that differs; a per-file delta cannot certify a repository-wide rebind or write a receipt to its base",
 	"indexer.resolutionInputStore":      "inputs are persisted only beside a certified digest, which a per-file delta never writes; the delta reuses the inputs the build pinned",
 	"indexer.resolutionCallerInventory": "resolutionPassNeeded is skipped for a DeltaWriter; deltaMayUseAliases asks the base store for the same inventory",
+	"indexer.fromCheckout":              "the Git source supplies the checkout directory for generated config discovery; the graph delta serves composed records only",
 
 	"graph.FoldedNameCandidateReader": "handler-only coherent candidate/payload snapshot; mutable DeltaWriter owns neither a physical read transaction nor a frozen delta layer, so the name-only handler refuses unsupported composition instead of forwarding base-only complete absence",
 	"anonymous{DBStats}":              "physical durable-store file-size telemetry; full-shadow drain samples a real store, whereas DeltaWriter stages per-file changes without owning a database or WAL file",
@@ -149,6 +150,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.FileIndexFailureLayerReader":                    "composition contract of an overlay layer, a composed view or a reader wrapper; asserted on those objects, never on the store the engine writes",
 	"graph.FileIndexFailureReader":                         "per-repository ledger read (index state, file metadata, mtimes, failures, receipts): absent, the engine treats nothing as recorded and takes its conservative path; a delta forces its explicit paths",
 	"graph.FileLanguageNodeSequencer":                      "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
+	"anonymous{FileMetasForRepoContext}":                   "strict dedicated relation reads certify the accepted generation-zero file inventory under source pins. A per-save DeltaWriter cannot provide that inventory and must refuse certification",
 	"graph.FileMetaPathReader":                             "per-repository ledger read (index state, file metadata, mtimes, failures, receipts): absent, the engine treats nothing as recorded and takes its conservative path; a delta forces its explicit paths",
 	"indexer.fileMetaPathContextReader":                    "deliberately absent like FileMetaPathReader: primary or generation-sidecar metadata is not the delta's composed canonical-content ledger; context-aware content matching must remain unknown, never skip explicit delta paths or infer base-span validity",
 	"graph.FileMetaReader":                                 "per-repository ledger read (index state, file metadata, mtimes, failures, receipts): absent, the engine treats nothing as recorded and takes its conservative path; a delta forces its explicit paths",

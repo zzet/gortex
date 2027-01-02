@@ -139,6 +139,48 @@ func rustReceiverType(raw string) string {
 	return base
 }
 
+// Self in an annotation denotes the concrete enclosing impl target, not a
+// globally named type. Closures inherit a method's Self only until another
+// function, impl or trait boundary.
+func rustReceiverTypeInFunction(annotation, site *sitter.Node, src []byte) string {
+	value := annotation
+	for value != nil && value.Type() == "reference_type" {
+		value = value.ChildByFieldName("type")
+	}
+	if value == nil || value.Content(src) != "Self" {
+		return rustReceiverType(annotation.Content(src))
+	}
+	for n := site; n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "impl_item", "trait_item":
+			return ""
+		case "function_item":
+			parent := n.Parent()
+			if parent == nil || parent.Type() != "declaration_list" {
+				return ""
+			}
+			impl := parent.Parent()
+			if impl == nil || impl.Type() != "impl_item" {
+				return ""
+			}
+			// Method IDs can hang off a slice's element or a pointer's
+			// pointee. That name is not evidence of the receiver's type.
+			ty := impl.ChildByFieldName("type")
+			for ty != nil && ty.Type() == "reference_type" {
+				ty = ty.ChildByFieldName("type")
+			}
+			if ty != nil {
+				switch ty.Type() {
+				case "type_identifier", "scoped_type_identifier", "generic_type":
+					return rustReceiverType(ty.Content(src))
+				}
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 type rustReceiverKey struct {
 	block uint32
 	name  string
@@ -195,8 +237,24 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 				return inferTypeFromRustExpr(l.value, b.src), rustScopedCallChain(l.value, b.src), l.value
 			}
 		case "closure_expression":
-			if params := n.ChildByFieldName("parameters"); params != nil && containsRustIdentifier(params.Content(b.src), name) {
-				return "", "", site
+			if params := n.ChildByFieldName("parameters"); params != nil {
+				for param := range params.NamedChildren() {
+					pattern := param
+					if param.Type() == "parameter" {
+						pattern = param.ChildByFieldName("pattern")
+					}
+					if !rustPatternBinds(pattern, name, b.src) {
+						continue
+					}
+					// A destructured binding does not have the type of the
+					// entire parameter. Only a simple typed name proves it.
+					if pattern.Type() == "identifier" {
+						if ty := param.ChildByFieldName("type"); ty != nil {
+							return rustReceiverTypeInFunction(ty, n, b.src), "", site
+						}
+					}
+					return "", "", site
+				}
 			}
 		case "for_expression":
 			if !rustPatternBodyContains(n, site) {

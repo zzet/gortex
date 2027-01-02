@@ -38,6 +38,11 @@ func (s *Server) retryFreshSymbolSearch(attempt mcpserver.ToolHandlerFunc) mcpse
 		legacy, known := s.legacyToolName(&req)
 		cursor, _ := requestRawArg(&req, "cursor")
 		if !known || !freshReadReplayAllowed(legacy) || !freshness.requireExact || !freshness.requireFresh || freshness.err != nil || (cursor != nil && cursor != "") {
+			// Replayed reads already own their arguments. Single-attempt strict
+			// reads also strip view fields and bind canonical leaf selectors.
+			if strictRelationRequest(legacy, freshness) {
+				req.Params.Arguments, req.Params.RawArguments = cloneToolArguments(req), nil
+			}
 			return attempt(ctx, req)
 		}
 		started := time.Now()
@@ -54,7 +59,7 @@ func (s *Server) retryFreshSymbolSearch(attempt mcpserver.ToolHandlerFunc) mcpse
 				if last != nil {
 					return last, nil
 				}
-				return mcplib.NewToolResultError(freshnessExactRefusal(freshReasonDeadlineExceeded, time.Since(started)).Error()), nil
+				return freshnessRefusalResult(freshnessExactRefusal(freshReasonDeadlineExceeded, time.Since(started))), nil
 			}
 			copy := req
 			args := cloneFreshSymbolArguments(req.GetArguments())

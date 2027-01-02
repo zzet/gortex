@@ -126,3 +126,41 @@ type Iface interface{}
 		t.Errorf("non-alias decl should not produce aliases edges")
 	}
 }
+
+func TestGoTypeShape_BareHierarchyEvidence(t *testing.T) {
+	src := `package foo
+
+import "example.org/m/other"
+
+type Base[T any] struct{}
+type Parent interface { Run() }
+type BareEmbed struct { *Base[int] }
+type NamedEmbed struct { *other.Base[int] }
+type BareNew Base[int]
+type NamedNew other.Base[int]
+type BareInterface interface { Parent }
+type NamedInterface interface { other.Parent }
+`
+	fix := runGoExtract(t, src)
+	want := map[string]bool{
+		"pkg/foo.go::BareEmbed":      true,
+		"pkg/foo.go::NamedEmbed":     false,
+		"pkg/foo.go::BareNew":        true,
+		"pkg/foo.go::NamedNew":       false,
+		"pkg/foo.go::BareInterface":  true,
+		"pkg/foo.go::NamedInterface": false,
+	}
+	for _, kind := range []graph.EdgeKind{graph.EdgeComposes, graph.EdgeExtends} {
+		for _, e := range fix.edgesByKind[kind] {
+			if expected, ok := want[e.From]; ok {
+				if actual := e.Meta[graph.GoBareParentMeta] == true; actual != expected {
+					t.Errorf("%s bare evidence = %v, want %v", e.From, actual, expected)
+				}
+				delete(want, e.From)
+			}
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing hierarchy edges: %v", want)
+	}
+}

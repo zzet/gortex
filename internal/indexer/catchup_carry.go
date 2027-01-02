@@ -354,6 +354,9 @@ func (idx *Indexer) applyAndRunCatchup(
 	defer observation.close()
 	if hold != nil {
 		mode.overtaken = hold.overtaken
+		if hold.landing != nil {
+			mode.bodyPath = filepath.Clean(hold.landing.path)
+		}
 	}
 	result, receipt, batch, err := idx.incrementalReindexPathsWithReceiptMode(root, paths, mode)
 	fanout := observation.close()
@@ -377,7 +380,7 @@ func (idx *Indexer) applyAndRunCatchup(
 		}
 		return result, err
 	}
-	mode.carried, mode.overtaken = nil, nil
+	mode.carried, mode.overtaken, mode.bodyPath = nil, nil, ""
 	work := &catchupWork{result: result, receipt: receipt, batch: batch, mode: mode, since: time.Now(), start: start, fanout: fanout,
 		goModChanged: touchesGoModule(paths), wholeRepo: len(paths) == 0}
 	if hold != nil && hold.landing != nil {
@@ -536,7 +539,9 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.deferredPriorDeclarations = from.deferredPriorDeclarations
 	b.deferredPriorPending = from.deferredPriorPending
 	b.deletedNames = from.deletedNames
+	b.pythonReexportAdded = from.pythonReexportAdded
 	b.deferredResolverFiles = from.deferredResolverFiles
+	b.deferredCarryOverFiles = from.deferredCarryOverFiles
 	b.deferredAffectedFiles = from.deferredAffectedFiles
 	b.deferredAddedDeclarations = from.deferredAddedDeclarations
 	b.npmConsumerFiles = from.npmConsumerFiles
@@ -615,6 +620,17 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 	}
 	work.fanout = mergeDerivedFanout(work.fanout, observation.close())
 	err = run.finish()
+	if err == nil && work.receipt != nil {
+		// A save evicted and re-added its files' nodes, taking the
+		// content documents' EdgeMotivates links along, and may have
+		// changed a name's declaration set workspace-wide. Re-judge the
+		// links (and their cross-repo parallels) for the saved files:
+		// re-mint what eviction took and what the new declaration sets
+		// restore, drop what they make ambiguous.
+		if _, touched := idx.relinkContentToFiles(appendUniqueSorted(work.receipt.DefinitionFiles, work.receipt.ChangedFiles...), work.receipt.EvictedNames); len(touched) > 0 {
+			topology.add(true, touched)
+		}
+	}
 	topology.add(run.topologyChanged || work.parked, run.frontier)
 	done = true
 	idx.finishCatchup(work, err)

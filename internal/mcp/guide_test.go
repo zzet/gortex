@@ -40,7 +40,7 @@ func TestGuideText_TopicsAndContent(t *testing.T) {
 	require.Contains(t, GuideText("capabilities"), "Speculative execution")
 	require.Contains(t, GuideText("resources"), "gortex://guide")
 	views := GuideText("views")
-	for _, cue := range []string{"exact:false", "require_exact:true", "require_fresh:true", "wait_deadline", "checkout_id", "refs/heads/release", "coordinator-backed"} {
+	for _, cue := range []string{"exact:false", "require_exact:true", "require_fresh:true", "wait_deadline", "checkout_id", "refs/heads/release", "coordinator-backed", "change.impact", "relations.callers", "relations.usages", "relations.references", "relations.dependencies", "relations.dependents", "relations.implementations", "trace.call_chain", "trace.walk", "gortex guide views", "--require-fresh", "strict_relation_fallback_reason", "TierAuthority", "change.detect"} {
 		require.Contains(t, views, cue)
 	}
 
@@ -55,6 +55,8 @@ func TestGuideText_TopicsAndContent(t *testing.T) {
 	searchAST := GuideText("search_ast")
 	require.Contains(t, searchAST, "detector")
 	require.Contains(t, searchAST, `detector:"help"`)
+
+	require.NotContains(t, views, "and symbol relations", "guide must name the exact strict operations, not generic symbol relations")
 
 	// Aliases resolve.
 	require.Equal(t, GuideText("llm"), GuideText("providers"))

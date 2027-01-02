@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -80,6 +81,47 @@ func (b *reparsePendingEnrichmentBatch) recordDeferredResolverEvidence(
 	for _, path := range files {
 		b.deferredResolverFiles[path] = struct{}{}
 	}
+}
+
+// recordDeferredCarryOverFiles files the unchanged re-export readers of one
+// structural chunk. Like the other evidence, a path recorded by an earlier
+// chunk keeps that chunk's verdict, so call it before
+// recordDeferredResolverEvidence records the chunk's files. A carry-over the
+// chunk reads with other bytes (chunk lists every file it read) is no
+// carry-over any more: its declarations may have changed.
+func (b *reparsePendingEnrichmentBatch) recordDeferredCarryOverFiles(enabled bool, paths, chunk []string) {
+	if b == nil || !enabled {
+		return
+	}
+	carry := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		carry[path] = struct{}{}
+	}
+	for _, path := range chunk {
+		if _, same := carry[path]; !same {
+			delete(b.deferredCarryOverFiles, path)
+		}
+	}
+	for _, path := range paths {
+		if _, recorded := b.deferredResolverFiles[path]; recorded {
+			continue
+		}
+		if b.deferredCarryOverFiles == nil {
+			b.deferredCarryOverFiles = make(map[string]struct{}, len(paths))
+		}
+		b.deferredCarryOverFiles[path] = struct{}{}
+	}
+}
+
+// takeDeferredCarryOverFiles hands the recorded carry-over files to one
+// catch-up and forgets them.
+func (b *reparsePendingEnrichmentBatch) takeDeferredCarryOverFiles() []string {
+	if b == nil || len(b.deferredCarryOverFiles) == 0 {
+		return nil
+	}
+	paths := slices.Sorted(maps.Keys(b.deferredCarryOverFiles))
+	b.deferredCarryOverFiles = nil
+	return paths
 }
 
 // noteDeletedNames keeps the names that a Rust file declared which the batch deletes.
@@ -185,7 +227,9 @@ func (b *reparsePendingEnrichmentBatch) takeDeferredResolverEvidence() (map[stri
 		return nil, nil
 	}
 	prior, pending := b.withDeletedNames(b.deferredPriorDeclarations), b.deferredPriorPending
+	pending = pendingWithoutAddedNames(pending, b.pythonReexportAdded)
 	b.deferredPriorDeclarations, b.deferredPriorPending, b.deletedNames = nil, nil, nil
+	b.pythonReexportAdded = nil
 	b.deferredResolverFiles = nil
 	if len(prior) == 0 {
 		prior = nil
@@ -272,6 +316,7 @@ func (idx *Indexer) resolveWithDeferredEvidence(batch *reparsePendingEnrichmentB
 		idx.resolver.SetPriorBindings(bindings)
 		defer idx.resolver.SetPriorBindings(nil)
 	}
+	carryOver := batch.takeDeferredCarryOverFiles()
 	prior, priorPending := batch.takeDeferredResolverEvidence()
 	if idx == nil || idx.resolver == nil || (prior == nil && priorPending == nil) {
 		resolve()
@@ -279,9 +324,11 @@ func (idx *Indexer) resolveWithDeferredEvidence(batch *reparsePendingEnrichmentB
 	}
 	idx.resolver.SetPriorDeclarations(prior)
 	idx.resolver.SetIncrementalSkip(priorPending)
+	idx.resolver.SetCarryOverFiles(carryOver)
 	defer func() {
 		idx.resolver.SetPriorDeclarations(nil)
 		idx.resolver.SetIncrementalSkip(nil)
+		idx.resolver.SetCarryOverFiles(nil)
 	}()
 	resolve()
 }

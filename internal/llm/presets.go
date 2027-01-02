@@ -283,6 +283,19 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// QuickSilver Pro (https://quicksilverpro.io/docs) serves DeepSeek, Qwen,
+	// GLM, Kimi, GPT, Gemini and other models over the OpenAI Chat
+	// Completions API; model ids are bare (list: GET /v1/models, needs the
+	// key). The default model reasons by default, which can spend the whole
+	// 192-token expand budget before any JSON; "none" turns that off.
+	"quicksilverpro": {
+		BaseURL:         "https://api.quicksilverpro.io/v1",
+		Model:           "deepseek-v4.1-flash-1214",
+		APIKeyEnv:       "QUICKSILVERPRO_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// Requesty (https://docs.requesty.ai) fronts many vendors behind one
 	// key; model ids carry a vendor prefix. Regional routers:
 	// https://router.eu.requesty.ai/v1 (and .us / .ap).

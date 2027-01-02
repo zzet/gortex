@@ -30,8 +30,8 @@ import (
 func (s *Server) registerMoveInlineTools() {
 	s.addTool(
 		mcp.NewTool("move_symbol",
-			mcp.WithDescription("Relocate a Go function, type, method, variable, or const to another file. Same-package moves leave callers untouched; cross-package moves rewrite every qualified reference (`pkga.Foo` becomes `pkgb.Foo`), strip the import in the new home, and add the new import in the old home. Returns the touched files plus a per-file before/after summary. Non-Go symbols are refused with an explicit unsupported-language error."),
-			mcp.WithString("id", mcp.Required(), mcp.Description("Symbol ID to move (e.g. pkga/a.go::Foo)")),
+			mcp.WithDescription("Relocate a Go function, type, method, variable, or const, or a TypeScript/JavaScript declaration, to another file. Go: same-package moves leave callers untouched; cross-package moves rewrite every qualified reference (`pkga.Foo` becomes `pkgb.Foo`), strip the import in the new home, and add the new import in the old home. TypeScript and JavaScript ES modules: moves a top-level function, class, interface, type alias, enum, or single-name variable with its comments, carries the imports it uses, and points every relative import and re-export of it at the new file; an importer whose only load of the source was that statement keeps a bare import of the source, so the source still runs, and the source likewise keeps a bare import of a module only the moved code imported; default exports, CommonJS, `export *`, namespace imports of the name, imports through a path alias, and moves that would change what runs or in which order (a new import cycle, a declaration the target needs early that itself needs the target, a declaration that runs code when its module loads, a file that would start loading a target that runs code, an existing target that would start loading a module that runs code or cannot be checked, a rewrite that would change the order in which a file loads its modules, or a TypeScript import only the moved code used whose runtime load depends on compiler settings) are refused. Returns the touched files plus a per-file before/after summary. Other languages are refused with an explicit unsupported-language error."),
+			mcp.WithString("id", mcp.Required(), mcp.Description("Symbol ID to move (e.g. pkga/a.go::Foo or src/a.ts::Foo)")),
 			mcp.WithString("target_file", mcp.Required(), mcp.Description("Destination file path (relative repo-prefixed or absolute). The tool detects same-package vs cross-package by comparing the parent directories of the source and target files.")),
 			mcp.WithString("target_package", mcp.Description("Optional package-name override. When the target file does not yet exist and the target directory has no other Go files, this names the new package. Defaults to the existing target-dir package, then to the directory leaf name.")),
 			mcp.WithBoolean("dry_run", mcp.Description("Preview the change set without writing anything (default: false)")),
@@ -96,9 +96,12 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError("symbol not found: " + id + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
+	if isJSTSModulePath(node.FilePath) {
+		return s.moveJSTSSymbol(ctx, req, node, targetFileArg, dryRun)
+	}
 	if !isGoSourcePath(node.FilePath) {
 		s.noteAcknowledgementParser(ctx, "unsupported_non_go_move")
-		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: move_symbol only supports Go files (got %q)", node.FilePath)), nil
+		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: move_symbol supports Go and TypeScript/JavaScript ES modules (got %q)", node.FilePath)), nil
 	}
 	if node.Name == "" {
 		return mcp.NewToolResultError("symbol has no name: " + id), nil
@@ -345,6 +348,63 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		totalRewritten += info.references
 	}
 
+	return s.commitMove(ctx, req, moveCommit{
+		id:             id,
+		node:           node,
+		srcAbs:         srcAbs,
+		tgtAbs:         tgtAbs,
+		tgtRel:         tgtRel,
+		srcContent:     srcContent,
+		newSrcContent:  newSrcContent,
+		tgtContent:     tgtContent,
+		newTgtContent:  newTgtContent,
+		tgtExists:      tgtExists,
+		targetCreated:  targetCreated,
+		callerEdits:    callerEdits,
+		totalRewritten: totalRewritten,
+		dryRun:         dryRun,
+		linksPending:   linksPending,
+		quiet:          quiet,
+		simpleMove:     samePackage && len(callerEdits) == 0,
+		fields: map[string]any{
+			"target_package": targetPackage,
+			"source_package": srcPackage,
+			"same_package":   samePackage,
+		},
+	})
+}
+
+// moveCommit is a planned move_symbol: the new content of the source, the
+// target and every rewritten caller. commitMove applies it the same way for
+// every language.
+type moveCommit struct {
+	id                        string
+	node                      *graph.Node
+	srcAbs, tgtAbs, tgtRel    string
+	srcContent, newSrcContent []byte
+	tgtContent, newTgtContent []byte
+	tgtExists, targetCreated  bool
+	callerEdits               []moveCallerEdit
+	totalRewritten            int
+	dryRun, linksPending      bool
+	quiet                     reindexSnapshot
+	// simpleMove marks a move that touches only the source and the target.
+	simpleMove bool
+	// fields are language-specific response fields.
+	fields map[string]any
+}
+
+// commitMove reports a dry run, or locks every planned file and writes the
+// target, the source and the callers in that order.
+func (s *Server) commitMove(ctx context.Context, req mcp.CallToolRequest, m moveCommit) (*mcp.CallToolResult, error) {
+	id, node := m.id, m.node
+	srcAbs, tgtAbs, tgtRel := m.srcAbs, m.tgtAbs, m.tgtRel
+	srcContent, newSrcContent := m.srcContent, m.newSrcContent
+	tgtContent, newTgtContent := m.tgtContent, m.newTgtContent
+	tgtExists, targetCreated := m.tgtExists, m.targetCreated
+	callerEdits, totalRewritten := m.callerEdits, m.totalRewritten
+	dryRun, linksPending, quiet := m.dryRun, m.linksPending, m.quiet
+
 	touched := []moveTouchedFile{}
 	srcRel := s.repoRelative(srcAbs)
 	tgtRelOut := tgtRel
@@ -394,13 +454,13 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	resp := map[string]any{
 		"source_id":            id,
 		"target_id":            buildMovedSymbolID(s, tgtAbs, node.Name),
-		"target_package":       targetPackage,
-		"source_package":       srcPackage,
-		"same_package":         samePackage,
 		"references_rewritten": totalRewritten,
 		"touched":              touched,
 		"files_touched":        len(touched),
 		"dry_run":              dryRun,
+	}
+	for k, v := range m.fields {
+		resp[k] = v
 	}
 	if dryRun {
 		if linksPending {
@@ -425,7 +485,7 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// CAS/cancellation boundary; do not strand its target half on cancellation.
 	ctx = context.WithoutCancel(ctx)
 	physical := make(map[string]*mutationCommitRecord, len(plans))
-	measurement := s.beginMoveObservation(ctx, id, resp["target_id"].(string), srcAbs, tgtAbs, srcRel, tgtRelOut, samePackage && len(callerEdits) == 0)
+	measurement := s.beginMoveObservation(ctx, id, resp["target_id"].(string), srcAbs, tgtAbs, srcRel, tgtRelOut, m.simpleMove)
 	defer measurement.finishWrites(false)
 	var targets []sourceMutationTarget
 	completed := false

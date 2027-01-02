@@ -7,7 +7,50 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
+
+// A copied primary keeps the empty checkout ID. A dedicated delta writes its
+// own header, then a ref view targets the empty checkout again.
+func TestContractCoreSelectedBackendGuardsCopiedHeaderButCarriesDelta(t *testing.T) {
+	ctx := t.Context()
+	store := builderOpenStore(t, "contract-ancestry")
+	var base commitLayerBase
+	var parent int64
+	for _, input := range []graph.ContractInputState{
+		{RepoPrefix: "fixture", InputVersion: contractCoreInputVersion, InputFingerprint: "copied", Accepted: true},
+		{RepoPrefix: "fixture", CheckoutID: "owner", InputVersion: contractCoreInputVersion, InputFingerprint: "delta", Accepted: true},
+	} {
+		id, layer, err := store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
+			OwnerKind: "dedicated_graph", GraphID: "graph", CheckoutID: "owner", GenerationKind: "dedicated",
+			BaseGenerationID: parent, TreeOID: input.InputFingerprint,
+		})
+		require.NoError(t, err)
+		require.NoError(t, layer.SetContractInputStateWithWorkContext(ctx, nil, input, nil))
+		require.NoError(t, store.PublishPayloadGeneration(ctx, id, 1))
+		base.cloneSources = append(base.cloneSources, graphview.GenerationSource{Handle: layer, Generation: id})
+		parent = id
+	}
+	_, target, err := store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
+		OwnerKind: refViewOwnerKind, GraphID: "graph", LayerID: "ref", GenerationKind: CommitLayerGenerationKind,
+		BaseGenerationID: parent, TreeOID: "ref-tree",
+	})
+	require.NoError(t, err)
+
+	// The catalog alone cannot authorize an ancestor omitted from the selection.
+	_, err = newSelectedContractCoreStorageBackend(ctx, target, store.AtGeneration(parent), "fixture", "")
+	require.ErrorIs(t, err, store_sqlite.ErrCatalogStaleGuard)
+
+	_, err = newSelectedContractCoreStorageBackend(ctx, target, base, "fixture", "")
+	require.NoError(t, err)
+	carried, found, err := target.ContractInputStateContext(ctx, "fixture", "")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, carried.Accepted)
+	require.Equal(t, "delta", carried.InputFingerprint)
+}
 
 // stageRetryReceipt is the journal's prepare (the prior read that registers
 // the carry source) followed by its begin.

@@ -386,7 +386,7 @@ func TestFreshReadReplaceWaitExpiresTyped(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { f.open(); awaitGap(t, done, "the held re-index of main.go") }()
 	before := viewmetrics.Read()
-	snapshot, pending, err := f.s.awaitQuietReplace(t.Context(), time.Now().Add(50*time.Millisecond), []string{"main.go"})
+	snapshot, pending, err := f.s.awaitQuietReplace(t.Context(), time.Now().Add(50*time.Millisecond), []string{"main.go"}, "")
 	after := viewmetrics.Read()
 	require.NoError(t, err)
 	require.Nil(t, snapshot)

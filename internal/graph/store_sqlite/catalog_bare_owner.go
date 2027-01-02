@@ -274,16 +274,18 @@ func validateBareOwnerSource(ctx context.Context, tx *sql.Tx, o BareOwnerObserva
 	}
 	a := p.Desire.Authority
 	if !ok || p != o.Publication || a.Owner != o.Source || a.RepoPrefix != o.Graph.RepoPrefix || a.FamilyID != o.Graph.FamilyID ||
-		a.Token == "" || a.Epoch == math.MaxInt64 || p.Desire.Epoch <= 0 || p.AttemptState != "adopted" || p.Claim.AttemptToken == "" ||
-		p.Claim.GenerationID != o.Graph.ActiveGenerationID || p.Claim.GenerationID <= a.GenerationFloor {
+		a.Token == "" || a.Epoch == math.MaxInt64 || p.Desire.Epoch <= 0 || !p.StableHead(o.Graph.ActiveGenerationID) {
 		return bareOwnerStale("adopted publication changed")
 	}
 	var active int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(active_generation_id,0) FROM dedicated_graphs WHERE graph_id=?`, o.Graph.GraphID).Scan(&active); err != nil {
 		return err
 	}
-	if active != p.Claim.GenerationID {
+	if active != o.Graph.ActiveGenerationID {
 		return bareOwnerStale("active generation changed")
+	}
+	if active == 0 {
+		return nil // StableHead verified the release receipt; there is no chain to validate.
 	}
 	head, err := validateDedicatedBaseAncestryTx(ctx, tx, p.Desire, active, true)
 	if err != nil {
@@ -375,12 +377,14 @@ func (c *Catalog) TransferBareOwner(ctx context.Context, expected BareOwnerTrans
 		if err := validateBareOwnerSource(ctx, tx, expected.BareOwnerObservation); err != nil {
 			return err
 		}
-		changed, err := supersedeReplacedDedicatedHeadTx(ctx, tx, a, 0, expected.Graph.ActiveGenerationID, 0)
-		if err != nil {
-			return err
-		}
-		if !changed {
-			return bareOwnerStale("could not supersede the old active generation")
+		if active := expected.Graph.ActiveGenerationID; active > 0 {
+			changed, err := supersedeReplacedDedicatedHeadTx(ctx, tx, a, 0, active, 0)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				return bareOwnerStale("could not supersede the old active generation")
+			}
 		}
 		_, configured, err := activeConfigIntents(ctx, tx, expected.Source.CheckoutID, expected.BareRoot)
 		if err != nil {

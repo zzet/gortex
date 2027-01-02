@@ -288,7 +288,7 @@ func TestSyncGlobalSkillsReconcilesCommandsWhenSkillWriteFails(t *testing.T) {
 }
 
 func TestInstallMigratesPriorRoutingPolicyAndPreservesUserEdits(t *testing.T) {
-	for _, version := range []string{"v2", "v3"} {
+	for _, version := range []string{"v2", "v3", "v4"} {
 		t.Run(version, func(t *testing.T) { testInstallPriorRoutingPolicy(t, version) })
 	}
 }
@@ -305,7 +305,12 @@ func testInstallPriorRoutingPolicy(t *testing.T, version string) {
 	for _, suffix := range []string{"", "custom edit"} {
 		want := map[string]string{}
 		for name, body := range current {
-			prior := strings.Replace(body, " or `change.detect` IDs", "", 1)
+			prior := strings.Replace(body, "Only coordinator-backed exact worktree edits; fallback/ref: none.", "Approved coordinator-backed exact worktree edits are supported; fallback/ref edits are not.", 1)
+			prior = strings.Replace(prior, "duplicate: overlay wins", "duplicate identity: overlay wins", 1)
+			prior = strings.Replace(prior, " Strict pair: `gortex guide views`.", "", 1)
+			if version != "v4" {
+				prior = strings.Replace(prior, " or `change.detect` IDs", "", 1)
+			}
 			if version == "v2" {
 				prior = strings.Replace(prior, "Inactive ref/commit views have no working-copy LSP or edits. Exact `git_ref`: bounded literal `search.text`.", "Inactive ref/commit views are immutable source/structure: no working-copy LSP, `search.text`, or edits.", 1)
 			}
