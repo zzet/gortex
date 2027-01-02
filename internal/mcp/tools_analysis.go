@@ -484,9 +484,24 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		// Capture the admitted deadline before Git discovery or diffing can outlast it.
 		freshness = takeRequestFreshness(&req)
 	}
+	// Without a Git repository the published index is the baseline, if it can be.
+	baseline := s.detectIndexBaseline(target, checkoutScoped)
+	againstIndex := false
 	// Discovery runs inside the cancellable run, so it needs no cap of its own.
 	if err := s.checkEmbeddedDiffRoot(ctx, repoRoot); err != nil {
-		return detectDiffError(err, repoRoot), nil
+		if againstIndex = baseline != nil && errors.Is(err, analysis.ErrNotInWorkTree); !againstIndex {
+			return detectDiffError(err, repoRoot), nil
+		}
+	}
+	takeDiff := func() (*analysis.DiffResult, error) {
+		if !againstIndex {
+			diff, err := s.detectGitDiff(ctx, budget, target, scope, baseRef)
+			if baseline == nil || !errors.Is(err, analysis.ErrNotInWorkTree) {
+				return diff, err
+			}
+			againstIndex = true
+		}
+		return s.detectIndexDiff(ctx, budget, target, baseline)
 	}
 	var pending bool
 	var freshnessErr error
@@ -509,13 +524,17 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		// Diff the files first: they are the relation scope the wait below
 		// is bounded to, so an edit elsewhere in the repository neither
 		// delays nor labels this answer.
-		diff, err = s.detectGitDiff(ctx, budget, target, scope, baseRef)
+		diff, err = takeDiff()
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
 		// Keep untracked paths out of relation waits, while retaining both
-		// sides of a tracked rename.
-		keys = detectFreshnessKeys(repoPrefix, diff)
+		// sides of a tracked rename. Against the index, a changed file is one
+		// the graph is behind on: waiting for it would only move the baseline,
+		// so that is left to require_fresh.
+		if !againstIndex || freshness.requireFresh {
+			keys = detectFreshnessKeys(repoPrefix, diff)
+		}
 		// The walk's own relation wait (detectCompute) ends at the same time.
 		relationsBy = relationWaitDeadline(ctx, freshness)
 		if len(keys) > 0 {
@@ -544,10 +563,13 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			if ctx, release = s.captureExplicitFreshness(ctx, req); release != nil {
 				defer release()
 			}
+			if againstIndex {
+				diff = nil // the wait may have published what it found
+			}
 		}
 	}
 	if diff == nil {
-		diff, err = s.detectGitDiff(ctx, budget, target, scope, baseRef)
+		diff, err = takeDiff()
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
@@ -561,6 +583,10 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		}
 		if target.file != "" {
 			result["target_file"] = target.file
+		}
+		if againstIndex {
+			result["baseline"] = "index"
+			result["note"] = detectIndexBaselineNote
 		}
 		if diff.UntrackedTruncated {
 			result["untracked_truncated"] = true
@@ -664,10 +690,14 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		if graphStatus == "pending" && !requestBoolArg(&req, requireFreshArgName) {
 			graphDetail += ". " + detectWaitHint
 		}
+		source := "Git"
+		if againstIndex {
+			source = "Working"
+		}
 		return respond(map[string]any{
 			"changed_symbols": []any{}, "changed_files": changedFiles, "file_changes": fileChanges,
 			"risk": "UNKNOWN", "complete": false, "graph_status": graphStatus,
-			"summary": "Git file changes are available; symbol mapping and impact await an exact published graph",
+			"summary": source + " file changes are available; symbol mapping and impact await an exact published graph",
 			"detail":  graphDetail, "scope": scope, "repo": repoPrefix, "repo_root": repoRoot,
 			"counts": counts(0),
 		})

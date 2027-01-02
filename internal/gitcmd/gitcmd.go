@@ -29,6 +29,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -174,10 +175,12 @@ func isFixedNoLazyGitEnvKey(key string) bool {
 
 // RepositoryMissing reports whether a failed Git command was run outside a
 // repository. A failed probe or a broken .git entry leaves the error intact.
+// Besides its usual 128 and 129, Git exits with 1 for `diff <ref> -- <path>`
+// there: it takes the two for files and cannot open the first.
 func RepositoryMissing(ctx context.Context, dir string, err error) bool {
 	var exitErr *exec.ExitError
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		!errors.As(err, &exitErr) || (exitErr.ExitCode() != 128 && exitErr.ExitCode() != 129) {
+		!errors.As(err, &exitErr) || !slices.Contains([]int{1, 128, 129}, exitErr.ExitCode()) {
 		return false
 	}
 
