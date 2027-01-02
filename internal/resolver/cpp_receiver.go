@@ -50,6 +50,7 @@ func (r *Resolver) resolveCppMemberCall(e *graph.Edge, candidates []*graph.Node,
 		}
 	}
 	if class.name != "" {
+		class = r.cppAliased(e, caller, class)
 		if class.std() {
 			stats.Unresolved++
 			return true
@@ -149,6 +150,82 @@ func (r *Resolver) cppClassMeant(e *graph.Edge, caller *graph.Node, ref cppClass
 	return classes[0], true
 }
 
+// cppAlias is another name for a type, in the namespace ns as far as the file shows it.
+type cppAlias struct {
+	ns     string
+	target cppClassRef
+}
+
+// cppAliasesOf returns the aliases that a file has outside of its classes, by their name.
+func (r *Resolver) cppAliasesOf(file string) map[string][]cppAlias {
+	if known, ok := r.cppAliasMemo.Load(file); ok {
+		return known.(map[string][]cppAlias)
+	}
+	var found map[string][]cppAlias
+	if n := r.cachedGetNode(file); n != nil {
+		if aliases := scopeMetaString(n.Meta, "cpp_aliases"); aliases != "" {
+			found = map[string][]cppAlias{}
+			for alias := range strings.SplitSeq(aliases, ",") {
+				written, target, _ := strings.Cut(alias, "=")
+				name := cppClassRefOf(written)
+				found[name.name] = append(found[name.name], cppAlias{name.ns, cppClassRefOf(target)})
+			}
+		}
+	}
+	r.cppAliasMemo.Store(file, found)
+	return found
+}
+
+// cppAliased returns what ref stands for if it is another name for a type that the file of e or a
+// file that it includes has, as `using format_args = basic_format_args<context>;`. It returns ref if
+// it is a class that they have, and if there are several such aliases.
+func (r *Resolver) cppAliased(e *graph.Edge, caller *graph.Node, ref cppClassRef) cppClassRef {
+	included := r.includedBy(e.FilePath)
+	if included == nil {
+		return ref
+	}
+	for range 4 { // an alias of an alias
+		if ref.name == "" || ref.std() {
+			return ref
+		}
+		if class, known := r.cppClassMeant(e, caller, ref); known && (class == nil || class.FilePath == e.FilePath || included.sees(class.FilePath)) {
+			return ref
+		}
+		ns := ref.ns
+		if ns == "" {
+			ns = scopeMetaString(caller.Meta, MetaScopeNamespace)
+		} else if _, inClass := r.cppClassMeant(e, caller, cppClassRefOf(ns)); inClass {
+			return ref
+		}
+		found := cppClassRef{}
+		several := false
+		look := func(file string) {
+			for _, alias := range r.cppAliasesOf(file)[ref.name] {
+				if !cppNamespacesAgree(alias.ns, ns) {
+					continue
+				}
+				meant := alias.target
+				if meant.ns == "" {
+					meant.ns = alias.ns
+				}
+				several = several || found.name != "" && found != meant
+				found = meant
+			}
+		}
+		look(e.FilePath)
+		if found.name == "" {
+			for file := range included.files {
+				look(file)
+			}
+		}
+		if found.name == "" || several || found == ref {
+			return ref
+		}
+		ref = found
+	}
+	return ref
+}
+
 // cppAliasIn returns what ref stands for if it is an alias in another class, written as the base
 // `Find<int>::type` of user. It returns ref if it is none.
 func (r *Resolver) cppAliasIn(e *graph.Edge, user *graph.Node, ref cppClassRef) cppClassRef {
@@ -196,11 +273,27 @@ func (r *Resolver) cppMethodOf(e *graph.Edge, caller, class *graph.Node, candida
 			others[n.FilePath] = true
 		}
 	}
+	// What the class has in lower case, as `file::read()` defined in another file than the class, is a
+	// function of a namespace `file` there. That of a template in a source file is one of a
+	// specialization, which the class isn't.
+	outOfLine := func(c *graph.Node) bool {
+		within := cppClassRefOf(scopeMetaString(c.Meta, MetaScopeNamespace))
+		if scopeMetaBool(c.Meta, "cpp_template_scope") && isCppSourceFile(c.FilePath) {
+			return false
+		}
+		return isLostCppMethod(c) && within.name == class.Name && cppNamespacesAgree(within.ns, ns)
+	}
+	receiver := func(c *graph.Node) string {
+		if outOfLine(c) {
+			return class.Name
+		}
+		return nodeReceiverType(c)
+	}
 	methods := selectNodes(candidates, func(c *graph.Node) bool {
-		return receiverEquals(c, class.Name) && !others[c.FilePath] && cppMayShareNamespace(c, ns)
+		return (receiverEquals(c, class.Name) && cppMayShareNamespace(c, ns) || outOfLine(c)) && !others[c.FilePath]
 	})
 	for _, base := range r.cppBases(e, class) {
-		if len(methods) > 0 && nodeReceiverType(methods[0]) == class.Name {
+		if len(methods) > 0 && receiver(methods[0]) == class.Name {
 			break
 		}
 		methods = append(methods, r.cppClassMethods(e, base.name, base.ns, candidates)...)
@@ -209,7 +302,7 @@ func (r *Resolver) cppMethodOf(e *graph.Edge, caller, class *graph.Node, candida
 		return nil
 	}
 	for _, m := range methods {
-		if nodeReceiverType(m) != nodeReceiverType(methods[0]) {
+		if receiver(m) != receiver(methods[0]) {
 			return nil // two bases have it
 		}
 	}
@@ -226,7 +319,7 @@ func (r *Resolver) cppMethodOf(e *graph.Edge, caller, class *graph.Node, candida
 }
 
 // cppMethodOfCutClass returns the method of a class, or else of a base, that the parser read only the
-// start of. The methods behind that are plain functions below the class. A base can be lost as a
+// start of. The methods behind that are plain functions in or below the class. A base can be lost as a
 // whole, as with one that only has specializations. With a base from outside, the method can be from
 // there, and the result is nil.
 func (r *Resolver) cppMethodOfCutClass(e *graph.Edge, caller, class *graph.Node, candidates []*graph.Node) *graph.Node {
@@ -254,7 +347,7 @@ func (r *Resolver) cppMethodOfCutClass(e *graph.Edge, caller, class *graph.Node,
 	}
 	for _, c := range classes {
 		methods := selectNodes(candidates, func(n *graph.Node) bool {
-			return isLostCppMethod(n) && n.FilePath == c.FilePath && n.StartLine > c.EndLine
+			return isLostCppMethod(n) && n.FilePath == c.FilePath && n.StartLine > c.StartLine
 		})
 		if len(methods) == 0 {
 			continue
@@ -351,7 +444,7 @@ func (r *Resolver) cppMemberType(e *graph.Edge, caller *graph.Node, class cppCla
 		var bases []cppClassRef
 		var found []cppClassRef
 		for _, ref := range level {
-			n, _ := r.cppClassMeant(e, caller, ref)
+			n, _ := r.cppClassMeant(e, caller, r.cppAliased(e, caller, ref))
 			if n == nil {
 				continue
 			}

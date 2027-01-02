@@ -28,7 +28,9 @@ type cppScopeAliases struct {
 type cppScopeAlias struct {
 	target     []string
 	start, end uint32
+	at         uint32 // where it is written
 	inClass    bool
+	inFile     bool // outside of classes, functions and templates
 	namespace  string
 }
 
@@ -83,6 +85,30 @@ func (a cppScopeAliases) add(def *sitter.Node, src []byte) {
 	a.names[text] = append(a.names[text], cppAliasAt(def, scopes, src))
 }
 
+// ofFile returns the other names for types that apply in the files that include this one, as
+// `fmt::format_args=basic_format_args`, with the namespace in front. The ones in a class are in
+// stampCppTypeAliases.
+func (a cppScopeAliases) ofFile() []string {
+	var found []string
+	for name, aliases := range a.names {
+		if name == "" {
+			continue
+		}
+		for _, alias := range aliases {
+			if !alias.inFile {
+				continue
+			}
+			if target, _ := a.visible(alias.target[0], alias.at); len(target) > 0 && target[0] == "typename" ||
+				len(alias.target) == 1 && (isCppPrimitive(alias.target[0]) || alias.target[0] == name) {
+				continue
+			}
+			found = append(found, cppJoinNamespace(alias.namespace, []string{name})+"="+strings.Join(alias.target, "::"))
+		}
+	}
+	slices.Sort(found)
+	return slices.Compact(found)
+}
+
 func (a cppScopeAliases) addType(name string, def *sitter.Node, src []byte) {
 	if def.ChildByFieldName("body") != nil || cppStandaloneSpecifier(def) {
 		a.types[name] = append(a.types[name], cppAliasAt(def, nil, src))
@@ -115,7 +141,7 @@ func cppNamespaceIsOpen(def *sitter.Node, src []byte) bool {
 
 // cppAliasAt returns an alias that applies in the block def is in.
 func cppAliasAt(def *sitter.Node, target []string, src []byte) cppScopeAlias {
-	alias := cppScopeAlias{target: target, end: ^uint32(0)}
+	alias := cppScopeAlias{target: target, at: def.StartByte(), end: ^uint32(0), inFile: true}
 	block := def.Parent()
 	for block != nil && cppBlockIsOpen(block, src) {
 		block = block.Parent()
@@ -123,6 +149,7 @@ func cppAliasAt(def *sitter.Node, target []string, src []byte) cppScopeAlias {
 	if block != nil {
 		alias.start, alias.end = block.StartByte(), block.EndByte()
 		alias.inClass = block.Type() == "field_declaration_list"
+		alias.inFile = block.Type() == "namespace_definition" || block.Type() == "translation_unit"
 		if block.Type() == "namespace_definition" {
 			_, alias.namespace = enclosingCppNamespace(def, src)
 		}

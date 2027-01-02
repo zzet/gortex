@@ -70,11 +70,27 @@ class Writer : public Base {
     auto writer = db::Writer(1);
     writer.Flush();                   // db Writer
     auto called = MakeWriter(1);
-    called.Flush();                   // ?
+    called.Flush();                   // /MakeWriter().
     auto made = new Batch();
     made->Put(1);                     // Batch
     auto found = Find();
-    found->Put(1);                    // ?
+    found->Put(1);                    // /Find()->
+    const auto& kept = r->block;
+    kept.Put(1);                      // Batch
+    auto env = options->env;
+    env->Now();                       // ns::Options/env->
+    auto* next = r->next;
+    next->block.Put(1);               // Batch
+    auto& same = kept;
+    same.Put(1);                      // Batch
+    auto self = this;
+    self->Flush();                    // Writer
+    static_cast<Log&>(batch).Write(); // Log
+    static_cast<const ns::Log*>(line)->Write(); // ns Log
+    static_cast<Log*>(line)->out.Put(1); // Log/out.
+    static_cast<Handle>(line)->Put(1); // ?
+    auto chosen = it ? batch : kept;
+    chosen.Put(1);                    // ?
     Batch many[2];
     many->Put(1);                     // ?
     r[0].own.Add(1);                  // Stats

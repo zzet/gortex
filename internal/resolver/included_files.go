@@ -75,6 +75,7 @@ func (r *Resolver) includedBy(file string) *includedFiles {
 func (r *Resolver) forgetIncludedFiles() {
 	r.includedMemo.Clear()
 	r.directIncludeMemo.Clear()
+	r.cppAliasMemo.Clear()
 	r.includedCount.Store(0)
 }
 

@@ -17,7 +17,7 @@ import (
 type cppDeclared struct {
 	dot, arrow string       // the class that name.m() and name->m() look in
 	start, end uint32       // where the name means this
-	entry      *cppReceiver // for auto in a loop over a list: an entry of it
+	entry      *cppReceiver // for auto: the object that it is made from, or an entry of the list in a loop
 }
 
 func (d cppDeclared) class(arrow bool) string {
@@ -279,6 +279,11 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 					of := typ
 					if typ == "auto" {
 						of = cmp.Or(cppConstructed(value, src, typeOf), typ)
+					}
+					if from := cppReceiverAt(value, false, "", src); of == "auto" && pointers < 2 && arrays == 0 && (from.name != "" || len(from.members) > 0) {
+						add(name, cppDeclared{entry: &from})
+						d = nil
+						continue
 					}
 					cppDeclareName(name+strings.Repeat("[]", arrays), of, pointers, value, src, typeOf, add)
 				}
@@ -636,6 +641,13 @@ func cppReceiverAt(object *sitter.Node, arrow bool, suffix string, src []byte) c
 		for object != nil {
 			switch object.Type() {
 			case "call_expression":
+				if to := cppCastType(object, src); to != "" {
+					class, pointer := strings.CutSuffix(to, "*")
+					if suffix != "" || pointer != arrow || strings.HasSuffix(class, "*") {
+						return cppReceiver{}
+					}
+					return cppReceiver{class: cppClassName(class), members: members}
+				}
 				object, suffix = object.ChildByFieldName("function"), "()"+suffix
 			case "subscript_expression":
 				object, suffix = object.ChildByFieldName("argument"), "[]"+suffix
@@ -682,6 +694,23 @@ func cppReceiverAt(object *sitter.Node, arrow bool, suffix string, src []byte) c
 		}
 	}
 	return cppReceiver{}
+}
+
+// cppCastType returns the type behind a cast like `static_cast<Buffer&>(out)`, or "" for other calls.
+func cppCastType(call *sitter.Node, src []byte) string {
+	cast := call.ChildByFieldName("function")
+	if cast == nil || cast.Type() != "template_function" {
+		return ""
+	}
+	name, args := cast.ChildByFieldName("name"), cast.ChildByFieldName("arguments")
+	if name == nil || args == nil || args.NamedChildCount() != 1 {
+		return ""
+	}
+	switch name.Content(src) {
+	case "static_cast", "dynamic_cast", "const_cast", "reinterpret_cast":
+		return strings.TrimSpace(strings.TrimRight(args.NamedChild(0).Content(src), "& "))
+	}
+	return ""
 }
 
 // then returns the receiver that c, an entry of what a loop goes over, is the start of.

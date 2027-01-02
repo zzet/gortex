@@ -520,6 +520,7 @@ type Resolver struct {
 	// What each file includes, see includedBy.
 	includedMemo      sync.Map // file path -> *includedFiles
 	directIncludeMemo sync.Map // file path -> directIncludes
+	cppAliasMemo      sync.Map // file path -> map[string][]cppAlias, see cppAliasesOf
 	includedCount     atomic.Int64
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
