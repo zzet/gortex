@@ -440,9 +440,6 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// Function parameters and method receivers shadow file-wide tenv at
 	// call resolution time so each function's locals stay sandboxed.
 	paramsByFunc := map[string]typeEnv{}
-	// paramImportsByFunc: function/method ID → (param name → import path of its
-	// type), for the parameters whose type is from another package.
-	paramImportsByFunc := map[string]map[string]string{}
 	// paramNamesByFunc: function/method ID → set of ALL its parameter
 	// names (paramsByFunc only keeps params with non-builtin types). Used
 	// by the Temporal wrapper detector to recognise a dispatch whose name
@@ -492,12 +489,12 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["func.def"] != nil:
 			root.WithScratch(func() {
-				e.emitFunction(m, filePath, fileID, src, result, paramsByFunc, paramImportsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
+				e.emitFunction(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
 			})
 
 		case m.Captures["method.def"] != nil:
 			root.WithScratch(func() {
-				e.emitMethod(m, filePath, fileID, src, result, paramsByFunc, paramImportsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
+				e.emitMethod(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
 			})
 
 		case m.Captures["typedef.def"] != nil:
@@ -942,17 +939,18 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// on it, and neither does the import of a parameter's type.
 	stampRecvType := func(edge *graph.Edge, callerID, name string, pos uint32) bool {
 		recvType, ok := lookupRecvType(callerID, name)
+		path := localsByFunc[callerID].paramImport(name, pos)
+		if edge.Meta == nil && (ok || path != "") {
+			edge.Meta = map[string]any{}
+		}
+		if path != "" {
+			edge.Meta["receiver_import"] = path
+		}
 		if !ok {
 			return false
 		}
-		if edge.Meta == nil {
-			edge.Meta = map[string]any{}
-		}
 		edge.Meta["receiver_type"] = recvType
 		if _, isParam := paramsByFunc[callerID][name]; isParam {
-			if path := paramImportsByFunc[callerID][name]; path != "" && localsByFunc[callerID].isParam(name, pos) {
-				edge.Meta["receiver_import"] = path
-			}
 			return true
 		}
 		if ctorByVar[name] != "" {
@@ -1453,7 +1451,7 @@ func dedupeGoFieldEdges(result *parser.ExtractionResult) {
 
 // --- Per-match emit helpers -----------------------------------------
 
-func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramImportsByFunc map[string]map[string]string, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
+func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
 	name := m.Captures["func.name"].Text
 	def := m.Captures["func.def"]
 	id, ok := disambiguateID(seenIDs, filePath+"::"+name, def.StartLine+1)
@@ -1480,9 +1478,6 @@ func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string
 		if scope := extractGoParamTypes(paramsCap.Node, src); len(scope) > 0 {
 			paramsByFunc[id] = scope
 		}
-		if paths := extractGoParamImports(paramsCap.Node, src, imports); paths != nil {
-			paramImportsByFunc[id] = paths
-		}
 	}
 	if resultCap, ok := m.Captures["func.result"]; ok && resultCap.Text != "" {
 		if rt := normalizeGoTypeName(resultCap.Text); rt != "" {
@@ -1500,7 +1495,7 @@ func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string
 	var bodyPlan *goBodyCapturePlan
 	if body := goFuncBody(def.Node); body != nil {
 		bodyPlan = collectGoBodyCapturePlan(node, body, src)
-		bodyPlan.locals = &goLocalNames{decl: def.Node, src: src}
+		bodyPlan.locals = newGoLocalNames(def.Node, src, imports)
 		localsByFunc[id] = bodyPlan.locals
 	}
 	scanGoPragmasAboveByte(src, declStartByte, node)
@@ -1555,7 +1550,7 @@ func ownReceiverField(receiver, recvName string) (string, bool) {
 	return rest, true
 }
 
-func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramImportsByFunc map[string]map[string]string, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
+func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
 	name := m.Captures["method.name"].Text
 	def := m.Captures["method.def"]
 	receiverText := m.Captures["method.receiver"].Text
@@ -1583,9 +1578,6 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 	if paramsCap, ok := m.Captures["method.params"]; ok && paramsCap != nil {
 		for k, v := range extractGoParamTypes(paramsCap.Node, src) {
 			scope[k] = v
-		}
-		if paths := extractGoParamImports(paramsCap.Node, src, imports); paths != nil {
-			paramImportsByFunc[id] = paths
 		}
 	}
 	if len(scope) > 0 {
@@ -1623,7 +1615,7 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 	var bodyPlan *goBodyCapturePlan
 	if body := goFuncBody(def.Node); body != nil {
 		bodyPlan = collectGoBodyCapturePlan(node, body, src)
-		bodyPlan.locals = &goLocalNames{decl: def.Node, src: src}
+		bodyPlan.locals = newGoLocalNames(def.Node, src, imports)
 		localsByFunc[id] = bodyPlan.locals
 	}
 	scanGoPragmasAboveByte(src, declStartByte, node)

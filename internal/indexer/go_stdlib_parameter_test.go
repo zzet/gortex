@@ -12,7 +12,8 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// `t *time.Timer` is no Timer of the project, and `t *pb.Timer` is.
+// `t *time.Timer` is no Timer of the project, and `t *pb.Timer` is. A callback's
+// own `t *testing.T` has no method of the project either, so no test link.
 func TestGoStdlibParameterIsNotTheProjectsType(t *testing.T) {
 	files := map[string]string{
 		"go.mod": "module example.com/shop\n\ngo 1.24\n",
@@ -40,12 +41,29 @@ func own(t *pb.Timer, d int) any {
 	return t.C
 }
 `,
+		"pb/log.go": `package pb
+
+type logger struct{}
+
+func (l *logger) Fatalf(format string) {}
+`,
+		"retry/std_test.go": `package retry
+
+import "testing"
+
+func TestStd(t *testing.T) {
+	t.Run("callback", func(t *testing.T) {
+		t.Fatalf("a")
+	})
+	_ = func(b *testing.B) { b.Fatalf("b") }
+}
+`,
 	}
 	links := func(g graph.Store) []string {
 		var out []string
 		for _, e := range g.AllEdges() {
 			if !strings.HasPrefix(e.FilePath, "retry/") || !slices.Contains([]graph.EdgeKind{
-				graph.EdgeTypedAs, graph.EdgeCalls, graph.EdgeArgOf, graph.EdgeReads,
+				graph.EdgeTypedAs, graph.EdgeCalls, graph.EdgeTests, graph.EdgeArgOf, graph.EdgeReads,
 			}, e.Kind) {
 				continue
 			}
@@ -61,12 +79,16 @@ func own(t *pb.Timer, d int) any {
 		"arg_of retry/std.go::std#param:d -> unresolved::*.Reset",
 		"calls retry/own.go::own -> pb/timer.go::Timer.Reset",
 		"calls retry/std.go::std -> unresolved::*.Reset",
+		"calls retry/std_test.go::TestStd -> unresolved::*.Fatalf",
+		"calls retry/std_test.go::TestStd -> unresolved::*.Fatalf",
+		"calls retry/std_test.go::TestStd -> unresolved::*.Run",
 		"reads retry/own.go::own -> pb/timer.go::Timer.C",
 		"reads retry/std.go::std -> unresolved::*.C",
 		"typed_as retry/own.go::own#param:d -> builtin::go::type::int",
 		"typed_as retry/own.go::own#param:t -> pb/timer.go::Timer",
 		"typed_as retry/std.go::std#param:d -> unresolved::Duration",
 		"typed_as retry/std.go::std#param:t -> unresolved::Timer",
+		"typed_as retry/std_test.go::TestStd#param:t -> unresolved::T",
 	}
 
 	for _, backend := range []string{"memory", "sqlite"} {

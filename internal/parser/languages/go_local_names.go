@@ -11,15 +11,29 @@ import (
 // its body and of the closures in it. The body is read at the first lookup of a
 // name that the text of the function may declare.
 type goLocalNames struct {
-	decl       *sitter.Node
-	src        []byte
-	mayDeclare map[string]bool
-	mayHide    map[string]bool
-	scopes     map[string][]goNameScope
+	decl         *sitter.Node
+	src          []byte
+	imports      map[string]string
+	paramImports map[string]string // of the function itself, by name
+	mayDeclare   map[string]bool
+	mayHide      map[string]bool
+	mayBeParam   map[string]bool
+	scopes       map[string][]goNameScope
 }
 
-// goNameScope is the byte range in which one declaration of a name applies.
-type goNameScope struct{ from, end uint32 }
+func newGoLocalNames(decl *sitter.Node, src []byte, imports map[string]string) *goLocalNames {
+	return &goLocalNames{
+		decl: decl, src: src, imports: imports,
+		paramImports: extractGoParamImports(decl.ChildByFieldName("parameters"), src, imports),
+	}
+}
+
+// goNameScope is the byte range in which one declaration of a name applies. A
+// parameter also has the import path of its type.
+type goNameScope struct {
+	from, end  uint32
+	importPath string
+}
 
 // declared reports whether name, used at byte pos, means something the function
 // declares and not the package-level declaration of that name.
@@ -27,13 +41,66 @@ func (l *goLocalNames) declared(name string, pos uint32) bool {
 	if l == nil || name == "" || !l.mayBeDeclared(name) {
 		return false
 	}
-	return l.declarations(name, pos) > 0
+	l.read()
+	for _, s := range l.scopes[name] {
+		if s.from <= pos && pos < s.end {
+			return true
+		}
+	}
+	return false
 }
 
-// isParam reports whether a parameter of the function, used at byte pos, is not
-// hidden there by another declaration of its name.
-func (l *goLocalNames) isParam(name string, pos uint32) bool {
-	return l != nil && (!l.mayBeHidden(name) || l.declarations(name, pos) == 1)
+// paramImport returns the import path of the type of the parameter that name
+// means at byte pos, in the function or in a closure of it. It returns "" when
+// name is no parameter there or its type is of this package.
+func (l *goLocalNames) paramImport(name string, pos uint32) string {
+	if l == nil {
+		return ""
+	}
+	own := l.paramImports[name]
+	if own == "" && !l.mayBeClosureParam(name) || !l.mayBeHidden(name) {
+		return own
+	}
+	l.read()
+	inner := goNameScope{}
+	for _, s := range l.scopes[name] {
+		if s.from <= pos && pos < s.end && s.from >= inner.from {
+			inner = s
+		}
+	}
+	return inner.importPath
+}
+
+// mayBeClosureParam reports whether the text of the body has name where a
+// parameter of a closure could be.
+func (l *goLocalNames) mayBeClosureParam(name string) bool {
+	if may, known := l.mayBeParam[name]; known {
+		return may
+	}
+	if l.mayBeParam == nil {
+		l.mayBeParam = map[string]bool{}
+	}
+	may := false
+	if body := l.decl.ChildByFieldName("body"); body != nil && name != "" {
+		text := l.src[body.StartByte():body.EndByte()]
+		at := bytes.Index(text, []byte("func("))
+		for at >= 0 && !may {
+			i := bytes.Index(text[at:], []byte(name))
+			if i < 0 {
+				break
+			}
+			before := bytes.TrimRight(text[:at+i], " \t\n")
+			at += i + len(name)
+			may = bytes.HasSuffix(before, []byte("func(")) || bytes.HasSuffix(before, []byte(","))
+			if after := text[at:]; may && !bytes.HasPrefix(after, []byte(",")) {
+				// Neither `f(a, t)` nor `a, err := f()` has a type after the name.
+				may = bytes.HasPrefix(after, []byte(" ")) &&
+					!bytes.HasPrefix(after, []byte(" =")) && !bytes.HasPrefix(after, []byte(" :="))
+			}
+		}
+	}
+	l.mayBeParam[name] = may
+	return may
 }
 
 // mayBeHidden reports whether the text of the body has a parameter's name where a
@@ -71,19 +138,12 @@ func (l *goLocalNames) mayBeHidden(name string) bool {
 	return may
 }
 
-// declarations counts the declarations of name that apply at byte pos.
-func (l *goLocalNames) declarations(name string, pos uint32) int {
+// read fills the scopes.
+func (l *goLocalNames) read() {
 	if l.scopes == nil {
 		l.scopes = map[string][]goNameScope{}
 		l.decl.WithScratch(func() { l.function(l.decl) })
 	}
-	n := 0
-	for _, s := range l.scopes[name] {
-		if s.from <= pos && pos < s.end {
-			n++
-		}
-	}
-	return n
 }
 
 // mayBeDeclared reports whether the text of the function has name without a
@@ -147,6 +207,10 @@ func (l *goLocalNames) function(n *sitter.Node) {
 				l.declareNames(decl, body.StartByte(), body.EndByte())
 			}
 		}
+	}
+	for name, path := range extractGoParamImports(n.ChildByFieldName("parameters"), l.src, l.imports) {
+		scopes := l.scopes[name]
+		scopes[len(scopes)-1].importPath = path
 	}
 	l.walk(body, body.EndByte())
 }
