@@ -841,9 +841,10 @@ var schemaSQL = graphSchemaSQL + sidecarSchemaSQL + generationMaskSchemaSQL +
 //
 //   - edges has a synthetic INTEGER PRIMARY KEY plus a unique index over
 //     (view_gen, from, line, kind, to, file) -- the logical edge key the
-//     in-memory store uses for dedup, taken per generation. INSERT OR IGNORE
-//     on it matches the in-memory "second AddEdge for the same key is a
-//     no-op" semantics. Its texts are keys into symbol_ids and edge_paths;
+//     in-memory store uses for dedup, taken per generation. AddEdge and
+//     AddBatch keep the last payload for a key in both stores. SQLite updates
+//     changed payloads in place, preserving row identity. The key's texts
+//     are interned in symbol_ids and edge_paths;
 //     see edge_dictionary.go.
 //
 //   - meta is a JSON document (see meta_json.go). nil / empty Meta is

@@ -31,14 +31,21 @@ func TestSQLiteEdgeMutationRevisionCoversSameKeyReplacementAndReopen(t *testing.
 	replacement.Meta = map[string]any{"version": "replacement"}
 	store.AddEdge(&replacement)
 	afterReplacement := store.EdgeMutationRevision()
-	if afterReplacement != afterInsert {
-		t.Fatalf("same-key INSERT OR IGNORE revision=%d after %d, want no-op", afterReplacement, afterInsert)
+	if afterReplacement != afterInsert+1 {
+		t.Fatalf("same-key payload replacement revision=%d after %d, want one advance", afterReplacement, afterInsert)
 	}
 
+	replacement.Origin = "parsed"
 	store.AddBatch(nil, []*graph.Edge{&replacement})
 	afterBatchReplacement := store.EdgeMutationRevision()
-	if afterBatchReplacement != afterReplacement {
-		t.Fatalf("batch same-key INSERT OR IGNORE revision=%d after %d, want no-op", afterBatchReplacement, afterReplacement)
+	if afterBatchReplacement != afterReplacement+1 || store.EdgeIdentityRevisions() != 1 {
+		t.Fatalf("batch origin replacement revision=%d after %d, identity revisions=%d", afterBatchReplacement, afterReplacement, store.EdgeIdentityRevisions())
+	}
+
+	store.AddEdge(&replacement)
+	store.AddBatch(nil, []*graph.Edge{&replacement})
+	if afterReplay := store.EdgeMutationRevision(); afterReplay != afterBatchReplacement {
+		t.Fatalf("identical replay revision=%d after %d, want no advance", afterReplay, afterBatchReplacement)
 	}
 
 	if !store.SetEdgeProvenance(&replacement, graph.OriginLSPResolved) {

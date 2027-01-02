@@ -148,3 +148,25 @@ func TestCoordinatedColdFinalizationUsesBoundedFTSMergeAndSurvivesReopen(t *test
 	require.Equal(t, ftsRows, ownerRows)
 	require.NoError(t, reopened.Close())
 }
+
+func TestEdgeCollisionJSONBStaysWithinWriterVariableLimit(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_JSONB_INGEST", "1")
+	store := openReindexReceiptTestStore(t)
+	require.True(t, store.BeginCoordinatedBulkLoad())
+	require.NotNil(t, store.bulkConn)
+	previous, err := modernsqlite.Limit(store.bulkConn, int(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER), 1000)
+	require.NoError(t, err)
+	store.batchVariableLimit = sqliteBatchVariableHardCap
+	_, edges := coldBatchFixture(edgeAttributeUpdateChunkSize + 1)
+	winner := *edges[0]
+	winner.Origin = "replacement"
+	edges = append(edges, &winner)
+
+	require.NoError(t, store.AddBatchChecked(nil, edges))
+	require.Equal(t, sqliteBatchVariableHardCap, store.batchVariableLimit, "JSONB must use a fixed number of binds")
+	require.Equal(t, []*graph.Edge{&winner}, store.GetOutEdges(winner.From))
+
+	_, err = modernsqlite.Limit(store.bulkConn, int(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER), previous)
+	require.NoError(t, err)
+	require.NoError(t, store.EndCoordinatedBulkLoad())
+}
