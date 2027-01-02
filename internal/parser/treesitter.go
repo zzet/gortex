@@ -177,17 +177,75 @@ type PreparedQuery struct {
 	// string per call; a query firing thousands of times per file made
 	// that roughly one allocation per capture across the whole index.
 	names []string
+	// shared is the entry q belongs to; Close gives back its reference.
+	shared *sharedQuery
+}
+
+// sharedQueries holds every compiled query that has an open PreparedQuery, so
+// a second extractor registry reuses the queries of the first instead of
+// compiling them all again. Entries are reference-counted because search_ast
+// compiles patterns its callers write: a daemon must not retain one query for
+// every pattern ever searched.
+var sharedQueries = struct {
+	sync.Mutex
+	byKey map[queryKey]*sharedQuery
+}{byKey: make(map[queryKey]*sharedQuery)}
+
+// queryKey holds the Language by value: its only field is the pointer to the
+// C grammar, while every extractor has a *Language wrapper of its own.
+type queryKey struct {
+	pattern string
+	lang    sitter.Language
+}
+
+type sharedQuery struct {
+	key     queryKey
+	compile func() (*sitter.Query, error) // runs once, outside the sharedQueries lock
+	refs    int                           // guarded by the sharedQueries lock
+}
+
+func acquireSharedQuery(pattern string, lang *sitter.Language) *sharedQuery {
+	key := queryKey{pattern: pattern, lang: *lang}
+	sharedQueries.Lock()
+	defer sharedQueries.Unlock()
+	shared := sharedQueries.byKey[key]
+	if shared == nil {
+		shared = &sharedQuery{key: key, compile: sync.OnceValues(func() (*sitter.Query, error) {
+			return sitter.NewQuery([]byte(pattern), lang)
+		})}
+		sharedQueries.byKey[key] = shared
+	}
+	shared.refs++
+	return shared
+}
+
+// release gives back one reference and reports whether it was the last one.
+// An entry is in byKey exactly while its refs is above zero, so the entry
+// deleted here is always s and never a newer one for the same key. Close
+// depends on this to free the query.
+func (s *sharedQuery) release() bool {
+	sharedQueries.Lock()
+	defer sharedQueries.Unlock()
+	s.refs--
+	if s.refs > 0 {
+		return false
+	}
+	delete(sharedQueries.byKey, s.key)
+	return true
 }
 
 // NewPreparedQuery compiles a tree-sitter query pattern for the given
-// language. The returned *PreparedQuery is safe for concurrent use by
-// many goroutines running queries via a pooled QueryCursor.
+// language, or shares the compiled query when another PreparedQuery
+// already holds it. The returned *PreparedQuery is safe for concurrent
+// use by many goroutines running queries via a pooled QueryCursor.
 func NewPreparedQuery(pattern string, lang *sitter.Language) (*PreparedQuery, error) {
-	q, err := sitter.NewQuery([]byte(pattern), lang)
+	shared := acquireSharedQuery(pattern, lang)
+	q, err := shared.compile()
 	if err != nil {
+		shared.release()
 		return nil, fmt.Errorf("tree-sitter query compile: %w", err)
 	}
-	return &PreparedQuery{q: q, names: q.Inner().CaptureNames()}, nil
+	return &PreparedQuery{q: q, names: q.Inner().CaptureNames(), shared: shared}, nil
 }
 
 // captureName resolves a capture index to its name from the cached
@@ -212,11 +270,16 @@ func MustPreparedQuery(pattern string, lang *sitter.Language) *PreparedQuery {
 	return q
 }
 
-// Close releases the underlying query. After Close the PreparedQuery
-// must not be used.
+// Close gives back this holder's reference; the underlying query is
+// released with the last one. After Close the PreparedQuery must not
+// be used.
 func (pq *PreparedQuery) Close() {
 	if pq != nil && pq.q != nil {
-		pq.q.Close()
+		if pq.shared.release() {
+			// Free only after release has deleted the entry, so that no
+			// NewPreparedQuery can still pick up this query.
+			pq.q.Close()
+		}
 		pq.q = nil
 	}
 }
