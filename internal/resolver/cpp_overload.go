@@ -62,6 +62,11 @@ func decodeCppShape(code string) cppShape {
 	return s
 }
 
+// cppWideStrings are the types that the extractor gives to literals like `L", "`, with that of their
+// characters. They convert to no narrow string. What else takes one, a template parameter or a view of
+// another name, isn't known.
+var cppWideStrings = map[string]string{"wstring": "wchar_t", "u16string": "char16_t", "u32string": "char32_t"}
+
 // cppConversionRank returns the implicit-conversion-sequence rank from argType
 // to paramType (lower = better): 0 exact, 1 integral promotion, 2 standard
 // conversion (arithmetic, nullptr→T*, T*→bool, T*→void*), 3 nullptr→bool,
@@ -92,6 +97,9 @@ func cppConversionRank(argType, paramType string, arg, param cppShape) int {
 	}
 	if arg.isPointer && paramType == "bool" {
 		return 2
+	}
+	if char := cppWideStrings[argType]; char != "" && paramType != "string" && (!cppArithmetic[paramType] || param.isPointer && paramType == char) {
+		return 3
 	}
 	if arg.isPointer && param.isPointer && paramType == "void" {
 		return 2

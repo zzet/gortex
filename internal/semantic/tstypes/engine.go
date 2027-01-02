@@ -171,9 +171,11 @@ type resolvedAlias struct {
 // applier owns every graph interaction of an enrichment pass. It runs
 // single-goroutine so in-place edge mutations never race.
 type applier struct {
-	g            graph.Store
-	spec         *LangSpec
-	provider     string
+	g        graph.Store
+	spec     *LangSpec
+	provider string
+	// overrideOnly confirms existing dispatch candidates without creating or retargeting calls.
+	overrideOnly bool
 	stampedNodes map[string]*graph.Node // collected for one AddBatch round-trip
 	// hot, when non-nil, is the pass-scoped read-through cache shared by
 	// every page applier of one streamed apply pass. It dedupes node, name
@@ -376,6 +378,20 @@ func adjacencyOutKinds(spec *LangSpec) []graph.EdgeKind {
 // seed and frontier node, in every phase — was most of what the supers phase
 // still read.
 var adjacencyCallKinds = []graph.EdgeKind{graph.EdgeCalls}
+
+// speculativeJavaOverrideCallLines loads only the changed file's callers,
+// through the same separately loaded call kind used by the applier.
+func speculativeJavaOverrideCallLines(g graph.Store, ids []string, filePath string) map[int]bool {
+	lines := make(map[int]bool)
+	for _, edges := range graph.OutEdgesByNodeIDsOfKinds(g, ids, adjacencyCallKinds) {
+		for _, e := range edges {
+			if e.FilePath == filePath && e.Origin == graph.OriginSpeculative && e.Meta["dispatch"] == "override" {
+				lines[e.Line] = true
+			}
+		}
+	}
+	return lines
+}
 
 // edgeKindLoaded reports whether the preload loads kind for a direction
 // whose loaded set is kinds; nil means every kind.
@@ -1858,6 +1874,9 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 		// must neither receive this fact's provenance nor prevent this
 		// site's stub from being claimed (or a fresh edge being added).
 		if e.Kind == graph.EdgeCalls && e.To == target.ID && e.Line == cf.line {
+			if a.overrideOnly && (e.Origin != graph.OriginSpeculative || e.Meta["dispatch"] != "override") {
+				return true
+			}
 			stamped := stampReceiverResults(e, through)
 			if a.confirmCall(e, strategy, confidence) {
 				res.EdgesConfirmed++
@@ -1866,6 +1885,9 @@ func (a *applier) upgradeExistingCall(caller, target *graph.Node, cf callFact, t
 			}
 			return true
 		}
+	}
+	if a.overrideOnly {
+		return true // No matching dispatch candidate: do not retarget or create an edge.
 	}
 	for _, e := range outs {
 		if e.Kind != graph.EdgeCalls || e.Line != cf.line {

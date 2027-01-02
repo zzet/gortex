@@ -18,6 +18,7 @@ type cppDeclared struct {
 	dot, arrow string       // the class that name.m() and name->m() look in
 	start, end uint32       // where the name means this
 	entry      *cppReceiver // for auto: the object that it is made from, or an entry of the list in a loop
+	address    bool         // it points to entry, as in `auto* p = &entry`
 }
 
 func (d cppDeclared) class(arrow bool) string {
@@ -70,6 +71,7 @@ func collectCppVariables(root *sitter.Node, src []byte) (cppVariables, []string)
 	found := cppVariables{}
 	types := cppVariables{} // the classes in the file, and other names for a type with that type
 	var nested []string
+	namespace := uint32(0) // where the body of a lost one starts
 	var walk func(n *sitter.Node, end uint32, inFunction bool)
 	walk = func(n *sitter.Node, end uint32, inFunction bool) {
 		var entry func(name string) *cppReceiver
@@ -106,6 +108,13 @@ func collectCppVariables(root *sitter.Node, src []byte) (cppVariables, []string)
 				}
 			}
 		case "function_definition", "lambda_expression", "compound_statement":
+			if body := cppLostNamespace(n, src); body != nil {
+				namespace = body.StartByte()
+				break
+			}
+			if n.StartByte() == namespace && n.Type() == "compound_statement" {
+				break
+			}
 			end, inFunction = n.EndByte(), true
 			if fixture := cppTestFixture(n, src); fixture != "" {
 				found[""] = append(found[""], cppDeclared{dot: fixture, start: n.StartByte(), end: end})
@@ -135,6 +144,20 @@ func collectCppVariables(root *sitter.Node, src []byte) (cppVariables, []string)
 	}
 	walk(root, root.EndByte(), false)
 	return found, nested
+}
+
+// cppLostNamespace returns the body of a namespace that the parser reads as a function, as it can do
+// behind a macro: `BEGIN_NAMESPACE namespace detail { ... }`.
+func cppLostNamespace(function *sitter.Node, src []byte) *sitter.Node {
+	if function.Type() != "function_definition" {
+		return nil
+	}
+	for _, field := range []string{"type", "declarator"} {
+		if n := function.ChildByFieldName(field); n != nil && n.Content(src) == "namespace" {
+			return function.ChildByFieldName("body")
+		}
+	}
+	return nil
 }
 
 // cppLoopEntry returns what the names of `for (auto& entry : list)` or `for (auto& [key, value] : list)`
@@ -262,6 +285,18 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 		return
 	}
 	typ := written.Content(src)
+	if written.Type() == "placeholder_type_specifier" && strings.HasSuffix(typ, "auto") {
+		typ = "auto" // also in `EXPORT auto`
+	}
+	// The parser reads `EXPORT constexpr Data data = {};` like a type EXPORT with an error behind it.
+	for _, d := range declarators {
+		if d == nil || !d.IsError() || d.NamedChildCount() != 1 {
+			continue
+		}
+		if next := d.NextNamedSibling(); next != nil && next.Type() != "function_declarator" {
+			typ = d.NamedChild(0).Content(src)
+		}
+	}
 	if of := typeOf(typ); of != "" {
 		typ = of
 	}
@@ -280,8 +315,14 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 					if typ == "auto" {
 						of = cmp.Or(cppConstructed(value, src, typeOf), typ)
 					}
-					if from := cppReceiverAt(value, false, "", src); of == "auto" && pointers < 2 && arrays == 0 && (from.name != "" || len(from.members) > 0) {
-						add(name, cppDeclared{entry: &from})
+					object, address := value, false
+					if value != nil && value.Type() == "pointer_expression" {
+						if op := value.ChildByFieldName("operator"); op != nil && op.Type() == "&" {
+							object, address = value.ChildByFieldName("argument"), true
+						}
+					}
+					if from := cppReceiverAt(object, false, "", src); of == "auto" && pointers < 2 && arrays == 0 && (from.name != "" || len(from.members) > 0) {
+						add(name, cppDeclared{entry: &from, address: address})
 						d = nil
 						continue
 					}
@@ -301,11 +342,15 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 					d = before.NamedChild(0)
 					continue
 				}
+				of, returned := typ, pointers
+				if behind, stars := cppTrailingReturn(d, src); behind != "" {
+					of, returned = cmp.Or(typeOf(behind), behind), stars
+				}
 				d = d.ChildByFieldName("declarator")
 				// In a function, `Batch batch(options);` is a variable. Elsewhere it is a prototype.
 				if !inFunction {
-					if known && d != nil && d.Type() == "field_identifier" {
-						cppDeclareName(d.Content(src)+"()", typ, pointers, nil, src, typeOf, add)
+					if known && d != nil && (d.Type() == "field_identifier" || d.Type() == "operator_name") {
+						cppDeclareName(d.Content(src)+"()", of, returned, nil, src, typeOf, add)
 					}
 					d = nil
 				}
@@ -327,6 +372,29 @@ func cppDeclare(n *sitter.Node, declarators []*sitter.Node, src []byte, inFuncti
 			}
 		}
 	}
+}
+
+// cppTrailingReturn returns the type and the number of `*` behind it in `auto Find(int key) -> Batch*`.
+func cppTrailingReturn(function *sitter.Node, src []byte) (typ string, pointers int) {
+	for child := range function.NamedChildren() {
+		if child.Type() != "trailing_return_type" || child.NamedChildCount() == 0 {
+			continue
+		}
+		typ = strings.TrimRight(child.NamedChild(0).Content(src), "& ")
+		for {
+			typ = strings.TrimSpace(strings.TrimSuffix(typ, " const"))
+			pointee, ok := strings.CutSuffix(typ, "*")
+			if !ok {
+				break
+			}
+			typ, pointers = pointee, pointers+1
+		}
+		if strings.HasSuffix(typ, ")") { // decltype(...), or a function
+			return "", 0
+		}
+		return strings.TrimSpace(strings.TrimPrefix(typ, "const ")), pointers
+	}
+	return "", 0
 }
 
 // cppDeclareName calls add with name, and with what is in it if it is a container, a pair or a
@@ -604,11 +672,53 @@ func cppMembers(class *sitter.Node, src []byte, add func(string, cppDeclared)) {
 			case "preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif":
 				walk(child)
 			case "field_declaration", "function_definition":
-				cppDeclare(child, cppDeclarators(child), src, false, typeOf, add)
+				cppDeclare(child, cppDeclarators(child), src, false, typeOf, func(name string, d cppDeclared) {
+					if !strings.HasPrefix(name, "operator") || cppJoins(child, name, "", src) {
+						add(name, d)
+					}
+				})
+			case "friend_declaration":
+				name := class.ChildByFieldName("name")
+				if child = child.NamedChild(0); child == nil || name == nil {
+					continue
+				}
+				cppDeclare(child, cppDeclarators(child), src, false, typeOf, func(operator string, d cppDeclared) {
+					if cppJoins(child, operator, lastCppSegment(cppClassName(name.Content(src))), src) {
+						add(operator, d)
+					}
+				})
 			}
 		}
 	}
 	walk(body)
+}
+
+// The operators that mostly make an object of two others, as in `(bold | red).Show()`.
+var cppJoiningOperators = []string{"|", "&", "^", "+", "-"}
+
+// cppJoins reports whether a function of a class is such an operator with an object of the class on
+// its left. A friend has that as its first parameter, which is of the class friendOf.
+func cppJoins(function *sitter.Node, name, friendOf string, src []byte) bool {
+	operator, ok := strings.CutPrefix(name, "operator")
+	if !ok || !slices.Contains(cppJoiningOperators, strings.TrimSpace(strings.TrimSuffix(operator, "()"))) {
+		return false
+	}
+	d := function.ChildByFieldName("declarator")
+	for d != nil && d.Type() != "function_declarator" {
+		d = d.NamedChild(int(d.NamedChildCount()) - 1)
+	}
+	if d == nil {
+		return false
+	}
+	params := d.ChildByFieldName("parameters")
+	if params == nil || friendOf == "" {
+		return params != nil && params.NamedChildCount() == 1
+	}
+	if params.NamedChildCount() != 2 {
+		return false
+	}
+	typ := params.NamedChild(0).ChildByFieldName("type")
+	return typ != nil && lastCppSegment(cppClassName(typ.Content(src))) == friendOf
 }
 
 // cppReceiver is the object of a member call: a name, this, or a class for `Env::Default()`, and
@@ -689,6 +799,13 @@ func cppReceiverAt(object *sitter.Node, arrow bool, suffix string, src []byte) c
 			members = member(field.Content(src))
 			object, arrow = cppObjectOf(object)
 			suffix = ""
+		case "binary_expression": // what the operator of the left one returns
+			operator := object.ChildByFieldName("operator")
+			if operator == nil || prefix+suffix != "" || !slices.Contains(cppJoiningOperators, operator.Type()) {
+				return cppReceiver{}
+			}
+			members = member("operator" + operator.Type() + "()")
+			object, arrow = object.ChildByFieldName("left"), false
 		default:
 			return cppReceiver{}
 		}
@@ -785,7 +902,10 @@ func stampCppReceiver(edge *graph.Edge, c cppReceiver, pos uint32, class string,
 		if hops == maxCppReceiverMembers || d.start == 0 {
 			return
 		}
-		c, pos = d.entry.then(c.arrow, c.members), d.start-1
+		if d.address && !c.arrow {
+			return
+		}
+		c, pos = d.entry.then(c.arrow && !d.address, c.members), d.start-1
 	}
 	owner, members := c.class, c.members
 	if c.name == "this" {

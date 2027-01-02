@@ -24,6 +24,17 @@ struct Table::Rep {
   const Batch& Find() const;
 };
 
+struct Mask {
+  Mask operator|(const Mask& other) const;
+  Log* operator-() const;
+  friend EXPORT auto operator&(const Mask& a, const Mask& b) -> Log* { return nullptr; }
+  friend Log operator+(int a, const Mask& b);
+  EXPORT auto First(int i) const noexcept -> const Log& { return logs; }
+  auto Own() -> ns::Log* const;
+  auto Kind() -> decltype(1);
+};
+alignas(64) EXPORT constexpr Mask masks = {};
+
 class Writer : public Base {
  public:
   void Run(Batch& batch, const ns::Options* options, Iter it) {
@@ -146,6 +157,22 @@ class Writer : public Base {
     batch.Put(1);                     // Batch
     auto [batch2, log2] = Pair();
     log2.Write();                     // ?
+    const auto* kept_block = &r->block;
+    kept_block->Put(1);               // Batch
+    auto mine_too = &named["a"];
+    mine_too->reset();                // ?
+    const auto* mask = &masks;
+    mask->Kind();                     // Mask
+    mask->First(1).Write();           // Log
+    masks.Own()->Write();             // ns Log
+    masks.Kind().Write();             // ?
+    (masks | *mask).Own();            // Mask
+    (masks | *mask | masks).Own();    // Mask
+    (masks & *mask)->Write();         // Log
+    (masks + *mask).Write();          // Mask/operator+().
+    (masks - *mask).Write();          // Mask/operator-().
+    (masks == *mask).Write();         // ?
+    (Copy() | batch).Put(1);          // /Copy()./operator|().
   }
 
  private:

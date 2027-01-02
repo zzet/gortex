@@ -4907,6 +4907,14 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			}
 		}()
 	}
+	if owe := startupPassesOf(ctx); owe != nil {
+		idx.oweStartupPasses = func() error { return owe(prefix) }
+		defer func() {
+			if idx.oweStartupPasses != nil {
+				idx.oweStartupPasses = nil
+			}
+		}()
+	}
 	restoreTiming.complete(nil)
 
 	var result *IndexResult
@@ -5106,6 +5114,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 
 		fileMtimes := idx.publishFileMtimes()
 		idx.warmupWriteBoundary = nil
+		idx.oweStartupPasses = nil
 		// Restore the winner's config after any competing prefix resolution.
 		_, publish := mi.configMgr.PrepareWorkspaceConfig(prefix, absPath, nil)
 		isWorktree := ResolveWorktree(absPath).IsWorktree

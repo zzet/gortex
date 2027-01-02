@@ -44,25 +44,26 @@ const qCppAll = `
   ; whole definition: no node, and every call in the body went with it for
   ; want of an enclosing function range. emitOutOfLineMember reads the
   ; qualifier off the node; the capture stays the plain-name fast path.
+  ; A field_identifier is a method, but behind an error also a free function.
   (function_definition
     declarator: (function_declarator
-      declarator: [(identifier) (qualified_identifier)] @func.name)) @func.def
+      declarator: [(identifier) (qualified_identifier) (field_identifier)] @func.name)) @func.def
 
   (function_definition
     declarator: (pointer_declarator
       declarator: (function_declarator
-        declarator: [(identifier) (qualified_identifier)] @func.name))) @func.def
+        declarator: [(identifier) (qualified_identifier) (field_identifier)] @func.name))) @func.def
 
   (function_definition
     declarator: (pointer_declarator
       declarator: (pointer_declarator
         declarator: (function_declarator
-          declarator: [(identifier) (qualified_identifier)] @func.name)))) @func.def
+          declarator: [(identifier) (qualified_identifier) (field_identifier)] @func.name)))) @func.def
 
   (function_definition
     declarator: (reference_declarator
       (function_declarator
-        declarator: [(identifier) (qualified_identifier)] @func.name))) @func.def
+        declarator: [(identifier) (qualified_identifier) (field_identifier)] @func.name))) @func.def
 
   (template_declaration
     (function_definition) @tmplfn.inner) @tmplfn.def
@@ -670,15 +671,21 @@ func (e *CppExtractor) addMethodFromNode(funcNode *sitter.Node, src []byte, file
 }
 
 // cppReturnType returns the base return type of a C++ function/method node (its
-// `type` field), stripping reference/pointer/const/template decoration to the
-// bare type name — the seed for chained-factory receiver inference
-// (`Foo::make().x()`).
+// `type` field, or what stands behind its `->`), stripping
+// reference/pointer/const/template decoration to the bare type name — the seed
+// for chained-factory receiver inference (`Foo::make().x()`).
 func cppReturnType(node *sitter.Node, src []byte) string {
 	t := node.ChildByFieldName("type")
 	if t == nil {
 		return ""
 	}
 	rt := strings.TrimSpace(t.Content(src))
+	for d := node.ChildByFieldName("declarator"); d != nil; d = d.ChildByFieldName("declarator") {
+		if behind, _ := cppTrailingReturn(d, src); behind != "" {
+			rt = behind // `auto make() -> Widget`
+			break
+		}
+	}
 	// Unwrap a smart-pointer / optional return (`unique_ptr<Widget>` → Widget)
 	// so a chained factory call (`make_widget()->draw()`) infers the pointee as
 	// the receiver, not the wrapper.
@@ -723,10 +730,21 @@ func (e *CppExtractor) emitFunction(m parser.QueryResult, filePath, fileID strin
 	if cppTemplateOwnsDefinition(def.Node) {
 		return
 	}
+	name := m.Captures["func.name"].Text
+	if m.Captures["func.name"].Node.Type() == "field_identifier" {
+		if cppInsideTypeBody(def.Node) {
+			return // walkClassBody emits the methods of a class
+		}
+		if e.scopes != nil {
+			if owner := e.scopes.typeAround(int(def.Node.StartByte())); owner != "" {
+				e.addMethodFromNode(def.Node, src, filePath, fileID, owner, filePath+"::"+owner, seen, result)
+				return
+			}
+		}
+	}
 	if e.emitOutOfLineMember(def.Node, startLine, def.EndLine+1, filePath, fileID, src, result, seen) {
 		return
 	}
-	name := m.Captures["func.name"].Text
 	if strings.Contains(name, " ") {
 		// `EXPORT std::string to_str() {}` reads like a qualified name.
 		if own := extractFuncName(def.Node, src); own != "" {
@@ -1128,6 +1146,14 @@ func cppArgTypeHint(arg *sitter.Node, src []byte) string {
 		}
 		return "int"
 	case "string_literal", "raw_string_literal", "concatenated_string":
+		switch text := arg.Content(src); {
+		case strings.HasPrefix(text, "L"):
+			return "wstring"
+		case strings.HasPrefix(text, "U"):
+			return "u32string"
+		case strings.HasPrefix(text, "u") && !strings.HasPrefix(text, "u8"):
+			return "u16string"
+		}
 		return "string"
 	case "char_literal":
 		return "char"

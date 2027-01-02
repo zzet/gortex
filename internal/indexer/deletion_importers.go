@@ -845,10 +845,13 @@ func (idx *Indexer) poisonDeletionImporterReuse(filePath string, reuse map[reuse
 }
 
 // importsDeleted reports that filePath must be re-derived because a file it uses
-// is deleted in this batch.
+// is deleted in this batch, or a Python re-export its references bound through
+// changed (pythonReexportRereads).
 func (idx *Indexer) importsDeleted(filePath string) bool {
-	_, saved := idx.savedImporters[filepath.Clean(filePath)]
-	return saved || idx.forceReparseDropsResolutions(filePath)
+	clean := filepath.Clean(filePath)
+	_, saved := idx.savedImporters[clean]
+	_, reread := idx.pythonReexportRereads[clean]
+	return saved || reread || idx.forceReparseDropsResolutions(filePath)
 }
 
 // forceReparseDropsResolutions reports a forced re-parse whose prior

@@ -118,9 +118,9 @@ export function boot() { return 1; }
 	// a NON-JS/TS importer. resolveJSTSImportTarget rejects the caller
 	// outright (jsts_imports.go:99-101), so the relative arm can never
 	// terminate resolveImport for it and the cascade is always reached —
-	// no matter how well the join itself probes. The Ruby sibling is exactly
+	// no matter how well the join itself probes. For ordinary Ruby require, the sibling is exactly
 	// the join a language-blind arm would answer on.
-	"rb/app.rb": "require_relative './svc2'\n\ndef run\n  1\nend\n",
+	"rb/app.rb": "require './svc2'\n\ndef run\n  1\nend\n",
 	// …and its JS/TS neighbour, which fails the OTHER half: the caller is
 	// JS/TS but the probe set is not, so the join still cannot answer.
 	"rb/app.ts": `import './svc2';
@@ -140,7 +140,7 @@ export function boot() { return 1; }
 	// precondition is unobservable: every other non-JS/TS importer in this
 	// fixture joins onto a non-JS/TS sibling, which the probe set rejects on
 	// its own.
-	"rbjs/app.rb":           "require_relative './svc3'\n\ndef run\n  1\nend\n",
+	"rbjs/app.rb":           "require './svc3'\n\ndef run\n  1\nend\n",
 	"rbjs/svc3.ts":          "export function svc3() { return 4; }\n",
 	"svcdir3/svc3/index.ts": "export { svc3 } from './side';\n",
 	"svcdir3/svc3/side.ts":  "export function svc3() { return 5; }\n",

@@ -177,6 +177,7 @@ type CrossRepoResolver struct {
 	goModuleRetry        *GoModuleDepRetry
 	goModuleRevision     uint64
 	goModuleScope        *goModuleScopeTracker
+	goModuleWaiting      *placeholderSourceIndex // of the running multi-batch pass
 	goModuleDemotedMu    sync.Mutex
 	goModuleDemotedFiles map[string]struct{}
 	goModuleSourceFiles  map[string]struct{}
@@ -2466,7 +2467,7 @@ func methodSeenFrom(caller *graph.Node, file string, methods []*graph.Node, dirs
 		if importsJavaType(imports, m) {
 			named = append(named, m)
 		}
-		if imported || dir == filePathDir(file) || sameScopePackage(caller, m) {
+		if imported || exactFileReachable(dirs, m.FilePath) || dir == filePathDir(file) || sameScopePackage(caller, m) {
 			visible = append(visible, m)
 		}
 	}
@@ -2760,6 +2761,17 @@ func (cr *CrossRepoResolver) bareGoNameMeans(e *graph.Edge, name string, n *grap
 }
 
 func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, stats *CrossRepoStats) {
+	if target, _ := e.Meta[graph.RelativeFileLinkMeta].(string); target != "" {
+		if to := relativeFileLinkTarget(cr.cachedGetNode, jsTSImportCallerFile(e), cr.callerRepoPrefix(e), target); to != "" {
+			e.To = to
+			stats.Resolved++
+		} else {
+			e.To = "external::" + target
+			// CrossRepoStats groups external misses with unresolved imports.
+			stats.Unresolved++
+		}
+		return
+	}
 	if isNeluaRequire(e) {
 		// An unmatched module is not evidence of a foreign package.
 		stats.Unresolved++

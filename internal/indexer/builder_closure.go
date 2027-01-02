@@ -789,11 +789,11 @@ func (w *closureWalk) collectIntroduced(
 	accounted := w.baseAccountedNames(graphPaths)
 
 	refs := closureRefs{
-		names:         map[string]closureNameUse{},
-		imports:       map[string]map[string]struct{}{},
-		defines:       map[string]struct{}{},
-		semantic:      &semantic,
-		markdownLinks: map[string]struct{}{},
+		names:             map[string]closureNameUse{},
+		imports:           map[string]map[string]struct{}{},
+		defines:           map[string]struct{}{},
+		semantic:          &semantic,
+		relativeFileLinks: map[string]struct{}{},
 	}
 	if w.err != nil {
 		return semantic
@@ -810,6 +810,7 @@ func (w *closureWalk) collectIntroduced(
 		w.extractInto(rel, &refs)
 	}
 	w.collectPlaceholderReferrers(refs.defines, dependents)
+	w.collectAddedRubyFileLinkReferrers(dependents)
 	if w.err != nil {
 		return semantic
 	}
@@ -882,10 +883,10 @@ func (w *closureWalk) collectIntroduced(
 	if w.err != nil {
 		return semantic
 	}
-	if len(refs.markdownLinks) > 0 {
-		// resolveImport binds a Markdown path link by joining it with its file's folder, not by the cascade.
+	if len(refs.relativeFileLinks) > 0 {
+		// resolveImport binds an exact relative file link by joining it with its file's folder, not by the cascade.
 		w.buildDirIndexes()
-		for rel := range refs.markdownLinks {
+		for rel := range refs.relativeFileLinks {
 			graphPath := builderGraphPath(w.req.RepoPrefix, rel)
 			if _, ok := w.fileIndex[graphPath]; ok {
 				out[graphPath] = struct{}{}
@@ -960,6 +961,41 @@ func (w *closureWalk) isDeleted(graphPath string) bool {
 	rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
 	_, gone := w.deleted[rel]
 	return owned && gone
+}
+
+// collectAddedRubyFileLinkReferrers revisits unchanged callers whose exact
+// file link was parked in the base because the file did not exist there.
+func (w *closureWalk) collectAddedRubyFileLinkReferrers(out map[string]struct{}) {
+	var added []string
+	for _, change := range w.req.Changes {
+		if change.Kind == LayerPathAdded {
+			added = append(added, builderGraphPath(w.req.RepoPrefix, change.Path))
+		}
+	}
+	exact := rubyRelativeAddedFiles(added)
+	if len(exact.paths) == 0 || w.err != nil {
+		return
+	}
+	var targets []string
+	for _, target := range graph.ExternalImportTargets(w.req.Base) {
+		if exact.canMean(target) {
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	for _, edges := range w.req.Base.GetInEdgesByNodeIDs(targets) {
+		for _, e := range edges {
+			if e == nil || e.Kind != graph.EdgeImports {
+				continue
+			}
+			link, _ := e.Meta[graph.RelativeFileLinkMeta].(string)
+			if link != "" && exact.matches(w.req.RepoPrefix, e.FilePath, link) {
+				out[e.FilePath] = struct{}{}
+			}
+		}
+	}
 }
 
 // pythonStemFiles places relative Python imports, which the resolver binds to
@@ -2644,8 +2680,8 @@ type closureRefs struct {
 	// what attributes each import path to its importer.
 	current  string
 	semantic *builderSemanticTarget
-	// markdownLinks holds the repo-relative files that Markdown path links name.
-	markdownLinks map[string]struct{}
+	// relativeFileLinks holds the repo-relative files that exact relative path links name.
+	relativeFileLinks map[string]struct{}
 	// pythonStems holds the stems of relative Python imports. They are graph
 	// paths: extractInto parses under the prefixed path.
 	pythonStems map[string]struct{}
@@ -2783,7 +2819,9 @@ func (r *closureRefs) collect(result *parser.ExtractionResult) {
 		if resolver.GoBareNameReference(edge, nodes[edge.From]) || goFunctionValue(edge) {
 			use = closureNameBare
 		}
-		r.addEndpoint(edge.To, use)
+		if _, exact := edge.Meta[graph.RelativeFileLinkMeta].(string); !exact {
+			r.addEndpoint(edge.To, use)
+		}
 		if edge.Kind == graph.EdgeMemberOf && nodes[edge.To] == nil {
 			r.addGoReceiver(edge.To)
 		}
@@ -2800,9 +2838,9 @@ func (r *closureRefs) collect(result *parser.ExtractionResult) {
 				r.includes = append(r.includes, closureInclude{importer: r.current, language: language, spec: spec, system: kind == "system"})
 			}
 		}
-		if target, _ := edge.Meta[graph.MarkdownPathLinkMeta].(string); target != "" && !strings.HasPrefix(target, "/") && r.markdownLinks != nil {
+		if target := graph.RelativeFileLinkTarget(edge.Meta); target != "" && !strings.HasPrefix(target, "/") && r.relativeFileLinks != nil {
 			if rel := closureJoinRelative(path.Dir(r.current), target); rel != "" {
-				r.markdownLinks[rel] = struct{}{}
+				r.relativeFileLinks[rel] = struct{}{}
 			}
 		}
 	}
