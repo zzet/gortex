@@ -36,6 +36,9 @@ func TestMapGitDiffReportsARootOutsideAWorkTree(t *testing.T) {
 			if _, _, err := MapGitDiffWithLines(nil, root, "", scope, ""); !errors.Is(err, ErrNotInWorkTree) {
 				t.Fatalf("MapGitDiffWithLines on %s = %v, want ErrNotInWorkTree", root, err)
 			}
+			if _, err := MapGitFileChangesContext(t.Context(), root, scope, "", "a.go"); !errors.Is(err, ErrNotInWorkTree) {
+				t.Fatalf("MapGitFileChangesContext on %s = %v, want ErrNotInWorkTree", root, err)
+			}
 		})
 	}
 }
