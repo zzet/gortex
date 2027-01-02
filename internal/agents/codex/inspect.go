@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	toml "github.com/pelletier/go-toml/v2"
@@ -117,11 +118,75 @@ const HooksDisabledRemedy = "set `hooks = true` under `[features]` in ~/.codex/c
 // repo-local file would make that answer depend on whichever directory doctor
 // happened to run in.
 func UserHookFiles(home string) (hooksJSON, configTOML string) {
-	return filepath.Join(home, ".codex", "hooks.json"),
-		filepath.Join(home, ".codex", "config.toml")
+	return hookFilesIn(filepath.Join(home, defaultHomeName))
 }
 
-// Inspect reads the Codex config and instructions file under home. Every
+func hookFilesIn(codexHome string) (hooksJSON, configTOML string) {
+	return filepath.Join(codexHome, "hooks.json"), filepath.Join(codexHome, "config.toml")
+}
+
+// defaultHomeName is the folder Codex uses when CODEX_HOME is not set. It is
+// also the only one `gortex install` writes to.
+const defaultHomeName = ".codex"
+
+// Homes lists the folders Codex keeps its config and sessions in on this
+// machine, each once: the active one, which CODEX_HOME may have moved, then
+// ~/.codex, then every other ~/.codex* folder that Gortex is set up in.
+// Somebody with two accounts keeps one folder for each, and only one is active
+// at a time, so the last group is how the sessions of the others are found.
+// Folders that don't exist are left out.
+func Homes(home, active string) []string {
+	var homes []string
+	var seen []os.FileInfo
+	add := func(dir string) {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			return
+		}
+		if !slices.ContainsFunc(seen, func(other os.FileInfo) bool { return os.SameFile(info, other) }) {
+			homes, seen = append(homes, dir), append(seen, info)
+		}
+	}
+	if home == "" {
+		add(active)
+		return homes
+	}
+	standard := filepath.Join(home, defaultHomeName)
+	if a, err := os.Stat(active); err == nil {
+		// Another name for ~/.codex, such as a symlink, is not another folder.
+		if b, err := os.Stat(standard); err == nil && os.SameFile(a, b) {
+			active = standard
+		}
+	}
+	add(active)
+	add(standard)
+	entries, _ := os.ReadDir(home)
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), defaultHomeName) {
+			continue
+		}
+		if dir := filepath.Join(home, entry.Name()); InspectHome(dir).Installed() {
+			add(dir)
+		}
+	}
+	return homes
+}
+
+// Installed reports whether the config has any Gortex entry, the MCP server or
+// a hook.
+func (s InstallState) Installed() bool {
+	return s.MCPServer || totalHooks(s.Hooks) > 0
+}
+
+// Inspect is InspectHome for ~/.codex, the folder `gortex install` writes to.
+func Inspect(home string) InstallState {
+	if home == "" {
+		return InspectHome("")
+	}
+	return InspectHome(filepath.Join(home, defaultHomeName))
+}
+
+// InspectHome reads the config and instructions file in codexHome. Every
 // failure degrades to "not configured" rather than an error: doctor's job is
 // to describe a broken machine, not to fail on one.
 //
@@ -130,15 +195,15 @@ func UserHookFiles(home string) (hooksJSON, configTOML string) {
 // two representations and reporting the other as absent turns a healthy
 // JSON-configured machine into a false alarm — and into advice to install a
 // second, duplicate representation.
-func Inspect(home string) InstallState {
+func InspectHome(codexHome string) InstallState {
 	state := InstallState{Hooks: map[string]int{}, MCPStanza: MCPStanzaMissing}
-	if home == "" {
+	if codexHome == "" {
 		return state
 	}
 	for _, event := range HookEvents {
 		state.Hooks[event] = 0
 	}
-	state.HooksPath, state.ConfigPath = UserHookFiles(home)
+	state.HooksPath, state.ConfigPath = hookFilesIn(codexHome)
 
 	if src, ok := inspectJSONHookFile(state.HooksPath); ok {
 		state.HookSources = append(state.HookSources, src)
@@ -165,8 +230,8 @@ func Inspect(home string) InstallState {
 
 	// Codex prefers the override file in its home and then ignores AGENTS.md
 	// entirely, so report the file it will really read.
-	base := filepath.Join(home, ".codex", codexGlobalInstructionsFile)
-	override := filepath.Join(home, ".codex", codexGlobalInstructionsOverrideFile)
+	base := filepath.Join(codexHome, codexGlobalInstructionsFile)
+	override := filepath.Join(codexHome, codexGlobalInstructionsOverrideFile)
 	state.InstructionsPath = base
 	if _, err := os.Stat(override); err == nil {
 		if _, err := os.Stat(base); err == nil {

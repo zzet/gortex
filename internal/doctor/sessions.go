@@ -61,6 +61,7 @@ type SessionRow struct {
 // comes from the invocation log alone.
 type Adoption struct {
 	Root        string         `json:"root"`
+	OtherRoots  []string       `json:"other_roots,omitempty"` // counted together with Root
 	FilesFound  int            `json:"files_found"`
 	InWindow    int            `json:"sessions_in_window"`
 	GortexCalls int            `json:"gortex_calls"`
@@ -100,8 +101,28 @@ func CodexHome() string {
 // files and stops — a diagnostic that takes a minute does not get run.
 const maxSessionFiles = 200
 
+// rolloutFile is one transcript that the scan may read.
+type rolloutFile struct {
+	path string
+	mod  time.Time
+	size int64
+}
+
+// supersedes reports whether f is the better of two copies of one session.
+// Rollouts are append-only, so the larger copy has everything the other has.
+// Of two equal ones the older is kept: copying a profile can give every file
+// the time of the copy, which would move old sessions into the window.
+func (f rolloutFile) supersedes(other rolloutFile) bool {
+	if f.size != other.size {
+		return f.size > other.size
+	}
+	return f.mod.Before(other.mod)
+}
+
 // ScanCodexSessions tallies tool calls across Codex rollout transcripts
 // (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl, one JSON object per line).
+// The sessions of otherHomes are counted together with those of codexHome. A
+// session that several homes hold, as a copied profile does, counts once.
 // Sessions with no tool calls are skipped: they say nothing about tool choice
 // and would dilute the ratio.
 //
@@ -109,10 +130,9 @@ const maxSessionFiles = 200
 // directory means Codex was never run, and an unreadable or half-written
 // rollout is skipped. Neither should take down a diagnostic whose whole job
 // is to work on a broken machine.
-func ScanCodexSessions(codexHome string, since time.Time, limit int) Adoption {
-	root := filepath.Join(codexHome, "sessions")
+func ScanCodexSessions(codexHome string, since time.Time, limit int, otherHomes ...string) Adoption {
 	out := Adoption{
-		Root:        root,
+		Root:        filepath.Join(codexHome, "sessions"),
 		Tools:       map[string]int{},
 		Models:      map[string]int{},
 		CLIVersions: map[string]int{},
@@ -121,25 +141,44 @@ func ScanCodexSessions(codexHome string, since time.Time, limit int) Adoption {
 		return out
 	}
 
-	type candidate struct {
-		path string
-		mod  time.Time
+	var files []rolloutFile
+	// Codex puts the session id in a rollout's file name, so the same path
+	// under two roots is the same session.
+	bySession := map[string]int{}
+	collect := func(root string) {
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil // unreadable subtree: skip, don't abort
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+				return nil
+			}
+			info, statErr := d.Info()
+			if statErr != nil {
+				return nil
+			}
+			session, relErr := filepath.Rel(root, path)
+			if relErr != nil {
+				return nil
+			}
+			file := rolloutFile{path: path, mod: info.ModTime(), size: info.Size()}
+			if i, ok := bySession[session]; ok {
+				if file.supersedes(files[i]) {
+					files[i] = file
+				}
+				return nil
+			}
+			bySession[session] = len(files)
+			files = append(files, file)
+			return nil
+		})
 	}
-	var files []candidate
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // unreadable subtree: skip, don't abort
-		}
-		if d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
-			return nil
-		}
-		info, statErr := d.Info()
-		if statErr != nil {
-			return nil
-		}
-		files = append(files, candidate{path: path, mod: info.ModTime()})
-		return nil
-	})
+	collect(out.Root)
+	for _, home := range otherHomes {
+		root := filepath.Join(home, "sessions")
+		out.OtherRoots = append(out.OtherRoots, root)
+		collect(root)
+	}
 	out.FilesFound = len(files)
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
 	if len(files) > maxSessionFiles {

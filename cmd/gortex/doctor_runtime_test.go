@@ -923,3 +923,70 @@ func TestDoctorReportsCodexMCPStanzaStatus(t *testing.T) {
 		t.Fatalf("install section does not show the entry's state:\n%s", buf.String())
 	}
 }
+
+// Somebody with two Codex accounts has two Codex folders. Doctor counts the
+// sessions of both, whichever one CODEX_HOME names, and checks both configs.
+func TestDoctorReadsEveryCodexHome(t *testing.T) {
+	home := t.TempDir()
+	testenv.SandboxAt(t, home)
+	write := func(path, body string) {
+		t.Helper()
+		path = filepath.Join(home, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const session = `{"type":"response_item","payload":{"type":"function_call","namespace":"mcp__gortex__","name":"explore","arguments":"{}"}}` + "\n"
+	gone := filepath.ToSlash(filepath.Join(t.TempDir(), "removed", "gortex"))
+	write(".codex/config.toml", "")
+	write(".codex/sessions/2026/07/20/rollout-a.jsonl", session)
+	write(".codex-work2/config.toml", "[features]\nhooks = false\n[mcp_servers.gortex]\ncommand = \""+gone+"\"\nargs = [\"mcp\"]\n")
+	write(".codex-work2/sessions/2026/07/20/rollout-b.jsonl", session+session)
+	write(".codex-new/sessions/2026/07/20/rollout-c.jsonl", session)
+
+	for _, active := range []string{"", ".codex-work2"} {
+		if active != "" {
+			active = filepath.Join(home, active)
+		}
+		t.Setenv("CODEX_HOME", active)
+		got := codexRuntime(t, collectRuntime(home, 7))
+		if got.Adoption.GortexCalls != 3 || got.Adoption.InWindow != 2 {
+			t.Fatalf("CODEX_HOME=%q: adoption = %+v, want the sessions of both folders", active, got.Adoption)
+		}
+		if len(got.OtherInstalls) != 1 || !got.OtherInstalls[0].MCPServer || got.Install.MCPServer {
+			t.Fatalf("CODEX_HOME=%q: install = %+v, others = %+v", active, got.Install, got.OtherInstalls)
+		}
+		if found := doctorFinding(t, got, "no longer exists"); !strings.Contains(found.Summary, ".codex-work2") || !strings.Contains(found.Remedy, ".codex-work2") {
+			t.Errorf("finding = %+v, want it to name the second folder", found)
+		}
+		doctorFinding(t, got, "turns hook execution off")
+		var buf bytes.Buffer
+		printAgentRuntime(&buf, got, hooks.EffectivenessSummary{})
+		if !strings.Contains(buf.String(), "also uses "+filepath.Join(home, ".codex-work2", "config.toml")) || !strings.Contains(buf.String(), "counted in") {
+			t.Errorf("report doesn't name the second folder:\n%s", buf.String())
+		}
+	}
+
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex-new"))
+	got := codexRuntime(t, collectRuntime(home, 7))
+	if got.Adoption.GortexCalls != 4 {
+		t.Errorf("gortex calls = %d, want the active folder counted too", got.Adoption.GortexCalls)
+	}
+	if found := doctorFinding(t, got, "has no gortex entry"); !strings.Contains(found.Summary, ".codex-new") {
+		t.Errorf("finding = %+v, want it to name the active folder", found)
+	}
+
+	origPath, origRedact := doctorPath, doctorRedact
+	t.Cleanup(func() { doctorPath, doctorRedact = origPath, origRedact })
+	doctorPath, doctorRedact = newDoctorPathRedactor(home, ""), true
+	blob, err := json.Marshal(codexRuntime(t, collectRuntime(home, 7)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blob), filepath.ToSlash(home)) {
+		t.Errorf("a redacted report still names the home folder:\n%s", blob)
+	}
+}
