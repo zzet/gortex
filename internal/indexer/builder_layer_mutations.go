@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // lowerLayerMutations lets a sparse layer (commit or dirty) capability pass
@@ -21,6 +22,7 @@ type lowerLayerMutations struct {
 	base       LayerBase
 	repo       string
 	superseded map[string]struct{}
+	declared   map[string]struct{}
 	failed     atomic.Pointer[error]
 }
 
@@ -28,11 +30,19 @@ func layerMutationLookupBelow(ctx context.Context, req BuildRequest, plan buildP
 	if req.Base == nil || layerBaseIsEmpty(req.Base) {
 		return nil
 	}
+	var declared map[string]struct{}
+	if len(plan.declared) > 0 {
+		declared = make(map[string]struct{}, len(plan.declared))
+		for rel := range plan.declared {
+			declared[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
+		}
+	}
 	return &lowerLayerMutations{
 		ctx:        ctx,
 		base:       req.Base,
 		repo:       req.RepoPrefix,
 		superseded: supersededPaths(req, plan),
+		declared:   declared,
 	}
 }
 
@@ -369,7 +379,50 @@ func (c *composedMutationReader) GetInEdgesByNodeIDs(ids []string) map[string][]
 	return c.layer.GetInEdgesByNodeIDs(ids)
 }
 
+// skippableDeclaredPaths returns declared context paths whose indirect
+// mutation edges can be skipped as seeds because context separation withholds
+// them unconditionally. Matches declaredCloneFilter.prepare: superseded paths
+// and paths carrying a canonical contract or content node are kept.
+func skippableDeclaredPaths(ctx context.Context, g graph.Store, lower *lowerLayerMutations) map[string]struct{} {
+	if ctx == nil || len(lower.declared) == 0 {
+		return nil
+	}
+	eligible := make(map[string]struct{}, len(lower.declared))
+	for p := range lower.declared {
+		if _, sup := lower.superseded[p]; sup {
+			continue
+		}
+		eligible[p] = struct{}{}
+	}
+	if len(eligible) == 0 {
+		return nil
+	}
+	if batch, ok := g.(interface {
+		NodesByKindsContext(context.Context, []graph.NodeKind) ([]*graph.Node, error)
+	}); ok {
+		blockers, err := batch.NodesByKindsContext(ctx, []graph.NodeKind{graph.KindContract, graph.KindDoc})
+		if err != nil {
+			return nil
+		}
+		for _, n := range blockers {
+			if n != nil && (n.Kind == graph.KindContract || graph.IsContentNode(n)) {
+				delete(eligible, n.FilePath)
+			}
+		}
+		return eligible
+	}
+	for _, kind := range []graph.NodeKind{graph.KindContract, graph.KindDoc} {
+		for n := range g.NodesByKind(kind) {
+			if n != nil && (n.Kind == graph.KindContract || graph.IsContentNode(n)) {
+				delete(eligible, n.FilePath)
+			}
+		}
+	}
+	return eligible
+}
+
 func indirectMutationEdgesWithLower(g graph.Store, lower *lowerLayerMutations) []indirectMutSpec {
+	skipDeclared := skippableDeclaredPaths(lower.ctx, g, lower)
 	var seeds []*graph.Node
 	seedDirs := make(map[string]struct{})
 	for n := range g.NodesByKind(graph.KindMethod) {
@@ -377,6 +430,10 @@ func indirectMutationEdgesWithLower(g graph.Store, lower *lowerLayerMutations) [
 			continue
 		}
 		if rt, _ := n.Meta["receiver"].(string); rt != "" {
+			if _, skip := skipDeclared[n.FilePath]; skip && !resolver.IsObserverRegistrar(n.Name) {
+				// Observer-channel synthesis reads declared registrars' indirect field edges before separation.
+				continue
+			}
 			seeds = append(seeds, n)
 			seedDirs[nodePackageDir(n.ID)] = struct{}{}
 		}

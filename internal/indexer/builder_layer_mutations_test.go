@@ -379,6 +379,144 @@ func TestComposedMutationReaderEdgeCases(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("declared context methods are skipped as seeds unless superseded or carrying contract or content", func(t *testing.T) {
+		field := &graph.Node{ID: "repo/pkg/types.go::S.count", Name: "count", Kind: graph.KindField, FilePath: "repo/pkg/types.go", Meta: map[string]any{"receiver": "S"}}
+		declaredOnly := &graph.Node{ID: "repo/pkg/dec.go::S.Dec", Name: "Dec", Kind: graph.KindMethod, FilePath: "repo/pkg/dec.go", Meta: map[string]any{"receiver": "S"}}
+		baseLeaf := &graph.Node{ID: "repo/pkg/leaf.go::S.Leaf", Name: "Leaf", Kind: graph.KindMethod, FilePath: "repo/pkg/leaf.go", Meta: map[string]any{"receiver": "S"}}
+		changed := &graph.Node{ID: "repo/pkg/chg.go::S.Chg", Name: "Chg", Kind: graph.KindMethod, FilePath: "repo/pkg/chg.go", Meta: map[string]any{"receiver": "S"}}
+		contractMethod := &graph.Node{ID: "repo/pkg/con.go::S.Con", Name: "Con", Kind: graph.KindMethod, FilePath: "repo/pkg/con.go", Meta: map[string]any{"receiver": "S"}}
+		contractNode := &graph.Node{ID: "repo/pkg/con.go::contract", Name: "contract", Kind: graph.KindContract, FilePath: "repo/pkg/con.go"}
+
+		base := &stubOutEdgeReader{
+			stubFieldDeclReader: stubFieldDeclReader{nodes: map[string]*graph.Node{
+				field.ID:          field,
+				declaredOnly.ID:   declaredOnly,
+				baseLeaf.ID:       baseLeaf,
+				contractMethod.ID: contractMethod,
+			}},
+			outEdges: map[string][]*graph.Edge{
+				declaredOnly.ID:   {{From: declaredOnly.ID, To: baseLeaf.ID, Kind: graph.EdgeCalls, FilePath: "repo/pkg/dec.go", Line: 5, Meta: map[string]any{"recv_self": true}}},
+				contractMethod.ID: {{From: contractMethod.ID, To: baseLeaf.ID, Kind: graph.EdgeCalls, FilePath: "repo/pkg/con.go", Line: 5, Meta: map[string]any{"recv_self": true}}},
+				baseLeaf.ID:       {{From: baseLeaf.ID, To: field.ID, Kind: graph.EdgeWrites, FilePath: "repo/pkg/leaf.go", Line: 5}},
+			},
+		}
+
+		// Declared-only layer performs no base lookup at all.
+		onlyDeclared := graph.New()
+		onlyDeclared.AddNode(declaredOnly)
+		lowerOnly := &lowerLayerMutations{
+			ctx:      context.Background(),
+			base:     commitLayerBase{Reader: base},
+			repo:     "repo",
+			declared: map[string]struct{}{"repo/pkg/dec.go": {}},
+		}
+		if specs := indirectMutationEdgesWithLower(onlyDeclared, lowerOnly); len(specs) != 0 {
+			t.Fatalf("expected no specs for declared-only layer, got %+v", specs)
+		}
+		if len(base.getIDs) != 0 {
+			t.Fatalf("declared-only layer unexpectedly queried base: %v", base.getIDs)
+		}
+
+		// Changed caller still follows forward through a declared method; contract-bearing,
+		// content-bearing, and registrar declared paths are still seeded;
+		// superseded path is never skipped even if listed in declared.
+		contentMethod := &graph.Node{ID: "repo/pkg/doc.go::S.Doc", Name: "Doc", Kind: graph.KindMethod, FilePath: "repo/pkg/doc.go", Meta: map[string]any{"receiver": "S"}}
+		contentNode := &graph.Node{ID: "repo/pkg/doc.go::body", Name: "body", Kind: graph.KindDoc, FilePath: "repo/pkg/doc.go", Meta: map[string]any{"data_class": "content"}}
+		registrar := &graph.Node{ID: "repo/pkg/reg.go::S.Subscribe", Name: "Subscribe", Kind: graph.KindMethod, FilePath: "repo/pkg/reg.go", Meta: map[string]any{"receiver": "S"}}
+		base.nodes[contentMethod.ID] = contentMethod
+		base.nodes[registrar.ID] = registrar
+		base.outEdges[contentMethod.ID] = []*graph.Edge{{From: contentMethod.ID, To: baseLeaf.ID, Kind: graph.EdgeCalls, FilePath: "repo/pkg/doc.go", Line: 5, Meta: map[string]any{"recv_self": true}}}
+		base.outEdges[registrar.ID] = []*graph.Edge{{From: registrar.ID, To: baseLeaf.ID, Kind: graph.EdgeCalls, FilePath: "repo/pkg/reg.go", Line: 5, Meta: map[string]any{"recv_self": true}}}
+
+		layer := graph.New()
+		layer.AddNode(declaredOnly)
+		layer.AddNode(changed)
+		layer.AddNode(contractMethod)
+		layer.AddNode(contractNode)
+		layer.AddNode(contentMethod)
+		layer.AddNode(contentNode)
+		layer.AddNode(registrar)
+		layer.AddEdge(&graph.Edge{From: changed.ID, To: declaredOnly.ID, Kind: graph.EdgeCalls, FilePath: "repo/pkg/chg.go", Line: 3, Meta: map[string]any{"recv_self": true}})
+		lower := &lowerLayerMutations{
+			ctx:        context.Background(),
+			base:       commitLayerBase{Reader: base},
+			repo:       "repo",
+			superseded: map[string]struct{}{"repo/pkg/chg.go": {}},
+			declared: map[string]struct{}{
+				"repo/pkg/dec.go": {},
+				"repo/pkg/con.go": {},
+				"repo/pkg/doc.go": {},
+				"repo/pkg/reg.go": {},
+				"repo/pkg/chg.go": {},
+			},
+		}
+		specs := indirectMutationEdgesWithLower(layer, lower)
+		gotFrom := make(map[string]bool)
+		for _, s := range specs {
+			gotFrom[s.from] = true
+		}
+		for _, want := range []string{changed.ID, contractMethod.ID, contentMethod.ID, registrar.ID} {
+			if !gotFrom[want] {
+				t.Fatalf("expected seed %s to produce indirect mutation, got %+v", want, specs)
+			}
+		}
+		if gotFrom[declaredOnly.ID] {
+			t.Fatalf("declared-only method should have been skipped as seed: %+v", specs)
+		}
+
+		// NodesByKindsContext branch filters blockers and fails closed on error / nil ctx.
+		batchStore := &stubKindsContextStore{Store: layer}
+		batchSpecs := indirectMutationEdgesWithLower(batchStore, lower)
+		if !batchStore.called {
+			t.Fatalf("expected NodesByKindsContext branch to be called")
+		}
+		batchFrom := make(map[string]bool)
+		for _, s := range batchSpecs {
+			batchFrom[s.from] = true
+		}
+		if batchFrom[declaredOnly.ID] || !batchFrom[contractMethod.ID] || !batchFrom[contentMethod.ID] || !batchFrom[registrar.ID] {
+			t.Fatalf("unexpected batch NodesByKindsContext result: %+v", batchFrom)
+		}
+		errStore := &stubKindsContextStore{Store: layer, err: errors.New("read failed")}
+		errSpecs := indirectMutationEdgesWithLower(errStore, lower)
+		errFrom := make(map[string]bool)
+		for _, s := range errSpecs {
+			errFrom[s.from] = true
+		}
+		if !errFrom[declaredOnly.ID] {
+			t.Fatalf("expected NodesByKindsContext error to fail closed and keep declared seed: %+v", errFrom)
+		}
+		nilCtxLower := &lowerLayerMutations{
+			base:       lower.base,
+			repo:       lower.repo,
+			superseded: lower.superseded,
+			declared:   lower.declared,
+		}
+		if skippableDeclaredPaths(nil, batchStore, nilCtxLower) != nil {
+			t.Fatalf("expected nil ctx to fail closed in skippableDeclaredPaths")
+		}
+	})
+}
+
+type stubKindsContextStore struct {
+	graph.Store
+	called bool
+	err    error
+}
+
+func (s *stubKindsContextStore) NodesByKindsContext(_ context.Context, kinds []graph.NodeKind) ([]*graph.Node, error) {
+	s.called = true
+	if s.err != nil {
+		return nil, s.err
+	}
+	var out []*graph.Node
+	for _, kind := range kinds {
+		for n := range s.Store.NodesByKind(kind) {
+			out = append(out, n)
+		}
+	}
+	return out, nil
 }
 
 type stubOutEdgeReader struct {
