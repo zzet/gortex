@@ -42,6 +42,9 @@ func (s *Server) allIncompleteRepoIndexes() []incompleteRepoInfo {
 	if s == nil || s.graph == nil {
 		return nil
 	}
+	if fast, ok := s.graph.(interface{ HasRepoWorkRetrack() bool }); ok && !fast.HasRepoWorkRetrack() {
+		return nil
+	}
 	ws, ok := s.graph.(graph.RepoWorkStore)
 	if !ok || ws == nil {
 		return nil
