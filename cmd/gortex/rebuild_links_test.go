@@ -26,6 +26,7 @@ var rebuildLinkFiles = map[string]string{
 	"lib/go.mod":                        "module example.com/lib\n\ngo 1.22\n",
 	"lib/store/store.go":                "package store\n\ntype Store struct{ Size int }\n\nfunc New() *Store { return &Store{} }\n\nfunc (s *Store) Lookup(k string) string { return k }\n\ntype Reader interface{ Lookup(k string) string }\n",
 	"lib/store/more.go":                 "package store\n\nfunc Helper() int { return 1 }\n\nconst Limit = 3\n\nfunc Keep(s *Store) *Store { return s }\n\nvar Default = New()\n\ntype Kind string\n\nconst First Kind = \"first\"\n",
+	"lib/store/flag.go":                 "package store\n\ntype Flag struct{ Changed bool }\n\nfunc (s *Store) Changed() bool { return true }\n",
 	"lib/other/o0.go":                   "package other\n\nfunc F0() {}\n",
 	"lib/other/o1.go":                   "package other\n\nfunc F1() {}\n",
 	"lib/api/api.go":                    "package api\n\nimport \"net/http\"\n\nfunc Users(w http.ResponseWriter, r *http.Request) {}\n\nfunc Routes() { http.HandleFunc(\"/v1/users\", Users) }\n",
@@ -42,6 +43,7 @@ var rebuildLinkFiles = map[string]string{
 	"app/use/use.go":                 "package use\n\nimport \"example.com/lib/store\"\n\ntype Wrap struct{ s *store.Store }\n\nfunc Run() string {\n\ts := store.New()\n\t_ = store.Helper()\n\t_ = store.Limit\n\treturn s.Lookup(\"a\")\n}\n\nfunc Take(s *store.Store) string { return s.Lookup(\"b\") }\n\ntype Impl struct{}\n\nfunc (Impl) Lookup(k string) string { return k }\n\nvar _ store.Reader = Impl{}\n",
 	"app/use/refs.go":                "package use\n\nimport (\n\t\"example.com/lib/other\"\n\t\"example.com/lib/store\"\n)\n\nfunc Refs() any {\n\tother.F1()\n\tf := store.Helper\n\t_ = f\n\t_ = store.Default\n\tvar k store.Kind = store.First\n\t_ = k\n\treturn &store.Store{Size: store.Limit}\n}\n\ntype Emb struct{ store.Store }\n\nfunc Gen(e Emb) { e.Lookup(\"c\"); go store.New(); defer other.F0() }\n",
 	"app/use/flow.go":                "package use\n\nimport \"example.com/lib/store\"\n\nfunc Open() *store.Store { return store.New() }\n\nfunc Pass() string { return Take(store.New()) }\n\nfunc Both() (int, int) { return store.Helper(), store.Helper() }\n\nfunc Kept() *store.Store { return store.Keep(store.New()) }\n\nfunc Found() string {\n\ts := store.New()\n\tv := s.Lookup(\"d\")\n\treturn v\n}\n",
+	"app/use/field.go":               "package use\n\nimport \"example.com/lib/store\"\n\nfunc Mark(seen map[string]bool, f *store.Flag, s *store.Store) {\n\tseen[\"field\"] = f.Changed\n\tseen[\"call\"] = s.Changed()\n}\n",
 	"app/use/use_test.go":            "package use\n\nimport (\n\t\"testing\"\n\n\t\"example.com/lib/store\"\n)\n\nfunc TestHelper(t *testing.T) { store.Helper() }\n",
 	"app/client/c.go":                "package client\n\nimport \"net/http\"\n\nfunc Fetch() { _, _ = http.Get(\"http://api/v1/users\") }\n",
 	"app/package.json":               "{\"name\": \"@acme/app\", \"version\": \"1.0.0\", \"dependencies\": {\"@acme/lib\": \"1.0.0\"}}\n",
@@ -115,7 +117,19 @@ func rebuildLinks(t *testing.T, mode string) {
 			}
 		}
 	}
+	// A read of a field and a call of the method with the same name.
+	checkChanged := func(label string, links []string) {
+		var flow []string
+		for _, l := range links {
+			if strings.Contains(l, " -value_flow-> app/use/field.go::") {
+				flow = append(flow, l)
+			}
+		}
+		assert.Equal(t, []string{"app/unresolved::*.Changed -value_flow-> app/use/field.go::Mark#param:seen :6"}, flow, "%s: field", label)
+		assert.Contains(t, links, "app/use/field.go::Mark -calls-> lib/store/flag.go::Store.Changed :7", "%s: call", label)
+	}
 	cold := start(nil)
+	checkChanged("new index", cold)
 	report("nothing changed", cold, start(nil))
 	switch mode {
 	case "warm", "killed":
@@ -197,19 +211,26 @@ func rebuildLinks(t *testing.T, mode string) {
 			require.NoError(t, err)
 		}))
 	case "untrack":
-		report("untracked and tracked", cold, start(func(mi *indexer.MultiIndexer, g graph.Store) {
+		tracked := start(func(mi *indexer.MultiIndexer, g graph.Store) {
 			mi.UntrackRepo("lib")
 			// Meanwhile the links are references by name.
 			untracked := read(g)
 			assert.Contains(t, untracked, "app/use/refs.go::Refs -references-> unresolved::Helper :10")
 			assert.Contains(t, untracked, "app/web/a.ts::Child.area -calls-> unresolved::make :4")
+			for _, l := range untracked {
+				assert.NotContains(t, l, "-calls-> lib/", "untracked")
+			}
 			_, err := mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: filepath.Join(dir, "lib"), Name: "lib", Workspace: "w"})
 			require.NoError(t, err)
-		}))
+		})
+		report("untracked and tracked", cold, tracked)
+		checkChanged("untracked and tracked", tracked)
 	}
 	if mode == "renamed" {
 		return
 	}
 	require.NoError(t, os.WriteFile(cfg, configured, 0o600))
-	report("restarted", cold, start(nil))
+	restarted := start(nil)
+	report("restarted", cold, restarted)
+	checkChanged("restarted", restarted)
 }
