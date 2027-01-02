@@ -26,6 +26,12 @@ var (
 	observerDispatcherRe = regexp.MustCompile(`(?i)(emit|trigger|notify|dispatch|fire|publish|flush)`)
 )
 
+// IsObserverRegistrar reports whether name matches a registrar method consumed
+// by ResolveObserverChannelCalls.
+func IsObserverRegistrar(name string) bool {
+	return observerRegistrarRe.MatchString(name)
+}
+
 // observerChannel pairs the registrar and dispatcher methods that share one
 // field-backed channel.
 type observerChannel struct {

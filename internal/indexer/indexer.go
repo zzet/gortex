@@ -520,8 +520,9 @@ type Indexer struct {
 	// writes.
 	passCorpusFilter func(*graph.Graph) error
 	// offLane is set while a sparse build runs its pass outside the build lane.
-	offLane         *offLanePass
-	passCloneFilter *declaredCloneFilter
+	offLane             *offLanePass
+	passCloneFilter     *declaredCloneFilter
+	lowerLayerMutations *lowerLayerMutations
 
 	// The mutation lane owns retry state. Both local and master resolvers can
 	// read the immutable snapshot without looking it up again by checkout root.
@@ -5485,7 +5486,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			re, ep, fa, err := synthesizeCapabilityEdgesContext(ctx, idx.graph)
+			re, ep, fa, err := synthesizeCapabilityEdgesScopedWithLowerContext(ctx, idx.graph, idx.lowerLayerMutations, nil)
 			if err != nil {
 				return nil, err
 			}

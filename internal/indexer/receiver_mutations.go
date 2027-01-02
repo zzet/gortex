@@ -46,15 +46,19 @@ func receiverOwnerKey(nodeID, receiver string) string {
 	if receiver == "" {
 		return ""
 	}
+	return nodePackageDir(nodeID) + "\x00" + receiver
+}
+
+// nodePackageDir returns the declaring file's package directory from nodeID.
+func nodePackageDir(nodeID string) string {
 	file := nodeID
 	if i := strings.Index(file, "::"); i >= 0 {
 		file = file[:i]
 	}
-	dir := ""
 	if i := strings.LastIndex(file, "/"); i >= 0 {
-		dir = file[:i]
+		return file[:i]
 	}
-	return dir + "\x00" + receiver
+	return ""
 }
 
 // receiverCallLess is the order the fixpoint visits receiver calls in: by
