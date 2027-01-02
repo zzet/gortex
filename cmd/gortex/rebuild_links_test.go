@@ -25,7 +25,7 @@ import (
 var rebuildLinkFiles = map[string]string{
 	"lib/go.mod":                        "module example.com/lib\n\ngo 1.22\n",
 	"lib/store/store.go":                "package store\n\ntype Store struct{ Size int }\n\nfunc New() *Store { return &Store{} }\n\nfunc (s *Store) Lookup(k string) string { return k }\n\ntype Reader interface{ Lookup(k string) string }\n",
-	"lib/store/more.go":                 "package store\n\nfunc Helper() int { return 1 }\n\nconst Limit = 3\n\nvar Default = New()\n\ntype Kind string\n\nconst First Kind = \"first\"\n",
+	"lib/store/more.go":                 "package store\n\nfunc Helper() int { return 1 }\n\nconst Limit = 3\n\nfunc Keep(s *Store) *Store { return s }\n\nvar Default = New()\n\ntype Kind string\n\nconst First Kind = \"first\"\n",
 	"lib/other/o0.go":                   "package other\n\nfunc F0() {}\n",
 	"lib/other/o1.go":                   "package other\n\nfunc F1() {}\n",
 	"lib/api/api.go":                    "package api\n\nimport \"net/http\"\n\nfunc Users(w http.ResponseWriter, r *http.Request) {}\n\nfunc Routes() { http.HandleFunc(\"/v1/users\", Users) }\n",
@@ -41,6 +41,7 @@ var rebuildLinkFiles = map[string]string{
 	"app/go.mod":                     "module example.com/app\n\ngo 1.22\n\nrequire example.com/lib v0.0.0\n",
 	"app/use/use.go":                 "package use\n\nimport \"example.com/lib/store\"\n\ntype Wrap struct{ s *store.Store }\n\nfunc Run() string {\n\ts := store.New()\n\t_ = store.Helper()\n\t_ = store.Limit\n\treturn s.Lookup(\"a\")\n}\n\nfunc Take(s *store.Store) string { return s.Lookup(\"b\") }\n\ntype Impl struct{}\n\nfunc (Impl) Lookup(k string) string { return k }\n\nvar _ store.Reader = Impl{}\n",
 	"app/use/refs.go":                "package use\n\nimport (\n\t\"example.com/lib/other\"\n\t\"example.com/lib/store\"\n)\n\nfunc Refs() any {\n\tother.F1()\n\tf := store.Helper\n\t_ = f\n\t_ = store.Default\n\tvar k store.Kind = store.First\n\t_ = k\n\treturn &store.Store{Size: store.Limit}\n}\n\ntype Emb struct{ store.Store }\n\nfunc Gen(e Emb) { e.Lookup(\"c\"); go store.New(); defer other.F0() }\n",
+	"app/use/flow.go":                "package use\n\nimport \"example.com/lib/store\"\n\nfunc Open() *store.Store { return store.New() }\n\nfunc Pass() string { return Take(store.New()) }\n\nfunc Both() (int, int) { return store.Helper(), store.Helper() }\n\nfunc Kept() *store.Store { return store.Keep(store.New()) }\n\nfunc Found() string {\n\ts := store.New()\n\tv := s.Lookup(\"d\")\n\treturn v\n}\n",
 	"app/use/use_test.go":            "package use\n\nimport (\n\t\"testing\"\n\n\t\"example.com/lib/store\"\n)\n\nfunc TestHelper(t *testing.T) { store.Helper() }\n",
 	"app/client/c.go":                "package client\n\nimport \"net/http\"\n\nfunc Fetch() { _, _ = http.Get(\"http://api/v1/users\") }\n",
 	"app/package.json":               "{\"name\": \"@acme/app\", \"version\": \"1.0.0\", \"dependencies\": {\"@acme/lib\": \"1.0.0\"}}\n",
@@ -143,6 +144,12 @@ func rebuildLinks(t *testing.T, mode string) {
 				require.NoError(t, os.Chtimes(filepath.Join(dir, rel), at, at))
 			}
 		}
+		start(nil)
+		// A call that changed after it.
+		flow := filepath.Join(dir, "app/use/flow.go")
+		body := strings.Replace(rebuildLinkFiles["app/use/flow.go"], "return store.New()", "return store.Keep(nil)", 1)
+		require.NoError(t, os.WriteFile(flow, []byte(body), 0o600))
+		require.NoError(t, os.Chtimes(flow, at, at))
 		got := start(nil)
 		for _, link := range []string{
 			// Gone: unresolved, by name where the kind is looked up by name.
@@ -159,6 +166,31 @@ func rebuildLinks(t *testing.T, mode string) {
 		} {
 			assert.Contains(t, got, link)
 		}
+		// The values of a call go with it, and wait with it while it is unresolved.
+		dataflow := func(links []string) (bound []string) {
+			for _, link := range links {
+				from, _, _ := strings.Cut(link, " -")
+				if (strings.Contains(link, " -value_flow-> ") || strings.Contains(link, " -arg_of-> ")) &&
+					!strings.Contains(from, "unresolved::") && !strings.HasPrefix(from, "dep::") {
+					bound = append(bound, link)
+				}
+			}
+			return bound
+		}
+		flows := dataflow(got)
+		both := "lib/store/more.go::Helper -value_flow-> app/use/flow.go::Both :9"
+		assert.Contains(t, flows, "lib/store/more.go::Keep -value_flow-> app/use/flow.go::Open :5")
+		assert.NotContains(t, flows, "lib/store/store.go::New -value_flow-> app/use/flow.go::Open :5")
+		assert.NotContains(t, flows, both)
+		report("restarted", flows, dataflow(start(nil)))
+		stored := storePath
+		storePath = filepath.Join(dir, "new.db")
+		report("compared with a new index", dataflow(start(nil)), flows)
+		storePath = stored
+		more := filepath.Join(dir, "lib/store/more.go")
+		require.NoError(t, os.WriteFile(more, []byte(rebuildLinkFiles["lib/store/more.go"]), 0o600))
+		require.NoError(t, os.Chtimes(more, at.Add(time.Minute), at.Add(time.Minute)))
+		assert.Contains(t, start(nil), both, "the function came back")
 	case "request":
 		report("rebuilt", cold, start(func(mi *indexer.MultiIndexer, g graph.Store) {
 			_, err := mi.IndexRepoCtx(context.Background(), "lib")

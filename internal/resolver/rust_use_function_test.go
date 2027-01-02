@@ -15,6 +15,7 @@ func TestRustUseLeadsToTheFunction(t *testing.T) {
 		name, caller, source string
 		files                map[string]string
 		want                 string
+		open                 bool
 	}{
 		{name: "module of another crate", source: "use lemon_db::connection::get_conn; fn call() { get_conn(); }",
 			files: one("crates/db/src/connection.rs", "pub fn get_conn() {}"), want: "crates/db/src/connection.rs::get_conn"},
@@ -108,7 +109,13 @@ func TestRustUseLeadsToTheFunction(t *testing.T) {
 		{name: "imports disagree", source: "#[cfg(unix)] use crate::unix::open; #[cfg(windows)] use crate::windows::open; fn call() { open(); }",
 			files: map[string]string{"crates/app/src/unix.rs": "pub fn open() {}", "crates/app/src/windows.rs": "pub fn open() {}"}},
 		{name: "one per platform", source: "use crate::path::open; fn call() { open(); }",
-			files: one("crates/app/src/path.rs", "#[cfg(unix)] pub fn open() {}\n#[cfg(windows)] pub fn open() {}")},
+			files: one("crates/app/src/path.rs", "#[cfg(unix)] pub fn open() {}\n#[cfg(windows)] pub fn open() {}"), want: "crates/app/src/path.rs::open", open: true},
+		{name: "one per platform, in an inline module", source: "use crate::path::sys::open; fn call() { open(); }",
+			files: one("crates/app/src/path.rs", "pub mod sys {\n #[cfg(unix)] pub fn open() {}\n #[cfg(windows)] pub fn open() {}\n}"), want: "crates/app/src/path.rs::open", open: true},
+		{name: "one per platform, re-exported", source: "use crate::open; fn call() { open(); }",
+			files: map[string]string{"crates/app/src/lib.rs": "mod path; pub use path::open;", "crates/app/src/path.rs": "#[cfg(unix)] pub fn open() {}\n#[cfg(windows)] pub fn open() {}"}, want: "crates/app/src/path.rs::open", open: true},
+		{name: "one per platform, in another crate only", source: "use std::fs::open; fn call() { open(); }",
+			files: one("crates/app/src/fs.rs", "#[cfg(unix)] pub fn open() {}\n#[cfg(windows)] pub fn open() {}")},
 		{name: "function inside a function", source: "use crate::draw::line; fn call() { line(); }", files: one("crates/app/src/draw.rs", "pub fn outer() { fn line() {} }")},
 		{name: "another name", source: "use crate::draw::line as stroke; fn call() { stroke(); }",
 			files: map[string]string{"crates/app/src/draw.rs": "pub fn line() {}", "crates/db/src/draw.rs": "pub fn stroke() {}"}},
@@ -153,6 +160,10 @@ func TestRustUseLeadsToTheFunction(t *testing.T) {
 					return
 				}
 				require.Equal(t, tc.want, e.To)
+				if tc.open {
+					require.Empty(t, e.Origin, "open which one is meant")
+					return
+				}
 				require.Equal(t, graph.OriginASTResolved, e.Origin)
 			})
 		}

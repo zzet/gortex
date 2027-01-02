@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -14,6 +15,10 @@ import (
 // that ends in the repository, and nothing reads the files that recorded
 // these again. It returns the parked Go module references. After an error the
 // eviction must not run, because it would delete links that are not parked.
+//
+// A data-flow edge that starts in the repository and is recorded elsewhere is the
+// value of such a link. It waits on the placeholder of the link at its site, as the
+// extractor writes it, and moves with the link.
 //
 // Tracked npm bindings have their own parking (restubTrackedNpmRepoIncoming),
 // and an edge that already sits on a stub is no longer an incoming one here.
@@ -30,6 +35,7 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 			g = checked
 		}
 	}
+	flowKinds := [...]graph.EdgeKind{graph.EdgeArgOf, graph.EdgeValueFlow}
 	var parkedGo []graph.EdgeIdentity
 	var ids []string
 	flush := func() {
@@ -45,6 +51,11 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 				}
 				links = append(links, link)
 				sites = append(sites, graph.EdgeSite{From: link.From, Line: link.Line, Kind: link.Kind})
+				if graph.IsResolvableRefEdge(link.Kind) {
+					for _, kind := range flowKinds {
+						sites = append(sites, graph.EdgeSite{From: link.To, Line: link.Line, Kind: kind})
+					}
+				}
 			}
 		}
 		ids = ids[:0]
@@ -60,6 +71,7 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 		nodes := g.GetNodesByIDs(slices.Compact(linked))
 		batch := make([]graph.EdgeReindex, 0, len(links))
 		byModule := make(map[*graph.Edge]bool)
+		moved := make(map[graph.EdgeIdentity]bool)
 		for _, link := range links {
 			for _, e := range candidates.Site(link.From, link.Line, link.Kind) {
 				if graph.EdgeIdentityFor(e) != link {
@@ -69,6 +81,17 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 				park := func(e *graph.Edge) { byModule[e] = parkOffReplacedRepo(e, node) }
 				park(e)
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: link.To, Restate: park})
+				if !graph.IsResolvableRefEdge(link.Kind) {
+					break
+				}
+				for _, kind := range flowKinds {
+					for _, flow := range candidates.Site(link.To, link.Line, kind) {
+						if id := graph.EdgeIdentityFor(flow); flow.FilePath == e.FilePath && !moved[id] {
+							moved[id] = true
+							batch = append(batch, parkFlowFrom(flow, e, repo))
+						}
+					}
+				}
 				break
 			}
 		}
@@ -120,6 +143,24 @@ func parkLinksIntoCleared(edges []*graph.Edge, view incrementalPriorView, cleare
 		if repo := graph.RepoPrefixOfID(e.To); repo != "" && cleared(repo) {
 			parkOffReplacedRepo(e, view.nodesByID[e.To])
 		}
+	}
+}
+
+// parkFlowFrom moves flow, which starts at the target that link had, to the
+// placeholder that link is parked on. An argument can also end in repo.
+func parkFlowFrom(flow, link *graph.Edge, repo string) graph.EdgeReindex {
+	park := func(e *graph.Edge) {
+		e.From = graph.PlaceholderSource(link)
+		if graph.RepoPrefixOfID(e.To) == repo {
+			graph.ParkReplacedTarget(e, "")
+		}
+	}
+	parked := *flow
+	parked.Meta = maps.Clone(flow.Meta)
+	park(&parked)
+	return graph.EdgeReindex{
+		Edge: &parked, OldFrom: flow.From, OldTo: flow.To, OldFilePath: flow.FilePath, OldLine: flow.Line,
+		RefreshIdentity: true, Restate: park,
 	}
 }
 

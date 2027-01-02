@@ -2111,6 +2111,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	// Fresh placeholder-source census per pass while retaining any deferred
 	// repoints a prior refused write left unapplied.
 	r.placeholderSrcIdx.beginPass()
+	r.placeholderSrcIdx.passRepos = nil
 
 	// Drain any prior refused placeholder repoints (first) and cross-package
 	// guard reverts (second) BEFORE scanning pending edges or running deferred
@@ -6895,10 +6896,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// A restubbed C# using-static bind keeps its tag through the restub;
 	// the tier re-stamps it on a rebind, and nothing else may inherit it.
 	csharpDropStaleUsingStaticTag(e)
-	// A C# simple name the caller's own declaration space binds (local
-	// function, delegate parameter, local) is that binding, which no tier
+	// A C# or Go simple name the caller's own declaration space binds (local
+	// function, parameter, local) is that binding, which no tier
 	// below can point at — the stub stays, honestly unresolved.
-	if csharpLocalShadowed(e) {
+	if localShadowed(e) {
 		stats.Unresolved++
 		return
 	}
@@ -6997,10 +6998,16 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
+	if pick, open, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
-		e.Origin = graph.OriginASTResolved
-		e.Confidence = 0.9
+		if !open {
+			e.Origin = graph.OriginASTResolved
+			e.Confidence = 0.9
+		} else if graph.OriginRank(graph.LastLink(e).Origin) <= graph.OriginRank(graph.OriginASTResolved) {
+			// Without an origin, as in stampLocalFunctionPick. It may have had one
+			// while there was a single version.
+			graph.RegainTarget(e, graph.FormerTarget{ID: pick.ID})
+		}
 		if e.Meta == nil {
 			e.Meta = map[string]any{}
 		}
@@ -7638,6 +7645,35 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		return
 	}
 
+	// A bare Go parent can only name a type of the caller's package (or one
+	// exported by a dot-imported package). In particular, p and p_test may
+	// share a directory, but the latter cannot refer to p's type without a
+	// qualifier; leave the edge open when that declaration is absent.
+	if e.Meta[graph.GoBareParentMeta] == true && strings.HasSuffix(e.FilePath, ".go") {
+		if callerPkg := r.goPackageForEdge(e); callerPkg != "" {
+			var visible []*graph.Node
+			for _, c := range candidates {
+				if c.Kind != graph.KindType && c.Kind != graph.KindInterface {
+					continue
+				}
+				targetDir, targetPkg := r.dirFor(c.FilePath), r.goPackageForNode(c)
+				if targetDir == callerDir && !goPackagesConflict(callerPkg, targetPkg) {
+					visible = append(visible, c)
+					continue
+				}
+				if isExportedGoName(name) && !goExternalTestPackage(c.FilePath, targetPkg) &&
+					r.goFileDotImportsDir(e.FilePath, targetDir) {
+					visible = append(visible, c)
+				}
+			}
+			if len(visible) == 0 {
+				stats.Unresolved++
+				return
+			}
+			candidates = visible
+		}
+	}
+
 	// Land the edge on the canonical type/interface definition. The
 	// ranker prefers a real, exported, top-level, non-test definition
 	// over same-named rivals (external stubs, test/mock defs, private or
@@ -7957,6 +7993,11 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	typeHasMethod := false
 	if constructed := r.goConstructedType(e); constructed != "" {
 		receiverType = constructed
+	} else if goStdlibReceiver(e) {
+		if !r.applyBuiltinIfKnown(e, methodName, stats) {
+			stats.Unresolved++
+		}
+		return
 	}
 
 	// If we have a type hint, try exact type match first. These passes scan

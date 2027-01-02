@@ -1037,7 +1037,13 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Duration("elapsed", elapsed))
 		}
 	}
-	if err := state.multiIndexer.RunRepositoryTopologyBatch(ctx, func(batchCtx context.Context) error {
+	// Read what an interrupted startup left before the loads write this
+	// startup's own record (daemon_warmup_work.go).
+	globalWork := newWarmupGlobalWork(state.graph, logger)
+	timings.globalWork = globalWork
+	defer globalWork.settle(ctx)
+	loadCtx := indexer.WithStartupPasses(ctx, globalWork.owe)
+	if err := state.multiIndexer.RunRepositoryTopologyBatch(loadCtx, func(batchCtx context.Context) error {
 		coordinatedBulk, _ := state.graph.(graph.CoordinatedBulkLoader)
 		coordinatedBulkActive := coordinatedBulk != nil && coordinatedBulk.BeginCoordinatedBulkLoad()
 		defer func() {
@@ -1173,6 +1179,9 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		return nil, timings
 	}
 
+	// A crash-recovery test kills the process here: the changed files are
+	// replaced, and nothing they reference has been resolved yet.
+	killpoint.Reached("warmup_files_replaced")
 	prepareStart := time.Now()
 	logger.Info("daemon: warmup step start", zap.String("step", "prepare_resolve"))
 	// Warm-restart fast path. When the reconcile loop above re-indexed
@@ -1204,12 +1213,8 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	needsRebuild := storeNeedsRebuild(state.graph)
 	forcedFullResolve := warmupFullResolveForced()
 	// Workspace passes an interrupted startup still owed join this one's
-	// changed set (daemon_warmup_work.go). Then record what this startup
-	// owes before any of it runs; the record goes after the end-of-batch
-	// passes.
-	globalWork := newWarmupGlobalWork(state.graph, logger)
-	timings.globalWork = globalWork
-	defer globalWork.settle(ctx)
+	// changed set. Then bring the record in line with what this startup owes
+	// before any of it runs; it goes after the end-of-batch passes.
 	// Owed passes are kept for every configured repository, loaded or not:
 	// one that failed to load this startup still owes them, and begin below
 	// rewrites the record from this set.
