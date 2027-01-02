@@ -53,6 +53,14 @@ type ContextViewBatchSearchErrorBackend interface {
 	SearchViewBatchContextErr(ctx context.Context, query string, repoAllow []string, peers []Backend, limit int) ([][]SearchResult, bool, error)
 }
 
+// ContextViewBatchExactFirstBackend is a view batch that can stop after the
+// exact-name tier. settled sees the exact hits aligned with peers, nil for a
+// peer without any; when it returns true those hits are the batch's answer and
+// no generation is searched by full text.
+type ContextViewBatchExactFirstBackend interface {
+	SearchViewBatchExactFirstErr(ctx context.Context, query string, repoAllow []string, peers []Backend, limit int, settled func(exact [][]SearchResult) bool) ([][]SearchResult, bool, error)
+}
+
 // ContextBackend is the request-aware form of Backend search. Callers should
 // prefer it whenever a request context is available and fall back to Backend
 // only while that context is still live.
@@ -169,6 +177,13 @@ func (b *SymbolSearcherBackend) SearchViewBatchContext(ctx context.Context, quer
 }
 
 func (b *SymbolSearcherBackend) SearchViewBatchContextErr(ctx context.Context, query string, repoAllow []string, peers []Backend, limit int) ([][]SearchResult, bool, error) {
+	return b.SearchViewBatchExactFirstErr(ctx, query, repoAllow, peers, limit, nil)
+}
+
+// SearchViewBatchExactFirstErr is SearchViewBatchContextErr with a say after
+// the exact-name tier (ContextViewBatchExactFirstBackend). A nil settled, or a
+// store that cannot answer that tier on its own, searches every generation.
+func (b *SymbolSearcherBackend) SearchViewBatchExactFirstErr(ctx context.Context, query string, repoAllow []string, peers []Backend, limit int, settled func(exact [][]SearchResult) bool) ([][]SearchResult, bool, error) {
 	ctx = liveSearchContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
@@ -200,18 +215,25 @@ func (b *SymbolSearcherBackend) SearchViewBatchContextErr(ctx context.Context, q
 	if strings.TrimSpace(query) == "" || limit <= 0 {
 		return empty, true, nil
 	}
-	hitsByGeneration, err := searchViewGenerations(ctx, batcher, query, repoAllow, viewGens, limit)
+	aligned := func(hitsByGeneration map[int64][]graph.SymbolHit) [][]SearchResult {
+		out := make([][]SearchResult, len(peers))
+		for i, viewGen := range viewGens {
+			out[i] = append([]SearchResult(nil), symbolHitsToSearchResults(hitsByGeneration[viewGen])...)
+		}
+		return out
+	}
+	var exactSettles func(map[int64][]graph.SymbolHit) bool
+	if settled != nil {
+		exactSettles = func(hits map[int64][]graph.SymbolHit) bool { return settled(aligned(hits)) }
+	}
+	hitsByGeneration, err := searchViewGenerations(ctx, batcher, query, repoAllow, viewGens, limit, exactSettles)
 	if ctx.Err() != nil {
 		return nil, true, ctx.Err()
 	}
 	if err != nil {
 		return nil, true, err
 	}
-	out := make([][]SearchResult, len(peers))
-	for i, viewGen := range viewGens {
-		out[i] = append([]SearchResult(nil), symbolHitsToSearchResults(hitsByGeneration[viewGen])...)
-	}
-	return out, true, nil
+	return aligned(hitsByGeneration), true, nil
 }
 
 // SymbolSearchCoresShared reports whether every backend searches the symbol
@@ -781,6 +803,12 @@ type ViewFTSRankSource interface {
 // match lists outlive a request.
 var ftsRankers sync.Map // store core identity (any comparable) -> *FTSRanker
 
+// viewExactTierSearcher is the exact-name tier of ViewFTSRankSource on its own,
+// which a store can answer without serving the ranker.
+type viewExactTierSearcher interface {
+	SymbolExactHitsViewGenerations(ctx context.Context, query string, repoPrefixes []string, viewGens []int64, limit int) (map[int64][]graph.SymbolHit, []int64, error)
+}
+
 type symbolSearchCoreKeyer interface {
 	SymbolSearchCoreKey() any
 }
@@ -854,29 +882,43 @@ func ftsRankerFor(src ViewFTSRankSource) *FTSRanker {
 // the generations the ranker declines. The per-generation hits are the
 // store's, score bits and order included (TestFTSRankerRanksLikeFTS5), so the
 // composition downstream is unchanged.
-func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSymbolSearcher, query string, repoAllow []string, viewGens []int64, limit int) (map[int64][]graph.SymbolHit, error) {
-	src, ok := ftsRankSourceOf(batcher)
-	if !ok {
+//
+// exactSettles, when set, is asked once the exact-name tier is read whether its
+// hits already answer the view; if so no generation is ranked.
+func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSymbolSearcher, query string, repoAllow []string, viewGens []int64, limit int, exactSettles func(map[int64][]graph.SymbolHit) bool) (map[int64][]graph.SymbolHit, error) {
+	var exact viewExactTierSearcher
+	var ranker *FTSRanker
+	if src, ok := ftsRankSourceOf(batcher); ok {
+		if ranker = ftsRankerFor(src); ranker != nil {
+			exact = src
+		}
+	}
+	if ranker == nil && exactSettles != nil {
+		exact, _ = batcher.(viewExactTierSearcher)
+	}
+	if exact == nil {
 		return batcher.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, repoAllow, viewGens, limit)
 	}
-	ranker := ftsRankerFor(src)
-	if ranker == nil {
-		return batcher.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, repoAllow, viewGens, limit)
-	}
-	hits, rest, err := src.SymbolExactHitsViewGenerations(ctx, query, repoAllow, viewGens, limit)
+	hits, rest, err := exact.SymbolExactHitsViewGenerations(ctx, query, repoAllow, viewGens, limit)
 	if err != nil {
 		return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
 	}
 	if hits == nil {
 		hits = make(map[int64][]graph.SymbolHit, len(viewGens))
 	}
-	ranked, declined, err := ranker.RankGenerations(ctx, rest, query, repoAllow, limit)
-	if err != nil {
-		return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
-	}
-	for generation, generationHits := range ranked {
-		ftsRankedGenerations.Add(1)
-		hits[generation] = generationHits
+	declined := rest
+	if exactSettles != nil && len(rest) > 0 && exactSettles(hits) {
+		declined = nil
+	} else if ranker != nil {
+		var ranked map[int64][]graph.SymbolHit
+		ranked, declined, err = ranker.RankGenerations(ctx, rest, query, repoAllow, limit)
+		if err != nil {
+			return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
+		}
+		for generation, generationHits := range ranked {
+			ftsRankedGenerations.Add(1)
+			hits[generation] = generationHits
+		}
 	}
 	if len(declined) > 0 {
 		fallback, err := batcher.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, repoAllow, declined, limit)
