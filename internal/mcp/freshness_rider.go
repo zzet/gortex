@@ -1233,13 +1233,18 @@ func (s *Server) labelConsumerFreshness(label relationFreshness, waited time.Dur
 	if label.state == "" || label.state == "fresh" || res == nil || res.IsError {
 		return res
 	}
+	fields := label.consumerFreshnessFields(waited)
+	res = decorateResultWithFreshness(res, fields)
+	return mergeFreshnessResultMeta(res, fields)
+}
+
+func (label relationFreshness) consumerFreshnessFields(waited time.Duration) map[string]any {
 	fields := make(map[string]any)
 	label.apply(fields)
 	fields["fresh"] = false
 	fields["fresh_reason"] = "graph_" + label.state
 	fields["waited_ms"] = waited.Milliseconds()
-	res = decorateResultWithFreshness(res, fields)
-	return mergeFreshnessResultMeta(res, fields)
+	return fields
 }
 
 // applyProvenFreshness replaces the "nothing here can be waited for" outcome

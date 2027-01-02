@@ -1157,10 +1157,14 @@ Outside automatic worktrees, `detect_changes` and `explain_change_impact` wait u
 
 `require_fresh` asks about the current working tree. To wait for a particular edit, pass `after_receipt` (the edit’s `mutation_receipt` or `reindex_receipt`) or `after_transaction` (the batch’s `transaction_id`), not both. See the [facade example](mcp-facade-v1.md#85-representative-calls). A committed batch can return before its tickets exist. Waiting for the transaction also covers that interval. Both waits share one absolute RFC3339 `wait_deadline` (default five seconds), capped by the tool-call limit. Set `answer_deadline` later to leave time for analysis.
 
+Detection echoes the validated `after_transaction` or `after_receipt`. A batch transaction or `mutation_receipt` also reports `disk_status:"committed"` even when publication is pending. A `reindex_receipt` alone proves nothing about the write, so it has no `disk_status`.
+
+If a later `require_fresh` relation or derived check refuses the answer, read MCP `_meta.freshness`. It keeps the publication evidence alongside `graph_freshness`, `freshness_scope`, `waited_ms`, `pending_file_count` and up to 16 `pending_files`. `workspace_relations_pending:true` means startup or recovery is also blocking the graph, even with zero pending files. During warmup, `warmup_phase` and `warmup_percent` give progress. Use `read.file` for saved source without waiting for relations. Do not repeat a committed write or wait once per file; defer caller analysis until the graph catches up.
+
 `publication_wait_ms` measures the wait. Read `publication_status` separately from graph freshness and `complete`:
 
 - `fresh`: publication covered the edit. A later successful generation of the same watched path can cover an earlier one. Detection reads the current diff, not a snapshot of the edit. If other edits are still pending, use `require_fresh:true` to wait for the current tree rather than repeating the receipt wait.
-- `pending`: retry with the same selector and a later deadline.
+- `pending`: inspect `change.receipt` without another publication wait. To wait for the whole batch, use the same `after_transaction` and one later deadline.
 - `superseded`: the checkout or committed version was replaced. Use the newer receipt or detect the current tree.
 - `failed`: inspect `change.receipt`. If the checkout refused batch admission and the response recommends replay, resend the identical batch with the same `transaction_id` to retry publication without repeating the writes. Otherwise correct the publication error. Waiting longer does not repair it. A repair can clear the publication barrier without rewriting the original failure in `graph_status`.
 

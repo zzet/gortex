@@ -521,7 +521,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		if len(keys) > 0 {
 			label = s.awaitRelationFreshness(ctx, nil, keys, budget.bound(relationsBy))
 			if freshness.requireFresh && label.state != "" {
-				return label.requireFreshError(), nil
+				return s.detectFreshnessRefusal(label, publication), nil
 			}
 			// A derived-tier request is not answered by the relations wait:
 			// wait for the requested tier under the same deadline (the
@@ -532,7 +532,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 				budget.add(detectPhaseFreshness, derived.waited)
 				label.waited += derived.waited
 				if derived.state != "" {
-					return derived.requireFreshError(), nil
+					return s.detectFreshnessRefusal(derived, publication), nil
 				}
 			}
 		}
@@ -751,17 +751,17 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			label = label.merge(s.freshnessFor(ctx, "relations", symbolIDs, keys))
 		}
 		if freshness.requireFresh && label.state != "" {
-			return label.requireFreshError(), nil
+			return s.detectFreshnessRefusal(label, publication), nil
 		}
 		if freshness.requireFresh && comp.derivedLabel.state != "" {
-			return comp.derivedLabel.requireFreshError(), nil
+			return s.detectFreshnessRefusal(comp.derivedLabel, publication), nil
 		}
 	}
 	impact, enrichment := comp.impact, comp.enrichment
 	if impact == nil {
 		// Only a require_fresh walk stops before impact, and the label check
 		// above has refused it; keep the refusal if that ever changes.
-		return label.requireFreshError(), nil
+		return s.detectFreshnessRefusal(label, publication), nil
 	}
 	if !checkoutScoped {
 		if comp.cutShort && ctx.Err() == nil {
@@ -771,7 +771,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			label = label.relationsPending()
 		}
 		if freshness.requireFresh && (label.publishing || label.catchingUp) {
-			return label.requireFreshError(), nil
+			return s.detectFreshnessRefusal(label, publication), nil
 		}
 	}
 
