@@ -77,6 +77,10 @@ const (
 	// index. Recoverable: the agent can search for it instead.
 	ErrCodeSymbolNotFound ErrorCode = "symbol_not_found"
 
+	// ErrCodeIndexIncomplete — the repository's index rebuild did not
+	// complete, so symbols or callers may be missing until index_repository runs.
+	ErrCodeIndexIncomplete ErrorCode = "index_incomplete"
+
 	// ErrCodeSymbolNotIndexed — the symbol's file exists and is in scope but
 	// carries no indexed symbols, so semantic rename cannot see it.
 	ErrCodeSymbolNotIndexed ErrorCode = "symbol_not_indexed"

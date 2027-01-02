@@ -117,6 +117,7 @@ SELECT repo_prefix, kind, phase, passes, started_at, attempts
 	}
 	s.repoWorkMu.Lock()
 	s.repoWork = loaded
+	s.syncRepoWorkRetrackLocked()
 	s.repoWorkMu.Unlock()
 	return nil
 }
@@ -138,12 +139,14 @@ func (s *Store) repoWorkPut(w graph.RepoWork) {
 		s.repoWork = make(map[repoWorkKey]graph.RepoWork)
 	}
 	s.repoWork[repoWorkKey{prefix: w.RepoPrefix, kind: w.Kind}] = cloneRepoWork(w)
+	s.syncRepoWorkRetrackLocked()
 }
 
 func (s *Store) repoWorkDelete(prefix string, kind graph.RepoWorkKind) {
 	s.repoWorkMu.Lock()
 	defer s.repoWorkMu.Unlock()
 	delete(s.repoWork, repoWorkKey{prefix: prefix, kind: kind})
+	s.syncRepoWorkRetrackLocked()
 }
 
 // repoWorkDeletePrefix drops every mirrored row of one repository, after a
@@ -156,6 +159,26 @@ func (s *Store) repoWorkDeletePrefix(prefix string) {
 			delete(s.repoWork, key)
 		}
 	}
+	s.syncRepoWorkRetrackLocked()
+}
+
+func (s *Store) syncRepoWorkRetrackLocked() {
+	for key := range s.repoWork {
+		if key.kind == graph.RepoWorkRetrack && key.prefix != "" {
+			s.repoWorkRetrack.Store(true)
+			return
+		}
+	}
+	s.repoWorkRetrack.Store(false)
+}
+
+// HasRepoWorkRetrack reports without locking whether any repository currently
+// has an active RepoWorkRetrack record.
+func (s *Store) HasRepoWorkRetrack() bool {
+	if s.coreless() {
+		return false
+	}
+	return s.repoWorkRetrack.Load()
 }
 
 func sortRepoWork(rows []graph.RepoWork) {

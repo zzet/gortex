@@ -282,6 +282,12 @@ func (s *Server) refreshIndexHealthFileFailures(ctx context.Context, baseline ma
 	} else {
 		delete(result, "work_outstanding")
 	}
+	var incompleteRepos []string
+	for _, w := range s.indexHealthWorkOutstanding() {
+		if w.Kind == string(graph.RepoWorkRetrack) && w.Prefix != "" && !slices.Contains(incompleteRepos, w.Prefix) {
+			incompleteRepos = append(incompleteRepos, w.Prefix)
+		}
+	}
 	failures, readErr := s.readIndexFileFailures(ctx, ResolvedScope{}, nil)
 	totalDetected, _ := baseline["total_detected"].(int)
 	fileNodes, _ := baseline["file_node_count"].(int)
@@ -302,7 +308,7 @@ func (s *Server) refreshIndexHealthFileFailures(ctx context.Context, baseline ma
 		if ceiling, ok := baseline[indexHealthLivenessCeilingKey].(float64); ok {
 			healthScore = min(healthScore, ceiling)
 		}
-		if len(failures) > 0 {
+		if len(failures) > 0 || len(incompleteRepos) > 0 {
 			healthScore = min(healthScore, 99.9)
 		}
 		result["health_score"] = healthScore
@@ -310,7 +316,7 @@ func (s *Server) refreshIndexHealthFileFailures(ctx context.Context, baseline ma
 	for key, value := range indexFileFailureSummary(failures) {
 		result[key] = value
 	}
-	result["index_complete"] = len(failures) == 0 && readErr == nil
+	result["index_complete"] = len(failures) == 0 && readErr == nil && len(incompleteRepos) == 0
 	result["status"] = "ready"
 	recommendation, _ := baseline["recommendation"].(string)
 	if score, ok := result["health_score"].(float64); ok {
@@ -324,6 +330,11 @@ func (s *Server) refreshIndexHealthFileFailures(ctx context.Context, baseline ma
 		delete(result, "recommendation")
 	} else {
 		result["recommendation"] = recommendation
+	}
+	if len(incompleteRepos) > 0 {
+		result["status"] = "degraded"
+		result["recommendation"] = strings.TrimSpace(fmt.Sprintf("Repository index is incomplete for %s (see work_outstanding). Call index_repository again to rebuild it. ", strings.Join(incompleteRepos, ", ")) + recommendation)
+		recommendation, _ = result["recommendation"].(string)
 	}
 	if len(failures) > 0 {
 		result["status"] = "degraded"

@@ -89,8 +89,9 @@ type storeCore struct {
 	// Open and updated after every committed write, purge and rekey, all of
 	// which hold writeMu; readers take only repoWorkMu, so a status path never
 	// queries SQL for them (repo_work_outstanding.go).
-	repoWorkMu sync.Mutex
-	repoWork   map[repoWorkKey]graph.RepoWork
+	repoWorkMu      sync.Mutex
+	repoWork        map[repoWorkKey]graph.RepoWork
+	repoWorkRetrack atomic.Bool
 
 	// baseFTSPages retains only exact ranked rows keyed by same-transaction
 	// global FTS state and mutable base ownership revision.

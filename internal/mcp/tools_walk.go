@@ -83,7 +83,7 @@ func (s *Server) handleWalkGraph(ctx context.Context, req mcp.CallToolRequest) (
 		return errResult, nil
 	}
 	if !resolvedScopeAllowsNode(resolved, seed) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, resolved, id), nil
 	}
 
 	// Optional community constraint: accept either a community ID or

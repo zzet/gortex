@@ -222,6 +222,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		if meta != nil {
 			delete(mi.repos, repoPrefix)
 			delete(mi.indexers, repoPrefix)
+			delete(mi.replacementFailures, repoPrefix)
 			mi.releaseBoundRecoveryRelationsLocked(repoPrefix, nil)
 			topologyChanged = true
 		}

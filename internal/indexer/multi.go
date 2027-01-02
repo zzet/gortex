@@ -124,6 +124,7 @@ type MultiIndexer struct {
 	embedder             embedding.Provider
 	repos                map[string]*RepoMetadata // repoPrefix → metadata
 	indexers             map[string]*Indexer      // repoPrefix → per-repo indexer
+	replacementFailures  map[string]string        // repoPrefix → last failed replacement error; guarded by mu
 	remoteHostsMu        sync.RWMutex
 	remoteHostsWorkspace func(string) bool // a workspace name hosted by a configured remote (operator-owned); guarded by remoteHostsMu
 	slugRec              slugReconciler    // coalesces name re-evaluation after tracking changes
@@ -3822,6 +3823,37 @@ func (mi *MultiIndexer) repoRootPath(repoPrefix string) string {
 	return ""
 }
 
+// setReplacementFailure logs the full rebuild error to the daemon logger and
+// records it for diagnostics.
+func (mi *MultiIndexer) setReplacementFailure(repoPrefix, reason string) {
+	if mi == nil || repoPrefix == "" {
+		return
+	}
+	if mi.logger != nil && reason != "" {
+		mi.logger.Warn("whole-repository index replacement failed",
+			zap.String("repo", repoPrefix),
+			zap.String("error", reason),
+		)
+	}
+	mi.mu.Lock()
+	if mi.replacementFailures == nil {
+		mi.replacementFailures = make(map[string]string)
+	}
+	mi.replacementFailures[repoPrefix] = reason
+	mi.mu.Unlock()
+}
+
+// ReplacementFailure returns the error message of the last failed
+// whole-repository replacement for repoPrefix, if any.
+func (mi *MultiIndexer) ReplacementFailure(repoPrefix string) string {
+	if mi == nil || repoPrefix == "" {
+		return ""
+	}
+	mi.mu.RLock()
+	defer mi.mu.RUnlock()
+	return mi.replacementFailures[repoPrefix]
+}
+
 // indexRepoRaw replaces one live Indexer while its stable repository lane is held.
 // reporter receives the re-index's progress; it never carries cancellation.
 func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Reporter) (*IndexResult, error) {
@@ -3888,6 +3920,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 		return nil, err
 	}
 	if _, _, err := evictRepoCurrentGeneration(mi.graph, repoPrefix); err != nil {
+		mi.setReplacementFailure(repoPrefix, err.Error())
 		return nil, idx.rebindAfterFailedReplacement(err)
 	}
 	killpoint.Reached("indexrepo_evicted")
@@ -3898,10 +3931,13 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	}
 	result, err := idx.indexCtxRaw(WithIndexOrigin(indexCtx, "index_repo"), meta.RootPath)
 	if err != nil {
+		mi.setReplacementFailure(repoPrefix, err.Error())
 		return nil, fmt.Errorf("indexing %s: %w", meta.RootPath, err)
 	}
 	if result == nil {
-		return nil, fmt.Errorf("indexing %s returned a nil result", meta.RootPath)
+		msg := fmt.Sprintf("indexing %s returned a nil result", meta.RootPath)
+		mi.setReplacementFailure(repoPrefix, msg)
+		return nil, errors.New(msg)
 	}
 
 	fileMtimes := idx.publishFileMtimes()
@@ -3923,6 +3959,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// new one shares its fence, so a later untrack withdraws both passes.
 	idx.inheritDeferredEnrichFence(oldIdx)
 	mi.indexers[repoPrefix] = idx
+	delete(mi.replacementFailures, repoPrefix)
 	mi.releaseBoundRecoveryRelationsLocked(repoPrefix, idx)
 	mi.setLiveContractWorkspace(repoPrefix, idx.contractWorkspace)
 	mi.mu.Unlock()

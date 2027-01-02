@@ -3162,7 +3162,7 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 	eng := s.engineFor(ctx)
 	node := eng.GetSymbol(id)
 	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, resolved, id), nil
 	}
 	opts := query.QueryOptions{
 		Depth:       req.GetInt("depth", 2),
@@ -3177,7 +3177,7 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 	if node == nil && len(sg.Edges) == 0 {
 		// Nothing in the index answers to this id: an empty traversal would
 		// read as a real "none" rather than "unknown symbol".
-		return symbolLookupMiss(id, id, s.ownFolderSymbolID(ctx, target)), nil
+		return s.symbolLookupMissFor(ctx, resolved, target, id, s.ownFolderSymbolID(ctx, target)), nil
 	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
@@ -3203,7 +3203,7 @@ func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolReques
 	eng := s.engineFor(ctx)
 	node := eng.GetSymbol(id)
 	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, resolved, id), nil
 	}
 	opts := query.QueryOptions{
 		Depth:       req.GetInt("depth", 3),
@@ -3218,7 +3218,7 @@ func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolReques
 	if node == nil && len(sg.Edges) == 0 {
 		// Nothing in the index answers to this id: an empty traversal would
 		// read as a real "none" rather than "unknown symbol".
-		return symbolLookupMiss(id, id, s.ownFolderSymbolID(ctx, target)), nil
+		return s.symbolLookupMissFor(ctx, resolved, target, id, s.ownFolderSymbolID(ctx, target)), nil
 	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
@@ -3247,7 +3247,7 @@ func (s *Server) handleGetCallChain(ctx context.Context, req mcp.CallToolRequest
 	}
 	eng := s.engineFor(ctx)
 	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, resolved, id), nil
 	}
 	opts := query.QueryOptions{
 		Depth:       req.GetInt("depth", 4),
@@ -3300,7 +3300,7 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	eng := s.engineFor(ctx)
 	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, resolved, id), nil
 	}
 	opts := query.QueryOptions{
 		Depth:        req.GetInt("depth", 2),
@@ -3379,7 +3379,7 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 		// Classification reads the same request-scoped view the query
 		// ran on: the base graph misreports overlay-only symbols and
 		// still counts callers an overlay tombstone removed.
-		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
+		sg.Caveat = s.zeroEdgeCaveat(ctx, resolved, node, id)
 		if node == nil {
 			rawID := req.GetString("id", "")
 			if full := s.ownFolderSymbolID(ctx, rawID); full != "" {
@@ -3589,7 +3589,7 @@ func (s *Server) handleGetClassHierarchy(ctx context.Context, req mcp.CallToolRe
 	}
 	eng := s.engineFor(ctx)
 	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, resolved, id), nil
 	}
 	opts := query.QueryOptions{
 		WorkspaceID: resolved.WorkspaceID,
@@ -3655,7 +3655,7 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return s.symbolNotFoundGuidanceFor(ctx, resolved, id), nil
 	}
 	// Lazy enrichment: confirm this symbol's incoming references on demand
 	// before answering, so a graph indexed without the eager LSP sweep still
@@ -3749,7 +3749,7 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 		// A node the request's view resolved (an overlay-served symbol
 		// among them) is never a mistyped id. Classification reads the
 		// same request-scoped view the query ran on, never the base graph.
-		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
+		sg.Caveat = s.zeroEdgeCaveat(ctx, resolved, node, id)
 		if sg.NameOnlyCandidates > 0 && sg.Caveat != nil && sg.Caveat.Class == graph.ZeroEdgeLikelyUnused {
 			sg.Caveat = &graph.ZeroEdgeCaveat{
 				Class: graph.ZeroEdgeCoverageIncomplete,

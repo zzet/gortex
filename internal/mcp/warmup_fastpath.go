@@ -332,7 +332,15 @@ func (w warmupState) progress() string {
 // owes relations no class of the graph's own is offered: the answer is labelled
 // graph_freshness pending from the same state, and "likely unused" beside it
 // would contradict it.
-func (s *Server) zeroEdgeCaveat(ctx context.Context, node *graph.Node, id string) *graph.ZeroEdgeCaveat {
+func (s *Server) zeroEdgeCaveat(ctx context.Context, resolved ResolvedScope, node *graph.Node, id string) *graph.ZeroEdgeCaveat {
+	if caveat := s.incompleteIndexCaveatForID(ctx, resolved, id); caveat != nil {
+		if node == nil {
+			return caveat
+		}
+		if base := graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id); base != nil {
+			return caveat
+		}
+	}
 	if node == nil {
 		return graph.CaveatForZeroEdge(s.readerFor(ctx), id)
 	}
