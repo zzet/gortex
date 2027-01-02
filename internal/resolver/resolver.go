@@ -5145,10 +5145,18 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 		}
 		oldKind := edge.Kind
 		attempted++
-		stashed, former := graph.HasRestubProvenance(edge), len(graph.FormerTargets(edge)) > 0
+		stashed, prevTo := restubStash(edge)
+		former := len(graph.FormerTargets(edge)) > 0
 		oldTo, changed := r.resolveEdge(edge, stats)
 		if !changed {
 			return
+		}
+		// A provider save can revisit an unchanged caller before the
+		// incoming pass. Once this leg binds the edge the incoming pass
+		// won't see its stub, so finish the same provenance round trip here.
+		followed := linkedByMemory(edge, stashed, former)
+		if stashed && !graph.IsUnresolvedTarget(edge.To) {
+			graph.RestoreRestubProvenance(edge)
 		}
 		reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
 		jobs = append(jobs, reindexJob{
@@ -5160,7 +5168,7 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 			confidence: edge.Confidence,
 			origin:     edge.Origin,
 
-			restubRoundTrip: linkedByMemory(edge, stashed, former),
+			restubRoundTrip: followed || (stashed && prevTo != "" && prevTo == edge.To),
 		})
 	}
 	pageEdges := append([]*graph.Edge(nil), detached...)
@@ -5682,18 +5690,7 @@ func (r *Resolver) resolveIncomingLocked(filePath string, stats *ResolveStats) {
 	if len(defNodes) == 0 {
 		return
 	}
-	seen := make(map[string]struct{}, len(defNodes))
-	var stubKeys []string
-	for _, n := range defNodes {
-		if n == nil || n.Name == "" || !graph.IsReferenceableSymbol(n.Kind) {
-			continue
-		}
-		if _, dup := seen[n.Name]; dup {
-			continue
-		}
-		seen[n.Name] = struct{}{}
-		stubKeys = append(stubKeys, graph.UnresolvedNameCandidateIDs(n)...)
-	}
+	stubKeys := incomingStubKeys(slices.Values(defNodes), nil)
 	if len(stubKeys) == 0 {
 		return
 	}
@@ -7483,6 +7480,9 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // match here would be a name-only guess; CrossRepoResolver handles the
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
+	if strings.HasSuffix(e.FilePath, ".rs") && r.bindRustQualifiedTypePath(e, name, stats) {
+		return
+	}
 	if raw, ok := e.Meta["rust_value_path"].(string); ok {
 		if raw == "" {
 			raw = graph.UnresolvedName(e.To)
@@ -7591,6 +7591,13 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	// carries no usable package qualifier once it reaches here — strip
 	// the `*.` and resolve on the bare type name.
 	name = strings.TrimPrefix(name, "*.")
+	// Rust type-use edges carry their written path as evidence; bind
+	// through proven Rust module scope before any basename ranking can
+	// award the edge to an unrelated same-named type. See
+	// rust_type_paths.go.
+	if strings.HasSuffix(e.FilePath, ".rs") && r.bindRustQualifiedTypePath(e, name, stats) {
+		return
+	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates, aliased := r.phpAliasTypeCandidates(e, name, callerRepo)
 	if !aliased {

@@ -70,11 +70,31 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 		meta["declaration_only"] = true
 		if rustUsesDefaultModuleFile(def, src) {
 			meta["rust_default_module_file"] = true
+		} else if parent := def.Parent(); parent != nil && parent.Type() == "source_file" && !rustModuleMayMove(def, src) {
+			// Another branch redirects the name, not this declaration. Keep
+			// the per-branch evidence separate from the all-branches flag
+			// used by parent glob imports.
+			meta["rust_branch_default_file"] = true
 		}
 	}
 	recordRustModulePath(meta, def, src)
 	if path := rustEnclosingModulePath(def, src); path != "" {
 		meta["scope_mod"] = path
+	}
+	// A module in a function body is local to that body: scope_mod alone
+	// cannot tell it from a module-scope declaration of the same name.
+	// Stamp the enclosing function's start line (its name row, matching
+	// the function node's StartLine) so the resolver can key the
+	// declaration to that body alone.
+	if findEnclosingRustContainer(def, "block") != nil {
+		meta["rust_block_local"] = true
+		if fn := findEnclosingRustContainer(def, "function_item"); fn != nil {
+			start := int(fn.StartPoint().Row) + 1
+			if nameNode := fn.ChildByFieldName("name"); nameNode != nil {
+				start = int(nameNode.StartPoint().Row) + 1
+			}
+			meta["rust_block_fn_start"] = start
+		}
 	}
 	if doc := ExtractDocAbove(src, int(def.StartPoint().Row), DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
@@ -141,15 +161,16 @@ func emitRustTypeAlias(def *sitter.Node, name, filePath, fileID string, src []by
 	if findEnclosingRustContainer(def, "impl_item") != nil {
 		meta["rust_in_impl"] = true // no path leads to it, unlike to a type of the module
 	}
+	scope := rustEnclosingModulePath(def, src)
 	if t := def.ChildByFieldName("type"); t != nil {
 		target := strings.TrimSpace(t.Content(src))
 		meta["aliases"] = target
-		emitRustTypeUseEdges(id, target, filePath, line, result)
+		emitRustTypeUseEdges(id, target, filePath, line, result, scope)
 	}
 	if doc := ExtractDocAbove(src, int(def.StartPoint().Row), DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
-	if scope := rustEnclosingModulePath(def, src); scope != "" {
+	if scope != "" {
 		meta["scope_mod"] = scope
 	}
 	emitRustDeclaration(result, def, src, annotationSeen, &graph.Node{
@@ -463,22 +484,27 @@ func emitRustTupleFields(list *sitter.Node, filePath string, src []byte, result 
 		if !ok {
 			continue
 		}
+		fieldMeta := map[string]any{
+			"receiver":   ownerName,
+			"field_type": typeText,
+			"positional": true,
+			"visibility": rustVisibility(list.Parent(), src),
+		}
+		scope := rustEnclosingModulePath(c, src)
+		if scope != "" {
+			fieldMeta["scope_mod"] = scope
+		}
 		result.Nodes = append(result.Nodes, &graph.Node{
 			ID: id, Kind: graph.KindField, Name: name,
 			FilePath: filePath, Language: "rust",
 			StartLine: line, StartColumn: int(c.StartPoint().Column),
 			EndLine: int(c.EndPoint().Row) + 1, EndColumn: int(c.EndPoint().Column),
-			Meta: map[string]any{
-				"receiver":   ownerName,
-				"field_type": typeText,
-				"positional": true,
-				"visibility": rustVisibility(list.Parent(), src),
-			},
+			Meta: fieldMeta,
 		})
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: id, To: ownerID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: line,
 		})
-		emitRustTypeUseEdges(id, typeText, filePath, line, result)
+		emitRustTypeUseEdges(id, typeText, filePath, line, result, scope)
 	}
 }
 

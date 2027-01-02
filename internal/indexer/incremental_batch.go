@@ -1986,6 +1986,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			changedDeltas = append(changedDeltas, delta)
 		}
 		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
+		bindingCallers = append(bindingCallers, idx.parkRustMountLinks(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
 		bindingCallers = append(bindingCallers, idx.filesOverridingAdded(stage.graphPath, stage.priorNodes, stage.result.Nodes)...)
 	}
 	// A forwarding module reparsed in this mutation has lost its bound
@@ -4321,6 +4322,7 @@ func (idx *Indexer) evictFilesBatchedWithCallers(
 				}
 			}
 		}
+		parked = append(parked, idx.rustModuleSurvivors(nodesByFile)...)
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
 		for _, stage := range stages {
 			parked = append(parked, stage.bindingCallers...)

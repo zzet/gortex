@@ -22,15 +22,30 @@ func (m rustCallModule) key(repo, name string) rustAliasKey {
 }
 
 type rustCallChild struct {
-	module rustCallModule
-	decl   *graph.Node
+	module    rustCallModule
+	decl      *graph.Node
+	competing bool
 }
 
 // Cache module links (including misses) for just this resolution pass. Exact
 // ID reads also work on the narrower store used by an incremental pass.
 type rustModuleCalls struct {
-	g         graph.Reader
-	children  map[rustAliasKey]rustCallChild
+	g        graph.Reader
+	children map[rustAliasKey]rustCallChild
+	// Parallel type lookup reads immutable per-file evidence rather than
+	// sharing the mutable caches used by a single-threaded call walk.
+	evidence func(file string) *rustMountEvidence
+	// typeProviders consults Cargo dependency entries for type paths
+	// whose head names a workspace crate, not a declared module.
+	typeProviders *rustCargoProviders
+	// decls indexes one file's module declarations by scope and name; a nil
+	// node marks a name declared more than once in that scope.
+	decls map[rustAliasKey]map[rustModuleUseKey]*graph.Node
+	// misses records (repo, file, probe) exact-ID misses so absent
+	// candidates and absent names probe the store once per pass, not
+	// once per lookup. It is distinct from decls: a miss for one name
+	// must never hide another name's declarations in the same file.
+	misses    map[rustAliasKey]struct{}
 	libraries rustLibraryNames
 	providers rustCargoProviders
 	uses      map[string]rustModuleFileUses
@@ -39,6 +54,13 @@ type rustModuleCalls struct {
 func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, segments []string) string {
 	scope, _ := caller.Meta["scope_mod"].(string)
 	from := rustCallModule{file: caller.FilePath, scope: scope}
+	if !rustCrateKeyword(segments[0]) && len(segments) > 1 {
+		// A module declared in the caller's own body shadows every
+		// module-scope declaration of the name inside that body.
+		if local, ok := idx.moduleCalls.blockLocalModule(caller.RepoPrefix, from, caller, segments[0]); ok {
+			return idx.followRustFunction(caller.RepoPrefix, local, segments[1:], 0)
+		}
+	}
 	if !rustCrateKeyword(segments[0]) {
 		head := segments[0]
 		uses := idx.moduleCalls.fileUses(from.file)
@@ -66,11 +88,11 @@ func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, segments []string)
 // A glob can put the first module in scope. Compare module identities, not
 // the functions they contain: a competing module need not define the leaf.
 // A nil path with found=true is a conflict, not an invitation to try a crate.
-func (idx *rustScopeIndex) importedRustModule(repo string, from rustCallModule, segments []string, prefixes [][]string) ([]string, bool) {
+func (idx *rustScopeIndex) importedRustModule(repo string, from rustCallModule, segments []string, prefixes []rustGlobPrefix) ([]string, bool) {
 	var chosen rustCallModule
 	var path []string
 	for _, prefix := range prefixes {
-		probe := append(prefix, segments[0])
+		probe := append(prefix.parts, segments[0])
 		module, _ := idx.followRustModules(repo, from, probe, segments[len(segments)-1], 1)
 		if module.file == "" {
 			continue
@@ -257,12 +279,42 @@ type rustModuleUse struct {
 
 type rustModuleFileUses struct {
 	named    map[rustModuleUseKey]rustModuleUse
-	prefixes map[rustModuleUseKey][][]string // grouped by enclosing module or function
+	prefixes map[rustModuleUseKey][]rustGlobPrefix
+}
+
+// Keep visibility on each glob: one private glob must not inherit the
+// visibility of a public glob in the same scope.
+type rustGlobPrefix struct {
+	parts      []string
+	source     string
+	visibility string
 }
 
 func (c *rustModuleCalls) use(at rustCallModule, name string) (rustModuleUse, bool) {
-	u, ok := c.fileUses(at.file).named[rustModuleUseKey{scope: at.scope, name: name}]
+	key := rustModuleUseKey{scope: at.scope, name: name}
+	if c.evidence != nil {
+		u, ok := c.evidence(at.file).uses[key]
+		return u, ok
+	}
+	u, ok := c.fileUses(at.file).named[key]
 	return u, ok
+}
+
+// RustModuleAliasPaths returns possible module heads a save should
+// revisit. The actual call walk still decides which uses are in scope.
+func RustModuleAliasPaths(g graph.Reader, file string) map[string][]string {
+	calls := rustModuleCalls{g: g}
+	var paths map[string][]string
+	for k, use := range calls.fileUses(file).named {
+		if k.name == "*" || use.ambiguous || use.source == "" {
+			continue
+		}
+		if paths == nil {
+			paths = make(map[string][]string)
+		}
+		paths[k.name] = append(paths[k.name], use.source)
+	}
+	return paths
 }
 
 // The caller's scoped seed need not include imports in intermediate modules.
@@ -300,10 +352,10 @@ func (c *rustModuleCalls) fileUses(file string) rustModuleFileUses {
 				binding.source = strings.TrimSuffix(binding.source, "::*")
 				if !absolute {
 					if uses.prefixes == nil {
-						uses.prefixes = make(map[rustModuleUseKey][][]string)
+						uses.prefixes = make(map[rustModuleUseKey][]rustGlobPrefix)
 					}
 					key.name = ""
-					uses.prefixes[key] = append(uses.prefixes[key], strings.Split(binding.source, "::"))
+					uses.prefixes[key] = append(uses.prefixes[key], rustGlobPrefix{strings.Split(binding.source, "::"), binding.source, rustModuleVisibility(edge.Meta)})
 				}
 				if edge.Meta["reexport"] != true {
 					continue
@@ -348,13 +400,157 @@ func (m rustCallModule) root() bool {
 }
 
 func (m rustCallModule) dir() string {
+	// The physical file determines the base, even inside an inline module.
+	m.scope = ""
 	if m.root() || path.Base(m.file) == "mod.rs" {
 		return path.Dir(m.file)
 	}
 	return strings.TrimSuffix(m.file, ".rs")
 }
 
+// moduleDecl returns the declaration of name in at's scope from the file's
+// index, built once per file: the extractor disambiguates repeated names
+// with a line suffix, so an exact-ID read alone would always find the first
+// declaration. A nil node with declared=true marks a name declared more
+// than once in the scope without a single guaranteed denotation (e.g. one
+// `mod imp;` per cfg_if branch, each with its own #[path]): which file the
+// name denotes depends on the build. File-backed declarations denoting
+// the same known file are decidable whichever branch the build took; the
+// narrowest of their visibilities is retained for the access check.
+func (c *rustModuleCalls) moduleDecl(repo string, at rustCallModule, name string) (decl *graph.Node, declared bool) {
+	decls := c.declIndex(repo, at.file, name)
+	if decls == nil {
+		return nil, false
+	}
+	decl, declared = decls[rustModuleUseKey{scope: at.scope, name: name}]
+	return decl, declared
+}
+
+// blockLocalModule returns the module declared inside caller's own body
+// under name, when exactly one such declaration is indexed for that body.
+func (c *rustModuleCalls) blockLocalModule(repo string, at rustCallModule, caller *graph.Node, name string) (rustCallModule, bool) {
+	decls := c.declIndex(repo, at.file, name)
+	if decls == nil {
+		return rustCallModule{}, false
+	}
+	decl, declared := decls[rustModuleUseKey{scope: at.scope, name: name, start: caller.StartLine}]
+	if !declared || decl == nil {
+		return rustCallModule{}, false
+	}
+	return rustCallModule{file: at.file, scope: joinRustUsePath(at.scope, name)}, true
+}
+
+func (c *rustModuleCalls) declIndex(repo, file, probe string) map[rustModuleUseKey]*graph.Node {
+	fileKey := rustAliasKey{repo: repo, file: file}
+	decls := c.decls[fileKey]
+	if decls != nil {
+		return decls
+	}
+	missKey := rustAliasKey{repo: repo, file: file, name: probe}
+	if _, miss := c.misses[missKey]; miss {
+		return nil
+	}
+	// The exact ID is the first declaration of the name in the file,
+	// in whatever scope: a miss means no such module, with no scan.
+	if c.g.GetNode(file+"::"+probe) == nil {
+		if c.misses == nil {
+			c.misses = make(map[rustAliasKey]struct{})
+		}
+		c.misses[missKey] = struct{}{}
+		return nil
+	}
+	decls = c.fileModuleDecls(repo, file, c.g.GetFileNodes(file))
+	if c.decls == nil {
+		c.decls = make(map[rustAliasKey]map[rustModuleUseKey]*graph.Node)
+	}
+	c.decls[fileKey] = decls
+	return decls
+}
+
+func (c *rustModuleCalls) fileModuleDecls(repo, file string, nodes []*graph.Node) map[rustModuleUseKey]*graph.Node {
+	decls := make(map[rustModuleUseKey]*graph.Node)
+	for _, n := range nodes {
+		if n.Kind != graph.KindPackage || n.Language != "rust" || n.RepoPrefix != repo {
+			continue
+		}
+		scope, _ := n.Meta["scope_mod"].(string)
+		key := rustModuleUseKey{scope: scope, name: n.Name}
+		if n.Meta["rust_block_local"] == true {
+			// Block-local declarations key by their enclosing function's
+			// start line, so they never compete with module-scope ones
+			// (start 0). Unstamped declarations index nowhere.
+			start, _ := metaIntValue(n.Meta["rust_block_fn_start"])
+			if start == 0 {
+				continue
+			}
+			key.start = start
+		}
+		prior, ok := decls[key]
+		if !ok {
+			decls[key] = n
+			continue
+		}
+		if prior == nil || prior.ID == n.ID {
+			continue
+		}
+		// Different cfg branches may agree on one file. Inline bodies
+		// and unknown destinations cannot establish that agreement.
+		// Agreeing declarations keep the narrowest visibility, so no
+		// branch's access is looser than the build may actually allow.
+		at := rustCallModule{file: file, scope: scope}
+		module := c.declModule(repo, at, n.Name, prior)
+		if prior.Meta["declaration_only"] != true || n.Meta["declaration_only"] != true ||
+			module.file == "" || module != c.declModule(repo, at, n.Name, n) {
+			decls[key] = nil
+		} else if rustNarrowerVisibility(n.Meta, prior.Meta) {
+			decls[key] = n
+		}
+	}
+	return decls
+}
+
+// declModule resolves one declaration to the module it denotes in at's
+// scope: an inline body in this file, or the file its #[path] or default
+// location names. The empty module means the file is not known here
+// (mount-blocked redirect, missing file, ...).
+func (c *rustModuleCalls) declModule(repo string, at rustCallModule, name string, decl *graph.Node) rustCallModule {
+	switch {
+	case decl.Meta["rust_mount_blocked"] == true:
+		return rustCallModule{}
+	case decl.Meta["declaration_only"] != true:
+		return rustCallModule{file: at.file, scope: joinRustUsePath(at.scope, name)}
+	case decl.Meta["rust_module_path"] != nil:
+		literal, _ := decl.Meta["rust_module_path"].(string)
+		if literal == "" || path.IsAbs(literal) || strings.ContainsAny(literal, ":\\") {
+			return rustCallModule{}
+		}
+		dir := path.Dir(at.file)
+		if at.scope != "" {
+			dir = path.Join(at.dir(), strings.ReplaceAll(at.scope, "::", "/"))
+		}
+		if file := c.g.GetNode(path.Join(dir, literal)); file != nil && file.Kind == graph.KindFile && file.Language == "rust" && file.RepoPrefix == repo {
+			return rustCallModule{file: file.FilePath}
+		}
+		return rustCallModule{}
+	case decl.Meta["rust_default_module_file"] == true || decl.Meta["rust_branch_default_file"] == true:
+		stem := path.Join(at.dir(), name)
+		files := c.g.GetNodesByIDs([]string{stem + ".rs", stem + "/mod.rs"})
+		if len(files) != 1 {
+			return rustCallModule{}
+		}
+		for _, file := range files {
+			if file.Kind == graph.KindFile && file.RepoPrefix == repo {
+				return rustCallModule{file: file.FilePath}
+			}
+		}
+	}
+	return rustCallModule{}
+}
+
 func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rustCallChild {
+	if c.evidence != nil {
+		return c.evidence(at.file).children[rustModuleUseKey{scope: at.scope, name: name}]
+	}
 	key := at.key(repo, name)
 	if child, ok := c.children[key]; ok {
 		return child
@@ -362,72 +558,47 @@ func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rus
 	if c.children == nil {
 		c.children = make(map[rustAliasKey]rustCallChild)
 	}
-	decl := c.g.GetNode(at.file + "::" + name)
-	if decl != nil && (at.scope != "" || decl.Meta["scope_mod"] != nil) {
-		// The extractor disambiguates repeated names with a line suffix.
-		// Search only this file, not every `mod tests` in the workspace.
-		decl = nil
-		for _, n := range c.g.GetFileNodes(at.file) {
-			if n.Kind != graph.KindPackage || n.Name != name {
-				continue
-			}
-			if scope, _ := n.Meta["scope_mod"].(string); scope != at.scope {
-				continue
-			}
-			if decl != nil {
-				decl = nil
-				break
-			}
-			decl = n
-		}
-	}
+	decl, declared := c.moduleDecl(repo, at, name)
 	var child rustCallChild
-	if decl != nil && decl.Kind == graph.KindPackage && decl.Language == "rust" && decl.RepoPrefix == repo {
+	switch {
+	case declared && decl == nil:
+		// Declared more than once in this scope: which file the name
+		// denotes depends on the build. Keep a declaration with no
+		// module (as for a mount-blocked redirect) so callers fail
+		// closed here instead of falling back to a crate or glob of
+		// the same name; the empty module is never followed to a file.
+		child.competing = true
+		child.decl = c.g.GetNode(at.file + "::" + name)
+	case declared:
 		child.decl = decl
-		switch {
-		case decl.Meta["rust_mount_blocked"] == true:
-			// No known file for a conditional path or non-module declaration.
-		case decl.Meta["declaration_only"] != true:
-			child.module = rustCallModule{file: at.file, scope: joinRustUsePath(at.scope, name)}
-		case decl.Meta["rust_module_path"] != nil:
-			literal, _ := decl.Meta["rust_module_path"].(string)
-			if literal == "" || path.IsAbs(literal) || strings.ContainsAny(literal, ":\\") {
-				break
-			}
-			dir := path.Dir(at.file)
-			if at.scope != "" {
-				dir = path.Join(at.dir(), strings.ReplaceAll(at.scope, "::", "/"))
-			}
-			if file := c.g.GetNode(path.Join(dir, literal)); file != nil && file.Kind == graph.KindFile && file.Language == "rust" && file.RepoPrefix == repo {
-				child.module.file = file.FilePath
-			}
-		case decl.Meta["rust_default_module_file"] == true:
-			stem := path.Join(at.dir(), name)
-			files := c.g.GetNodesByIDs([]string{stem + ".rs", stem + "/mod.rs"})
-			if len(files) == 1 {
-				for _, file := range files {
-					if file.Kind == graph.KindFile && file.RepoPrefix == repo {
-						child.module.file = file.FilePath
-					}
-				}
-			}
-		}
+		child.module = c.declModule(repo, at, name, decl)
 	}
 	c.children[key] = child
 	return child
 }
 
 func (c *rustModuleCalls) parent(repo string, at rustCallModule) rustCallModule {
+	parent, _ := c.parentStatus(repo, at)
+	return parent
+}
+
+// parentStatus additionally reports whether placement failed because
+// competing parents claim at (settled) rather than because no parent
+// is known (unplaced). A candidate parent proves placement either by
+// its conventionally named child or — for #[path] mounts whose file
+// name differs from the module name — by any declaration in it whose
+// resolved module is at.
+func (c *rustModuleCalls) parentStatus(repo string, at rustCallModule) (rustCallModule, bool) {
 	if at.scope != "" {
 		if i := strings.LastIndex(at.scope, "::"); i >= 0 {
 			at.scope = at.scope[:i]
 		} else {
 			at.scope = ""
 		}
-		return at
+		return at, false
 	}
 	if at.root() {
-		return rustCallModule{}
+		return rustCallModule{}, false
 	}
 	dir, name := path.Split(at.dir())
 	dir = path.Clean(dir)
@@ -438,15 +609,71 @@ func (c *rustModuleCalls) parent(repo string, at rustCallModule) rustCallModule 
 	var parent rustCallModule
 	for _, file := range parents {
 		candidate := rustCallModule{file: file}
-		if c.child(repo, candidate, name).module != at {
+		child := c.child(repo, candidate, name)
+		placed := child.module == at || child.competing && c.mountsModule(repo, candidate, name, at)
+		if !placed && c.evidence != nil {
+			for _, child := range c.evidence(file).children {
+				if child.module == at {
+					placed = true
+					break
+				}
+			}
+		}
+		if !placed {
 			continue
 		}
 		if parent.file != "" {
-			return rustCallModule{}
+			return rustCallModule{}, true
 		}
 		parent = candidate
 	}
-	return parent
+	return parent, false
+}
+
+// mountsModule reports whether any competing declaration of name in at
+// mounts target. Placement through a branch's own file is not in doubt
+// when only one candidate parent mounts it, even though the name itself
+// stays competing for outward walks: child() still fails closed there,
+// so no looser binding is possible through the preserved parent.
+func (c *rustModuleCalls) mountsModule(repo string, at rustCallModule, name string, target rustCallModule) bool {
+	for _, n := range c.g.GetFileNodes(at.file) {
+		if n.Kind != graph.KindPackage || n.Name != name || n.Language != "rust" || n.RepoPrefix != repo || n.Meta["rust_block_local"] == true {
+			continue
+		}
+		if scope, _ := n.Meta["scope_mod"].(string); scope != at.scope {
+			continue
+		}
+		if c.declModule(repo, at, name, n) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// rustVisibilityRank orders visibilities narrowest first: the module's
+// own scope, then enclosing scopes (more supers reach farther), then the
+// crate (deeper crate:: paths narrower), then public.
+func rustVisibilityRank(v string) (int, int) {
+	switch {
+	case v == "self":
+		return 0, 0
+	case v == "super" || strings.HasPrefix(v, "super::"):
+		return 1, strings.Count(v, "::")
+	case strings.HasPrefix(v, "crate::"):
+		return 2, -strings.Count(v, "::")
+	case v == "crate":
+		return 3, 0
+	case v == "pub":
+		return 4, 0
+	default:
+		return 2, -strings.Count(v, "::")
+	}
+}
+
+func rustNarrowerVisibility(a, b map[string]any) bool {
+	ac, ad := rustVisibilityRank(rustModuleVisibility(a))
+	bc, bd := rustVisibilityRank(rustModuleVisibility(b))
+	return ac < bc || ac == bc && ad < bd
 }
 
 func rustModuleVisibility(meta map[string]any) string {

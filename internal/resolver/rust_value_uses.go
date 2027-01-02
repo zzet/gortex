@@ -15,6 +15,8 @@ func (c *rustCargoProviders) clear() {
 	c.uses.Clear()
 	c.roots.Clear()
 	c.answers.Clear()
+	c.mountEvidence.Clear()
+	c.typeRoots.Clear()
 }
 
 type rustItemKey struct {
@@ -629,7 +631,18 @@ func (l *rustValueLookup) rustValuePath(caller *graph.Node, raw string, provider
 func (l *rustValueLookup) rustValuePathThrough(caller *graph.Node, raw string, provider func(string, string) *graph.Node) *graph.Node {
 	l.repo = caller.RepoPrefix
 	scope, _ := caller.Meta["scope_mod"].(string)
+	// A leading :: is an absolute extern-prelude path. Preserve that
+	// meaning before normalization strips it into a crate-relative
+	// spelling: `::serde::Serialize` is not the local `mod serde`,
+	// so it goes straight to the extern provider and never to the
+	// local member shortcut below.
+	absolute := strings.HasPrefix(raw, "::") && !strings.HasPrefix(raw, "::crate::")
 	head, item, qualified := strings.Cut(strings.TrimPrefix(raw, "::"), "::")
+	if absolute && qualified {
+		defer func(private bool) { l.private = private }(l.private)
+		l.private = false
+		return provider(head, item)
+	}
 	if !qualified {
 		return l.declared(caller.FilePath, scope, raw, false) // imports are already expanded
 	}

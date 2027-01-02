@@ -154,3 +154,28 @@ func TestRustTypeUse_TopLevelLetFallsBackToFile(t *testing.T) {
 	}
 	t.Errorf("expected EdgeTypedAs → unresolved::AppConfig; got %v", edgeTargets(typed))
 }
+
+// A struct-variant pattern keeps the same reference main produces:
+// the scoped path in pattern position is a type reference, and the
+// lazy scope computation does not change its target.
+func TestRustStructPatternKeepsPathReference(t *testing.T) {
+	src := `
+enum Shape {
+    Circle { radius: f64 },
+}
+fn measure(shape: Shape) -> f64 {
+    if let Shape::Circle { .. } = shape {
+        return 1.0;
+    }
+    0.0
+}
+`
+	_, edges := runRustExtract(t, "src/lib.rs", src)
+	refs := edgesByKind(edges, graph.EdgeReferences)
+	for _, e := range refs {
+		if e.From == "src/lib.rs::measure" && e.To == "unresolved::rust_variant::Shape::Circle" {
+			return
+		}
+	}
+	t.Errorf("missing Shape::Circle variant reference from measure; targets: %v", edgeTargets(refs))
+}

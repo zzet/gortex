@@ -1266,6 +1266,16 @@ type bindingQualifier struct {
 	// Compare the module for both same-line carry and resolved-edge reuse.
 	parentImport string
 	goBareParent bool
+	// rustTypePath is the written qualifier on a Rust type-use edge:
+	// the same basename under a different module is a different
+	// binding, so a qualifier change on save must re-resolve rather
+	// than carry the prior target.
+	rustTypePath string
+	// rustScopeMod is the effective inline-module scope a Rust type-use
+	// edge was written in. `self::Row` under modules a and b spells the
+	// same qualifier and field, but names a different Row in each, so a
+	// move between scopes must re-resolve rather than reuse.
+	rustScopeMod string
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
 	// binds the first to the caller's own file and may leave the second
@@ -1277,6 +1287,8 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 	q := bindingQualifier{
 		factory:          stringMeta(e.Meta, "receiver_expr"),
 		rustPath:         stringMeta(e.Meta, "rust_path"),
+		rustTypePath:     stringMeta(e.Meta, "rust_type_path"),
+		rustScopeMod:     stringMeta(e.Meta, "rust_scope_mod"),
 		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
 		rustChainRoot:    stringMeta(e.Meta, "rust_chain_root"),
@@ -1327,7 +1339,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport, q.luaModule} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustTypePath, q.rustScopeMod, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports, q.parentImport, q.luaModule} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}
