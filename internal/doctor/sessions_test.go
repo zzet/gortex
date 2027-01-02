@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -402,4 +403,66 @@ func TestScanCodexSessionsCountsEveryHomeTogether(t *testing.T) {
 	if got.Root != filepath.Join(first, "sessions") || len(got.OtherRoots) != 2 {
 		t.Errorf("roots = %q and %q", got.Root, got.OtherRoots)
 	}
+}
+
+// TestScanCodexSessionsCountsACopiedSessionOnce: a copied profile holds the
+// same rollouts as the folder it was copied from.
+func TestScanCodexSessionsCountsACopiedSessionOnce(t *testing.T) {
+	now := time.Now()
+	const day, name = "2026/07/20", "rollout-2026-07-20T10-00-00-0198a1b2.jsonl"
+	explore := call("mcp__gortex__", "explore", "{}")
+	rg := call("", "exec_command", `{"cmd":"rg foo"}`)
+
+	t.Run("same copy in two homes", func(t *testing.T) {
+		home, backup := t.TempDir(), t.TempDir()
+		rollout(t, home, day, name, []map[string]any{explore, rg}, now.Add(-2*time.Hour))
+		rollout(t, backup, day, name, []map[string]any{explore, rg}, now.Add(-time.Hour))
+
+		got := ScanCodexSessions(home, now.Add(-24*time.Hour), 10, backup)
+		if got.FilesFound != 1 || got.InWindow != 1 || got.GortexCalls != 1 || got.ShellCalls != 1 || len(got.Sessions) != 1 {
+			t.Fatalf("got %+v, want the session once", got)
+		}
+	})
+
+	t.Run("the copy with more in it is read", func(t *testing.T) {
+		home, backup := t.TempDir(), t.TempDir()
+		rollout(t, home, day, name, []map[string]any{explore, rg}, now.Add(-2*time.Hour))
+		rollout(t, backup, day, name, []map[string]any{explore}, now.Add(-time.Hour))
+
+		for _, homes := range [][2]string{{home, backup}, {backup, home}} {
+			got := ScanCodexSessions(homes[0], now.Add(-24*time.Hour), 10, homes[1])
+			if got.InWindow != 1 || got.GortexCalls != 1 || got.ShellCalls != 1 {
+				t.Errorf("got %+v, want the longer copy", got)
+			}
+		}
+	})
+
+	t.Run("copying does not move an old session into the window", func(t *testing.T) {
+		home, backup := t.TempDir(), t.TempDir()
+		rollout(t, home, day, name, []map[string]any{explore}, now.Add(-72*time.Hour))
+		rollout(t, backup, day, name, []map[string]any{explore}, now)
+
+		for _, homes := range [][2]string{{home, backup}, {backup, home}} {
+			got := ScanCodexSessions(homes[0], now.Add(-24*time.Hour), 10, homes[1])
+			if got.FilesFound != 1 || got.InWindow != 0 {
+				t.Errorf("got %+v, want the session outside the window", got)
+			}
+		}
+	})
+
+	t.Run("copies do not use up the file limit", func(t *testing.T) {
+		home, backup := t.TempDir(), t.TempDir()
+		for i := range maxSessionFiles {
+			name := fmt.Sprintf("rollout-%03d.jsonl", i)
+			lines := []map[string]any{call("mcp__gortex__", fmt.Sprintf("tool-%d", i), "{}")}
+			mod := now.Add(-time.Duration(i) * time.Minute)
+			rollout(t, home, day, name, lines, mod)
+			rollout(t, backup, day, name, lines, mod)
+		}
+
+		got := ScanCodexSessions(home, now.Add(-24*time.Hour), 10, backup)
+		if got.InWindow != maxSessionFiles || len(got.Tools) != maxSessionFiles {
+			t.Fatalf("in window = %d, different sessions = %d, want %d of each", got.InWindow, len(got.Tools), maxSessionFiles)
+		}
+	})
 }
